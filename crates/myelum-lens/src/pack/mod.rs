@@ -14,6 +14,7 @@ mod fold_rust;
 mod hint;
 mod js_items;
 mod ladder;
+mod lexical;
 mod omit;
 mod refs;
 mod report;
@@ -25,6 +26,7 @@ mod trivia;
 mod window;
 
 pub use args::{CallSiteLines, DEFAULT_BUDGET_TOKENS, PackArgs, PackFormat, TargetSpec};
+pub use hint::ReadPage;
 pub use report::{PackReport, SectionCompleteness, SectionReport};
 pub use tokens::estimate_tokens;
 
@@ -151,13 +153,17 @@ pub(crate) fn run_report(args: &PackArgs, deadline: Instant) -> io::Result<PackR
                 let symbol_only = !plan.whole_file && !args.skeleton && changes.is_none();
                 let syms: Vec<String> = plan.symbols.iter().cloned().collect();
                 let expand = if symbol_only && !syms.is_empty() {
-                    Expand::Symbols(&syms)
+                    Expand::Symbols(&syms, &[])
                 } else {
                     Expand::WholeFile
                 };
                 pack_hint_upper_len(&plan.display, expand)
             })
-            .chain(caller_sections.iter().map(|s| s.degraded_hint(true).len()))
+            .chain(
+                caller_sections
+                    .iter()
+                    .map(|s| s.degraded_hint(true).map_or(0, |h| h.len())),
+            )
             .max()
             .unwrap_or(0);
         footer_reserve(budget, target_files.len(), caller_sections.len(), max_hint)
@@ -208,16 +214,9 @@ fn build_plans(
     let mut targets: Vec<TargetPlan> = Vec::new();
     for spec in &args.targets {
         check_deadline(deadline)?;
-        let (canon, display, symbol) = if spec.symbol.is_some()
-            && let Ok((raw_canon, raw_display)) =
-                resolve_path(Path::new(&spec.raw), explicit_root, cwd)
-            && raw_canon.is_file()
-        {
-            (raw_canon, raw_display, None)
-        } else {
-            let (c, d) = resolve_path(&spec.path, explicit_root, cwd)?;
-            (c, d, spec.symbol.as_deref())
-        };
+        let spec = spec.with_literal_precedence(explicit_root.unwrap_or(cwd));
+        let (canon, display) = resolve_path(&spec.path, explicit_root, cwd)?;
+        let symbol = spec.symbol.as_deref();
         if let Some(existing) = targets.iter_mut().find(|t| t.canon == canon) {
             match symbol {
                 Some(sym) => {

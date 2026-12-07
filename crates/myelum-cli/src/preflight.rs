@@ -102,7 +102,7 @@ pub fn run(subargs: &[OsString], ctx: &RuntimeContext) -> ExitCode {
         .unwrap_or(ctx.loaded.config.default_budget_tokens);
 
     let (boot_value, impact_value, reflex_output) =
-        run_memory_and_reflex(&args, ctx, effective_offline, budget_tokens);
+        run_memory_and_reflex(&args, &target_root, ctx, effective_offline, budget_tokens);
 
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let mut payload = build_preflight_envelope(
@@ -138,6 +138,7 @@ pub fn run(subargs: &[OsString], ctx: &RuntimeContext) -> ExitCode {
 
 fn run_memory_and_reflex(
     args: &PreflightArgs,
+    target_root: &Path,
     ctx: &RuntimeContext,
     effective_offline: bool,
     budget_tokens: usize,
@@ -161,7 +162,7 @@ fn run_memory_and_reflex(
         .unwrap_or(ctx.loaded.config.preflight_timeout_ms);
     // `--pack` accepts `path:symbol` targets, which `impact` rejects unless stripped.
     let impact_paths = if args.pack {
-        impact_paths_for(&args.paths)
+        impact_paths_for(target_root, &args.paths)
     } else {
         args.paths.clone()
     };

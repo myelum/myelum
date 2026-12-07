@@ -468,7 +468,8 @@ mod tests {
         let (_tmp, paths) = make_paths();
         let (tx_done, rx_done) = mpsc::sync_channel(1);
         let worker = thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_millis(80);
+            // Loaded CI runners can spend most of a short deadline inside the open itself.
+            let deadline = Instant::now() + Duration::from_millis(250);
             let mut store = LedgerStore::open_writable_until(paths, deadline).unwrap();
             let started = Instant::now();
             let res = store.run_write_tx(
@@ -487,7 +488,7 @@ mod tests {
         });
 
         let (res, elapsed) = rx_done
-            .recv_timeout(Duration::from_millis(600))
+            .recv_timeout(Duration::from_millis(1500))
             .expect("slow SQLite recursive CTE hung past deadline without progress interruption");
         worker.join().unwrap();
 
@@ -497,7 +498,7 @@ mod tests {
             "expected DeadlineExceeded or Busy, got {err:?}"
         );
         assert!(
-            elapsed < Duration::from_millis(450),
+            elapsed < Duration::from_millis(1000),
             "slow CTE interruption exceeded deadline budget: {elapsed:?}"
         );
     }

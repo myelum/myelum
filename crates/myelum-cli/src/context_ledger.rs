@@ -11,6 +11,26 @@ use serde_json::{Value, json};
 const PRELUDE_HEADER: &str = "=== STABLE CONTEXT PRELUDE ===\n";
 const DYNAMIC_HEADER: &str = "=== DYNAMIC CONTEXT ===\n";
 const SECTION_HEADERS: &str = "\n## Packed Code\n\n\n## Hot Memories\n\n\n## Blast Radius\n";
+/// The shortest marker that still says content was left out.
+const SHORTEST_MARKER: &str = "// [truncated]";
+
+/// Smallest budget able to state an omission in full (4 tokens): below it any marker would be
+/// chopped into something like `// [` that no longer communicates truncation.
+pub(super) fn min_budget_tokens() -> usize {
+    estimate_tokens(SHORTEST_MARKER)
+}
+
+/// Rejects a budget too small to state an omission, instead of emitting a chopped marker.
+pub(super) fn check_budget(requested: usize) -> Result<(), String> {
+    let min = min_budget_tokens();
+    if requested < min {
+        return Err(format!(
+            "--budget {requested} is below the {min}-token minimum needed to state an omission \
+             ('{SHORTEST_MARKER}'); pass --budget {min} or more"
+        ));
+    }
+    Ok(())
+}
 
 /// One budgeted body of the context packet (headers are accounted as framing).
 #[derive(Clone, Debug, Default)]
@@ -172,6 +192,7 @@ impl Frame {
 }
 
 /// Join prelude and sections strictly within `requested`, trimming only with an explicit marker.
+/// Callers validate `requested` with [`check_budget`] so a complete marker always fits.
 pub(super) fn assemble(mut prelude: String, mut sections: Sections, requested: usize) -> Assembled {
     if estimate_tokens(&join(&prelude, "")) > requested {
         drop_prelude(&mut prelude, &mut sections);
@@ -213,7 +234,10 @@ fn ensure_truncation_visible(
     if !text.is_empty() || !any_truncated {
         return (dynamic, text);
     }
-    let fallback = compact_truncation_marker(requested);
+    let Some(fallback) = compact_truncation_marker(requested) else {
+        // Unreachable past `check_budget`; never emit a chopped half-marker.
+        return (dynamic, text);
+    };
     let joined = join(prelude, &fallback);
     if estimate_tokens(&joined) <= requested {
         (fallback, joined)
@@ -222,25 +246,15 @@ fn ensure_truncation_visible(
     }
 }
 
-/// Non-empty truncation marker guaranteed to fit within `requested` tokens (even for 1..=10).
-fn compact_truncation_marker(requested: usize) -> String {
-    let candidates = [
+/// The most informative complete truncation marker within `requested` tokens, if any fits.
+fn compact_truncation_marker(requested: usize) -> Option<String> {
+    [
         format!("// [context truncated to fit budget_tokens={requested}]"),
         format!("// [truncated; budget_tokens={requested}]"),
-        "// [truncated]".to_owned(),
-    ];
-    for c in &candidates {
-        if estimate_tokens(c) <= requested {
-            return c.clone();
-        }
-    }
-    let cap = requested.saturating_mul(4);
-    let base = "// [truncated]";
-    let mut end = cap.min(base.len());
-    while end > 0 && !base.is_char_boundary(end) {
-        end -= 1;
-    }
-    base[..end].to_owned()
+        SHORTEST_MARKER.to_owned(),
+    ]
+    .into_iter()
+    .find(|c| estimate_tokens(c) <= requested)
 }
 
 /// Give up one piece, least valuable first: blast, hot, code lines, then framing.
@@ -356,4 +370,54 @@ fn join(prelude: &str, dynamic: &str) -> String {
         out.push('\n');
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn budgets_below_the_shortest_marker_are_rejected_and_markers_are_never_chopped() {
+        assert_eq!(min_budget_tokens(), 4);
+        for requested in 0..4 {
+            let err = check_budget(requested).unwrap_err();
+            assert!(err.contains("4-token minimum"), "{err}");
+            assert_eq!(compact_truncation_marker(requested), None);
+        }
+        let complete = [
+            "// [context truncated to fit budget_tokens=",
+            "// [truncated; budget_tokens=",
+            "// [truncated]",
+        ];
+        for requested in 4..=40 {
+            assert!(check_budget(requested).is_ok());
+            let marker = compact_truncation_marker(requested).unwrap();
+            assert!(
+                estimate_tokens(&marker) <= requested,
+                "{requested}: {marker}"
+            );
+            assert!(marker.ends_with(']'), "{marker}");
+            assert!(complete.iter().any(|c| marker.starts_with(c)), "{marker}");
+        }
+        let code = Section {
+            text: String::new(),
+            truncated: true,
+            budget_clipped: true,
+            ..Section::default()
+        };
+        for requested in 4..=10 {
+            let sections = Sections {
+                code: code.clone(),
+                ..Sections::default()
+            };
+            let packet = assemble(String::new(), sections, requested);
+            assert!(
+                estimate_tokens(&packet.text) <= requested,
+                "{}",
+                packet.text
+            );
+            assert!(packet.text.trim_end().ends_with(']'), "{}", packet.text);
+            assert!(packet.text.contains("truncated"), "{}", packet.text);
+        }
+    }
 }

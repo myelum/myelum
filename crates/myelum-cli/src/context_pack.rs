@@ -3,12 +3,13 @@
 //! Reads completeness, budget degradation, and raw token counts directly from `engram_lens`
 //! without JSON re-parsing or a second pack pass.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use engram_lens::{
-    CallSiteLines, PackArgs, PackFormat, PackReport as LensPackReport, SectionCompleteness,
-    TargetSpec, estimate_tokens, pack_in_process_detailed,
+    CallSiteLines, PackArgs, PackFormat, PackReport as LensPackReport, ReadPage,
+    SectionCompleteness, SectionReport, TargetSpec, estimate_tokens, pack_in_process_detailed,
 };
 
 const PACK_DEADLINE: Duration = Duration::from_secs(10);
@@ -42,6 +43,8 @@ pub(super) struct PackReport {
     pub raw_tokens: u64,
     /// Estimated size of the same pack without budget pressure (used to suggest a larger budget).
     pub full_tokens: usize,
+    /// First byte- and line-bounded `read` page of every packed file, keyed by root path.
+    pub read_pages: BTreeMap<String, ReadPage>,
 }
 
 impl PackReport {
@@ -60,21 +63,12 @@ impl PackRequest<'_> {
         Ok(from_detailed(detailed))
     }
 
-    /// Budget too small to pack at all: still validate targets, then say so explicitly.
+    /// Budget too small to pack at all: still validate targets, then say so explicitly. Every
+    /// validated section is omitted (empty files included), whatever the validation pack kept.
     fn omitted(&self, budget_tokens: usize) -> Result<PackReport, String> {
         let full = self.run(UNBOUNDED_TOKENS)?;
-        let degraded_targets: Vec<String> = full
-            .targets
-            .iter()
-            .filter(|s| s.raw_bytes > 0 || !s.content.is_empty())
-            .map(|s| s.path.clone())
-            .collect();
-        let omitted_callers: Vec<String> = full
-            .callers
-            .iter()
-            .filter(|s| s.raw_bytes > 0 || !s.content.is_empty())
-            .map(|s| s.path.clone())
-            .collect();
+        let degraded_targets: Vec<String> = full.targets.iter().map(|s| s.path.clone()).collect();
+        let omitted_callers: Vec<String> = full.callers.iter().map(|s| s.path.clone()).collect();
         let target_hints: Vec<String> = full
             .targets
             .iter()
@@ -89,6 +83,7 @@ impl PackRequest<'_> {
         let full_tokens = full.raw_tokens.max(estimate_tokens(full.text.trim_end()));
         Ok(PackReport {
             full_tokens,
+            read_pages: read_pages(&full),
             text,
             targets_incomplete: !degraded_targets.is_empty(),
             target_hints,
@@ -175,6 +170,7 @@ fn from_detailed(detailed: LensPackReport) -> PackReport {
         target_need.saturating_add(caller_need).max(emitted)
     };
     PackReport {
+        read_pages: read_pages(&detailed),
         text,
         degraded_targets,
         omitted_callers,
@@ -184,4 +180,11 @@ fn from_detailed(detailed: LensPackReport) -> PackReport {
         raw_tokens: u64::try_from(detailed.raw_tokens).unwrap_or(u64::MAX),
         full_tokens,
     }
+}
+
+fn read_pages(report: &LensPackReport) -> BTreeMap<String, ReadPage> {
+    let sections = report.targets.iter().chain(&report.callers);
+    sections
+        .filter_map(|s: &SectionReport| Some((s.path.clone(), s.read_page?)))
+        .collect()
 }

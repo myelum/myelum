@@ -3,6 +3,7 @@
 //! The JSON rendering only ever adds fields to the original schema: every key that existed
 //! before keeps its name, type and position relative to the other original keys.
 
+use super::hint::ReadPage;
 use super::tokens::TOKEN_ESTIMATOR;
 use crate::doctor::json_str;
 use std::fmt::{self, Write as _};
@@ -61,8 +62,12 @@ pub struct SectionReport {
     /// Source lines not shown verbatim: folded bodies, collapsed signatures, elided runs,
     /// clipped tails and dropped blocks (a lower bound inside clipped folded containers).
     pub omitted_lines: usize,
-    /// Exact command restoring the missing content whenever `completeness != Full`.
+    /// Exact command restoring the missing content whenever `completeness != Full` and some
+    /// command can (`None` when even one `read` line exceeds every byte ceiling).
     pub expand_hint: Option<String>,
+    /// First `read` page of the whole file that returns every line it names in full (`None`
+    /// for an empty file or a first line longer than any `read` byte ceiling).
+    pub read_page: Option<ReadPage>,
     /// The section's emitted text.
     pub content: String,
 }
@@ -194,6 +199,7 @@ mod tests {
             folded_items: 0,
             omitted_lines: 7,
             expand_hint: Some("engram-lens pack --target 'src/a \"b\".rs:run'".to_owned()),
+            read_page: None,
             content: "x".to_owned(),
         };
         let caller = SectionReport {

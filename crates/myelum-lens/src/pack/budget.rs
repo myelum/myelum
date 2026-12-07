@@ -4,7 +4,7 @@
 
 use super::clip::clip_block;
 use super::fold::{PackedBlock, clip_utf8};
-use super::hint::{Expand, pack_hint};
+use super::hint::{Expand, ReadPages, pack_hint};
 use super::report::{PackReport, SectionCompleteness, SectionReport};
 use super::tokens::{UNITS_PER_TOKEN, tokens_for, units};
 
@@ -25,24 +25,29 @@ pub(crate) struct PackedSection {
     pub budget_degraded: bool,
     /// Caller lines kept visible (call sites and references), for caller expand hints.
     pub keep_lines: Vec<usize>,
+    /// Source line layout, so `read` hints only promise lines one page returns in full.
+    pub pages: ReadPages,
 }
 
 impl PackedSection {
     /// The expand hint this section gets when budget assembly clips or omits it.
-    pub(crate) fn degraded_hint(&self, is_caller: bool) -> String {
+    pub(crate) fn degraded_hint(&self, is_caller: bool) -> Option<String> {
         if is_caller {
-            let needed = blocks_units(&self.blocks);
-            pack_hint(&self.display, Expand::Caller(&self.keep_lines), needed)
+            self.hint(Expand::Caller(&self.keep_lines), blocks_units(&self.blocks))
         } else if self.symbol_only {
-            let needed = blocks_units(&self.blocks);
-            pack_hint(&self.display, Expand::Symbols(&self.symbols), needed)
+            let expand = Expand::Symbols(&self.symbols, &self.blocks);
+            self.hint(expand, blocks_units(&self.blocks))
         } else {
             self.whole_file_hint()
         }
     }
 
-    fn whole_file_hint(&self) -> String {
-        pack_hint(&self.display, Expand::WholeFile, self.raw_bytes)
+    fn whole_file_hint(&self) -> Option<String> {
+        self.hint(Expand::WholeFile, self.raw_bytes)
+    }
+
+    fn hint(&self, expand: Expand<'_>, needed_units: usize) -> Option<String> {
+        pack_hint(&self.display, expand, needed_units, &self.pages)
     }
 }
 
@@ -157,8 +162,12 @@ pub(crate) fn assemble_within_budget(
 
     let max_hint = targets
         .iter()
-        .map(|s| s.degraded_hint(false).len())
-        .chain(callers.iter().map(|s| s.degraded_hint(true).len()))
+        .map(|s| s.degraded_hint(false).map_or(0, |h| h.len()))
+        .chain(
+            callers
+                .iter()
+                .map(|s| s.degraded_hint(true).map_or(0, |h| h.len())),
+        )
         .max()
         .unwrap_or(0);
     let reserve = footer_reserve(budget_tokens, targets.len(), callers.len(), max_hint);
@@ -191,8 +200,8 @@ fn place_targets(targets: &[PackedSection], ledger: &mut Ledger) -> (Vec<Vec<Slo
                     continue;
                 }
                 if want_target {
-                    let clipped =
-                        clip_block(block, ledger.room(), section.language, &section.display);
+                    let (room, lang) = (ledger.room(), section.language);
+                    let clipped = clip_block(block, room, lang, &section.display, &section.pages);
                     if !clipped.text.is_empty() && ledger.take(units(&clipped.text)) {
                         slots[s_idx][b_idx] = Slot::Clipped {
                             text: clipped.text,
@@ -350,9 +359,9 @@ fn section_report(section: PackedSection, slots: &[Slot], is_caller: bool) -> Se
     };
     let expand_hint = match completeness {
         SectionCompleteness::Full => None,
-        SectionCompleteness::Folded => Some(section.whole_file_hint()),
+        SectionCompleteness::Folded => section.whole_file_hint(),
         SectionCompleteness::Clipped | SectionCompleteness::Omitted => {
-            Some(section.degraded_hint(is_caller))
+            section.degraded_hint(is_caller)
         }
     };
     let lost = matches!(
@@ -374,6 +383,7 @@ fn section_report(section: PackedSection, slots: &[Slot], is_caller: bool) -> Se
         folded_items: section.folded_items,
         omitted_lines,
         expand_hint,
+        read_page: section.pages.page(1, usize::MAX),
         content,
         path: section.display,
         language: section.language,

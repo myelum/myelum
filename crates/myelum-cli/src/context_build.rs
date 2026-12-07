@@ -19,7 +19,7 @@ use crate::context_format::{
 };
 use crate::context_hints::{HintInput, expand_hints};
 use crate::context_ledger::{
-    Assembled, Section, Sections, assemble, dynamic_framing_tokens, render_prelude,
+    Assembled, Section, Sections, assemble, check_budget, dynamic_framing_tokens, render_prelude,
 };
 use crate::context_pack::{PackReport, PackRequest};
 
@@ -80,15 +80,16 @@ pub fn build_context_from_memory(params: &ContextBuildParams<'_>) -> Result<Valu
 }
 
 fn resolve_inputs(params: &ContextBuildParams<'_>) -> Result<Inputs, String> {
+    check_budget(params.budget_tokens)?;
     let root = params
         .root
         .canonicalize()
         .map_err(|e| format!("failed to canonicalize root {}: {e}", params.root.display()))?;
-    let specs = parse_target_specs(params.paths)?;
+    let specs = parse_target_specs(params.paths, &root)?;
     let target_files = resolve_confined_targets(&specs, &root)?;
     let companions = resolve_companions(params.skeletons, &root, &target_files)?;
     Ok(Inputs {
-        budget: params.budget_tokens.max(1),
+        budget: params.budget_tokens,
         root,
         specs,
         target_files,
@@ -223,6 +224,8 @@ fn context_hints(
     .flatten()
     .cloned()
     .collect();
+    let mut read_pages = skeletons.read_pages.clone();
+    read_pages.extend(code.read_pages.clone());
     expand_hints(
         packet,
         &HintInput {
@@ -232,6 +235,7 @@ fn context_hints(
             since,
             clipped_files: &clipped_files,
             lens_target_hints: &code.target_hints,
+            read_pages: &read_pages,
             code_full_tokens: code.full_tokens,
             skeleton_full_tokens: skeletons.full_tokens,
         },
@@ -286,23 +290,19 @@ fn slashed(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
-fn parse_target_specs(raw_paths: &[String]) -> Result<Vec<TargetSpec>, String> {
+/// Parse once and apply lens' shared literal-filename precedence, so impact, packing and hints
+/// all see the same `path[:symbol]` split.
+fn parse_target_specs(raw_paths: &[String], canon_root: &Path) -> Result<Vec<TargetSpec>, String> {
     raw_paths
         .iter()
-        .map(|raw| TargetSpec::from_str(raw))
+        .map(|raw| Ok(TargetSpec::from_str(raw)?.with_literal_precedence(canon_root)))
         .collect()
 }
 
-/// Match `myelum-lens` literal-filename precedence so colon-containing paths deduplicate cleanly.
 fn resolve_target_spec(
     spec: &TargetSpec,
     canon_root: &Path,
 ) -> Result<(String, Option<String>), String> {
-    if spec.symbol.is_some()
-        && let Some(raw_rel) = confine_existing_file(Path::new(&spec.raw), canon_root)
-    {
-        return Ok((raw_rel, None));
-    }
     let rel = confine_existing_file(&spec.path, canon_root).ok_or_else(|| {
         format!(
             "target path '{}' does not exist inside root",

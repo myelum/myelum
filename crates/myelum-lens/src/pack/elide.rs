@@ -17,13 +17,31 @@ const MIN_FOLD_GAIN: usize = 8;
 /// Byte offsets of line starts, for 1-based line lookups without rescanning the source.
 pub(crate) struct LineIndex {
     starts: Vec<usize>,
+    len: usize,
 }
 
 impl LineIndex {
     pub(crate) fn new(src: &str) -> Self {
         let mut starts = vec![0usize];
         starts.extend(src.match_indices('\n').map(|(idx, _)| idx + 1));
-        Self { starts }
+        Self {
+            starts,
+            len: src.len(),
+        }
+    }
+
+    /// Lines a reader numbers: a final terminator does not open another line.
+    pub(crate) fn line_count(&self) -> usize {
+        let trailing = self.starts.last().is_some_and(|&start| start == self.len);
+        self.starts.len() - usize::from(trailing)
+    }
+
+    /// Bytes of 1-based `line`, its terminator included (0 past the end).
+    pub(crate) fn span(&self, line: usize) -> usize {
+        let Some(&start) = self.starts.get(line.wrapping_sub(1)) else {
+            return 0;
+        };
+        self.starts.get(line).copied().unwrap_or(self.len) - start
     }
 
     /// Byte offset where 1-based `line` starts (the source length past the last line).
@@ -307,6 +325,14 @@ mod tests {
         assert_eq!(text(3), "");
         assert_eq!(text(4), "gamma");
         assert_eq!(text(9), "");
+        assert_eq!(idx.line_count(), 4);
+        assert_eq!(
+            (idx.span(1), idx.span(2), idx.span(4), idx.span(5)),
+            (7, 5, 5, 0)
+        );
+        assert_eq!(idx.span(0), 0);
+        assert_eq!(LineIndex::new("a\n").line_count(), 1);
+        assert_eq!(LineIndex::new("").line_count(), 0);
     }
 
     #[test]

@@ -7,7 +7,11 @@ use clap::{
 };
 #[cfg(unix)]
 use std::ffi::OsStr;
-use std::{ffi::OsString, path::PathBuf, str::FromStr};
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+    str::FromStr,
+};
 
 pub const DEFAULT_BUDGET_TOKENS: u32 = 2_500;
 
@@ -145,6 +149,33 @@ impl TargetSpec {
     pub fn from_os(raw: OsString) -> Result<Self, String> {
         parse_target_os(raw)
     }
+
+    /// The single target-resolution rule shared by `pack`, `myelum context` (impact and packing)
+    /// and `preflight --pack`: when the whole raw spec names an existing regular file confined
+    /// to `canon_root` (the literal file `a:foo` beside `a`), it is that file with no symbol;
+    /// otherwise the parsed `PATH[:SYMBOL]` split stands. `canon_root` must be canonical.
+    #[must_use]
+    pub fn with_literal_precedence(&self, canon_root: &Path) -> Self {
+        if self.symbol.is_some() && is_confined_file(Path::new(&self.raw), canon_root) {
+            return Self {
+                raw: self.raw.clone(),
+                path: PathBuf::from(&self.raw),
+                symbol: None,
+            };
+        }
+        self.clone()
+    }
+}
+
+fn is_confined_file(raw: &Path, canon_root: &Path) -> bool {
+    let candidate = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        canon_root.join(raw)
+    };
+    candidate
+        .canonicalize()
+        .is_ok_and(|canon| canon.starts_with(canon_root) && canon.is_file())
 }
 
 impl FromStr for TargetSpec {
@@ -278,6 +309,29 @@ fn find_last_single_colon_bytes(bytes: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn literal_colon_filenames_take_precedence_over_symbol_split() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join("a"), "fn foo() {}\n").unwrap();
+        let parsed: TargetSpec = "a:foo".parse().unwrap();
+        assert_eq!(parsed.path, PathBuf::from("a"));
+        // Only `a` exists: the symbol split stands.
+        assert_eq!(parsed.with_literal_precedence(&root), parsed);
+        std::fs::write(root.join("a:foo"), "literal\n").unwrap();
+        let literal = parsed.with_literal_precedence(&root);
+        assert_eq!(literal.path, PathBuf::from("a:foo"));
+        assert_eq!(literal.symbol, None);
+        // Whole-file specs and missing literals are left untouched.
+        let whole: TargetSpec = "a".parse().unwrap();
+        assert_eq!(whole.with_literal_precedence(&root), whole);
+        let missing: TargetSpec = "a:bar".parse().unwrap();
+        assert_eq!(
+            missing.with_literal_precedence(&root).path,
+            PathBuf::from("a")
+        );
+    }
 
     #[test]
     fn target_spec_parses_file_symbol_qualified_and_windows_paths() {

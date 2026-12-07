@@ -14,6 +14,7 @@ use std::time::Instant;
 
 use clap::Parser;
 use engram::app::{AppDispatcher, SystemClock};
+use engram::contract::fields::validate_relative_path;
 use engram::contract::{
     BootArgs, ImpactArgs, OperationV1, RequestBudget, RequestV1, WIRE_VERSION, validate_request,
 };
@@ -23,6 +24,7 @@ use myelum_core::scrub_home_paths;
 use serde_json::{Value, json};
 
 use crate::context_build::build_context_from_memory;
+use crate::context_ledger::check_budget;
 use crate::dispatch::{RuntimeContext, emit_cli_error};
 
 #[derive(Debug, Parser)]
@@ -87,9 +89,11 @@ pub fn run(subargs: &[OsString], ctx: &RuntimeContext) -> ExitCode {
     };
     let budget_tokens = args
         .budget
-        .unwrap_or(ctx.loaded.config.default_budget_tokens)
-        .max(1);
-    let impact_paths = impact_paths_for(&args.paths);
+        .unwrap_or(ctx.loaded.config.default_budget_tokens);
+    if let Err(err) = check_budget(budget_tokens) {
+        return emit_cli_error(&err);
+    }
+    let impact_paths = impact_paths_for(&target_root, &args.paths);
 
     let (boot_value, impact_value) =
         run_boot_and_impact_single_open(args.root.as_deref(), &impact_paths, budget_tokens);
@@ -131,16 +135,24 @@ fn emit_context_output(payload: &Value, as_json: bool, compact: bool) -> ExitCod
     }
 }
 
-/// File paths for `impact`: symbol suffixes stripped, duplicates removed, order preserved.
-pub fn impact_paths_for(raw_paths: &[String]) -> Vec<String> {
+/// File paths for `impact`: symbol suffixes stripped with the same literal-filename precedence
+/// packing uses, so an existing `a:foo` is that file and never its prefix `a`. Paths the memory
+/// contract cannot represent (it never indexes colon filenames) are left out rather than failing
+/// the whole query; duplicates are removed and order preserved.
+pub fn impact_paths_for(root: &Path, raw_paths: &[String]) -> Vec<String> {
+    let canon_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let mut seen = BTreeSet::new();
     raw_paths
         .iter()
         .map(|raw| {
             TargetSpec::from_str(raw)
-                .map(|spec| spec.path.to_string_lossy().replace('\\', "/"))
+                .map(|spec| {
+                    let spec = spec.with_literal_precedence(&canon_root);
+                    spec.path.to_string_lossy().replace('\\', "/")
+                })
                 .unwrap_or_else(|_| raw.clone())
         })
+        .filter(|path| validate_relative_path(path, "paths").is_ok())
         .filter(|path| seen.insert(path.clone()))
         .collect()
 }
@@ -219,4 +231,25 @@ fn memory_error_json(err: &engram::contract::DomainError) -> Value {
         "ok": false,
         "error": { "code": err.code, "message": scrub_home_paths(&err.message) }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn impact_paths_resolve_colon_filenames_like_the_packer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        std::fs::write(root.join("a"), "fn foo() {}\n").expect("write a");
+        let specs = ["a:foo".to_owned(), "a".to_owned()];
+        assert_eq!(impact_paths_for(root, &specs), ["a"]);
+        std::fs::write(root.join("a:foo"), "literal\n").expect("write a:foo");
+        // The literal file is never misattributed to `a`; memory cannot index it, so it is
+        // left out while `a` (requested on its own) keeps its blast radius.
+        assert_eq!(impact_paths_for(root, &specs[..1]), Vec::<String>::new());
+        assert_eq!(impact_paths_for(root, &specs), ["a"]);
+        let missing = ["a:bar".to_owned()];
+        assert_eq!(impact_paths_for(root, &missing), ["a"]);
+    }
 }

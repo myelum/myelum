@@ -2,11 +2,16 @@
 //!
 //! Every hint is a complete command line for the `engram-lens` binary (also reachable through
 //! the `myelum` multi-call compatibility name), with paths relative to the pack root and
-//! shell-quoted when they hold anything beyond a conservative safe character set.
+//! shell-quoted when they hold anything beyond a conservative safe character set. A `pack` hint
+//! is offered only when its budget fits under the `--budget-tokens` ceiling; past that, and for
+//! every line range, the hint is one `read` page that returns each line it names in full.
 
+use super::elide::LineIndex;
+use super::fold::PackedBlock;
 use super::tokens::tokens_for;
 use super::window::CONTEXT_LINES;
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 /// The binary every hint invokes.
 pub(crate) const PROGRAM: &str = "engram-lens";
@@ -16,79 +21,195 @@ const MAX_BUDGET_TOKENS: usize = 1_000_000;
 const MAX_HINT_LINES_BYTES: usize = 120;
 /// Units a single-file pack adds around its content (location header, separators, newline).
 const PACK_OVERHEAD_UNITS: usize = 64;
+/// Default line ceiling of `engram-lens read`.
+const READ_PAGE_LINES: usize = 100;
+/// Default byte ceiling of `engram-lens read` output, `N: ` line prefixes included.
+const READ_PAGE_BYTES: usize = 12_000;
+/// Largest `--max-bytes` accepted by `engram-lens read`.
+const MAX_READ_BYTES: usize = 1_048_576;
+/// Largest line number accepted by `engram-lens read`.
+const MAX_READ_LINE: usize = 1_000_000_000;
 
 /// What an expand hint restores for one section.
 #[derive(Clone, Copy)]
 pub(crate) enum Expand<'a> {
     /// The whole file, verbatim when the suggested budget allows.
     WholeFile,
-    /// The requested symbols in full, with siblings folded.
-    Symbols(&'a [String]),
+    /// The requested symbols in full, with siblings folded; the blocks locate them for `read`.
+    Symbols(&'a [String], &'a [PackedBlock]),
     /// The folded caller with its call-site windows.
     Caller(&'a [usize]),
 }
 
-/// A budget (in tokens) comfortably above `needed_units`, rounded up to a multiple of 100.
-pub(crate) fn suggest_budget(needed_units: usize) -> usize {
-    let tokens = tokens_for(needed_units.saturating_add(PACK_OVERHEAD_UNITS));
-    let padded = tokens.saturating_add(tokens / 8).saturating_add(32);
-    padded
-        .div_ceil(100)
-        .saturating_mul(100)
-        .clamp(100, MAX_BUDGET_TOKENS)
+impl Expand<'_> {
+    /// Inclusive source lines a `read` fallback covers.
+    fn read_span(self) -> (usize, usize) {
+        let whole = (1, MAX_READ_LINE);
+        match self {
+            Expand::WholeFile => whole,
+            Expand::Symbols(_, blocks) => blocks
+                .iter()
+                .filter(|b| b.is_target && b.first_line > 0)
+                .map(|b| (b.first_line, b.last_line))
+                .reduce(|(lo, hi), (a, b)| (lo.min(a), hi.max(b)))
+                .unwrap_or(whole),
+            Expand::Caller(lines) => match (lines.iter().min(), lines.iter().max()) {
+                (Some(&lo), Some(&hi)) => (
+                    lo.saturating_sub(CONTEXT_LINES).max(1),
+                    hi.saturating_add(CONTEXT_LINES),
+                ),
+                _ => whole,
+            },
+        }
+    }
 }
 
-/// `engram-lens pack ...` restoring `expand` for `path` alone under a budget fitting `needed_units`.
-pub(crate) fn pack_hint(path: &str, expand: Expand<'_>, needed_units: usize) -> String {
+/// One `read` call that returns every line of `from..=to` in full: at most 100 lines and 12,000
+/// output bytes, or a single longer line with an exact `--max-bytes`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadPage {
+    pub from: usize,
+    pub to: usize,
+    pub max_bytes: Option<usize>,
+}
+
+impl ReadPage {
+    /// The exact command, with `program` naming the binary (`engram-lens` or `myelum lens`).
+    pub fn command(&self, program: &str, path: &str) -> String {
+        let mut out = format!(
+            "{program} read {} --from {} --to {}",
+            quote_path(path),
+            self.from,
+            self.to
+        );
+        if let Some(bytes) = self.max_bytes {
+            let _ = write!(out, " --max-bytes {bytes}");
+        }
+        out
+    }
+}
+
+/// Line layout of one source file, so a `read` hint never promises lines its page cuts off.
+#[derive(Clone)]
+pub(crate) struct ReadPages(Arc<LineIndex>);
+
+impl ReadPages {
+    pub(crate) fn new(index: Arc<LineIndex>) -> Self {
+        Self(index)
+    }
+
+    /// The first page of `from..=to` (at least line `from`, clamped to the file); `None` past
+    /// the end of the file or when line `from` alone exceeds every `read` byte ceiling.
+    pub(crate) fn page(&self, from: usize, to: usize) -> Option<ReadPage> {
+        let from = from.max(1);
+        let last = to
+            .max(from)
+            .min(self.0.line_count())
+            .min(from.saturating_add(READ_PAGE_LINES - 1));
+        if from > last {
+            return None;
+        }
+        let (mut end, mut used) = (from - 1, 0usize);
+        for line in from..=last {
+            used = used.saturating_add(self.output_bytes(line));
+            if used > READ_PAGE_BYTES {
+                break;
+            }
+            end = line;
+        }
+        if end >= from {
+            return Some(ReadPage {
+                from,
+                to: end,
+                max_bytes: None,
+            });
+        }
+        let bytes = self.output_bytes(from);
+        (bytes <= MAX_READ_BYTES).then_some(ReadPage {
+            from,
+            to: from,
+            max_bytes: Some(bytes),
+        })
+    }
+
+    /// `engram-lens read ...` for [`Self::page`].
+    pub(crate) fn hint(&self, path: &str, from: usize, to: usize) -> Option<String> {
+        self.page(from, to).map(|page| page.command(PROGRAM, path))
+    }
+
+    /// Bytes `read` prints for `line`: its `N: ` prefix plus the raw line and terminator.
+    fn output_bytes(&self, line: usize) -> usize {
+        let digits = line.checked_ilog10().map_or(1, |d| d as usize + 1);
+        digits + 2 + self.0.span(line)
+    }
+}
+
+/// A budget (in tokens) comfortably above `needed_units`, rounded up to a multiple of 100, or
+/// `None` when it would exceed the `--budget-tokens` ceiling (no pack could restore it).
+pub(crate) fn required_budget(needed_units: usize) -> Option<usize> {
+    let tokens = tokens_for(needed_units.saturating_add(PACK_OVERHEAD_UNITS));
+    let padded = tokens.saturating_add(tokens / 8).saturating_add(32);
+    let rounded = padded.div_ceil(100).saturating_mul(100).max(100);
+    (rounded <= MAX_BUDGET_TOKENS).then_some(rounded)
+}
+
+/// `engram-lens pack ...` restoring `expand` for `path` alone under a budget fitting
+/// `needed_units`; past the budget ceiling (or for an over-long caller line list), the first
+/// `read` page of the span instead. `None` only when no command can return that content.
+pub(crate) fn pack_hint(
+    path: &str,
+    expand: Expand<'_>,
+    needed_units: usize,
+    pages: &ReadPages,
+) -> Option<String> {
+    required_budget(needed_units)
+        .and_then(|budget| pack_command(path, expand, budget))
+        .or_else(|| {
+            let (from, to) = expand.read_span();
+            pages.hint(path, from, to)
+        })
+}
+
+fn pack_command(path: &str, expand: Expand<'_>, budget: usize) -> Option<String> {
     let mut out = format!("{PROGRAM} pack");
     match expand {
         Expand::WholeFile => {
             let _ = write!(out, " --target {}", quote_path(path));
         }
-        Expand::Symbols(symbols) => {
+        Expand::Symbols(symbols, _) => {
             for sym in symbols {
                 let _ = write!(out, " --target {}", quote_path(&format!("{path}:{sym}")));
             }
         }
         Expand::Caller(lines) => {
             let _ = write!(out, " --caller {}", quote_path(path));
-            if let (Some(&lo), Some(&hi)) = (lines.iter().min(), lines.iter().max()) {
+            if !lines.is_empty() {
                 let list = lines
                     .iter()
                     .map(ToString::to_string)
                     .collect::<Vec<_>>()
                     .join(",");
                 if list.len() > MAX_HINT_LINES_BYTES {
-                    let from = lo.saturating_sub(CONTEXT_LINES).max(1);
-                    return read_hint(path, from, hi.saturating_add(CONTEXT_LINES));
+                    return None;
                 }
                 let spec = format!("{path}:{list}");
                 let _ = write!(out, " --call-site-lines {}", quote_path(&spec));
             }
         }
     }
-    let _ = write!(out, " --budget-tokens {}", suggest_budget(needed_units));
-    out
+    let _ = write!(out, " --budget-tokens {budget}");
+    Some(out)
 }
 
 /// Byte length of the longest hint `pack_hint` can produce for `path` and `expand`.
 pub(crate) fn pack_hint_upper_len(path: &str, expand: Expand<'_>) -> usize {
-    pack_hint(path, expand, usize::MAX).len()
-}
-
-/// Default line ceiling of `engram-lens read`; hints never promise more lines than one page.
-const DEFAULT_READ_PAGE_LINES: usize = 100;
-
-/// `engram-lens read <path> --from <from> --to <to>` bounded to one default `read` page (<=100 lines).
-pub(crate) fn read_hint(path: &str, from: usize, to: usize) -> String {
-    let from = from.max(1);
-    let page_end = to
-        .max(from)
-        .min(from.saturating_add(DEFAULT_READ_PAGE_LINES - 1));
-    format!(
-        "{PROGRAM} read {} --from {from} --to {page_end}",
-        quote_path(path),
-    )
+    let pack = pack_command(path, expand, MAX_BUDGET_TOKENS).map_or(0, |h| h.len());
+    let read = ReadPage {
+        from: MAX_READ_LINE,
+        to: MAX_READ_LINE,
+        max_bytes: Some(MAX_READ_BYTES),
+    };
+    pack.max(read.command(PROGRAM, path).len())
 }
 
 /// Quotes `arg` for a POSIX shell when it holds anything outside a conservative safe set, and
@@ -111,60 +232,119 @@ fn quote_path(arg: &str) -> String {
 }
 
 #[cfg(test)]
+pub(crate) fn pages_of(src: &str) -> ReadPages {
+    ReadPages::new(Arc::new(LineIndex::new(src)))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    fn short_lines(n: usize) -> ReadPages {
+        pages_of(&"x\n".repeat(n))
+    }
+
     #[test]
     fn hints_are_exact_commands_with_quoted_paths() {
+        let pages = short_lines(1200);
+        let hint = |path, expand, units| pack_hint(path, expand, units, &pages);
         assert_eq!(
-            pack_hint("src/foo.rs", Expand::WholeFile, 4000),
-            "engram-lens pack --target src/foo.rs --budget-tokens 1200"
+            hint("src/foo.rs", Expand::WholeFile, 4000).as_deref(),
+            Some("engram-lens pack --target src/foo.rs --budget-tokens 1200")
         );
         let syms = vec!["Engine::start".to_owned(), "run".to_owned()];
         assert_eq!(
-            pack_hint("src/a b.rs", Expand::Symbols(&syms), 400),
-            "engram-lens pack --target 'src/a b.rs:Engine::start' --target 'src/a b.rs:run' --budget-tokens 200"
+            hint("src/a b.rs", Expand::Symbols(&syms, &[]), 400).as_deref(),
+            Some(
+                "engram-lens pack --target 'src/a b.rs:Engine::start' --target 'src/a b.rs:run' --budget-tokens 200"
+            )
         );
         assert_eq!(
-            pack_hint("src/c.rs", Expand::Caller(&[3, 9]), 0),
-            "engram-lens pack --caller src/c.rs --call-site-lines src/c.rs:3,9 --budget-tokens 100"
+            hint("src/c.rs", Expand::Caller(&[3, 9]), 0).as_deref(),
+            Some(
+                "engram-lens pack --caller src/c.rs --call-site-lines src/c.rs:3,9 --budget-tokens 100"
+            )
         );
         assert_eq!(
-            pack_hint("src/c.rs", Expand::Caller(&[]), 0),
-            "engram-lens pack --caller src/c.rs --budget-tokens 100"
+            hint("src/c.rs", Expand::Caller(&[]), 0).as_deref(),
+            Some("engram-lens pack --caller src/c.rs --budget-tokens 100")
         );
         let many: Vec<usize> = (1000..1100).collect();
         assert_eq!(
-            pack_hint("src/c.rs", Expand::Caller(&many), 0),
-            "engram-lens read src/c.rs --from 998 --to 1097"
+            hint("src/c.rs", Expand::Caller(&many), 0).as_deref(),
+            Some("engram-lens read src/c.rs --from 998 --to 1097")
         );
         assert_eq!(
-            read_hint("README.md", 4, 269),
-            "engram-lens read README.md --from 4 --to 103"
+            pages.hint("README.md", 4, 269).as_deref(),
+            Some("engram-lens read README.md --from 4 --to 103")
         );
         assert_eq!(
-            read_hint("it's.rs", 0, 0),
-            "engram-lens read 'it'\\''s.rs' --from 1 --to 1"
+            pages.hint("it's.rs", 0, 0).as_deref(),
+            Some("engram-lens read 'it'\\''s.rs' --from 1 --to 1")
         );
+        assert_eq!(pages.hint("a.rs", 1201, 1300), None);
         assert_eq!(quote_path("-x.rs"), "./-x.rs");
     }
 
     #[test]
-    fn suggested_budgets_are_bounded_and_monotonic() {
-        assert_eq!(suggest_budget(0), 100);
-        assert_eq!(suggest_budget(usize::MAX), MAX_BUDGET_TOKENS);
+    fn read_pages_fit_both_the_line_and_the_byte_ceiling() {
+        // 100-line pages of 200-byte lines would print ~20 KB; pages stop under 12,000 bytes.
+        let src = format!("{}\n", "y".repeat(199)).repeat(300);
+        let pages = pages_of(&src);
+        let page = pages.page(91, 300).unwrap();
+        let printed: usize = (page.from..=page.to)
+            .map(|line| line.to_string().len() + 2 + 200)
+            .sum();
+        assert!(printed <= READ_PAGE_BYTES, "{page:?}");
+        assert!(
+            printed + 205 > READ_PAGE_BYTES,
+            "page stopped early: {page:?}"
+        );
+        assert_eq!((page.from, page.to, page.max_bytes), (91, 148, None));
+        // One line longer than a page is read alone with an exact byte ceiling.
+        let wide = pages_of(&format!("short\n{}\nend\n", "z".repeat(20_000)));
+        assert_eq!(
+            wide.hint("w.txt", 2, 3).as_deref(),
+            Some("engram-lens read w.txt --from 2 --to 2 --max-bytes 20004")
+        );
+        // A line past what `read` can ever print yields no hint at all.
+        let huge = pages_of(&"q".repeat(MAX_READ_BYTES));
+        assert_eq!(huge.page(1, 1), None);
+        assert_eq!(pages_of("").page(1, 100), None);
+    }
+
+    #[test]
+    fn budgets_past_the_ceiling_fall_back_to_read_pages() {
+        assert_eq!(required_budget(0), Some(100));
+        assert_eq!(required_budget(usize::MAX), None);
         let mut prev = 0;
-        for units in (0..200_000).step_by(997) {
-            let next = suggest_budget(units);
+        for units in (0..3_000_000).step_by(9_973) {
+            let next = required_budget(units).unwrap();
             assert!(next >= prev && next.is_multiple_of(100));
             assert!(next >= tokens_for(units));
             prev = next;
         }
-        let upper = pack_hint_upper_len("src/foo.rs", Expand::WholeFile);
+        // A 5 MB file needs more than 1,000,000 tokens: never suggest a pack that cannot fit.
+        let pages = short_lines(1200);
+        let whole = pack_hint("big.txt", Expand::WholeFile, 5_000_000, &pages);
         assert_eq!(
-            upper,
-            pack_hint("src/foo.rs", Expand::WholeFile, usize::MAX).len()
+            whole.as_deref(),
+            Some("engram-lens read big.txt --from 1 --to 100")
         );
-        assert!(upper >= pack_hint("src/foo.rs", Expand::WholeFile, 10).len());
+        let block = PackedBlock::verbatim("// big.txt:40-90\nx".to_owned(), 40, 90);
+        let syms = vec!["giant".to_owned()];
+        let symbols = Expand::Symbols(&syms, std::slice::from_ref(&block));
+        assert_eq!(
+            pack_hint("big.txt", symbols, 5_000_000, &pages).as_deref(),
+            Some("engram-lens read big.txt --from 40 --to 90")
+        );
+        let upper = pack_hint_upper_len("big.txt", Expand::WholeFile);
+        assert!(upper >= whole.map_or(0, |h| h.len()));
+        assert!(
+            upper
+                >= pack_hint("big.txt", Expand::WholeFile, 10, &pages)
+                    .unwrap()
+                    .len()
+        );
     }
 }

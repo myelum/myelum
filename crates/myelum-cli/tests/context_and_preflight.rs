@@ -743,7 +743,7 @@ fn budget_ledger_reconciles_across_budgets() {
     write_big_target(&repo);
 
     for budget in [
-        1_u64, 5, 20, 40, 60, 128, 200, 300, 500, 900, 1200, 4000, 20_000,
+        4_u64, 5, 20, 40, 60, 128, 200, 300, 500, 900, 1200, 4000, 20_000,
     ] {
         let raw = budget.to_string();
         for target in ["src/core.rs", "src/big.rs"] {
@@ -913,4 +913,192 @@ fn blast_radius_dedupes_gates_and_locates_direct_callers() {
         "{blast}"
     );
     assert!(!blast.contains(" co_changed="), "{blast}");
+}
+
+/// Runs a `myelum lens read ...` hint and checks it printed every line it names, untruncated.
+fn assert_read_hint_is_complete(repo: &Path, data_dir: &Path, hint: &str, file: &str) {
+    let words: Vec<&str> = hint.split_whitespace().collect();
+    assert_eq!(words[..3], ["myelum", "lens", "read"], "{hint}");
+    let value = |name: &str| -> usize {
+        let at = words.iter().position(|w| *w == name).expect(name);
+        words[at + 1].parse().expect("line number")
+    };
+    let (from, to) = (value("--from"), value("--to"));
+    let out = run_myelum(repo, data_dir, &words[1..]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stderr.is_empty(),
+        "{hint}: {stderr}"
+    );
+    let source = fs::read_to_string(repo.join(file)).expect("read source");
+    let expected: String = source
+        .split_inclusive('\n')
+        .enumerate()
+        .skip(from - 1)
+        .take(to + 1 - from)
+        .map(|(idx, line)| format!("{}: {line}", idx + 1))
+        .collect();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected, "{hint}");
+}
+
+#[test]
+fn tiny_budgets_are_rejected_or_state_a_complete_omission_marker() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = make_data_dir(&tmp);
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join("src")).expect("mkdir src");
+    write_big_target(&repo);
+    let complete = [
+        "// [context truncated to fit budget_tokens=",
+        "// [truncated; budget_tokens=",
+        "// [truncated]",
+    ];
+    for budget in 1..=10_u64 {
+        let raw = budget.to_string();
+        let plain = run_myelum(
+            &repo,
+            &data_dir,
+            &["context", "--path", "src/big.rs", "--budget", &raw],
+        );
+        let stdout = String::from_utf8_lossy(&plain.stdout);
+        let stderr = String::from_utf8_lossy(&plain.stderr);
+        if budget < 4 {
+            // No budget under 4 tokens can say anything was left out: refuse it outright.
+            assert_eq!(plain.status.code(), Some(2), "budget {budget}: {stdout}");
+            assert!(stdout.is_empty(), "budget {budget} emitted {stdout:?}");
+            assert!(stderr.contains("4-token minimum"), "{stderr}");
+            continue;
+        }
+        assert!(plain.status.success(), "budget {budget}: {stderr}");
+        assert!((stdout.len() as u64).div_ceil(4) <= budget, "{stdout:?}");
+        let marker = stdout.trim_end();
+        assert!(
+            complete.iter().any(|c| marker.starts_with(c)) && marker.ends_with(']'),
+            "budget {budget} emitted a partial marker: {stdout:?}"
+        );
+        let body = context_json(
+            &repo,
+            &data_dir,
+            &["--path", "src/big.rs", "--budget", &raw],
+        );
+        assert_ledger_reconciles(&body, budget);
+        assert_eq!(body["truncated"], true, "{body}");
+        assert_eq!(strings(&body["degraded_targets"]), ["src/big.rs"], "{body}");
+    }
+    let packed = run_myelum(
+        &repo,
+        &data_dir,
+        &[
+            "preflight",
+            "--pack",
+            "--offline",
+            "--path",
+            "src/big.rs",
+            "--budget",
+            "2",
+        ],
+    );
+    let packed = parse_json(&packed);
+    assert_eq!(packed["packed"]["ok"], false, "{packed}");
+    assert!(
+        str_at(&packed["packed"], "error").contains("4-token minimum"),
+        "{packed}"
+    );
+}
+
+#[test]
+fn oversized_and_empty_targets_are_named_and_recovered_without_impossible_reruns() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = make_data_dir(&tmp);
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    // Over 4.6 MB: more tokens than any 1,000,000-token rerun could restore.
+    let line = "lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod tempor\n";
+    fs::write(repo.join("big.txt"), line.repeat(60_000)).expect("write big.txt");
+    fs::write(repo.join("empty.txt"), "").expect("write empty.txt");
+    let pair = ["--path", "big.txt", "--path", "empty.txt", "--budget"];
+
+    // Code gets under 32 tokens here, so targets are only validated; the oversized first file
+    // overflows that validation pack, and the empty second file must still be named.
+    let tiny = context_json(&repo, &data_dir, &[&pair[..], &["20"]].concat());
+    assert_ledger_reconciles(&tiny, 20);
+    assert_eq!(
+        strings(&tiny["degraded_targets"]),
+        ["big.txt", "empty.txt"],
+        "{tiny}"
+    );
+    for budget in ["20", "2000"] {
+        let body = context_json(&repo, &data_dir, &[&pair[..], &[budget]].concat());
+        assert_eq!(body["truncated"], true, "{body}");
+        let hints = strings(&body["expand_hints"]);
+        assert!(
+            hints
+                .iter()
+                .all(|h| !h.starts_with("myelum context") && !h.contains("1000000")),
+            "{hints:?}"
+        );
+        let read = hints
+            .iter()
+            .find(|h| h.starts_with("myelum lens read big.txt"))
+            .expect("read page hint");
+        assert_read_hint_is_complete(&repo, &data_dir, read, "big.txt");
+    }
+}
+
+#[test]
+fn colon_filenames_resolve_identically_for_impact_and_packing() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = make_data_dir(&tmp);
+    let repo = tmp.path().join("repo");
+    seed_repo_with_callers(&repo, &data_dir);
+    fs::write(repo.join("src/a"), "pub fn foo() -> u32 {\n    1\n}\n").expect("write a");
+    fs::write(
+        repo.join("src/a:foo"),
+        "pub fn literal_marker() -> u32 {\n    2\n}\n",
+    )
+    .expect("write a:foo");
+
+    let literal = context_json(
+        &repo,
+        &data_dir,
+        &["--path", "src/a:foo", "--budget", "4000"],
+    );
+    assert_eq!(strings(&literal["targets"]), ["src/a:foo"], "{literal}");
+    let text = str_at(&literal, "text");
+    assert!(
+        text.contains("literal_marker") && !text.contains("pub fn foo"),
+        "{text}"
+    );
+    // Impact never queries the prefix file `src/a` on behalf of the literal `src/a:foo`.
+    assert!(!text.contains("- src/a: "), "{text}");
+
+    let both = context_json(
+        &repo,
+        &data_dir,
+        &["--path", "src/a:foo", "--path", "src/a", "--budget", "4000"],
+    );
+    assert_eq!(strings(&both["targets"]), ["src/a", "src/a:foo"], "{both}");
+    assert_eq!(both["impact_ok"], true, "{both}");
+    let blast = section_of(str_at(&both, "text"), "Blast Radius");
+    assert!(blast.contains("- src/a: "), "{blast}");
+
+    let pre = run_myelum(
+        &repo,
+        &data_dir,
+        &[
+            "preflight",
+            "--pack",
+            "--offline",
+            "--path",
+            "src/a:foo",
+            "--budget",
+            "4000",
+        ],
+    );
+    let pre = parse_json(&pre);
+    assert_eq!(strings(&pre["packed"]["targets"]), ["src/a:foo"], "{pre}");
+    assert!(
+        !pre["impact"].to_string().contains("\"path\":\"src/a\""),
+        "{pre}"
+    );
 }

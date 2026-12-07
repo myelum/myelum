@@ -12,8 +12,8 @@ mod pdf;
 mod read;
 
 pub use pack::{
-    CallSiteLines, DEFAULT_BUDGET_TOKENS, PackArgs, PackFormat, PackReport, SectionCompleteness,
-    SectionReport, TargetSpec, estimate_tokens,
+    CallSiteLines, DEFAULT_BUDGET_TOKENS, PackArgs, PackFormat, PackReport, ReadPage,
+    SectionCompleteness, SectionReport, TargetSpec, estimate_tokens,
 };
 
 use capture::{Capture, End, Limits};

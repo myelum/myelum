@@ -7,6 +7,7 @@ use super::fold::{
     FileMode, FoldCtx, FoldedFile, Parsed, check_deadline, hidden_in, node_slice, parse_source,
     render_parsed,
 };
+use super::hint::ReadPages;
 use super::read_source;
 use super::refs::{collect_text_references, collect_tree_references, is_ident_kind};
 use std::{
@@ -14,6 +15,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io,
     path::Path,
+    sync::Arc,
     time::Instant,
 };
 
@@ -22,7 +24,7 @@ pub(crate) struct SourceFile {
     pub display: String,
     pub source: String,
     parsed: Parsed,
-    lines: LineIndex,
+    lines: Arc<LineIndex>,
     deadline: Instant,
 }
 
@@ -30,7 +32,7 @@ impl SourceFile {
     pub(crate) fn load(display: &str, canon: &Path, deadline: Instant) -> io::Result<Self> {
         let source = read_source(canon, deadline)?;
         let parsed = parse_source(display, canon, &source, FileMode::FoldAll, deadline)?;
-        let lines = LineIndex::new(&source);
+        let lines = Arc::new(LineIndex::new(&source));
         Ok(Self {
             display: display.to_owned(),
             source,
@@ -246,6 +248,7 @@ impl SourceFile {
             symbol_only: false,
             budget_degraded: false,
             keep_lines: Vec::new(),
+            pages: ReadPages::new(Arc::clone(&self.lines)),
         }
     }
 

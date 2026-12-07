@@ -1,10 +1,12 @@
 //! Actionable `expand_hints` for a truncated `myelum.context.v1` packet.
 //!
-//! Commands use root-relative paths only (no absolute or home paths) and run from the root.
+//! Commands use root-relative paths only (no absolute or home paths) and run from the root. A
+//! larger-budget rerun is only suggested when it fits under the budget ceiling; past it, the
+//! byte- and line-bounded `read` pages are the recovery path.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use engram_lens::estimate_tokens;
+use engram_lens::{ReadPage, estimate_tokens};
 
 use crate::context_ledger::{Assembled, dynamic_framing_tokens};
 
@@ -24,6 +26,8 @@ pub(super) struct HintInput<'a> {
     pub clipped_files: &'a [String],
     /// Exact lens expand hints for folded/degraded targets (e.g. `--since` folded bodies).
     pub lens_target_hints: &'a [String],
+    /// First complete `read` page of each packed file, by root-relative path.
+    pub read_pages: &'a BTreeMap<String, ReadPage>,
     pub code_full_tokens: usize,
     pub skeleton_full_tokens: usize,
 }
@@ -33,19 +37,21 @@ pub(super) fn expand_hints(packet: &Assembled, input: &HintInput<'_>) -> Vec<Str
         return Vec::new();
     }
     let sections = &packet.sections;
-    let budget = suggested_budget(packet, input);
+    let need = suggested_budget(packet, input);
     let mut hints = Vec::new();
-    if sections.any_budget_clipped() && budget > packet.requested {
-        hints.push(rerun_command(input, budget));
+    // Past the ceiling no rerun can restore what was clipped, so the read pages below stand in.
+    if sections.any_budget_clipped() && need > packet.requested && need <= MAX_BUDGET {
+        hints.push(rerun_command(input, need));
     }
+    let budget = need.min(MAX_BUDGET);
     let mut seen = BTreeSet::new();
     hints.extend(
         input
             .clipped_files
             .iter()
             .filter(|path| seen.insert(path.as_str()))
-            .take(MAX_READ_HINTS)
-            .map(|path| format!("myelum lens read {} --from 1 --to 100", quote(path))),
+            .filter_map(|path| Some(input.read_pages.get(path)?.command("myelum lens", path)))
+            .take(MAX_READ_HINTS),
     );
     if !sections.code.budget_clipped && sections.code.truncated {
         for hint in input.lens_target_hints.iter().take(MAX_READ_HINTS) {
@@ -67,7 +73,8 @@ pub(super) fn expand_hints(packet: &Assembled, input: &HintInput<'_>) -> Vec<Str
     hints
 }
 
-/// Round up to the next 100 a budget large enough for whatever the budget clipped.
+/// Round up to the next 100 a budget large enough for whatever the budget clipped (it may
+/// exceed `MAX_BUDGET`, in which case no rerun can restore it).
 fn suggested_budget(packet: &Assembled, input: &HintInput<'_>) -> usize {
     let sections = &packet.sections;
     let requested = packet.requested;
@@ -94,7 +101,7 @@ fn suggested_budget(packet: &Assembled, input: &HintInput<'_>) -> usize {
     {
         need = need.max(requested.saturating_mul(2));
     }
-    need.div_ceil(100).saturating_mul(100).min(MAX_BUDGET)
+    need.div_ceil(100).saturating_mul(100)
 }
 
 fn rerun_command(input: &HintInput<'_>, budget: usize) -> String {
