@@ -41,6 +41,7 @@ pub mod roots;
 pub mod settings_store;
 mod sidecar_restore;
 mod sidecars;
+pub(crate) mod sqlite_deadline;
 mod status_v16;
 pub mod telemetry;
 mod telemetry_init;
@@ -214,7 +215,12 @@ pub fn publish_dir_no_clobber(staged: &Path, dest: &Path) -> Result<(), DomainEr
 /// Maps a statement-level SQLite write error while preserving `Busy` and `DiskFull` codes.
 #[must_use]
 pub fn map_sqlite_stmt_err(err: &rusqlite::Error, fallback_msg: &'static str) -> DomainError {
-    if crate::store::cache::is_sqlite_busy(err) {
+    if sqlite_deadline::is_sqlite_interrupted(err) {
+        DomainError::new(
+            ErrorCode::DeadlineExceeded,
+            "ledger write deadline exceeded",
+        )
+    } else if crate::store::cache::is_sqlite_busy(err) {
         DomainError::new(ErrorCode::Busy, "ledger writer busy")
     } else if is_sqlite_disk_full(err) {
         DomainError::new(ErrorCode::DiskFull, "storage exhausted during ledger write")
@@ -223,9 +229,15 @@ pub fn map_sqlite_stmt_err(err: &rusqlite::Error, fallback_msg: &'static str) ->
     }
 }
 
-/// Maps a SQLite read error so transient `BUSY`/`IOERR`/`FULL` never masquerade as fatal `Corrupt`.
+/// Maps a SQLite read error so transient `BUSY`/`INTERRUPT`/`IOERR`/`FULL` never masquerade as fatal `Corrupt`.
 #[must_use]
 pub fn map_sqlite_read_err(err: &rusqlite::Error, corrupt_msg: &'static str) -> DomainError {
+    if sqlite_deadline::is_sqlite_interrupted(err) {
+        return DomainError::new(
+            ErrorCode::DeadlineExceeded,
+            "ledger query deadline exceeded",
+        );
+    }
     if crate::store::cache::is_sqlite_busy(err) {
         return DomainError::new(ErrorCode::Busy, "ledger database is busy; retry shortly");
     }

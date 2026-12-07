@@ -62,7 +62,7 @@ fn pack_skeletons(
     let targets = sorted_paths
         .iter()
         .map(|p| TargetSpec {
-            raw: p.clone(),
+            raw: std::ffi::OsString::from(p),
             path: PathBuf::from(p),
             symbol: None,
         })

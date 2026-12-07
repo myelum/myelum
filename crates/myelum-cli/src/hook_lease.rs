@@ -4,8 +4,7 @@
 //! `AppDispatcher` calls while preserving exact fence safety, 20s heartbeat throttling,
 //! retryable release fencing, and `Stop`/`StopFailure` lease retention.
 
-use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
@@ -16,14 +15,15 @@ use engram::contract::{
     ClaimArgs, HeartbeatArgs, LeaseMode, OperationV1, ReleaseArgs, RequestBudget, RequestV1,
     WIRE_VERSION, validate_request,
 };
-use engram::store::{
-    ensure_private_dir, resolve_data_dir, sha256_length_prefixed_hex, verify_private_path,
-};
 use engram::transport::cli_ops::{new_uuid_v4, resolve_bound_paths};
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::hook::{HookEvent, HookInput};
+use crate::hook_state::{
+    LeaseState, deterministic_uuid_fields, is_valid_lease_session_id, lease_state_key,
+    load_matching_state, open_state_root, save_state,
+};
+pub(super) use crate::hook_state::{acquire_file_lock, create_private_file, env_non_empty};
 
 const HEARTBEAT_THROTTLE_SECS: i64 = 20;
 const LOCK_WAIT_NORMAL: Duration = Duration::from_secs(4);
@@ -31,32 +31,6 @@ const LOCK_WAIT_SESSION_END: Duration = Duration::from_secs(1);
 const RELEASE_DEADLINE: Duration = Duration::from_millis(1500);
 const RELEASE_ATTEMPT_CAP: Duration = Duration::from_millis(500);
 const HOOK_RW_DEADLINE: Duration = Duration::from_secs(3);
-const LOCK_POLL: Duration = Duration::from_millis(15);
-const MAX_LEASE_SESSION_BYTES: usize = 128;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct LeaseState {
-    run: String,
-    #[serde(rename = "session_id", alias = "session")]
-    session_id: String,
-    #[serde(rename = "story_id", alias = "story")]
-    story_id: String,
-    root: String,
-    model: String,
-    #[serde(default)]
-    claim_id: String,
-    #[serde(default)]
-    claim_attempt: u64,
-    #[serde(default)]
-    beat_seq: u64,
-    #[serde(default)]
-    last_beat_at: i64,
-    #[serde(default)]
-    pending_beat_seq: u64,
-    #[serde(default)]
-    pending_beat_model: String,
-}
 
 /// Handle one lifecycle event for `story` under a per-(harness, root, session, story) file lock.
 pub(super) fn handle_lifecycle_lease(event: HookEvent, input: &HookInput, story: &str) {
@@ -119,7 +93,7 @@ pub(super) fn handle_lifecycle_lease(event: HookEvent, input: &HookInput, story:
             do_heartbeat(&mut state, &state_path, input, &model, now, false);
         }
         HookEvent::SessionEnd => {
-            if !state.claim_id.is_empty() && !state.run.is_empty() {
+            let should_clear = if !state.claim_id.is_empty() && !state.run.is_empty() {
                 let root = resolve_lease_root(input, &state.root);
                 release_fence(
                     &root,
@@ -127,9 +101,13 @@ pub(super) fn handle_lifecycle_lease(event: HookEvent, input: &HookInput, story:
                     &state.story_id,
                     &state.claim_id,
                     &state.run,
-                );
+                ) == ReleaseOutcome::ClearState
+            } else {
+                true
+            };
+            if should_clear {
+                let _ = fs::remove_file(&state_path);
             }
-            let _ = fs::remove_file(&state_path);
         }
         HookEvent::Match | HookEvent::Preflight => {}
     }
@@ -178,7 +156,8 @@ fn handle_user_prompt(
         lease_mode: LeaseMode::Event,
         ttl_seconds: None,
     });
-    if let Some(resp) = dispatch_rw_until(&root, op, Instant::now() + HOOK_RW_DEADLINE)
+    if let DispatchOutcome::Response(resp) =
+        dispatch_rw_until(&root, op, Instant::now() + HOOK_RW_DEADLINE)
         && resp.get("ok").and_then(Value::as_bool) == Some(true)
         && let Some(new_cid) = resp.pointer("/data/claimId").and_then(Value::as_str)
     {
@@ -231,7 +210,9 @@ fn do_heartbeat(
         model: Some(send_model.clone()),
         ttl_seconds: None,
     });
-    let Some(resp) = dispatch_rw_until(&root, op, Instant::now() + HOOK_RW_DEADLINE) else {
+    let DispatchOutcome::Response(resp) =
+        dispatch_rw_until(&root, op, Instant::now() + HOOK_RW_DEADLINE)
+    else {
         return;
     };
     if resp.get("ok").and_then(Value::as_bool) == Some(true) {
@@ -251,7 +232,34 @@ fn do_heartbeat(
     }
 }
 
-fn release_fence(root: &str, harness: &str, story: &str, claim_id: &str, run_id: &str) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReleaseOutcome {
+    ClearState,
+    PreserveState,
+}
+
+enum DispatchOutcome {
+    Response(Value),
+    Failed { retryable: bool },
+}
+
+fn release_response_clears_state(resp: &Value) -> bool {
+    if resp.get("ok").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    matches!(
+        resp.pointer("/error/code").and_then(Value::as_str),
+        Some("lease_lost" | "not_found" | "conflict")
+    )
+}
+
+fn release_fence(
+    root: &str,
+    harness: &str,
+    story: &str,
+    claim_id: &str,
+    run_id: &str,
+) -> ReleaseOutcome {
     let req_id = deterministic_uuid_fields(&[
         b"myelum.hook.release.v2",
         harness.as_bytes(),
@@ -272,9 +280,17 @@ fn release_fence(root: &str, harness: &str, story: &str, claim_id: &str, run_id:
             run: run_id.to_owned(),
             request_id: req_id.clone(),
         });
-        let retryable = dispatch_rw_until(root, op, attempt_deadline)
-            .and_then(|resp| resp.pointer("/error/retryable").and_then(Value::as_bool))
-            .unwrap_or(false);
+        let retryable = match dispatch_rw_until(root, op, attempt_deadline) {
+            DispatchOutcome::Response(resp) => {
+                if release_response_clears_state(&resp) {
+                    return ReleaseOutcome::ClearState;
+                }
+                resp.pointer("/error/retryable")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            }
+            DispatchOutcome::Failed { retryable } => retryable,
+        };
         if !retryable {
             break;
         }
@@ -286,46 +302,49 @@ fn release_fence(root: &str, harness: &str, story: &str, claim_id: &str, run_id:
             thread::sleep(Duration::from_millis(100).min(rem));
         }
     }
+    ReleaseOutcome::PreserveState
 }
 
-fn dispatch_rw_until(root: &str, op: OperationV1, deadline: Instant) -> Option<Value> {
-    if root.is_empty() || Instant::now() >= deadline {
-        return None;
+fn dispatch_rw_until(root: &str, op: OperationV1, deadline: Instant) -> DispatchOutcome {
+    if root.is_empty() {
+        return DispatchOutcome::Failed { retryable: false };
     }
-    let req = validate_request(RequestV1 {
+    if Instant::now() >= deadline {
+        return DispatchOutcome::Failed { retryable: true };
+    }
+    let Ok(req) = validate_request(RequestV1 {
         v: WIRE_VERSION,
         op,
         budget: RequestBudget::default(),
-    })
-    .ok()?;
-    let paths = resolve_bound_paths(Some(Path::new(root))).ok()?;
-    let mut dispatcher =
-        AppDispatcher::open_until(paths, Capabilities::full(), Arc::new(SystemClock), deadline)
-            .ok()?;
+    }) else {
+        return DispatchOutcome::Failed { retryable: false };
+    };
+    let paths = match resolve_bound_paths(Some(Path::new(root))) {
+        Ok(p) => p,
+        Err(err) => {
+            return DispatchOutcome::Failed {
+                retryable: err.code.retryable(),
+            };
+        }
+    };
+    let mut dispatcher = match AppDispatcher::open_until(
+        paths,
+        Capabilities::full(),
+        Arc::new(SystemClock),
+        deadline,
+    ) {
+        Ok(d) => d,
+        Err(err) => {
+            return DispatchOutcome::Failed {
+                retryable: err.code.retryable(),
+            };
+        }
+    };
     let resp = dispatcher.dispatch(req);
-    serde_json::from_str(&resp.json_with_lf).ok()
-}
-
-fn is_valid_lease_session_id(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= MAX_LEASE_SESSION_BYTES
-        && !s.bytes().any(|b| b <= 0x1f || b == 0x7f)
-}
-
-fn lease_state_key(
-    harness: &str,
-    canonical_root: &str,
-    session_id: &str,
-    story_id: &str,
-) -> String {
-    let hex = sha256_length_prefixed_hex(&[
-        b"myelum.hook.lease.v2",
-        harness.as_bytes(),
-        canonical_root.as_bytes(),
-        session_id.as_bytes(),
-        story_id.as_bytes(),
-    ]);
-    hex[..32.min(hex.len())].to_owned()
+    match serde_json::from_str(&resp.json_with_lf) {
+        Ok(val) => DispatchOutcome::Response(val),
+        Err(_) => DispatchOutcome::Failed { retryable: false },
+    }
 }
 
 fn resolve_canonical_lease_root(input: &HookInput) -> String {
@@ -367,102 +386,41 @@ fn effective_model(input_model: &str, stored_model: &str) -> String {
     }
 }
 
-fn open_state_root() -> Option<PathBuf> {
-    let base = resolve_data_dir().ok()?;
-    let dir = base.join("adapter-state");
-    ensure_private_dir(&dir).ok()?;
-    verify_private_path(&dir, true).ok()?;
-    Some(dir)
-}
-
-fn load_matching_state(
-    path: &Path,
-    expected_root: &str,
-    expected_session: &str,
-    expected_story: &str,
-) -> Option<LeaseState> {
-    if verify_private_path(path, false).is_err() {
-        return None;
-    }
-    let bytes = fs::read(path).ok()?;
-    let state: LeaseState = serde_json::from_slice(&bytes).ok()?;
-    (state.root == expected_root
-        && state.session_id == expected_session
-        && state.story_id == expected_story)
-        .then_some(state)
-}
-
-fn save_state(path: &Path, state: &LeaseState) -> Option<()> {
-    let bytes = serde_json::to_vec(state).ok()?;
-    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-    let mut file = create_private_file(&tmp)?;
-    file.write_all(&bytes).ok()?;
-    file.write_all(b"\n").ok()?;
-    file.flush().ok()?;
-    drop(file);
-    if fs::rename(&tmp, path).is_err() {
-        let _ = fs::remove_file(&tmp);
-        return None;
-    }
-    Some(())
-}
-
-pub(super) fn create_private_file(path: &Path) -> Option<File> {
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    opts.open(path).ok()
-}
-
-pub(super) fn acquire_file_lock(lock_path: &Path, timeout: Duration) -> Option<File> {
-    if lock_path.exists() && verify_private_path(lock_path, false).is_err() {
-        return None;
-    }
-    let mut opts = OpenOptions::new();
-    opts.read(true).write(true).create(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let file = opts.open(lock_path).ok()?;
-    let deadline = Instant::now() + timeout;
-    loop {
-        if file.try_lock().is_ok() {
-            return Some(file);
-        }
-        if Instant::now() >= deadline {
-            return None;
-        }
-        thread::sleep(LOCK_POLL);
-    }
-}
-
-fn deterministic_uuid_fields(fields: &[&[u8]]) -> String {
-    let hex = sha256_length_prefixed_hex(fields);
-    format!(
-        "{}-{}-4{}-8{}-{}",
-        &hex[0..8],
-        &hex[8..12],
-        &hex[13..16],
-        &hex[17..20],
-        &hex[20..32]
-    )
-}
-
-pub(super) fn env_non_empty(key: &str) -> Option<String> {
-    let val = std::env::var(key).ok()?;
-    (!val.is_empty()).then_some(val)
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::hook_state::MAX_LEASE_SESSION_BYTES;
+    use serde_json::json;
+
+    #[test]
+    fn release_response_clears_only_on_success_or_explicit_missing_mismatch() {
+        assert!(release_response_clears_state(&json!({ "ok": true })));
+        for code in ["lease_lost", "not_found", "conflict"] {
+            assert!(
+                release_response_clears_state(&json!({
+                    "ok": false,
+                    "error": { "code": code, "retryable": false }
+                })),
+                "{code} should clear lease state"
+            );
+        }
+        for code in [
+            "busy",
+            "deadline_exceeded",
+            "io_error",
+            "corrupt",
+            "internal_error",
+        ] {
+            assert!(
+                !release_response_clears_state(&json!({
+                    "ok": false,
+                    "error": { "code": code, "retryable": true }
+                })),
+                "{code} must preserve lease state"
+            );
+        }
+    }
 
     #[test]
     fn lease_state_key_prevents_delimiter_and_root_collisions() {

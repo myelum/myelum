@@ -1,7 +1,15 @@
 //! CLI arguments and target specification parsing for `engram-lens pack`.
 
-use clap::{Args, ValueEnum, value_parser};
-use std::{path::PathBuf, str::FromStr};
+use clap::{
+    Args, ValueEnum,
+    builder::{OsStringValueParser, TypedValueParser as _},
+    value_parser,
+};
+use std::{
+    ffi::{OsStr, OsString},
+    path::PathBuf,
+    str::FromStr,
+};
 
 pub const DEFAULT_BUDGET_TOKENS: u32 = 2_500;
 
@@ -9,7 +17,12 @@ pub const DEFAULT_BUDGET_TOKENS: u32 = 2_500;
 #[derive(Args)]
 pub struct PackArgs {
     /// Target file (`path`) or target symbol (`path:symbol`); repeatable.
-    #[arg(long = "target", alias = "targets", value_name = "PATH[:SYMBOL]")]
+    #[arg(
+        long = "target",
+        alias = "targets",
+        value_name = "PATH[:SYMBOL]",
+        value_parser = OsStringValueParser::new().try_map(TargetSpec::from_os),
+    )]
     pub targets: Vec<TargetSpec>,
     /// Caller file whose items are folded to 1-line AST signatures; repeatable.
     #[arg(long = "caller", alias = "callers", value_name = "PATH")]
@@ -18,7 +31,11 @@ pub struct PackArgs {
     #[arg(long = "symbol")]
     pub symbols: Vec<String>,
     /// Explicit caller source lines (`path:line[,line...]`); repeatable.
-    #[arg(long = "call-site-lines", value_name = "PATH:LINES")]
+    #[arg(
+        long = "call-site-lines",
+        value_name = "PATH:LINES",
+        value_parser = OsStringValueParser::new().try_map(CallSiteLines::from_os),
+    )]
     pub call_sites: Vec<CallSiteLines>,
     /// Keep target items overlapping changes from this Git revision.
     #[arg(long, value_name = "REV")]
@@ -41,35 +58,75 @@ pub struct PackArgs {
     pub root: Option<PathBuf>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CallSiteLines {
     pub path: PathBuf,
     pub lines: Vec<usize>,
+}
+
+impl CallSiteLines {
+    /// Parses `PATH:LINE[,LINE...]` from an OS argument without rejecting non-UTF-8 Unix paths.
+    pub fn from_os(raw: OsString) -> Result<Self, &'static str> {
+        parse_call_site_os(raw)
+    }
 }
 
 impl FromStr for CallSiteLines {
     type Err = &'static str;
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        let invalid = "expected call-site lines as PATH:LINE[,LINE...]";
-        let (path, lines) = raw.rsplit_once(':').ok_or(invalid)?;
-        let lines = lines
-            .split(',')
-            .map(|line| {
-                line.parse::<usize>()
-                    .ok()
-                    .filter(|n| *n != 0)
-                    .ok_or(invalid)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        if path.is_empty() {
-            return Err(invalid);
-        }
-        Ok(Self {
-            path: path.into(),
-            lines,
-        })
+        parse_call_site_str(raw)
     }
+}
+
+fn parse_positive_lines(lines: &str, invalid: &'static str) -> Result<Vec<usize>, &'static str> {
+    lines
+        .split(',')
+        .map(|line| {
+            line.parse::<usize>()
+                .ok()
+                .filter(|n| *n != 0)
+                .ok_or(invalid)
+        })
+        .collect()
+}
+
+fn parse_call_site_str(raw: &str) -> Result<CallSiteLines, &'static str> {
+    let invalid = "expected call-site lines as PATH:LINE[,LINE...]";
+    let (path, lines) = raw.rsplit_once(':').ok_or(invalid)?;
+    let lines = parse_positive_lines(lines, invalid)?;
+    if path.is_empty() {
+        return Err(invalid);
+    }
+    Ok(CallSiteLines {
+        path: path.into(),
+        lines,
+    })
+}
+
+#[cfg(unix)]
+fn parse_call_site_os(raw: OsString) -> Result<CallSiteLines, &'static str> {
+    use std::os::unix::ffi::OsStrExt;
+    let invalid = "expected call-site lines as PATH:LINE[,LINE...]";
+    let bytes = raw.as_bytes();
+    let colon = bytes.iter().rposition(|&b| b == b':').ok_or(invalid)?;
+    let path_bytes = &bytes[..colon];
+    if path_bytes.is_empty() {
+        return Err(invalid);
+    }
+    let lines_str = std::str::from_utf8(&bytes[colon + 1..]).map_err(|_| invalid)?;
+    let lines = parse_positive_lines(lines_str, invalid)?;
+    Ok(CallSiteLines {
+        path: PathBuf::from(OsStr::from_bytes(path_bytes)),
+        lines,
+    })
+}
+
+#[cfg(not(unix))]
+fn parse_call_site_os(raw: OsString) -> Result<CallSiteLines, &'static str> {
+    let invalid = "expected call-site lines as PATH:LINE[,LINE...]";
+    let text = raw.to_str().ok_or(invalid)?;
+    parse_call_site_str(text)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -80,55 +137,132 @@ pub enum PackFormat {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TargetSpec {
-    pub raw: String,
+    pub raw: OsString,
     pub path: PathBuf,
     pub symbol: Option<String>,
+}
+
+impl TargetSpec {
+    /// Parses `PATH[:SYMBOL]` from an OS argument while preserving raw non-UTF-8 Unix path bytes.
+    pub fn from_os(raw: OsString) -> Result<Self, String> {
+        parse_target_os(raw)
+    }
 }
 
 impl FromStr for TargetSpec {
     type Err = String;
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        if raw.is_empty() {
-            return Err("target specification cannot be empty".to_owned());
-        }
-        // Only split on a single `:` (not `::`) occurring after the last path separator so
-        // Windows drive/verbatim prefixes (`C:\`, `\\?\C:\`), colon-containing directories
-        // (`dir:v1/lib.rs:foo`), and 1-char Unix filenames (`a:foo`, `a:Engine::start`) all parse cleanly.
-        let search_from = raw.rfind(['/', '\\']).map_or(0, |idx| idx + 1);
-        let Some(rel_colon) = find_last_single_colon(&raw[search_from..]) else {
-            return Ok(Self {
-                raw: raw.to_owned(),
-                path: PathBuf::from(raw),
-                symbol: None,
-            });
-        };
-        let colon = search_from + rel_colon;
-        let path_part = &raw[..colon];
-        let sym_part = &raw[colon + 1..];
-        if path_part.is_empty() || path_part.ends_with(['/', '\\']) {
-            if sym_part.starts_with('(') {
-                return Ok(Self {
-                    raw: raw.to_owned(),
-                    path: PathBuf::from(raw),
-                    symbol: None,
-                });
-            }
-            return Err("target path before ':' cannot be empty".to_owned());
-        }
-        if sym_part.is_empty() {
-            return Err("target symbol after ':' cannot be empty".to_owned());
-        }
-        Ok(Self {
-            raw: raw.to_owned(),
-            path: PathBuf::from(path_part),
-            symbol: Some(sym_part.to_owned()),
-        })
+        parse_target_str(raw)
     }
 }
 
-fn find_last_single_colon(tail: &str) -> Option<usize> {
-    let bytes = tail.as_bytes();
+fn parse_target_str(raw: &str) -> Result<TargetSpec, String> {
+    if raw.is_empty() {
+        return Err("target specification cannot be empty".to_owned());
+    }
+    // Only split on a single `:` (not `::`) occurring after the last path separator so
+    // Windows drive/verbatim prefixes (`C:\`, `\\?\C:\`), colon-containing directories
+    // (`dir:v1/lib.rs:foo`), and 1-char Unix filenames (`a:foo`, `a:Engine::start`) all parse cleanly.
+    let search_from = raw.rfind(['/', '\\']).map_or(0, |idx| idx + 1);
+    let Some(rel_colon) = find_last_single_colon_bytes(&raw.as_bytes()[search_from..]) else {
+        return Ok(TargetSpec {
+            raw: OsString::from(raw),
+            path: PathBuf::from(raw),
+            symbol: None,
+        });
+    };
+    let colon = search_from + rel_colon;
+    let path_part = &raw[..colon];
+    let sym_part = &raw[colon + 1..];
+    if path_part.is_empty() || path_part.ends_with(['/', '\\']) {
+        if sym_part.starts_with('(') {
+            return Ok(TargetSpec {
+                raw: OsString::from(raw),
+                path: PathBuf::from(raw),
+                symbol: None,
+            });
+        }
+        return Err("target path before ':' cannot be empty".to_owned());
+    }
+    if sym_part.is_empty() {
+        return Err("target symbol after ':' cannot be empty".to_owned());
+    }
+    Ok(TargetSpec {
+        raw: OsString::from(raw),
+        path: PathBuf::from(path_part),
+        symbol: Some(sym_part.to_owned()),
+    })
+}
+
+#[cfg(unix)]
+fn parse_target_os(raw: OsString) -> Result<TargetSpec, String> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() {
+        return Err("target specification cannot be empty".to_owned());
+    }
+    let search_from = bytes
+        .iter()
+        .rposition(|&b| b == b'/' || b == b'\\')
+        .map_or(0, |idx| idx + 1);
+    let Some(rel_colon) = find_last_single_colon_bytes(&bytes[search_from..]) else {
+        let path = PathBuf::from(&raw);
+        return Ok(TargetSpec {
+            raw,
+            path,
+            symbol: None,
+        });
+    };
+    let colon = search_from + rel_colon;
+    let path_bytes = &bytes[..colon];
+    let sym_bytes = &bytes[colon + 1..];
+    if path_bytes.is_empty() || matches!(path_bytes.last(), Some(b'/' | b'\\')) {
+        if sym_bytes.starts_with(b"(") {
+            let path = PathBuf::from(&raw);
+            return Ok(TargetSpec {
+                raw,
+                path,
+                symbol: None,
+            });
+        }
+        return Err("target path before ':' cannot be empty".to_owned());
+    }
+    if sym_bytes.is_empty() {
+        return Err("target symbol after ':' cannot be empty".to_owned());
+    }
+    let Ok(sym_str) = std::str::from_utf8(sym_bytes) else {
+        let path = PathBuf::from(&raw);
+        return Ok(TargetSpec {
+            raw,
+            path,
+            symbol: None,
+        });
+    };
+    let path = PathBuf::from(OsStr::from_bytes(path_bytes));
+    let symbol = Some(sym_str.to_owned());
+    Ok(TargetSpec { raw, path, symbol })
+}
+
+#[cfg(not(unix))]
+fn parse_target_os(raw: OsString) -> Result<TargetSpec, String> {
+    if raw.is_empty() {
+        return Err("target specification cannot be empty".to_owned());
+    }
+    match raw.to_str() {
+        Some(text) => parse_target_str(text),
+        None => {
+            let path = PathBuf::from(&raw);
+            Ok(TargetSpec {
+                raw,
+                path,
+                symbol: None,
+            })
+        }
+    }
+}
+
+fn find_last_single_colon_bytes(bytes: &[u8]) -> Option<usize> {
     let mut i = bytes.len();
     while i > 0 {
         i -= 1;
@@ -207,5 +341,45 @@ mod tests {
         let magic_sym: TargetSpec = ":(glob)foo.rs:target".parse().unwrap();
         assert_eq!(magic_sym.path, PathBuf::from(":(glob)foo.rs"));
         assert_eq!(magic_sym.symbol.as_deref(), Some("target"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn os_parsers_preserve_non_utf8_unix_bytes_in_targets_and_call_sites() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let whole =
+            TargetSpec::from_os(OsStr::from_bytes(b"src/bad\xff.rs").to_os_string()).unwrap();
+        assert_eq!(
+            whole.path,
+            PathBuf::from(OsStr::from_bytes(b"src/bad\xff.rs"))
+        );
+        assert_eq!(whole.symbol, None);
+
+        let with_sym =
+            TargetSpec::from_os(OsStr::from_bytes(b"src/bad\xff.rs:Engine::run").to_os_string())
+                .unwrap();
+        assert_eq!(
+            with_sym.path,
+            PathBuf::from(OsStr::from_bytes(b"src/bad\xff.rs"))
+        );
+        assert_eq!(with_sym.symbol.as_deref(), Some("Engine::run"));
+
+        let non_utf8_after_colon =
+            TargetSpec::from_os(OsStr::from_bytes(b"src/foo:bar\xff.rs").to_os_string()).unwrap();
+        assert_eq!(
+            non_utf8_after_colon.path,
+            PathBuf::from(OsStr::from_bytes(b"src/foo:bar\xff.rs"))
+        );
+        assert_eq!(non_utf8_after_colon.symbol, None);
+
+        let cs =
+            CallSiteLines::from_os(OsStr::from_bytes(b"src/caller\xff.rs:12,34").to_os_string())
+                .unwrap();
+        assert_eq!(
+            cs.path,
+            PathBuf::from(OsStr::from_bytes(b"src/caller\xff.rs"))
+        );
+        assert_eq!(cs.lines, vec![12, 34]);
     }
 }

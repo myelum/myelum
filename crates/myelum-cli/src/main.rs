@@ -16,6 +16,7 @@ mod doctor;
 mod hook;
 mod hook_lease;
 mod hook_match;
+mod hook_state;
 mod preflight;
 mod reflex_bridge;
 mod telemetry_report;

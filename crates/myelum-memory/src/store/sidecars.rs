@@ -11,7 +11,11 @@ use rusqlite::{Connection, OpenFlags};
 
 use crate::contract::{DomainError, ErrorCode};
 use crate::store::ledger_init::sidecar_path;
-pub(crate) use crate::store::sidecar_restore::{keep_sidecars, keep_sidecars_until};
+pub(crate) use crate::store::sidecar_restore::{
+    enable_persist_wal, keep_sidecars, keep_sidecars_until, missing_sidecars_error,
+    open_staged_immutable_sqlite,
+};
+pub(crate) use crate::store::sqlite_deadline::{bounded_busy_timeout, lock_exclusive_until};
 use crate::store::{open_lock_file, verify_private_path};
 
 /// Suffix of the dedicated close-coordination lock beside each WAL database (`<db>.close.lock`).
@@ -215,59 +219,61 @@ where
     }
 }
 
+/// Outcome of closing a writable `SidecarConnection`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WritableCloseOutcome {
+    /// Acquired `LOCK_EX`, closed `conn`, and ran `restore_fn`.
+    ClosedUnderLock,
+    /// `LOCK_EX` failed/timed out; enabled `SQLITE_FCNTL_PERSIST_WAL = 1` and closed `conn` cleanly.
+    ClosedPersistWal,
+    /// Both `LOCK_EX` and `SQLITE_FCNTL_PERSIST_WAL` failed; leaked `conn` to preserve sidecars.
+    LeakedConnection,
+}
+
 /// Executes the fenced writable-close protocol:
 /// 1. Acquires `LOCK_EX` (retrying `ErrorKind::Interrupted`).
-/// 2. If a fatal OS lock error occurs, fails closed by leaking `conn` via [`std::mem::forget`]
-///    and skipping `restore_fn` / `unlock()`, so SQLite never executes an uncoordinated
-///    `sqlite3WalClose` that could unlink `-wal`/`-shm` while a strict reader holds `LOCK_SH`.
-/// 3. Once `LOCK_EX` is held, drops `conn` and invokes `restore_fn(db)` (`keep_sidecars`) before
-///    the caller releases `LOCK_EX`.
-fn close_writable_connection<F, R>(conn: Connection, db: &Path, lock_fn: F, restore_fn: R) -> bool
+/// 2. If `LOCK_EX` times out or fails, sets `SQLITE_FCNTL_PERSIST_WAL = 1` and closes `conn`
+///    cleanly so zero FDs leak while SQLite leaves `-wal`/`-shm` intact for strict readers.
+/// 3. Only if `SQLITE_FCNTL_PERSIST_WAL` itself fails does it fall back to `mem::forget(conn)`.
+/// 4. Once `LOCK_EX` is held, drops `conn` and invokes `restore_fn(db)` before unlocking.
+fn close_writable_connection<F, R>(
+    conn: Connection,
+    db: &Path,
+    lock_fn: F,
+    restore_fn: R,
+) -> WritableCloseOutcome
 where
     F: FnMut() -> std::io::Result<()>,
     R: FnOnce(&Path),
 {
+    close_writable_connection_with(conn, db, lock_fn, enable_persist_wal, restore_fn)
+}
+
+fn close_writable_connection_with<F, P, R>(
+    conn: Connection,
+    db: &Path,
+    lock_fn: F,
+    persist_wal_fn: P,
+    restore_fn: R,
+) -> WritableCloseOutcome
+where
+    F: FnMut() -> std::io::Result<()>,
+    P: FnOnce(&Connection) -> bool,
+    R: FnOnce(&Path),
+{
     if lock_exclusive_retrying(lock_fn).is_err() {
+        if persist_wal_fn(&conn) {
+            drop(conn);
+            return WritableCloseOutcome::ClosedPersistWal;
+        }
         std::mem::forget(conn);
-        return false;
+        return WritableCloseOutcome::LeakedConnection;
     }
     drop(conn);
     #[cfg(test)]
     tests::notify_writer_mid_close(db);
     restore_fn(db);
-    true
-}
-
-fn lock_exclusive_until(file: &File, deadline: Instant) -> std::io::Result<()> {
-    loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(()),
-            Err(TryLockError::WouldBlock) => {}
-            Err(TryLockError::Error(err)) if err.kind() == ErrorKind::Interrupted => continue,
-            Err(TryLockError::Error(err)) => return Err(err),
-        }
-        let now = Instant::now();
-        if now >= deadline {
-            return Err(std::io::Error::new(
-                ErrorKind::TimedOut,
-                "sidecar close lock wait exceeded deadline",
-            ));
-        }
-        let rem = deadline.saturating_duration_since(now);
-        std::thread::sleep(rem.min(Duration::from_millis(1)));
-    }
-}
-
-/// Computes a SQLite `busy_timeout` bounded to `[1ms, 250ms]` and any remaining `deadline`.
-pub(crate) fn bounded_busy_timeout(deadline: Option<Instant>) -> Duration {
-    const MAX: Duration = Duration::from_millis(250);
-    match deadline {
-        Some(limit) => limit
-            .saturating_duration_since(Instant::now())
-            .min(MAX)
-            .max(Duration::from_millis(1)),
-        None => MAX,
-    }
+    WritableCloseOutcome::ClosedUnderLock
 }
 
 struct WritableCloseFence {
@@ -279,8 +285,9 @@ struct WritableCloseFence {
 /// SQLite connection whose writable close is fenced under `<db>.close.lock` (`LOCK_EX`)
 /// together with [`keep_sidecars`] WAL sidecar restoration (`INV-3e66e624`).
 ///
-/// If acquiring `LOCK_EX` fails with a non-`EINTR` OS error, [`Drop`] fails closed by forgetting
-/// `conn` instead of running an uncoordinated SQLite close that could unlink `-wal`/`-shm`.
+/// If acquiring `LOCK_EX` times out or fails, [`Drop`] sets `SQLITE_FCNTL_PERSIST_WAL = 1`
+/// and closes `conn` cleanly with zero FD leak while leaving `-wal`/`-shm` intact; only if
+/// `sqlite3_file_control` itself fails does it fall back to leaking `conn`.
 pub(crate) struct SidecarConnection {
     conn: Option<Connection>,
     fence: Option<WritableCloseFence>,
@@ -366,42 +373,44 @@ impl SidecarConnection {
             Self::open_writable_until(db, flags, close_deadline, open_err_msg)
         }
     }
+    /// Closes the underlying SQLite connection immediately, returning whether it had to leak.
+    pub(crate) fn close_now(&mut self) -> WritableCloseOutcome {
+        let Some(conn) = self.conn.take() else {
+            return WritableCloseOutcome::ClosedUnderLock;
+        };
+        let Some(fence) = self.fence.take() else {
+            drop(conn);
+            return WritableCloseOutcome::ClosedUnderLock;
+        };
+        // Best effort: a failed restore warns once on its own and never fails the close.
+        let outcome = match fence.close_deadline {
+            Some(limit) => close_writable_connection(
+                conn,
+                &fence.db,
+                || lock_exclusive_until(&fence.lock_file, limit),
+                |db| {
+                    keep_sidecars_until(db, limit.min(Instant::now() + Duration::from_millis(250)));
+                },
+            ),
+            None => close_writable_connection(
+                conn,
+                &fence.db,
+                || fence.lock_file.lock(),
+                |db| {
+                    keep_sidecars(db);
+                },
+            ),
+        };
+        if outcome == WritableCloseOutcome::ClosedUnderLock {
+            let _ = fence.lock_file.unlock();
+        }
+        outcome
+    }
 }
 
 impl Drop for SidecarConnection {
     fn drop(&mut self) {
-        let Some(conn) = self.conn.take() else {
-            return;
-        };
-        if let Some(fence) = self.fence.take() {
-            // Best effort: a failed restore warns once on its own and never fails the close.
-            let locked = match fence.close_deadline {
-                Some(limit) => close_writable_connection(
-                    conn,
-                    &fence.db,
-                    || lock_exclusive_until(&fence.lock_file, limit),
-                    |db| {
-                        keep_sidecars_until(
-                            db,
-                            limit.min(Instant::now() + Duration::from_millis(250)),
-                        );
-                    },
-                ),
-                None => close_writable_connection(
-                    conn,
-                    &fence.db,
-                    || fence.lock_file.lock(),
-                    |db| {
-                        keep_sidecars(db);
-                    },
-                ),
-            };
-            if locked {
-                let _ = fence.lock_file.unlock();
-            }
-        } else {
-            drop(conn);
-        }
+        let _ = self.close_now();
     }
 }
 
@@ -423,73 +432,6 @@ impl DerefMut for SidecarConnection {
         };
         conn
     }
-}
-
-/// Encodes an absolute UTF-8 path as a SQLite `file:...?mode=ro&immutable=1` URI.
-/// Returns `None` for non-UTF-8 or relative paths so callers can safely fall back.
-#[must_use]
-fn sqlite_immutable_uri(db: &Path) -> Option<String> {
-    if !db.is_absolute() {
-        return None;
-    }
-    let raw = db.to_str()?;
-    let mut encoded = String::with_capacity(raw.len() + 32);
-    encoded.push_str("file:");
-    #[cfg(windows)]
-    if !raw.starts_with('/') {
-        encoded.push('/');
-    }
-    for ch in raw.chars() {
-        match ch {
-            '%' => encoded.push_str("%25"),
-            '?' => encoded.push_str("%3F"),
-            '#' => encoded.push_str("%23"),
-            #[cfg(windows)]
-            '\\' => encoded.push('/'),
-            other => encoded.push(other),
-        }
-    }
-    encoded.push_str("?mode=ro&immutable=1");
-    Some(encoded)
-}
-
-/// Opens an unpublished private staged SQLite file exclusively owned under an exclusive lock
-/// via `file:...?mode=ro&immutable=1` (never for live databases where concurrent writers may run).
-pub(crate) fn open_staged_immutable_sqlite(db: &Path) -> Result<Connection, rusqlite::Error> {
-    if let Some(uri) = sqlite_immutable_uri(db) {
-        return Connection::open_with_flags(
-            uri,
-            OpenFlags::SQLITE_OPEN_READ_ONLY
-                | OpenFlags::SQLITE_OPEN_URI
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        );
-    }
-    Connection::open_with_flags(
-        db,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-}
-
-/// Actionable error when a strict read-only open cannot proceed without creating WAL sidecars.
-pub(crate) fn missing_sidecars_error() -> DomainError {
-    DomainError::new(
-        ErrorCode::IoError,
-        "engram.db WAL sidecars (-wal/-shm) are missing and a read-only data directory cannot \
-         create them; run `engram --read-only status` once with a writable data directory",
-    )
-}
-
-/// SQLite cannot read a WAL-mode ledger read-only when `-wal`/`-shm` are absent and the
-/// directory refuses to create them; replace the generic I/O error with that cause.
-pub(crate) fn explain_missing_sidecars(
-    err: DomainError,
-    read_only: bool,
-    db: &Path,
-) -> DomainError {
-    if !read_only || err.code != ErrorCode::IoError || !has_missing_sidecars(db) {
-        return err;
-    }
-    missing_sidecars_error()
 }
 
 #[cfg(test)]
@@ -805,7 +747,7 @@ mod tests {
         let mut lock_attempts = 0usize;
         let mut restored = false;
 
-        let ok = close_writable_connection(
+        let outcome = close_writable_connection(
             conn,
             &db,
             || {
@@ -822,20 +764,24 @@ mod tests {
             },
         );
 
-        assert!(ok, "EINTR retries must succeed once lock succeeds");
+        assert_eq!(
+            outcome,
+            WritableCloseOutcome::ClosedUnderLock,
+            "EINTR retries must succeed once lock succeeds"
+        );
         assert_eq!(lock_attempts, 3);
         assert!(restored, "keep_sidecars must run once LOCK_EX is acquired");
         assert!(!has_missing_sidecars(&db));
     }
 
     #[test]
-    fn failed_exclusive_close_lock_forgets_connection_and_preserves_sidecars() {
+    fn failed_exclusive_close_lock_persists_wal_closes_cleanly_and_preserves_sidecars() {
         let tmp = tempfile::TempDir::new().unwrap();
         let db = tmp.path().join("fail_closed.db");
         let conn = init_wal_db(&db);
         let mut restore_called = false;
 
-        let ok = close_writable_connection(
+        let outcome = close_writable_connection(
             conn,
             &db,
             || Err(std::io::Error::other("injected OS lock failure")),
@@ -844,24 +790,53 @@ mod tests {
             },
         );
 
-        assert!(!ok, "fatal OS lock failure must report unlocked");
+        assert_eq!(
+            outcome,
+            WritableCloseOutcome::ClosedPersistWal,
+            "lock failure must close cleanly via SQLITE_FCNTL_PERSIST_WAL"
+        );
         assert!(
             !restore_called,
             "restore must not run uncoordinated when LOCK_EX failed"
         );
         assert!(
             !has_missing_sidecars(&db),
-            "forgetting the connection must prevent uncoordinated SQLite close from unlinking sidecars"
+            "PERSIST_WAL close must leave -wal/-shm sidecars intact"
         );
 
         // Positive control on a separate DB: dropping a last writable connection directly really
-        // does unlink `-wal`/`-shm`, proving `mem::forget` above prevented sidecar removal.
+        // does unlink `-wal`/`-shm`, proving `PERSIST_WAL` above prevented sidecar removal.
         let control_db = tmp.path().join("control.db");
         let control_conn = init_wal_db(&control_db);
         drop(control_conn);
         assert!(
             has_missing_sidecars(&control_db),
-            "control drop without SidecarKeeper must unlink WAL sidecars"
+            "control drop without PERSIST_WAL or SidecarKeeper must unlink WAL sidecars"
+        );
+    }
+
+    #[test]
+    fn failed_lock_and_persist_wal_failure_falls_back_to_leaking_connection() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = tmp.path().join("persist_fail.db");
+        let conn = init_wal_db(&db);
+        let mut restore_called = false;
+
+        let outcome = close_writable_connection_with(
+            conn,
+            &db,
+            || Err(std::io::Error::other("injected OS lock failure")),
+            |_| false,
+            |_| {
+                restore_called = true;
+            },
+        );
+
+        assert_eq!(outcome, WritableCloseOutcome::LeakedConnection);
+        assert!(!restore_called);
+        assert!(
+            !has_missing_sidecars(&db),
+            "fallback leak must still preserve WAL sidecars when PERSIST_WAL fails"
         );
     }
 
@@ -995,6 +970,62 @@ mod tests {
             !has_missing_sidecars(&paths.ledger_db),
             "timed-out writable close must fail closed without unlinking WAL sidecars"
         );
+        drop(ledger_lock);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn count_open_fds() -> usize {
+        fs::read_dir("/proc/self/fd").unwrap().count()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn count_fds_under(dir: &Path) -> usize {
+        fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter_map(|e| fs::read_link(e.path()).ok())
+            .filter(|target| target.starts_with(dir))
+            .count()
+    }
+
+    #[test]
+    fn timed_out_bounded_writable_close_does_not_leak_fds_or_drop_sidecars_or_block_maintenance() {
+        let (_tmp, paths) = make_paths();
+        let ledger_lock = ensure_sidecar_close_lock(&paths.ledger_db).unwrap();
+        ledger_lock.lock().unwrap();
+
+        #[cfg(target_os = "linux")]
+        let (fds_before, proj_fds_before) = (count_open_fds(), count_fds_under(&paths.project_dir));
+
+        for _ in 0..10 {
+            let store = LedgerStore::open_writable_until(
+                paths.clone(),
+                Instant::now() + Duration::from_millis(15),
+            )
+            .unwrap();
+            drop(store);
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let proj_fds_after = count_fds_under(&paths.project_dir);
+            let fds_after = count_open_fds();
+            assert_eq!(
+                proj_fds_after, proj_fds_before,
+                "timed-out bounded writable close leaked project FDs: before={proj_fds_before} after={proj_fds_after}"
+            );
+            assert!(
+                fds_after.saturating_sub(fds_before) <= 1,
+                "timed-out bounded writable close grew /proc/self/fd: before={fds_before} after={fds_after}"
+            );
+        }
+        assert!(
+            !has_missing_sidecars(&paths.ledger_db),
+            "timed-out bounded writable close must preserve -wal/-shm sidecars"
+        );
+        let maint = crate::store::MaintenanceLockGuard::acquire_exclusive(&paths.maintenance_lock)
+            .expect("exclusive maintenance lock must succeed after bounded writable closes");
+        drop(maint);
         drop(ledger_lock);
     }
 }

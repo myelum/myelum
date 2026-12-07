@@ -947,3 +947,133 @@ fn hook_preflight_detects_nested_target_no_egress_sentinel_from_external_cwd() {
         "expected offline=true and sockets_dialed=0:\n{additional}"
     );
 }
+
+#[test]
+fn hook_session_end_preserves_lease_state_file_on_busy_release_failure() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = make_data_dir(&tmp);
+    let repo = init_registered_repo(&tmp, &data_dir);
+    seed_story(&repo, &data_dir, "S-BUSY");
+
+    let env = [("ENGRAM_STORY", "S-BUSY")];
+    let payload = json!({
+        "session_id": "sess-busy-preserve",
+        "cwd": repo,
+        "model": "test-model"
+    })
+    .to_string();
+
+    assert!(
+        run_hook(
+            &repo,
+            &data_dir,
+            &["hook", "session-start"],
+            &env,
+            payload.as_bytes()
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run_hook(
+            &repo,
+            &data_dir,
+            &["hook", "user-prompt-submit"],
+            &env,
+            payload.as_bytes()
+        )
+        .status
+        .success()
+    );
+
+    let state_dir = data_dir.join("adapter-state");
+    let state_files: Vec<PathBuf> = fs::read_dir(&state_dir)
+        .expect("read adapter-state")
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
+        .collect();
+    assert_eq!(state_files.len(), 1, "expected 1 lease state file");
+    let state_file = state_files[0].clone();
+    let before_state: Value =
+        serde_json::from_slice(&fs::read(&state_file).expect("read state")).expect("parse state");
+    assert!(
+        !before_state["claimId"].as_str().unwrap_or("").is_empty(),
+        "claimId must be recorded before session-end: {before_state}"
+    );
+
+    // Hold exclusive maintenance lock so release fails due to busy contention.
+    let canon = repo.canonicalize().expect("canon");
+    let paths = engram::store::resolve_registered_root(&data_dir, &canon).expect("paths");
+    let maint_lock =
+        engram::store::MaintenanceLockGuard::acquire_exclusive(&paths.maintenance_lock)
+            .expect("acquire exclusive maintenance lock");
+
+    let started = std::time::Instant::now();
+    let res = spawn_hook_with_timeout(
+        &repo,
+        &data_dir,
+        &["hook", "session-end"],
+        &env,
+        payload.as_bytes(),
+        std::time::Duration::from_secs(3),
+    );
+    let elapsed = started.elapsed();
+    let out = res.expect("session-end must complete within timeout under maintenance contention");
+    assert!(out.status.success());
+    assert_eq!(parse_json(&out), json!({}));
+    assert!(
+        elapsed < std::time::Duration::from_secs(3),
+        "session-end took too long under busy contention: {elapsed:?}"
+    );
+
+    // Lease state file MUST be preserved while the claim remains active.
+    assert!(
+        state_file.exists(),
+        "session-end MUST preserve lease state file when release fails due to busy/timeout contention"
+    );
+    let preserved: Value =
+        serde_json::from_slice(&fs::read(&state_file).expect("read preserved")).expect("json");
+    assert_eq!(preserved["claimId"], before_state["claimId"]);
+    assert_eq!(preserved["run"], before_state["run"]);
+
+    drop(maint_lock);
+
+    // Claim must still be active in the ledger before retry.
+    let active_before_retry = parse_json(&run_myelum(
+        &repo,
+        &data_dir,
+        &["memory", "claims", "--active"],
+    ));
+    assert_eq!(
+        active_before_retry["data"]["items"]
+            .as_array()
+            .map(Vec::len),
+        Some(1),
+        "claim should still be active after failed session-end release: {active_before_retry}"
+    );
+
+    // Once contention clears, a retry of session-end uses the preserved state to release and clean up.
+    let retry = run_hook(
+        &repo,
+        &data_dir,
+        &["hook", "session-end"],
+        &env,
+        payload.as_bytes(),
+    );
+    assert!(retry.status.success());
+    assert!(
+        !state_file.exists(),
+        "state file should be deleted once release actually succeeds"
+    );
+    let active_after_retry = parse_json(&run_myelum(
+        &repo,
+        &data_dir,
+        &["memory", "claims", "--active"],
+    ));
+    assert_eq!(
+        active_after_retry["data"]["items"].as_array().map(Vec::len),
+        Some(0),
+        "claim must be released on retry: {active_after_retry}"
+    );
+}

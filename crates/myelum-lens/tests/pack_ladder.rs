@@ -542,6 +542,136 @@ fn since_rev_detects_changes_in_literal_pathspec_magic_filename() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn since_rev_and_call_site_lines_accept_non_utf8_unix_paths() {
+    use std::ffi::{OsStr, OsString};
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    if !git(root, &["init", "-q"]) {
+        eprintln!("git is not available; skipping non-UTF-8 --since test");
+        return;
+    }
+
+    fs::create_dir_all(root.join("src")).unwrap();
+    let bad_rel = OsStr::from_bytes(b"src/bad\xff.rs");
+    let bad_path = root.join(bad_rel);
+    if let Err(err) = fs::write(&bad_path, three_fn_source("let original_line = before;")) {
+        if !cfg!(target_os = "linux") {
+            eprintln!("filesystem rejected non-UTF-8 filename ({err}); skipping");
+            return;
+        }
+        panic!("failed writing non-UTF-8 target file: {err}");
+    }
+    let add_ok = Command::new("git")
+        .arg("--literal-pathspecs")
+        .arg("-C")
+        .arg(root)
+        .arg("add")
+        .arg("--")
+        .arg(bad_rel)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    assert!(add_ok, "git add for non-UTF-8 path failed");
+    assert!(git(root, &["commit", "-q", "-m", "base"]));
+
+    fs::write(
+        &bad_path,
+        three_fn_source("let non_utf8_edited_marker = before * 13;"),
+    )
+    .unwrap();
+
+    // 1. Whole-file non-UTF-8 --target with --since HEAD detects the edited function.
+    let out = engram_lens()
+        .arg("pack")
+        .arg("--root")
+        .arg(root)
+        .arg("--target")
+        .arg(bad_rel)
+        .args(["--since", "HEAD"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "non-UTF-8 --target failed: {}",
+        stderr(&out)
+    );
+    let text = stdout(&out);
+    assert!(
+        text.contains("let non_utf8_edited_marker = before * 13;"),
+        "changed function in non-UTF-8 file must be detected:\n{text}"
+    );
+    assert!(
+        !text.contains("unchanged_head_marker") && !text.contains("unchanged_tail_marker"),
+        "unchanged functions in non-UTF-8 file must fold:\n{text}"
+    );
+
+    // 2. Non-UTF-8 --target with explicit :symbol suffix keeps both requested and changed symbols.
+    let mut target_with_sym = OsString::from(bad_rel);
+    target_with_sym.push(":unchanged_head");
+    let sym_out = engram_lens()
+        .arg("pack")
+        .arg("--root")
+        .arg(root)
+        .arg("--target")
+        .arg(&target_with_sym)
+        .args(["--since", "HEAD"])
+        .output()
+        .unwrap();
+    assert!(
+        sym_out.status.success(),
+        "non-UTF-8 --target with :symbol failed: {}",
+        stderr(&sym_out)
+    );
+    let sym_text = stdout(&sym_out);
+    assert!(
+        sym_text.contains("let unchanged_head_marker = x + 1;"),
+        "{sym_text}"
+    );
+    assert!(
+        sym_text.contains("let non_utf8_edited_marker = before * 13;"),
+        "{sym_text}"
+    );
+    assert!(!sym_text.contains("unchanged_tail_marker"), "{sym_text}");
+
+    // 3. Non-UTF-8 --call-site-lines path prefix preserves the requested line.
+    let caller_rel = OsStr::from_bytes(b"src/caller\xff.rs");
+    let caller_src = long_caller_source();
+    fs::write(root.join(caller_rel), &caller_src).unwrap();
+    let tail_line = caller_src
+        .lines()
+        .position(|l| l.contains("let unrelated_tail_marker"))
+        .unwrap()
+        + 1;
+    let mut call_site_arg = OsString::from(caller_rel);
+    call_site_arg.push(format!(":{tail_line}"));
+    let cs_out = engram_lens()
+        .arg("pack")
+        .arg("--root")
+        .arg(root)
+        .arg("--target")
+        .arg(bad_rel)
+        .arg("--caller")
+        .arg(caller_rel)
+        .arg("--call-site-lines")
+        .arg(&call_site_arg)
+        .output()
+        .unwrap();
+    assert!(
+        cs_out.status.success(),
+        "non-UTF-8 --call-site-lines failed: {}",
+        stderr(&cs_out)
+    );
+    let cs_text = stdout(&cs_out);
+    assert!(
+        cs_text.contains("let unrelated_tail_marker = unrelated_step_7;"),
+        "{cs_text}"
+    );
+}
+
 #[test]
 fn since_rev_preserves_explicitly_requested_symbol_body_even_when_unchanged() {
     let dir = tempfile::tempdir().unwrap();

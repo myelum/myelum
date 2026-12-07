@@ -2,14 +2,12 @@
 //! commit, rollback, snapshot header reads, and online backup.
 
 use std::path::Path;
-use std::thread;
 use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::contract::{CommitArgs, DomainError, EffectiveBudget, ErrorCode, RollbackArgs};
 use crate::core::ledger::{hash_commit_request, hash_rollback_request};
-use crate::store::cache::is_sqlite_busy;
 use crate::store::commit_v16::CommitPolicy;
 use crate::store::ledger_sets::blob_to_hash;
 pub use crate::store::ledger_tx::{
@@ -17,18 +15,20 @@ pub use crate::store::ledger_tx::{
     verify_receipt_fits,
 };
 use crate::store::ledger_tx::{execute_commit_tx, execute_rollback_tx};
-use crate::store::migrations::{
-    configure_ledger_connection, configure_ledger_readonly, online_backup_ledger,
-};
+use crate::store::migrations::online_backup_ledger;
 use crate::store::quick_check_stamp::{QuickCheckPolicy, QuickCheckSession};
 pub(crate) use crate::store::sidecars::{
-    SidecarCloseLockOutcome, SidecarConnection, acquire_sidecar_close_shared_until,
-    acquire_strict_ledger_close_lock, bounded_busy_timeout, ensure_sidecar_close_lock,
-    explain_missing_sidecars, has_missing_sidecars, keep_sidecars,
+    SidecarCloseLockOutcome, SidecarConnection, WritableCloseOutcome,
+    acquire_sidecar_close_shared_until, acquire_strict_ledger_close_lock, bounded_busy_timeout,
+    ensure_sidecar_close_lock, has_missing_sidecars, keep_sidecars,
+};
+use crate::store::sqlite_deadline::{
+    DeadlineProgressGuard, MutDeadlineProgressGuard, map_sqlite_write_err, sleep_jittered_until,
+    verify_and_configure_ledger_open,
 };
 use crate::store::{
-    MaintenanceLockGuard, ProjectPaths, is_sqlite_disk_full, map_sqlite_read_err, path_fs_identity,
-    verify_db_and_sidecars, verify_private_path,
+    MaintenanceLockGuard, ProjectPaths, map_sqlite_read_err, verify_db_and_sidecars,
+    verify_private_path,
 };
 
 /// Metadata for one snapshot row loaded from `snapshots`.
@@ -58,10 +58,10 @@ pub struct LedgerStore {
     operator: bool,
     /// Optional monotonic deadline bounding write retries and close lock waits.
     write_deadline: Option<Instant>,
-    // Drop order: `conn` closes + restores sidecars under `.close.lock`, then `quick_check`
-    // verifies and re-stamps the closed files, then `_lock` releases.
+    // Drop order: `conn` closes cleanly (or leaks `lock` alongside on extreme fallback),
+    // then `quick_check` verifies/re-stamps, then `lock` releases.
     pub(crate) quick_check: QuickCheckSession,
-    _lock: MaintenanceLockGuard,
+    pub(crate) lock: Option<MaintenanceLockGuard>,
 }
 
 impl LedgerStore {
@@ -123,51 +123,28 @@ impl LedgerStore {
             .then(|| acquire_strict_ledger_close_lock(&paths.ledger_db, close_deadline))
             .transpose()?;
         let rw_deadline = (!read_only).then_some(close_deadline).flatten();
-        let conn = SidecarConnection::open_with_mode_until(
+        let mut conn = SidecarConnection::open_with_mode_until(
             &paths.ledger_db,
             read_only,
             rw_deadline,
             "failed opening engram.db",
         )?;
-        // Set in-memory busy_timeout BEFORE verification so concurrent checkpoints do not look corrupt.
-        conn.busy_timeout(bounded_busy_timeout(close_deadline))
-            .map_err(|_| DomainError::new(ErrorCode::IoError, "failed setting busy_timeout"))?;
-        // Verify header, user_version, FTS5, migrations, and quick_check BEFORE setting WAL mode.
-        let quick_check =
-            QuickCheckSession::open(&conn, &paths.ledger_db, read_only, policy, rw_deadline)
-                .map_err(|e| explain_missing_sidecars(e, read_only, &paths.ledger_db))?;
-        if read_only {
-            configure_ledger_readonly(&conn)?;
-        } else {
-            configure_ledger_connection(&conn)?;
-        }
-        if close_deadline.is_some() {
-            let _ = conn.busy_timeout(bounded_busy_timeout(close_deadline));
-        }
-
-        let project_id: String = conn
-            .query_row(
-                "SELECT project_id FROM project WHERE singleton = 1",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(|e| map_sqlite_read_err(&e, "missing project singleton"))?;
-
-        let stored_fs_id: Option<String> = conn
-            .query_row(
-                "SELECT fs_identity FROM roots WHERE root_id = ?1",
-                params![paths.root_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| map_sqlite_read_err(&e, "failed reading roots row"))?;
-        let current_fs_id = path_fs_identity(&paths.root_path)?;
-        if stored_fs_id.as_deref() != Some(current_fs_id.as_str()) {
-            return Err(DomainError::new(
-                ErrorCode::UnregisteredRoot,
-                "worktree root is not registered in this ledger; run `engram init`",
-            ));
-        }
+        let (quick_check, project_id, current_fs_id) = match verify_and_configure_ledger_open(
+            &conn,
+            &paths,
+            read_only,
+            policy,
+            close_deadline,
+            rw_deadline,
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                if conn.close_now() == WritableCloseOutcome::LeakedConnection {
+                    std::mem::forget(lock);
+                }
+                return Err(err);
+            }
+        };
 
         Ok(Self {
             conn,
@@ -177,7 +154,7 @@ impl LedgerStore {
             operator: false,
             write_deadline: rw_deadline,
             quick_check,
-            _lock: lock,
+            lock: Some(lock),
         })
     }
 
@@ -207,6 +184,7 @@ impl LedgerStore {
 
     /// Reads the current HEAD snapshot lowercase SHA-256 hex digest.
     pub fn head_hash(&self) -> Result<String, DomainError> {
+        let _progress = DeadlineProgressGuard::install(&self.conn, self.write_deadline);
         let head = load_head_snapshot_tx(&self.conn)?;
         Ok(hex::encode(head.hash))
     }
@@ -218,6 +196,7 @@ impl LedgerStore {
         expected_digest: &[u8; 32],
         budget: EffectiveBudget,
     ) -> Result<Option<String>, DomainError> {
+        let _progress = DeadlineProgressGuard::install(&self.conn, self.write_deadline);
         let Some(receipt) = lookup_request_receipt(&self.conn, request_id, expected_digest)? else {
             return Ok(None);
         };
@@ -260,7 +239,7 @@ impl LedgerStore {
             let _ = self
                 .conn
                 .busy_timeout(Duration::from_millis(rem_ms.clamp(1, 250)));
-            match self.try_one_write_tx(commit_tx, &clock_fn, &mut body) {
+            match self.try_one_write_tx(commit_tx, deadline, &clock_fn, &mut body) {
                 Ok(val) => break Ok(val),
                 Err(err) if err.code == ErrorCode::Busy && attempt < base_backoffs_ms.len() => {
                     sleep_jittered_until(base_backoffs_ms[attempt], deadline)?;
@@ -278,6 +257,7 @@ impl LedgerStore {
     fn try_one_write_tx<T, F, C>(
         &mut self,
         commit_tx: bool,
+        deadline: Instant,
         clock_fn: &C,
         body: &mut F,
     ) -> Result<T, DomainError>
@@ -285,8 +265,8 @@ impl LedgerStore {
         C: Fn() -> i64,
         F: FnMut(&Transaction<'_>, i64) -> Result<T, DomainError>,
     {
-        let tx = self
-            .conn
+        let mut guarded = MutDeadlineProgressGuard::install(&mut self.conn, Some(deadline));
+        let tx = guarded
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sqlite_write_err)?;
         let locked_now = clock_fn();
@@ -366,6 +346,18 @@ impl LedgerStore {
     }
 }
 
+impl Drop for LedgerStore {
+    fn drop(&mut self) {
+        self.quick_check.note_close(&self.conn);
+        if self.conn.close_now() == WritableCloseOutcome::LeakedConnection {
+            self.quick_check.suspect = true;
+            if let Some(lock) = self.lock.take() {
+                std::mem::forget(lock);
+            }
+        }
+    }
+}
+
 /// Loads HEAD snapshot header (`ORDER BY seq DESC LIMIT 1`).
 pub fn load_head_snapshot_tx(conn: &Connection) -> Result<SnapshotHeader, DomainError> {
     conn.query_row(
@@ -406,12 +398,7 @@ pub fn decode_snapshot_header_row(
     let at: i64 = r.get(4)?;
     let actor: String = r.get(5)?;
     let message: String = r.get(6)?;
-    let active_b: Vec<u8> = r.get(7)?;
-    let archived_b: Vec<u8> = r.get(8)?;
-    let ticket_b: Vec<u8> = r.get(9)?;
-    let edge_b: Vec<u8> = r.get(10)?;
-    let changes_b: Vec<u8> = r.get(11)?;
-
+    let sets: [Vec<u8>; 5] = [r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?];
     Ok((|| {
         Ok(SnapshotHeader {
             hash: blob_to_hash(&hash_b)?,
@@ -421,11 +408,11 @@ pub fn decode_snapshot_header_row(
             at,
             actor,
             message,
-            active_memory_set: blob_to_hash(&active_b)?,
-            archived_memory_set: blob_to_hash(&archived_b)?,
-            ticket_set: blob_to_hash(&ticket_b)?,
-            edge_set: blob_to_hash(&edge_b)?,
-            changes_digest: blob_to_hash(&changes_b)?,
+            active_memory_set: blob_to_hash(&sets[0])?,
+            archived_memory_set: blob_to_hash(&sets[1])?,
+            ticket_set: blob_to_hash(&sets[2])?,
+            edge_set: blob_to_hash(&sets[3])?,
+            changes_digest: blob_to_hash(&sets[4])?,
         })
     })())
 }
@@ -447,32 +434,71 @@ pub fn decode_hex_hash(hex_str: &str) -> Result<[u8; 32], DomainError> {
     blob_to_hash(&raw)
 }
 
-fn map_sqlite_write_err(err: rusqlite::Error) -> DomainError {
-    if is_sqlite_busy(&err) {
-        DomainError::new(ErrorCode::Busy, "ledger writer busy")
-    } else if is_sqlite_disk_full(&err) {
-        DomainError::new(ErrorCode::DiskFull, "storage exhausted during ledger write")
-    } else {
-        DomainError::new(ErrorCode::IoError, "ledger write failed")
-    }
-}
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "deadline progress-handler regression tests"
+)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::mpsc;
+    use std::thread;
 
-fn sleep_jittered_until(base_ms: u64, deadline: Instant) -> Result<(), DomainError> {
-    let now = Instant::now();
-    if now >= deadline {
-        return Err(DomainError::new(
-            ErrorCode::DeadlineExceeded,
-            "ledger writer retry deadline (1s) exceeded",
-        ));
+    use crate::store::{build_project_paths, compute_project_key, compute_root_id};
+
+    fn make_paths() -> (tempfile::TempDir, ProjectPaths) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("repo");
+        fs::create_dir_all(&root).unwrap();
+        let root_canon = fs::canonicalize(&root).unwrap();
+        let paths = build_project_paths(
+            tmp.path().join("data"),
+            compute_project_key(None, &root_canon),
+            compute_root_id(&root_canon),
+            root_canon,
+        );
+        LedgerStore::init_or_register_root(&paths, 1_795_700_000).unwrap();
+        (tmp, paths)
     }
-    let jitter = u64::from(now.elapsed().subsec_nanos() % 23);
-    let wait = Duration::from_millis(base_ms + jitter);
-    if now + wait >= deadline {
-        return Err(DomainError::new(
-            ErrorCode::DeadlineExceeded,
-            "ledger writer retry deadline (1s) exceeded",
-        ));
+
+    #[test]
+    fn open_writable_until_interrupts_slow_recursive_cte_within_deadline() {
+        let (_tmp, paths) = make_paths();
+        let (tx_done, rx_done) = mpsc::sync_channel(1);
+        let worker = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_millis(80);
+            let mut store = LedgerStore::open_writable_until(paths, deadline).unwrap();
+            let started = Instant::now();
+            let res = store.run_write_tx(
+                || 1_795_700_100,
+                |tx, _| {
+                    tx.query_row(
+                        "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt) \
+                         SELECT count(*) FROM cnt",
+                        [],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .map_err(|e| crate::store::map_sqlite_read_err(&e, "slow cte failed"))
+                },
+            );
+            let _ = tx_done.send((res, started.elapsed()));
+        });
+
+        let (res, elapsed) = rx_done
+            .recv_timeout(Duration::from_millis(600))
+            .expect("slow SQLite recursive CTE hung past deadline without progress interruption");
+        worker.join().unwrap();
+
+        let err = res.expect_err("infinite recursive CTE must fail with timeout/busy error");
+        assert!(
+            matches!(err.code, ErrorCode::DeadlineExceeded | ErrorCode::Busy),
+            "expected DeadlineExceeded or Busy, got {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(450),
+            "slow CTE interruption exceeded deadline budget: {elapsed:?}"
+        );
     }
-    thread::sleep(wait);
-    Ok(())
 }

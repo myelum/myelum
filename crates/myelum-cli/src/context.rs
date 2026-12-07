@@ -298,8 +298,12 @@ fn resolve_confined_targets(
 ) -> Result<BTreeSet<String>, String> {
     let mut files = BTreeSet::new();
     for spec in specs {
-        let rel = confine_existing_file(&spec.path, canon_root)
-            .ok_or_else(|| format!("target path '{}' does not exist inside root", spec.raw))?;
+        let rel = confine_existing_file(&spec.path, canon_root).ok_or_else(|| {
+            format!(
+                "target path '{}' does not exist inside root",
+                spec.raw.to_string_lossy()
+            )
+        })?;
         files.insert(rel);
     }
     Ok(files)

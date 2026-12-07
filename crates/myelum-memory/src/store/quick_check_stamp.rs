@@ -23,6 +23,7 @@ use crate::contract::DomainError;
 use crate::store::ledger::LedgerStore;
 use crate::store::ledger_init::sidecar_path;
 use crate::store::migrations::{run_quick_check, verify_ledger_with};
+use crate::store::sqlite_deadline::DeadlineProgressGuard;
 use crate::store::{ProjectPaths, open_private_file_create, verify_private_path};
 
 /// Suffix of the stamp file beside the ledger database.
@@ -183,6 +184,7 @@ fn verify_closed_quick_check(db: &Path, wait: Duration) -> bool {
     if conn.busy_timeout(wait).is_err() || conn.execute_batch("PRAGMA query_only = ON;").is_err() {
         return false;
     }
+    let _progress = DeadlineProgressGuard::install(&conn, Some(Instant::now() + wait));
     let Ok(mut stmt) = conn.prepare("PRAGMA quick_check(1)") else {
         return false;
     };
@@ -286,7 +288,7 @@ pub(crate) struct QuickCheckSession {
     closing_version: Option<i64>,
     /// Optional monotonic close deadline; when expired, close skips re-stamping instead of waiting.
     close_deadline: Option<Instant>,
-    suspect: bool,
+    pub(crate) suspect: bool,
 }
 
 impl QuickCheckSession {
@@ -332,7 +334,9 @@ impl QuickCheckSession {
         let started = now_secs();
         let before = settled_mark(&self.db);
         if let Err(err) = run_quick_check(conn) {
-            remove_stamp(&self.db);
+            if !err.code.retryable() {
+                remove_stamp(&self.db);
+            }
             return Err(err);
         }
         self.verified_at = started;
@@ -348,7 +352,7 @@ impl QuickCheckSession {
 
     /// Reads `PRAGMA data_version` while the connection is still open; the re-stamp itself
     /// waits until the connection has closed and its checkpoint has settled the files.
-    fn note_close(&mut self, conn: &Connection) {
+    pub(crate) fn note_close(&mut self, conn: &Connection) {
         if self.writable && !self.suspect && self.verified_at.is_some() {
             self.closing_version = data_version(conn);
         }
@@ -426,12 +430,6 @@ impl LedgerStore {
         if self.quick_check.writable {
             remove_stamp(&self.quick_check.db);
         }
-    }
-}
-
-impl Drop for LedgerStore {
-    fn drop(&mut self) {
-        self.quick_check.note_close(&self.conn);
     }
 }
 

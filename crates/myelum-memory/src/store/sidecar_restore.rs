@@ -2,6 +2,7 @@
 //! inside it, and at most one compact warning per database when it really fails.
 
 use std::collections::BTreeSet;
+use std::ffi::{c_int, c_void};
 use std::fs;
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -9,7 +10,10 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rusqlite::{Connection, ErrorCode as SqliteCode, OpenFlags};
+use rusqlite::{Connection, ErrorCode as SqliteCode, OpenFlags, ffi};
+
+use crate::contract::{DomainError, ErrorCode};
+use crate::store::sidecars::has_missing_sidecars;
 
 /// Total time one restore may take, across the open, every retry and the read.
 const KEEP_SIDECARS_BUDGET: Duration = Duration::from_millis(250);
@@ -143,6 +147,91 @@ fn file_label(db: &Path) -> String {
         .take(64)
         .map(|c| if plain(c) { c } else { '?' })
         .collect()
+}
+
+/// Enables SQLite's `SQLITE_FCNTL_PERSIST_WAL` file control on `"main"` so closing `conn`
+/// never unlinks `-wal` or `-shm` sidecars even when `<db>.close.lock` could not be acquired.
+pub(crate) fn enable_persist_wal(conn: &Connection) -> bool {
+    let mut persist: c_int = 1;
+    // SAFETY: `conn` is a live SQLite connection, `c"main"` is a static NUL-terminated schema
+    // name, and `persist` is a valid aligned `c_int` pointer for the synchronous
+    // `SQLITE_FCNTL_PERSIST_WAL` file control call.
+    let rc = unsafe {
+        ffi::sqlite3_file_control(
+            conn.handle(),
+            c"main".as_ptr(),
+            ffi::SQLITE_FCNTL_PERSIST_WAL,
+            (&raw mut persist).cast::<c_void>(),
+        )
+    };
+    rc == ffi::SQLITE_OK
+}
+
+/// Encodes an absolute UTF-8 path as a SQLite `file:...?mode=ro&immutable=1` URI.
+/// Returns `None` for non-UTF-8 or relative paths so callers can safely fall back.
+#[must_use]
+fn sqlite_immutable_uri(db: &Path) -> Option<String> {
+    if !db.is_absolute() {
+        return None;
+    }
+    let raw = db.to_str()?;
+    let mut encoded = String::with_capacity(raw.len() + 32);
+    encoded.push_str("file:");
+    #[cfg(windows)]
+    if !raw.starts_with('/') {
+        encoded.push('/');
+    }
+    for ch in raw.chars() {
+        match ch {
+            '%' => encoded.push_str("%25"),
+            '?' => encoded.push_str("%3F"),
+            '#' => encoded.push_str("%23"),
+            #[cfg(windows)]
+            '\\' => encoded.push('/'),
+            other => encoded.push(other),
+        }
+    }
+    encoded.push_str("?mode=ro&immutable=1");
+    Some(encoded)
+}
+
+/// Opens an unpublished private staged SQLite file exclusively owned under an exclusive lock
+/// via `file:...?mode=ro&immutable=1` (never for live databases where concurrent writers may run).
+pub(crate) fn open_staged_immutable_sqlite(db: &Path) -> Result<Connection, rusqlite::Error> {
+    if let Some(uri) = sqlite_immutable_uri(db) {
+        return Connection::open_with_flags(
+            uri,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_URI
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        );
+    }
+    Connection::open_with_flags(
+        db,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+}
+
+/// Actionable error when a strict read-only open cannot proceed without creating WAL sidecars.
+pub(crate) fn missing_sidecars_error() -> DomainError {
+    DomainError::new(
+        ErrorCode::IoError,
+        "engram.db WAL sidecars (-wal/-shm) are missing and a read-only data directory cannot \
+         create them; run `engram --read-only status` once with a writable data directory",
+    )
+}
+
+/// SQLite cannot read a WAL-mode ledger read-only when `-wal`/`-shm` are absent and the
+/// directory refuses to create them; replace the generic I/O error with that cause.
+pub(crate) fn explain_missing_sidecars(
+    err: DomainError,
+    read_only: bool,
+    db: &Path,
+) -> DomainError {
+    if !read_only || err.code != ErrorCode::IoError || !has_missing_sidecars(db) {
+        return err;
+    }
+    missing_sidecars_error()
 }
 
 #[cfg(test)]
