@@ -256,12 +256,8 @@ fn finish(
     let mut degraded_targets = 0usize;
     let mut target_reports = Vec::with_capacity(targets.len());
     for (section, slots) in targets.into_iter().zip(t_slots) {
-        let (report, budget_degraded) = section_report(section, &slots, false);
-        let lost = matches!(
-            report.completeness,
-            SectionCompleteness::Clipped | SectionCompleteness::Omitted
-        );
-        if lost || (budget_degraded && report.completeness != SectionCompleteness::Full) {
+        let report = section_report(section, &slots, false);
+        if report.budget_degraded {
             degraded_targets += 1;
             push_hint(&report.expand_hint);
         }
@@ -270,11 +266,8 @@ fn finish(
     let mut truncated_callers = 0usize;
     let mut caller_reports = Vec::with_capacity(callers.len());
     for (section, slots) in callers.into_iter().zip(c_slots) {
-        let (report, _) = section_report(section, &slots, true);
-        if matches!(
-            report.completeness,
-            SectionCompleteness::Clipped | SectionCompleteness::Omitted
-        ) {
+        let report = section_report(section, &slots, true);
+        if report.budget_degraded {
             truncated_callers += 1;
             push_hint(&report.expand_hint);
         }
@@ -320,12 +313,8 @@ fn finish(
     }
 }
 
-/// Builds the report of one section from its assembly slots; also returns `budget_degraded`.
-fn section_report(
-    section: PackedSection,
-    slots: &[Slot],
-    is_caller: bool,
-) -> (SectionReport, bool) {
+/// Builds the report of one section from its assembly slots.
+fn section_report(section: PackedSection, slots: &[Slot], is_caller: bool) -> SectionReport {
     let mut parts: Vec<&str> = Vec::with_capacity(slots.len());
     let mut omitted_lines = 0usize;
     let mut cut = false;
@@ -366,11 +355,21 @@ fn section_report(
             Some(section.degraded_hint(is_caller))
         }
     };
-    let report = SectionReport {
+    let lost = matches!(
+        completeness,
+        SectionCompleteness::Clipped | SectionCompleteness::Omitted
+    );
+    let budget_degraded = if is_caller {
+        lost
+    } else {
+        lost || (section.budget_degraded && completeness != SectionCompleteness::Full)
+    };
+    SectionReport {
         raw_tokens: tokens_for(section.raw_bytes),
         emitted_bytes: content.len(),
         emitted_tokens: tokens_for(units(&content)),
         truncated: cut || section.folded_items > 0,
+        budget_degraded,
         completeness,
         folded_items: section.folded_items,
         omitted_lines,
@@ -380,8 +379,7 @@ fn section_report(
         language: section.language,
         symbols: section.symbols,
         raw_bytes: section.raw_bytes,
-    };
-    (report, section.budget_degraded)
+    }
 }
 
 /// Units of every non-empty section joined with `\n\n`, plus the trailing newline.

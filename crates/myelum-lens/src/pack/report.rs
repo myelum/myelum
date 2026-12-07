@@ -53,6 +53,9 @@ pub struct SectionReport {
     pub completeness: SectionCompleteness,
     /// Legacy flag: the section lost content to budget clipping or budget-driven folding.
     pub truncated: bool,
+    /// True when budget pressure degraded, clipped, or omitted this section (intentional
+    /// folding such as `--skeleton` or unclipped callers stays `false`).
+    pub budget_degraded: bool,
     /// Items folded or windowed by the degradation ladder.
     pub folded_items: usize,
     /// Source lines not shown verbatim: folded bodies, collapsed signatures, elided runs,
@@ -187,6 +190,7 @@ mod tests {
             emitted_tokens: 1,
             completeness: SectionCompleteness::Clipped,
             truncated: true,
+            budget_degraded: true,
             folded_items: 0,
             omitted_lines: 7,
             expand_hint: Some("engram-lens pack --target 'src/a \"b\".rs:run'".to_owned()),
@@ -194,6 +198,7 @@ mod tests {
         };
         let caller = SectionReport {
             completeness: SectionCompleteness::Full,
+            budget_degraded: false,
             expand_hint: None,
             symbols: Vec::new(),
             ..section.clone()
