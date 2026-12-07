@@ -7,8 +7,9 @@
 use super::fold::check_deadline;
 use std::{
     collections::BTreeSet,
+    ffi::{OsStr, OsString},
     io,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::{Command, Output, Stdio},
     thread,
     time::{Duration, Instant},
@@ -28,7 +29,7 @@ impl Revision {
         check_deadline(deadline)?;
         validate_rev(rev)?;
 
-        let top_out = run_git(base_dir, &["rev-parse", "--show-toplevel"], deadline)?;
+        let top_out = run_git(base_dir, ["rev-parse", "--show-toplevel"], deadline)?;
         if !top_out.status.success() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -38,13 +39,13 @@ impl Revision {
                 ),
             ));
         }
-        let top_raw = String::from_utf8_lossy(&top_out.stdout).trim().to_owned();
-        let repo_root = PathBuf::from(top_raw).canonicalize()?;
+        let top_raw = trim_trailing_newlines(&top_out.stdout);
+        let repo_root = path_from_git_bytes(top_raw).canonicalize()?;
 
         let spec = format!("{rev}^{{commit}}");
         let rev_out = run_git(
             &repo_root,
-            &["rev-parse", "--verify", "--quiet", &spec],
+            ["rev-parse", "--verify", "--quiet", &spec],
             deadline,
         )?;
         if !rev_out.status.success() {
@@ -74,32 +75,40 @@ impl Revision {
         let Ok(rel) = canon.strip_prefix(&self.repo_root) else {
             return Ok(all_lines(source));
         };
-        let rel_posix = rel.to_string_lossy().replace('\\', "/");
+        let rel_os = rel_git_os_str(rel);
 
         // Files absent in the base revision (untracked or newly added) count as fully changed.
-        let obj = format!("{}:{rel_posix}", self.commit);
-        let exists = run_git(&self.repo_root, &["cat-file", "-e", &obj], deadline)?;
+        let mut obj = OsString::from(&self.commit);
+        obj.push(":");
+        obj.push(&rel_os);
+        let exists = run_git(
+            &self.repo_root,
+            [OsStr::new("cat-file"), OsStr::new("-e"), obj.as_os_str()],
+            deadline,
+        )?;
         if !exists.status.success() {
             return Ok(all_lines(source));
         }
 
         let diff = run_git(
             &self.repo_root,
-            &[
-                "diff",
-                "--no-ext-diff",
-                "--no-color",
-                "--unified=0",
-                &self.commit,
-                "--",
-                &rel_posix,
+            [
+                OsStr::new("diff"),
+                OsStr::new("--no-ext-diff"),
+                OsStr::new("--no-textconv"),
+                OsStr::new("--no-color"),
+                OsStr::new("--unified=0"),
+                OsStr::new(&self.commit),
+                OsStr::new("--"),
+                rel_os.as_os_str(),
             ],
             deadline,
         )?;
         if !diff.status.success() {
             let detail = String::from_utf8_lossy(&diff.stderr);
             return Err(io::Error::other(format!(
-                "--since git diff failed for {rel_posix}: {}",
+                "--since git diff failed for {}: {}",
+                rel.display(),
                 detail.trim()
             )));
         }
@@ -181,13 +190,67 @@ fn parse_unified_zero_hunks(diff: &str, max_line: usize) -> BTreeSet<usize> {
     changed
 }
 
-fn run_git(dir: &Path, args: &[&str], deadline: Instant) -> io::Result<Output> {
+fn trim_trailing_newlines(mut bytes: &[u8]) -> &[u8] {
+    while let Some(&last) = bytes.last() {
+        if last == b'\n' || last == b'\r' {
+            bytes = &bytes[..bytes.len() - 1];
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+fn path_from_git_bytes(bytes: &[u8]) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        PathBuf::from(OsStr::from_bytes(bytes))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
+    }
+}
+
+/// Losslessly format a repo-relative path for Git (`/` separators, raw `OsStr` bytes preserved).
+fn rel_git_os_str(rel: &Path) -> OsString {
+    let mut out = OsString::new();
+    for comp in rel.components() {
+        if let Component::Normal(seg) = comp {
+            if !out.is_empty() {
+                out.push("/");
+            }
+            out.push(seg);
+        }
+    }
+    out
+}
+
+fn run_git<I, S>(dir: &Path, args: I, deadline: Instant) -> io::Result<Output>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
     check_deadline(deadline)?;
     let mut child = Command::new("git")
+        .arg("--literal-pathspecs")
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "diff.external=",
+            "-c",
+            "core.quotepath=false",
+        ])
         .arg("-C")
         .arg(dir)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_LITERAL_PATHSPECS", "1")
+        .env_remove("GIT_EXTERNAL_DIFF")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

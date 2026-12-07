@@ -23,8 +23,8 @@ use crate::store::migrations::{
 use crate::store::quick_check_stamp::{QuickCheckPolicy, QuickCheckSession};
 pub(crate) use crate::store::sidecars::{
     SidecarCloseLockOutcome, SidecarConnection, acquire_sidecar_close_shared_until,
-    acquire_strict_ledger_close_lock, ensure_sidecar_close_lock, explain_missing_sidecars,
-    has_missing_sidecars, keep_sidecars,
+    acquire_strict_ledger_close_lock, bounded_busy_timeout, ensure_sidecar_close_lock,
+    explain_missing_sidecars, has_missing_sidecars, keep_sidecars,
 };
 use crate::store::{
     MaintenanceLockGuard, ProjectPaths, is_sqlite_disk_full, map_sqlite_read_err, path_fs_identity,
@@ -56,8 +56,10 @@ pub struct LedgerStore {
     pub(crate) root_fs_identity: String,
     /// Operator channel (D4) for the commit rules; false until the app grants it.
     operator: bool,
+    /// Optional monotonic deadline bounding write retries and close lock waits.
+    write_deadline: Option<Instant>,
     // Drop order: `conn` closes + restores sidecars under `.close.lock`, then `quick_check`
-    // re-stamps the closed files, then `_lock` releases.
+    // verifies and re-stamps the closed files, then `_lock` releases.
     pub(crate) quick_check: QuickCheckSession,
     _lock: MaintenanceLockGuard,
 }
@@ -66,6 +68,14 @@ impl LedgerStore {
     /// Opens an existing `engram.db` in read-write mode (verifying header/integrity BEFORE any PRAGMA writes).
     pub fn open(paths: ProjectPaths) -> Result<Self, DomainError> {
         Self::open_with_mode(paths, false)
+    }
+
+    /// Deadline-bounded writable open: bounds SQLite busy_timeout, write retries, and close lock waits.
+    pub fn open_writable_until(
+        paths: ProjectPaths,
+        deadline: Instant,
+    ) -> Result<Self, DomainError> {
+        Self::open_inner(paths, false, false, Some(deadline), QuickCheckPolicy::Gated)
     }
 
     /// Coordinated read-only open (`impact --blast`): fences missing-sidecar verification and
@@ -96,6 +106,14 @@ impl LedgerStore {
         close_deadline: Option<Instant>,
         policy: QuickCheckPolicy,
     ) -> Result<Self, DomainError> {
+        if let Some(limit) = close_deadline
+            && Instant::now() >= limit
+        {
+            return Err(DomainError::new(
+                ErrorCode::Busy,
+                "ledger open deadline exceeded",
+            ));
+        }
         verify_private_path(&paths.project_dir, true)?;
         if !require_existing_sidecars {
             verify_db_and_sidecars(&paths.ledger_db)?;
@@ -104,21 +122,27 @@ impl LedgerStore {
         let _close_lock = require_existing_sidecars
             .then(|| acquire_strict_ledger_close_lock(&paths.ledger_db, close_deadline))
             .transpose()?;
-        let conn = SidecarConnection::open_with_mode(
+        let rw_deadline = (!read_only).then_some(close_deadline).flatten();
+        let conn = SidecarConnection::open_with_mode_until(
             &paths.ledger_db,
             read_only,
+            rw_deadline,
             "failed opening engram.db",
         )?;
         // Set in-memory busy_timeout BEFORE verification so concurrent checkpoints do not look corrupt.
-        conn.busy_timeout(Duration::from_millis(250))
+        conn.busy_timeout(bounded_busy_timeout(close_deadline))
             .map_err(|_| DomainError::new(ErrorCode::IoError, "failed setting busy_timeout"))?;
         // Verify header, user_version, FTS5, migrations, and quick_check BEFORE setting WAL mode.
-        let quick_check = QuickCheckSession::open(&conn, &paths.ledger_db, read_only, policy)
-            .map_err(|e| explain_missing_sidecars(e, read_only, &paths.ledger_db))?;
+        let quick_check =
+            QuickCheckSession::open(&conn, &paths.ledger_db, read_only, policy, rw_deadline)
+                .map_err(|e| explain_missing_sidecars(e, read_only, &paths.ledger_db))?;
         if read_only {
             configure_ledger_readonly(&conn)?;
         } else {
             configure_ledger_connection(&conn)?;
+        }
+        if close_deadline.is_some() {
+            let _ = conn.busy_timeout(bounded_busy_timeout(close_deadline));
         }
 
         let project_id: String = conn
@@ -151,6 +175,7 @@ impl LedgerStore {
             project_id,
             root_fs_identity: current_fs_id,
             operator: false,
+            write_deadline: rw_deadline,
             quick_check,
             _lock: lock,
         })
@@ -219,7 +244,8 @@ impl LedgerStore {
         C: Fn() -> i64,
         F: FnMut(&Transaction<'_>, i64) -> Result<T, DomainError>,
     {
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let tx_limit = Instant::now() + Duration::from_secs(1);
+        let deadline = self.write_deadline.map_or(tx_limit, |d| tx_limit.min(d));
         let base_backoffs_ms = [15u64, 40, 80];
         let mut attempt = 0usize;
         let res = loop {
@@ -227,7 +253,7 @@ impl LedgerStore {
             if now >= deadline {
                 break Err(DomainError::new(
                     ErrorCode::DeadlineExceeded,
-                    "ledger writer retry deadline (1s) exceeded",
+                    "ledger writer retry deadline exceeded",
                 ));
             }
             let rem_ms = u64::try_from((deadline - now).as_millis()).unwrap_or(1);
@@ -243,7 +269,9 @@ impl LedgerStore {
                 Err(err) => break Err(err),
             }
         };
-        let _ = self.conn.busy_timeout(Duration::from_millis(250));
+        let _ = self
+            .conn
+            .busy_timeout(bounded_busy_timeout(self.write_deadline));
         res
     }
 

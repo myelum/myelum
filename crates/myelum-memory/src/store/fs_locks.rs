@@ -42,6 +42,18 @@ pub fn compute_project_key(git_common_dir: Option<&Path>, canonical_root: &Path)
     hex::encode(hasher.finalize())
 }
 
+/// Hashes an unambiguous sequence of length-prefixed (`len_u64_le || bytes`) fields with SHA-256.
+#[must_use]
+pub fn sha256_length_prefixed_hex(fields: &[&[u8]]) -> String {
+    let mut hasher = Sha256::new();
+    for field in fields {
+        let len = u64::try_from(field.len()).unwrap_or(u64::MAX);
+        hasher.update(len.to_le_bytes());
+        hasher.update(field);
+    }
+    hex::encode(hasher.finalize())
+}
+
 /// Derives deterministic short root ID (`wt-<16 hex>`) for one canonical worktree root.
 #[must_use]
 pub fn compute_root_id(canonical_root: &Path) -> String {

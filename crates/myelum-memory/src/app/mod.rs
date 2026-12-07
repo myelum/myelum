@@ -10,6 +10,7 @@ mod settings;
 mod task;
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use jiff::Timestamp;
 
@@ -98,6 +99,7 @@ pub struct AppDispatcher {
     paths: ProjectPaths,
     caps: Capabilities,
     clock: Arc<dyn Clock>,
+    deadline: Option<Instant>,
 }
 
 impl AppDispatcher {
@@ -107,7 +109,32 @@ impl AppDispatcher {
         caps: Capabilities,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, DomainError> {
-        let mut ledger = LedgerStore::open_with_mode(paths.clone(), !caps.allow_write)?;
+        Self::open_inner(paths, caps, clock, None)
+    }
+
+    /// Deadline-bounded variant of [`Self::open`] for latency-sensitive hooks.
+    pub fn open_until(
+        paths: ProjectPaths,
+        caps: Capabilities,
+        clock: Arc<dyn Clock>,
+        deadline: Instant,
+    ) -> Result<Self, DomainError> {
+        Self::open_inner(paths, caps, clock, Some(deadline))
+    }
+
+    fn open_inner(
+        paths: ProjectPaths,
+        caps: Capabilities,
+        clock: Arc<dyn Clock>,
+        deadline: Option<Instant>,
+    ) -> Result<Self, DomainError> {
+        let mut ledger = match (caps.allow_write, deadline) {
+            (true, Some(limit)) => LedgerStore::open_writable_until(paths.clone(), limit)?,
+            (false, Some(limit)) => {
+                LedgerStore::open_strict_read_only_gated_until(paths.clone(), Some(limit))?
+            }
+            (_, None) => LedgerStore::open_with_mode(paths.clone(), !caps.allow_write)?,
+        };
         ledger.set_operator(caps.operator);
         let source = SourceEngine::new(
             paths.root_path.clone(),
@@ -122,6 +149,7 @@ impl AppDispatcher {
             paths,
             caps,
             clock,
+            deadline,
         })
     }
 
@@ -393,8 +421,17 @@ impl AppDispatcher {
         budget: EffectiveBudget,
     ) -> Result<String, DomainError> {
         discard_suspect_ledger(&mut self.ledger);
-        let mut reopened =
-            LedgerStore::open_with_full_check(self.paths.clone(), !self.caps.allow_write)?;
+        if let Some(limit) = self.deadline
+            && Instant::now() >= limit
+        {
+            return Err(orig);
+        }
+        let mut reopened = match self.deadline {
+            Some(limit) if self.caps.allow_write => {
+                LedgerStore::open_writable_until(self.paths.clone(), limit)?
+            }
+            _ => LedgerStore::open_with_full_check(self.paths.clone(), !self.caps.allow_write)?,
+        };
         reopened.set_operator(self.caps.operator);
         self.ledger = Some(reopened);
         if let Some((req_id, digest)) = probe

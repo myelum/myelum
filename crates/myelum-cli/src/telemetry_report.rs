@@ -311,12 +311,17 @@ fn median_u64(sorted: &[u64]) -> u64 {
     }
 }
 
+/// Nearest-rank 95th percentile (`ceil(0.95 * n)` 1-based rank, clamped to `0..n`).
 fn p95_u64(sorted: &[u64]) -> u64 {
     let n = sorted.len();
     if n == 0 {
         return 0;
     }
-    let idx = (n - 1).saturating_mul(95) / 100;
+    let idx = n
+        .saturating_mul(95)
+        .div_ceil(100)
+        .saturating_sub(1)
+        .min(n - 1);
     sorted[idx]
 }
 
@@ -331,6 +336,12 @@ mod tests {
         assert_eq!(median_u64(&[10, 20, 90]), 20);
         assert_eq!(median_u64(&[8, 10, 14, 20, 90, 240]), 17);
         assert_eq!(p95_u64(&[]), 0);
-        assert_eq!(p95_u64(&[8, 10, 14, 20, 90, 240]), 90);
+        assert_eq!(p95_u64(&[42]), 42);
+        assert_eq!(p95_u64(&[10, 90]), 90);
+        assert_eq!(p95_u64(&[8, 10, 14, 20, 90, 240]), 240);
+        let twenty: Vec<u64> = (1..=20).collect();
+        assert_eq!(p95_u64(&twenty), 19);
+        let hundred: Vec<u64> = (1..=100).collect();
+        assert_eq!(p95_u64(&hundred), 95);
     }
 }

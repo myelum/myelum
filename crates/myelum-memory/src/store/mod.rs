@@ -52,7 +52,8 @@ use std::path::{Path, PathBuf};
 pub(crate) use self::fs_locks::open_lock_file;
 pub use self::fs_locks::{
     MaintenanceLockGuard, build_project_paths, compute_project_key, compute_root_id,
-    file_size_or_zero, is_data_dir_read_only, path_fs_identity, sync_dir,
+    file_size_or_zero, is_data_dir_read_only, path_fs_identity, sha256_length_prefixed_hex,
+    sync_dir,
 };
 use self::ledger_init::sidecar_path;
 pub use self::roots::{

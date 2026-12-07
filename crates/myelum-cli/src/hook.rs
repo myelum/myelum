@@ -9,9 +9,10 @@ use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
 use engram::contract::{BootArgs, OperationV1, RequestBudget};
-use engram::transport::cli_ops::auto_checkpoint;
+use engram::transport::cli_ops::auto_checkpoint_until;
 use myelum_core::{check_cwd_and_pwd_sentinel, check_no_egress_sentinel};
 use serde_json::{Value, json};
 
@@ -24,6 +25,7 @@ use crate::reflex_bridge::build_reflex_client;
 
 const MAX_STDIN_BYTES: u64 = 16 * 1024 * 1024;
 const PREFLIGHT_CONTEXT_CAP: usize = 4096;
+const AUTO_CHECKPOINT_DEADLINE: Duration = Duration::from_millis(1000);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum HookEvent {
@@ -134,16 +136,27 @@ fn run_auto_checkpoint(input: &HookInput, story: Option<String>) {
     if root.is_empty() || !is_valid_session_id(&input.session_id) {
         return;
     }
-    let _ = auto_checkpoint(Path::new(&root), story, Some(input.session_id.clone()));
+    let _ = auto_checkpoint_until(
+        Path::new(&root),
+        story,
+        Some(input.session_id.clone()),
+        Instant::now() + AUTO_CHECKPOINT_DEADLINE,
+    );
 }
 
 fn run_hook_preflight(input: &HookInput, ctx: &RuntimeContext) -> Option<String> {
     let root_raw = env_non_empty("ENGRAM_ROOT")
         .or_else(|| (!input.cwd.is_empty()).then(|| input.cwd.clone()))?;
-    let root = PathBuf::from(&root_raw).canonicalize().ok()?;
-    let effective_offline = ctx.effective_offline()
-        || check_no_egress_sentinel(&root).is_blocked()
-        || check_cwd_and_pwd_sentinel(&root).is_blocked();
+    let root_raw_path = PathBuf::from(&root_raw);
+    let root = root_raw_path.canonicalize().ok()?;
+    let resolved_target = resolve_preflight_target(input, &root_raw_path, &root);
+    let effective_offline = is_preflight_offline(
+        ctx,
+        input,
+        &root_raw_path,
+        &root,
+        resolved_target.as_deref(),
+    );
 
     let mut dispatcher = open_gated_ro_dispatcher(Some(&root)).ok()?;
     let budget = ctx.loaded.config.default_budget_tokens;
@@ -159,8 +172,13 @@ fn run_hook_preflight(input: &HookInput, ctx: &RuntimeContext) -> Option<String>
         return None;
     }
 
-    let (effective_boot, sockets_dialed, offline_flag) =
-        maybe_run_hook_reflex(&boot, input, ctx, effective_offline);
+    let (effective_boot, sockets_dialed, offline_flag) = maybe_run_hook_reflex(
+        &boot,
+        input,
+        resolved_target.as_deref(),
+        ctx,
+        effective_offline,
+    );
 
     let mut out =
         format!("myelum preflight (offline={offline_flag} sockets_dialed={sockets_dialed}):\n");
@@ -198,10 +216,79 @@ fn run_hook_preflight(input: &HookInput, ctx: &RuntimeContext) -> Option<String>
     Some(out.trim_end().to_owned())
 }
 
+fn resolve_preflight_target(
+    input: &HookInput,
+    root_raw: &Path,
+    canon_root: &Path,
+) -> Option<PathBuf> {
+    if input.file_path.is_empty() {
+        return None;
+    }
+    let raw_target = Path::new(&input.file_path);
+    if raw_target.is_absolute() {
+        return Some(raw_target.to_path_buf());
+    }
+    let base = if input.cwd.is_empty() {
+        root_raw.to_path_buf()
+    } else {
+        let cwd_path = PathBuf::from(&input.cwd);
+        if cwd_path.is_absolute() {
+            cwd_path
+        } else {
+            canon_root.join(cwd_path)
+        }
+    };
+    Some(base.join(raw_target))
+}
+
+fn is_preflight_offline(
+    ctx: &RuntimeContext,
+    input: &HookInput,
+    root_raw: &Path,
+    canon_root: &Path,
+    resolved_target: Option<&Path>,
+) -> bool {
+    if ctx.effective_offline()
+        || check_no_egress_sentinel(root_raw).is_blocked()
+        || check_no_egress_sentinel(canon_root).is_blocked()
+        || check_cwd_and_pwd_sentinel(canon_root).is_blocked()
+    {
+        return true;
+    }
+    if !input.cwd.is_empty() {
+        let cwd_path = Path::new(&input.cwd);
+        let resolved_cwd = if cwd_path.is_absolute() {
+            cwd_path.to_path_buf()
+        } else {
+            canon_root.join(cwd_path)
+        };
+        if check_no_egress_sentinel(&resolved_cwd).is_blocked() {
+            return true;
+        }
+    }
+    if let Some(target) = resolved_target {
+        if check_no_egress_sentinel(target).is_blocked() {
+            return true;
+        }
+        if let Ok(canon_target) = target.canonicalize()
+            && check_no_egress_sentinel(&canon_target).is_blocked()
+        {
+            return true;
+        }
+        let raw_fp = Path::new(&input.file_path);
+        if !raw_fp.is_absolute() && check_no_egress_sentinel(&canon_root.join(raw_fp)).is_blocked()
+        {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(feature = "reflex")]
 fn maybe_run_hook_reflex(
     boot: &Value,
     input: &HookInput,
+    resolved_target: Option<&Path>,
     ctx: &RuntimeContext,
     effective_offline: bool,
 ) -> (Value, u64, bool) {
@@ -217,14 +304,14 @@ fn maybe_run_hook_reflex(
         .reflex
         .timeout_ms
         .unwrap_or(ctx.loaded.config.preflight_timeout_ms);
+    let paths = match resolved_target {
+        Some(path) => vec![path.to_string_lossy().into_owned()],
+        None => Vec::new(),
+    };
     let opts = engram_reflex::BatchPreflightOptions {
         role: None,
         context: None,
-        paths: if input.file_path.is_empty() {
-            Vec::new()
-        } else {
-            vec![input.file_path.clone()]
-        },
+        paths,
         requested_tier: None,
         manifest_path: None,
         playbooks_dir: None,
@@ -259,6 +346,7 @@ fn maybe_run_hook_reflex(
 fn maybe_run_hook_reflex(
     boot: &Value,
     _input: &HookInput,
+    _resolved_target: Option<&Path>,
     _ctx: &RuntimeContext,
     _effective_offline: bool,
 ) -> (Value, u64, bool) {

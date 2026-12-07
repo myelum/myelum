@@ -11,7 +11,7 @@ use rusqlite::{Connection, OpenFlags};
 
 use crate::contract::{DomainError, ErrorCode};
 use crate::store::ledger_init::sidecar_path;
-pub(crate) use crate::store::sidecar_restore::keep_sidecars;
+pub(crate) use crate::store::sidecar_restore::{keep_sidecars, keep_sidecars_until};
 use crate::store::{open_lock_file, verify_private_path};
 
 /// Suffix of the dedicated close-coordination lock beside each WAL database (`<db>.close.lock`).
@@ -238,9 +238,42 @@ where
     true
 }
 
+fn lock_exclusive_until(file: &File, deadline: Instant) -> std::io::Result<()> {
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(err)) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(TryLockError::Error(err)) => return Err(err),
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "sidecar close lock wait exceeded deadline",
+            ));
+        }
+        let rem = deadline.saturating_duration_since(now);
+        std::thread::sleep(rem.min(Duration::from_millis(1)));
+    }
+}
+
+/// Computes a SQLite `busy_timeout` bounded to `[1ms, 250ms]` and any remaining `deadline`.
+pub(crate) fn bounded_busy_timeout(deadline: Option<Instant>) -> Duration {
+    const MAX: Duration = Duration::from_millis(250);
+    match deadline {
+        Some(limit) => limit
+            .saturating_duration_since(Instant::now())
+            .min(MAX)
+            .max(Duration::from_millis(1)),
+        None => MAX,
+    }
+}
+
 struct WritableCloseFence {
     db: PathBuf,
     lock_file: File,
+    close_deadline: Option<Instant>,
 }
 
 /// SQLite connection whose writable close is fenced under `<db>.close.lock` (`LOCK_EX`)
@@ -264,11 +297,22 @@ impl SidecarConnection {
 
     /// Wraps an already-opened writable connection with its pre-opened `<db>.close.lock`.
     pub(crate) fn writable(conn: Connection, db: &Path, close_lock: File) -> Self {
+        Self::writable_until(conn, db, close_lock, None)
+    }
+
+    /// Wraps an already-opened writable connection with an optional close-lock deadline.
+    pub(crate) fn writable_until(
+        conn: Connection,
+        db: &Path,
+        close_lock: File,
+        close_deadline: Option<Instant>,
+    ) -> Self {
         Self {
             conn: Some(conn),
             fence: Some(WritableCloseFence {
                 db: db.to_path_buf(),
                 lock_file: close_lock,
+                close_deadline,
             }),
         }
     }
@@ -280,16 +324,36 @@ impl SidecarConnection {
         flags: OpenFlags,
         open_err_msg: &'static str,
     ) -> Result<Self, DomainError> {
+        Self::open_writable_until(db, flags, None, open_err_msg)
+    }
+
+    /// Deadline-bounded variant of [`Self::open_writable`].
+    pub(crate) fn open_writable_until(
+        db: &Path,
+        flags: OpenFlags,
+        close_deadline: Option<Instant>,
+        open_err_msg: &'static str,
+    ) -> Result<Self, DomainError> {
         let close_lock = ensure_sidecar_close_lock(db)?;
         let conn = Connection::open_with_flags(db, flags)
             .map_err(|_| DomainError::new(ErrorCode::IoError, open_err_msg))?;
-        Ok(Self::writable(conn, db, close_lock))
+        Ok(Self::writable_until(conn, db, close_lock, close_deadline))
     }
 
     /// Opens a read-only or close-fenced writable SQLite connection depending on `read_only`.
     pub(crate) fn open_with_mode(
         db: &Path,
         read_only: bool,
+        open_err_msg: &'static str,
+    ) -> Result<Self, DomainError> {
+        Self::open_with_mode_until(db, read_only, None, open_err_msg)
+    }
+
+    /// Deadline-bounded variant of [`Self::open_with_mode`].
+    pub(crate) fn open_with_mode_until(
+        db: &Path,
+        read_only: bool,
+        close_deadline: Option<Instant>,
         open_err_msg: &'static str,
     ) -> Result<Self, DomainError> {
         if read_only {
@@ -299,7 +363,7 @@ impl SidecarConnection {
             Ok(Self::readonly(raw))
         } else {
             let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-            Self::open_writable(db, flags, open_err_msg)
+            Self::open_writable_until(db, flags, close_deadline, open_err_msg)
         }
     }
 }
@@ -311,14 +375,27 @@ impl Drop for SidecarConnection {
         };
         if let Some(fence) = self.fence.take() {
             // Best effort: a failed restore warns once on its own and never fails the close.
-            let locked = close_writable_connection(
-                conn,
-                &fence.db,
-                || fence.lock_file.lock(),
-                |db| {
-                    keep_sidecars(db);
-                },
-            );
+            let locked = match fence.close_deadline {
+                Some(limit) => close_writable_connection(
+                    conn,
+                    &fence.db,
+                    || lock_exclusive_until(&fence.lock_file, limit),
+                    |db| {
+                        keep_sidecars_until(
+                            db,
+                            limit.min(Instant::now() + Duration::from_millis(250)),
+                        );
+                    },
+                ),
+                None => close_writable_connection(
+                    conn,
+                    &fence.db,
+                    || fence.lock_file.lock(),
+                    |db| {
+                        keep_sidecars(db);
+                    },
+                ),
+            };
             if locked {
                 let _ = fence.lock_file.unlock();
             }
@@ -893,5 +970,31 @@ mod tests {
         let head = reader.join().unwrap();
         assert_eq!(head.len(), 64);
         assert!(!has_missing_sidecars(&paths.ledger_db));
+    }
+
+    #[test]
+    fn writable_close_returns_within_deadline_and_preserves_sidecars_when_close_lock_contended() {
+        let (_tmp, paths) = make_paths();
+        let ledger_lock = ensure_sidecar_close_lock(&paths.ledger_db).unwrap();
+        ledger_lock.lock().unwrap();
+
+        let store = LedgerStore::open_writable_until(
+            paths.clone(),
+            Instant::now() + Duration::from_millis(40),
+        )
+        .unwrap();
+        let t0 = Instant::now();
+        drop(store);
+        let elapsed = t0.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "bounded writable close hung past deadline: {elapsed:?}"
+        );
+        assert!(
+            !has_missing_sidecars(&paths.ledger_db),
+            "timed-out writable close must fail closed without unlinking WAL sidecars"
+        );
+        drop(ledger_lock);
     }
 }

@@ -69,6 +69,8 @@ pub(crate) enum KeepPolicy {
 pub(crate) struct LadderPlan {
     pub policy: KeepPolicy,
     pub overrides: BTreeMap<usize, LeafState>,
+    /// Explicitly requested symbols that stay full as high-priority targets under the ladder.
+    pub target_symbols: BTreeSet<String>,
     /// Folds made to save tokens say `folded`; a caller's plain signature fold does not.
     pub note: bool,
 }
@@ -78,8 +80,14 @@ impl LadderPlan {
         Self {
             policy,
             overrides: BTreeMap::new(),
+            target_symbols: BTreeSet::new(),
             note,
         }
+    }
+
+    pub(crate) fn with_target_symbols(mut self, target_symbols: BTreeSet<String>) -> Self {
+        self.target_symbols = target_symbols;
+        self
     }
 
     pub(crate) fn state(&self, id: usize, has_keep: bool) -> LeafState {
@@ -310,6 +318,51 @@ fn window_text(
         return Window::Full;
     }
     Window::Text(render_window(ctx, span, indent, style, &kept))
+}
+
+/// Renders a raw line range (`first_line..=last_line`) windowed around any `ctx.aux.keep_lines`
+/// within +-`CONTEXT_LINES`, or in full when nothing would be hidden.
+pub(crate) fn window_range(
+    ctx: FoldCtx<'_>,
+    start_byte: usize,
+    end_byte: usize,
+    first_line: usize,
+    last_line: usize,
+    indent: &str,
+    style: SigStyle,
+) -> String {
+    let mut kept = vec![false; last_line.saturating_sub(first_line) + 1];
+    for &line in ctx.aux.keep_lines.range(first_line..=last_line) {
+        let lo = line.saturating_sub(CONTEXT_LINES).max(first_line);
+        let hi = line.saturating_add(CONTEXT_LINES).min(last_line);
+        for near in lo..=hi {
+            kept[near - first_line] = true;
+        }
+    }
+    bridge_short_gaps(&mut kept);
+    if kept.iter().all(|k| *k) {
+        return format_indented_full_block(
+            ctx.src,
+            start_byte,
+            end_byte,
+            ctx.display_path,
+            first_line,
+            last_line,
+            indent,
+            comment_prefix(style),
+        );
+    }
+    let span = LeafSpan {
+        id: start_byte,
+        start_byte,
+        start_line: first_line,
+        head_end_line: first_line,
+        end_byte,
+        end_line: last_line,
+        name: None,
+        is_test: false,
+    };
+    render_window(ctx, &span, indent, style, &kept)
 }
 
 fn bridge_short_gaps(kept: &mut [bool]) {

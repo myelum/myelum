@@ -22,7 +22,7 @@ use crate::store::{
     ProjectPaths, build_project_paths, compute_project_key, compute_root_id, is_data_dir_read_only,
     resolve_data_dir, resolve_registered_root,
 };
-pub use crate::transport::cli_handoff::auto_checkpoint;
+pub use crate::transport::cli_handoff::{auto_checkpoint, auto_checkpoint_until};
 pub use crate::transport::cli_io::{
     parse_cli_handoff_checks, read_bounded_memory_text_file, read_bounded_notes_file,
     read_bounded_notes_stdin, read_bounded_stdin, read_commit_changes_stdin,

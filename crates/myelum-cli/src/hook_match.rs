@@ -107,17 +107,47 @@ fn resolve_confined_rel_path(cwd: &Path, root: &Path, raw_file: &str) -> Option<
 }
 
 fn open_match_state_dir() -> Option<PathBuf> {
-    let base = match std::env::var("XDG_STATE_HOME") {
-        Ok(val) if val.starts_with('/') => PathBuf::from(val),
-        _ => {
-            let home = env_non_empty("HOME")?;
-            PathBuf::from(home).join(".local").join("state")
-        }
-    };
+    let base = resolve_match_state_base_with(env_non_empty, cfg!(windows))?;
     let dir = base.join("engram").join("match");
     ensure_private_dir(&dir).ok()?;
     verify_private_path(&dir, true).ok()?;
     Some(dir)
+}
+
+fn resolve_match_state_base_with<F>(env_lookup: F, is_windows: bool) -> Option<PathBuf>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(val) = env_lookup("XDG_STATE_HOME") {
+        let is_abs = if is_windows {
+            is_windows_abs_path(&val)
+        } else {
+            Path::new(&val).is_absolute()
+        };
+        if is_abs {
+            return Some(PathBuf::from(val));
+        }
+    }
+    if let Some(home) = env_lookup("HOME") {
+        return Some(PathBuf::from(home).join(".local").join("state"));
+    }
+    if is_windows {
+        if let Some(local) = env_lookup("LOCALAPPDATA") {
+            return Some(PathBuf::from(local));
+        }
+        if let Some(profile) = env_lookup("USERPROFILE") {
+            return Some(PathBuf::from(profile).join(".local").join("state"));
+        }
+    }
+    None
+}
+
+/// Accepts Windows drive-rooted (`C:\...`, `C:/...`) and UNC/verbatim (`\\...`) paths portably.
+fn is_windows_abs_path(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    let drive_abs =
+        b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/');
+    drive_abs || raw.starts_with("\\\\") || (cfg!(windows) && Path::new(raw).is_absolute())
 }
 
 fn load_seen_lines(path: &Path) -> Vec<String> {
@@ -364,4 +394,67 @@ fn is_quirk_seen_line(line: &str) -> bool {
         && rev.len() == 64
         && rev[..56].bytes().all(|b| b == b'f')
         && rev[56..] == id[2..]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lookup<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |key| {
+            pairs
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| (*v).to_owned())
+                .filter(|v| !v.is_empty())
+        }
+    }
+
+    #[test]
+    fn match_state_base_accepts_windows_absolute_paths_and_fallbacks() {
+        // Unix absolute XDG_STATE_HOME and HOME fallback.
+        assert_eq!(
+            resolve_match_state_base_with(lookup(&[("XDG_STATE_HOME", "/tmp/st")]), false),
+            Some(PathBuf::from("/tmp/st"))
+        );
+        assert_eq!(
+            resolve_match_state_base_with(
+                lookup(&[("XDG_STATE_HOME", "relative"), ("HOME", "/home/u")]),
+                false
+            ),
+            Some(PathBuf::from("/home/u").join(".local").join("state"))
+        );
+
+        // Windows drive-letter & verbatim XDG_STATE_HOME accepted; drive-relative rejected.
+        assert_eq!(
+            resolve_match_state_base_with(
+                lookup(&[("XDG_STATE_HOME", r"C:\Users\admin\state")]),
+                true
+            ),
+            Some(PathBuf::from(r"C:\Users\admin\state"))
+        );
+        assert_eq!(
+            resolve_match_state_base_with(lookup(&[("XDG_STATE_HOME", "D:/state")]), true),
+            Some(PathBuf::from("D:/state"))
+        );
+        assert_eq!(
+            resolve_match_state_base_with(
+                lookup(&[
+                    ("XDG_STATE_HOME", "C:relative"),
+                    ("LOCALAPPDATA", r"C:\Users\admin\AppData\Local"),
+                ]),
+                true
+            ),
+            Some(PathBuf::from(r"C:\Users\admin\AppData\Local"))
+        );
+        // Windows USERPROFILE fallback when HOME and LOCALAPPDATA are unset.
+        assert_eq!(
+            resolve_match_state_base_with(lookup(&[("USERPROFILE", r"C:\Users\admin")]), true),
+            Some(
+                PathBuf::from(r"C:\Users\admin")
+                    .join(".local")
+                    .join("state")
+            )
+        );
+    }
 }

@@ -135,8 +135,12 @@ impl SourceFile {
 
         // Whole-file or `--since` target.
         if let Some(changed_lines) = changes {
-            let folded =
-                self.render_ladder(KeepPolicy::KeptFull, changed_lines, allocated_units)?;
+            let folded = self.render_ladder(
+                KeepPolicy::KeptFull,
+                changed_lines,
+                &plan.symbols,
+                allocated_units,
+            )?;
             return Ok(self.make_section(requested_symbols, folded));
         }
 
@@ -146,7 +150,8 @@ impl SourceFile {
             return Ok(self.make_section(requested_symbols, full));
         }
 
-        let degraded = self.render_ladder(KeepPolicy::AllFull, &empty, allocated_units)?;
+        let degraded =
+            self.render_ladder(KeepPolicy::AllFull, &empty, &plan.symbols, allocated_units)?;
         Ok(self.make_section(requested_symbols, degraded))
     }
 
@@ -154,6 +159,7 @@ impl SourceFile {
         &self,
         policy: KeepPolicy,
         keep_lines: &BTreeSet<usize>,
+        target_symbols: &BTreeSet<String>,
         allocated_units: usize,
     ) -> io::Result<FoldedFile> {
         if !self.parsed.has_tree() {
@@ -165,7 +171,7 @@ impl SourceFile {
             return self.render(mode, keep_lines, None);
         }
 
-        let mut plan = LadderPlan::new(policy, true);
+        let mut plan = LadderPlan::new(policy, true).with_target_symbols(target_symbols.clone());
         let survey_cell = RefCell::new(Survey::default());
         let mut rendered = self.render(FileMode::Ladder(&plan), keep_lines, Some(&survey_cell))?;
         let mut current_units = blocks_units(&rendered.blocks);

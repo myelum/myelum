@@ -1,7 +1,7 @@
 //! Explicit markers for declarations a folder does not render (imports, `use` lists, loose
 //! statements), so nothing disappears from a packed file silently.
 
-use super::elide::{KeepPolicy, comment_prefix};
+use super::elide::{KeepPolicy, comment_prefix, window_range};
 use super::fold::{FileMode, FoldCtx, PackedBlock};
 use super::sig::{SigStyle, format_indented_full_block};
 use tree_sitter::Node;
@@ -64,17 +64,30 @@ impl<'a> OmitRun<'a> {
             return;
         };
         let (ctx, indent, style) = (self.ctx, self.indent, self.style);
-        if self.holds_changed_line() {
-            blocks.push(PackedBlock::folded(format_indented_full_block(
-                ctx.src,
-                self.first_byte,
-                self.last_byte,
-                ctx.display_path,
-                self.first_line,
-                self.last_line,
-                indent,
-                comment_prefix(style),
-            )));
+        if let Some(policy) = self.kept_policy() {
+            let text = match policy {
+                KeepPolicy::KeptFull => format_indented_full_block(
+                    ctx.src,
+                    self.first_byte,
+                    self.last_byte,
+                    ctx.display_path,
+                    self.first_line,
+                    self.last_line,
+                    indent,
+                    comment_prefix(style),
+                ),
+                KeepPolicy::KeptWindow => window_range(
+                    ctx,
+                    self.first_byte,
+                    self.last_byte,
+                    self.first_line,
+                    self.last_line,
+                    indent,
+                    style,
+                ),
+                KeepPolicy::AllFull => unreachable!("kept_policy only returns KeptFull/KeptWindow"),
+            };
+            blocks.push(PackedBlock::folded(text));
             return;
         }
         let plural = self.count != 1;
@@ -103,18 +116,20 @@ impl<'a> OmitRun<'a> {
         blocks.push(PackedBlock::marker(text));
     }
 
-    /// Under `--since`, a run holding a changed line is shown instead of summarised.
-    fn holds_changed_line(&self) -> bool {
+    /// Under `--since` (`KeptFull`) or caller windowing (`KeptWindow`), a run holding a kept line
+    /// is shown (full or windowed) instead of summarised as an omission marker.
+    fn kept_policy(&self) -> Option<KeepPolicy> {
         let FileMode::Ladder(plan) = self.ctx.mode else {
-            return false;
+            return None;
         };
-        plan.policy == KeepPolicy::KeptFull
+        let keeps = matches!(plan.policy, KeepPolicy::KeptFull | KeepPolicy::KeptWindow)
             && self
                 .ctx
                 .aux
                 .keep_lines
                 .range(self.first_line..=self.last_line)
                 .next()
-                .is_some()
+                .is_some();
+        keeps.then_some(plan.policy)
     }
 }

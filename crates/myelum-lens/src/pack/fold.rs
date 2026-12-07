@@ -110,6 +110,16 @@ pub(crate) enum FileMode<'a> {
     Ladder(&'a LadderPlan),
 }
 
+impl FileMode<'_> {
+    pub(crate) fn has_target_symbols(self) -> bool {
+        match self {
+            Self::TargetSymbols(wanted) => !wanted.is_empty(),
+            Self::Ladder(plan) => !plan.target_symbols.is_empty(),
+            Self::FullFile | Self::FoldAll => false,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct FoldCtx<'a> {
     pub src: &'a str,
@@ -316,8 +326,10 @@ pub(crate) fn match_target_symbol(
     enclosing: Option<&str>,
     found: &mut BTreeSet<String>,
 ) -> bool {
-    let FileMode::TargetSymbols(wanted) = mode else {
-        return false;
+    let wanted = match mode {
+        FileMode::TargetSymbols(wanted) => wanted,
+        FileMode::Ladder(plan) if !plan.target_symbols.is_empty() => &plan.target_symbols,
+        _ => return false,
     };
     let mut matched = false;
     if let Some(parent) = enclosing {

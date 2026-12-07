@@ -17,7 +17,7 @@ use engram::contract::{
     WIRE_VERSION, validate_request,
 };
 use engram::store::{
-    compute_project_key, ensure_private_dir, resolve_data_dir, verify_private_path,
+    ensure_private_dir, resolve_data_dir, sha256_length_prefixed_hex, verify_private_path,
 };
 use engram::transport::cli_ops::{new_uuid_v4, resolve_bound_paths};
 use serde::{Deserialize, Serialize};
@@ -29,14 +29,19 @@ const HEARTBEAT_THROTTLE_SECS: i64 = 20;
 const LOCK_WAIT_NORMAL: Duration = Duration::from_secs(4);
 const LOCK_WAIT_SESSION_END: Duration = Duration::from_secs(1);
 const RELEASE_DEADLINE: Duration = Duration::from_millis(1500);
+const RELEASE_ATTEMPT_CAP: Duration = Duration::from_millis(500);
+const HOOK_RW_DEADLINE: Duration = Duration::from_secs(3);
 const LOCK_POLL: Duration = Duration::from_millis(15);
+const MAX_LEASE_SESSION_BYTES: usize = 128;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LeaseState {
     run: String,
-    session: String,
-    story: String,
+    #[serde(rename = "session_id", alias = "session")]
+    session_id: String,
+    #[serde(rename = "story_id", alias = "story")]
+    story_id: String,
     root: String,
     model: String,
     #[serde(default)]
@@ -53,18 +58,20 @@ struct LeaseState {
     pending_beat_model: String,
 }
 
-/// Handle one lifecycle event for `story` under a per-(harness, session, story) file lock.
+/// Handle one lifecycle event for `story` under a per-(harness, root, session, story) file lock.
 pub(super) fn handle_lifecycle_lease(event: HookEvent, input: &HookInput, story: &str) {
-    if input.session_id.is_empty() {
+    if !is_valid_lease_session_id(&input.session_id) || story.is_empty() {
         return;
     }
     let Some(state_root) = open_state_root() else {
         return;
     };
+    let canonical_root = resolve_canonical_lease_root(input);
+    if canonical_root.is_empty() {
+        return;
+    }
     let harness = env_non_empty("ENGRAM_CLAIM_HARNESS").unwrap_or_else(|| "claude".to_owned());
-    let key_seed = format!("{harness}:{}:{story}", input.session_id);
-    let key_hex = compute_project_key(None, Path::new(&key_seed));
-    let state_key = &key_hex[..32.min(key_hex.len())];
+    let state_key = lease_state_key(&harness, &canonical_root, &input.session_id, story);
     let state_path = state_root.join(format!("{state_key}.json"));
     let lock_path = state_root.join(format!("{state_key}.lock"));
 
@@ -78,12 +85,12 @@ pub(super) fn handle_lifecycle_lease(event: HookEvent, input: &HookInput, story:
     };
 
     let now = SystemClock.now_utc_secs();
-    let default_root = resolve_lease_root(input, "");
-    let mut state = load_state(&state_path).unwrap_or_else(|| LeaseState {
+    let loaded = load_matching_state(&state_path, &canonical_root, &input.session_id, story);
+    let mut state = loaded.unwrap_or_else(|| LeaseState {
         run: new_uuid_v4(),
-        session: input.session_id.clone(),
-        story: story.to_owned(),
-        root: default_root.clone(),
+        session_id: input.session_id.clone(),
+        story_id: story.to_owned(),
+        root: canonical_root.clone(),
         model: input.model.clone(),
         claim_id: String::new(),
         claim_attempt: 0,
@@ -95,7 +102,7 @@ pub(super) fn handle_lifecycle_lease(event: HookEvent, input: &HookInput, story:
 
     match event {
         HookEvent::SessionStart => {
-            state.root = default_root;
+            state.root = canonical_root;
             if input.model != "unknown" {
                 state.model.clone_from(&input.model);
             }
@@ -114,7 +121,13 @@ pub(super) fn handle_lifecycle_lease(event: HookEvent, input: &HookInput, story:
         HookEvent::SessionEnd => {
             if !state.claim_id.is_empty() && !state.run.is_empty() {
                 let root = resolve_lease_root(input, &state.root);
-                release_fence(&root, &harness, &state.story, &state.claim_id, &state.run);
+                release_fence(
+                    &root,
+                    &harness,
+                    &state.story_id,
+                    &state.claim_id,
+                    &state.run,
+                );
             }
             let _ = fs::remove_file(&state_path);
         }
@@ -143,22 +156,29 @@ fn handle_user_prompt(
     } else {
         input.turn_id.clone()
     };
-    let req_id = deterministic_uuid(&format!(
-        "{harness}:claim:{}:{}:{}:{turn}:{}",
-        state.run, state.session, state.story, state.claim_attempt
-    ));
+    let attempt_str = state.claim_attempt.to_string();
+    let req_id = deterministic_uuid_fields(&[
+        b"myelum.hook.claim.v2",
+        harness.as_bytes(),
+        state.root.as_bytes(),
+        state.run.as_bytes(),
+        state.session_id.as_bytes(),
+        state.story_id.as_bytes(),
+        turn.as_bytes(),
+        attempt_str.as_bytes(),
+    ]);
     let op = OperationV1::Claim(ClaimArgs {
-        story: state.story.clone(),
+        story: state.story_id.clone(),
         request_id: req_id,
         run: state.run.clone(),
         turn,
-        session: state.session.clone(),
+        session: state.session_id.clone(),
         harness: harness.to_owned(),
         model: model.clone(),
         lease_mode: LeaseMode::Event,
         ttl_seconds: None,
     });
-    if let Some(resp) = dispatch_rw(&root, op)
+    if let Some(resp) = dispatch_rw_until(&root, op, Instant::now() + HOOK_RW_DEADLINE)
         && resp.get("ok").and_then(Value::as_bool) == Some(true)
         && let Some(new_cid) = resp.pointer("/data/claimId").and_then(Value::as_str)
     {
@@ -204,14 +224,14 @@ fn do_heartbeat(
     };
 
     let op = OperationV1::Heartbeat(HeartbeatArgs {
-        story: state.story.clone(),
+        story: state.story_id.clone(),
         claim_id: state.claim_id.clone(),
         run: state.run.clone(),
         beat_seq: send_seq,
         model: Some(send_model.clone()),
         ttl_seconds: None,
     });
-    let Some(resp) = dispatch_rw(&root, op) else {
+    let Some(resp) = dispatch_rw_until(&root, op, Instant::now() + HOOK_RW_DEADLINE) else {
         return;
     };
     if resp.get("ok").and_then(Value::as_bool) == Some(true) {
@@ -232,32 +252,44 @@ fn do_heartbeat(
 }
 
 fn release_fence(root: &str, harness: &str, story: &str, claim_id: &str, run_id: &str) {
-    let req_id = deterministic_uuid(&format!("{harness}:release:{run_id}:{claim_id}"));
+    let req_id = deterministic_uuid_fields(&[
+        b"myelum.hook.release.v2",
+        harness.as_bytes(),
+        root.as_bytes(),
+        run_id.as_bytes(),
+        claim_id.as_bytes(),
+    ]);
     let deadline = Instant::now() + RELEASE_DEADLINE;
     for attempt in 0..3 {
-        if Instant::now() >= deadline {
+        let now = Instant::now();
+        if now >= deadline {
             break;
         }
+        let attempt_deadline = deadline.min(now + RELEASE_ATTEMPT_CAP);
         let op = OperationV1::Release(ReleaseArgs {
             story: story.to_owned(),
             claim_id: claim_id.to_owned(),
             run: run_id.to_owned(),
             request_id: req_id.clone(),
         });
-        let retryable = dispatch_rw(root, op)
+        let retryable = dispatch_rw_until(root, op, attempt_deadline)
             .and_then(|resp| resp.pointer("/error/retryable").and_then(Value::as_bool))
             .unwrap_or(false);
         if !retryable {
             break;
         }
         if attempt < 2 {
-            thread::sleep(Duration::from_millis(100));
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100).min(rem));
         }
     }
 }
 
-fn dispatch_rw(root: &str, op: OperationV1) -> Option<Value> {
-    if root.is_empty() {
+fn dispatch_rw_until(root: &str, op: OperationV1, deadline: Instant) -> Option<Value> {
+    if root.is_empty() || Instant::now() >= deadline {
         return None;
     }
     let req = validate_request(RequestV1 {
@@ -268,9 +300,46 @@ fn dispatch_rw(root: &str, op: OperationV1) -> Option<Value> {
     .ok()?;
     let paths = resolve_bound_paths(Some(Path::new(root))).ok()?;
     let mut dispatcher =
-        AppDispatcher::open(paths, Capabilities::full(), Arc::new(SystemClock)).ok()?;
+        AppDispatcher::open_until(paths, Capabilities::full(), Arc::new(SystemClock), deadline)
+            .ok()?;
     let resp = dispatcher.dispatch(req);
     serde_json::from_str(&resp.json_with_lf).ok()
+}
+
+fn is_valid_lease_session_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= MAX_LEASE_SESSION_BYTES
+        && !s.bytes().any(|b| b <= 0x1f || b == 0x7f)
+}
+
+fn lease_state_key(
+    harness: &str,
+    canonical_root: &str,
+    session_id: &str,
+    story_id: &str,
+) -> String {
+    let hex = sha256_length_prefixed_hex(&[
+        b"myelum.hook.lease.v2",
+        harness.as_bytes(),
+        canonical_root.as_bytes(),
+        session_id.as_bytes(),
+        story_id.as_bytes(),
+    ]);
+    hex[..32.min(hex.len())].to_owned()
+}
+
+fn resolve_canonical_lease_root(input: &HookInput) -> String {
+    let raw = resolve_lease_root(input, "");
+    if raw.is_empty() {
+        return String::new();
+    }
+    if let Ok(paths) = resolve_bound_paths(Some(Path::new(&raw))) {
+        return paths.root_path.to_string_lossy().into_owned();
+    }
+    fs::canonicalize(&raw)
+        .unwrap_or_else(|_| PathBuf::from(&raw))
+        .to_string_lossy()
+        .into_owned()
 }
 
 fn resolve_lease_root(input: &HookInput, stored: &str) -> String {
@@ -306,12 +375,21 @@ fn open_state_root() -> Option<PathBuf> {
     Some(dir)
 }
 
-fn load_state(path: &Path) -> Option<LeaseState> {
+fn load_matching_state(
+    path: &Path,
+    expected_root: &str,
+    expected_session: &str,
+    expected_story: &str,
+) -> Option<LeaseState> {
     if verify_private_path(path, false).is_err() {
         return None;
     }
     let bytes = fs::read(path).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    let state: LeaseState = serde_json::from_slice(&bytes).ok()?;
+    (state.root == expected_root
+        && state.session_id == expected_session
+        && state.story_id == expected_story)
+        .then_some(state)
 }
 
 fn save_state(path: &Path, state: &LeaseState) -> Option<()> {
@@ -364,8 +442,8 @@ pub(super) fn acquire_file_lock(lock_path: &Path, timeout: Duration) -> Option<F
     }
 }
 
-fn deterministic_uuid(seed: &str) -> String {
-    let hex = compute_project_key(None, Path::new(seed));
+fn deterministic_uuid_fields(fields: &[&[u8]]) -> String {
+    let hex = sha256_length_prefixed_hex(fields);
     format!(
         "{}-{}-4{}-8{}-{}",
         &hex[0..8],
@@ -379,4 +457,68 @@ fn deterministic_uuid(seed: &str) -> String {
 pub(super) fn env_non_empty(key: &str) -> Option<String> {
     let val = std::env::var(key).ok()?;
     (!val.is_empty()).then_some(val)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lease_state_key_prevents_delimiter_and_root_collisions() {
+        assert_ne!(
+            lease_state_key("claude", "/repo", "s:t", "u"),
+            lease_state_key("claude", "/repo", "s", "t:u")
+        );
+        assert_ne!(
+            lease_state_key("claude", "/repo-a", "sess-1", "S-1"),
+            lease_state_key("claude", "/repo-b", "sess-1", "S-1")
+        );
+        assert_ne!(
+            lease_state_key("claude", "/repo", "sess-1", "S-1"),
+            lease_state_key("codex", "/repo", "sess-1", "S-1")
+        );
+    }
+
+    #[test]
+    fn lease_session_id_validation_rejects_empty_control_and_oversized() {
+        assert!(is_valid_lease_session_id("sess-1"));
+        assert!(is_valid_lease_session_id("s:t"));
+        assert!(!is_valid_lease_session_id(""));
+        assert!(!is_valid_lease_session_id("bad\0nul"));
+        assert!(!is_valid_lease_session_id("bad\nline"));
+        assert!(!is_valid_lease_session_id("bad\x7fdel"));
+        assert!(!is_valid_lease_session_id(
+            &"a".repeat(MAX_LEASE_SESSION_BYTES + 1)
+        ));
+    }
+
+    #[test]
+    fn load_matching_state_verifies_root_session_and_story_and_persists_exact_keys() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("state.json");
+        let state = LeaseState {
+            run: "run-1".to_owned(),
+            session_id: "sess-1".to_owned(),
+            story_id: "S-1".to_owned(),
+            root: "/repo-a".to_owned(),
+            model: "m".to_owned(),
+            claim_id: "42".to_owned(),
+            claim_attempt: 0,
+            beat_seq: 1,
+            last_beat_at: 100,
+            pending_beat_seq: 0,
+            pending_beat_model: String::new(),
+        };
+        save_state(&path, &state).unwrap();
+        let raw: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(raw["root"], "/repo-a");
+        assert_eq!(raw["session_id"], "sess-1");
+        assert_eq!(raw["story_id"], "S-1");
+
+        assert!(load_matching_state(&path, "/repo-a", "sess-1", "S-1").is_some());
+        assert!(load_matching_state(&path, "/repo-b", "sess-1", "S-1").is_none());
+        assert!(load_matching_state(&path, "/repo-a", "sess-2", "S-1").is_none());
+        assert!(load_matching_state(&path, "/repo-a", "sess-1", "S-2").is_none());
+    }
 }

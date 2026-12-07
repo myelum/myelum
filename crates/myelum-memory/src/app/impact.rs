@@ -59,6 +59,7 @@ impl AppDispatcher {
             paths,
             caps: Capabilities::read_only(),
             clock,
+            deadline: Some(deadline),
         })
     }
     /// Handles `impact`: fixed-template test commands (default, RT4b/RT8 exact parity) or

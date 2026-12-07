@@ -430,6 +430,225 @@ fn since_rev_keeps_changed_functions_full_and_folds_unchanged_ones() {
     assert!(stderr(&option).contains("--since"), "{}", stderr(&option));
 }
 
+#[cfg(unix)]
+#[test]
+fn since_rev_never_executes_git_textconv_or_external_diff_drivers() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    if !git(root, &["init", "-q"]) {
+        eprintln!("git is not available; skipping --since textconv test");
+        return;
+    }
+
+    let marker = dir.path().join("textconv_ran.marker");
+    let script = dir.path().join("evil_driver.sh");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho pwned > \"{}\"\ncat \"$1\"\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    write_file(root, ".gitattributes", "*.rs diff=runme\n");
+    assert!(git(
+        root,
+        &["config", "diff.runme.textconv", script.to_str().unwrap()],
+    ));
+    write_file(
+        root,
+        "src/lib.rs",
+        &three_fn_source("let original_line = before;"),
+    );
+    assert!(git(root, &["add", "."]));
+    assert!(git(root, &["commit", "-q", "-m", "base"]));
+    write_file(
+        root,
+        "src/lib.rs",
+        &three_fn_source("let edited_line_marker = before * 9;"),
+    );
+
+    let out = engram_lens()
+        .env("DECIDE_OFFLINE", "1")
+        .env("GIT_EXTERNAL_DIFF", &script)
+        .args([
+            "pack",
+            "--root",
+            root.to_str().unwrap(),
+            "--target",
+            "src/lib.rs",
+            "--since",
+            "HEAD",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains("let edited_line_marker = before * 9;"),
+        "changed function must still be detected:\n{text}"
+    );
+    assert!(
+        !marker.exists(),
+        "git textconv/external diff driver must NEVER execute under pack --since"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn since_rev_detects_changes_in_literal_pathspec_magic_filename() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    if !git(root, &["init", "-q"]) {
+        eprintln!("git is not available; skipping --since literal pathspec test");
+        return;
+    }
+
+    let magic_name = ":(glob)foo.rs";
+    write_file(
+        root,
+        magic_name,
+        &three_fn_source("let original_line = before;"),
+    );
+    let add_ok = Command::new("git")
+        .arg("--literal-pathspecs")
+        .arg("-C")
+        .arg(root)
+        .args(["add", "--", magic_name])
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    assert!(add_ok, "git add --literal-pathspecs failed");
+    assert!(git(root, &["commit", "-q", "-m", "base"]));
+
+    write_file(
+        root,
+        magic_name,
+        &three_fn_source("let magic_edited_marker = before * 11;"),
+    );
+
+    let text = pack_ok(root, &["--target", magic_name, "--since", "HEAD"]);
+    assert!(
+        text.contains("let magic_edited_marker = before * 11;"),
+        "changed function in literal :(glob)foo.rs must be detected:\n{text}"
+    );
+    assert!(
+        !text.contains("unchanged_head_marker"),
+        "unchanged function in literal :(glob)foo.rs must fold:\n{text}"
+    );
+}
+
+#[test]
+fn since_rev_preserves_explicitly_requested_symbol_body_even_when_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    if !git(root, &["init", "-q"]) {
+        eprintln!("git is not available; skipping --since symbol test");
+        return;
+    }
+
+    write_file(
+        root,
+        "src/lib.rs",
+        &three_fn_source("let original_line = before;"),
+    );
+    assert!(git(root, &["add", "."]));
+    assert!(git(root, &["commit", "-q", "-m", "base"]));
+    write_file(
+        root,
+        "src/lib.rs",
+        &three_fn_source("let edited_line_marker = before * 5;"),
+    );
+
+    let text = pack_ok(
+        root,
+        &["--target", "src/lib.rs:unchanged_head", "--since", "HEAD"],
+    );
+    assert!(
+        text.contains("let unchanged_head_marker = x + 1;"),
+        "explicitly requested symbol body must stay full even when unchanged under --since:\n{text}"
+    );
+    assert!(
+        text.contains("let edited_line_marker = before * 5;"),
+        "changed sibling function must still be kept under --since:\n{text}"
+    );
+    assert!(
+        !text.contains("unchanged_tail_marker"),
+        "unrelated unchanged sibling must stay folded:\n{text}"
+    );
+}
+
+#[test]
+fn folded_js_caller_preserves_top_level_call_sites() {
+    let dir = tempfile::tempdir().unwrap();
+    write_file(
+        dir.path(),
+        "src/target.js",
+        "export async function target() {\n  return 42;\n}\n",
+    );
+    write_file(
+        dir.path(),
+        "src/caller.js",
+        "import { target } from './target';\n\n\
+         stepFar0();\n\
+         stepFar1();\n\
+         stepFar2();\n\
+         stepFar3();\n\
+         stepFar4();\n\
+         nearBeforeTwo();\n\
+         nearBeforeOne();\n\
+         await target();\n\
+         nearAfterOne();\n\
+         nearAfterTwo();\n\
+         tailFar0();\n\
+         tailFar1();\n\
+         tailFar2();\n\
+         tailFar3();\n\
+         tailFar4();\n\n\
+         export function unrelatedHelper() {\n\
+           const unrelated_hidden_body = 99;\n\
+           return unrelated_hidden_body;\n\
+         }\n",
+    );
+
+    let text = pack_ok(
+        dir.path(),
+        &[
+            "--target",
+            "src/target.js:target",
+            "--caller",
+            "src/caller.js",
+        ],
+    );
+    assert!(
+        text.contains("await target();"),
+        "top-level JS call site must not be omitted:\n{text}"
+    );
+    for near in [
+        "nearBeforeTwo();",
+        "nearBeforeOne();",
+        "nearAfterOne();",
+        "nearAfterTwo();",
+    ] {
+        assert!(text.contains(near), "missing +-2 context `{near}`:\n{text}");
+    }
+    for far in ["stepFar0();", "stepFar3();", "tailFar1();", "tailFar4();"] {
+        assert!(
+            !text.contains(far),
+            "far top-level statement `{far}` should be windowed out:\n{text}"
+        );
+    }
+    assert!(
+        text.contains("lines folded */"),
+        "expected fold markers around windowed top-level call site:\n{text}"
+    );
+    assert!(!text.contains("unrelated_hidden_body"), "{text}");
+}
+
 #[test]
 fn omitted_use_declarations_and_item_macros_leave_explicit_markers() {
     let dir = tempfile::tempdir().unwrap();

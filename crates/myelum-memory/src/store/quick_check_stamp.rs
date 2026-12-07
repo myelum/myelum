@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 
 use crate::contract::DomainError;
@@ -27,17 +27,15 @@ use crate::store::{ProjectPaths, open_private_file_create, verify_private_path};
 
 /// Suffix of the stamp file beside the ledger database.
 const STAMP_SUFFIX: &str = ".qc-stamp";
-/// Stamp format version; any other value means "run the real check".
 const STAMP_VERSION: u32 = 1;
 /// A stamp vouches for at most this long, so silent media damage is still found daily.
 pub(crate) const STAMP_MAX_AGE_SECS: i64 = 86_400;
-/// A well-formed stamp is far smaller; anything bigger is not read.
 const STAMP_MAX_BYTES: u64 = 1024;
 /// Clock probes tried before giving up on a stamp: one immediate retry, then 1 ms apart.
 const SETTLE_ATTEMPTS: u32 = 26;
 const SETTLE_PAUSE: Duration = Duration::from_millis(1);
-
-/// Distinguishes this process's temp files from each other.
+/// Bound for close-time `PRAGMA quick_check(1)` before updating a stamp on writable close.
+const CLOSE_VERIFY_TIMEOUT: Duration = Duration::from_millis(100);
 static PROBE_SEQ: AtomicU32 = AtomicU32::new(0);
 
 /// Whether an open may trust the stamp or must run the real check.
@@ -128,7 +126,6 @@ pub(crate) struct Stamp {
 }
 
 impl Stamp {
-    /// True when this stamp describes exactly `mark` and no later write could hide behind it.
     fn covers(&self, mark: &LedgerMark) -> bool {
         self.v == STAMP_VERSION
             && self.db == mark.db
@@ -136,14 +133,12 @@ impl Stamp {
             && self.probe_ns > mark.newest_ns()
     }
 
-    /// True when this stamp vouches for `mark` at wall-clock second `now_secs`.
     pub(crate) fn trusts(&self, mark: &LedgerMark, now_secs: i64) -> bool {
         let age = now_secs.checked_sub(self.verified_at);
         self.covers(mark) && age.is_some_and(|age| (0..=STAMP_MAX_AGE_SECS).contains(&age))
     }
 }
 
-/// Path of the stamp file for the ledger at `db`.
 pub(crate) fn stamp_path(db: &Path) -> PathBuf {
     sidecar_path(db, STAMP_SUFFIX)
 }
@@ -178,6 +173,23 @@ fn now_secs() -> Option<i64> {
 fn data_version(conn: &Connection) -> Option<i64> {
     conn.pragma_query_value(None, "data_version", |row| row.get(0))
         .ok()
+}
+
+fn verify_closed_quick_check(db: &Path, wait: Duration) -> bool {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let Ok(conn) = Connection::open_with_flags(db, flags) else {
+        return false;
+    };
+    if conn.busy_timeout(wait).is_err() || conn.execute_batch("PRAGMA query_only = ON;").is_err() {
+        return false;
+    }
+    let Ok(mut stmt) = conn.prepare("PRAGMA quick_check(1)") else {
+        return false;
+    };
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .and_then(|iter| iter.collect::<Result<Vec<_>, _>>());
+    matches!(rows, Ok(r) if r.len() == 1 && r[0] == "ok")
 }
 
 /// A private temp file beside the stamp. Its own mtime samples the clock the filesystem stamps
@@ -272,6 +284,8 @@ pub(crate) struct QuickCheckSession {
     opened_version: Option<i64>,
     /// `PRAGMA data_version` just before the connection closed.
     closing_version: Option<i64>,
+    /// Optional monotonic close deadline; when expired, close skips re-stamping instead of waiting.
+    close_deadline: Option<Instant>,
     suspect: bool,
 }
 
@@ -283,6 +297,7 @@ impl QuickCheckSession {
         db: &Path,
         read_only: bool,
         policy: QuickCheckPolicy,
+        close_deadline: Option<Instant>,
     ) -> Result<Self, DomainError> {
         let mut session = Self {
             db: db.to_path_buf(),
@@ -290,6 +305,7 @@ impl QuickCheckSession {
             verified_at: None,
             opened_version: None,
             closing_version: None,
+            close_deadline,
             suspect: false,
         };
         verify_ledger_with(conn, None, |conn| session.integrity(conn, policy))?;
@@ -340,8 +356,8 @@ impl QuickCheckSession {
 }
 
 impl Drop for QuickCheckSession {
-    /// Re-stamps the closed ledger without a new check when this handle opened on a verified
-    /// state, saw no commit by any other connection and was never marked suspect.
+    /// Re-stamps a modified writable ledger on close only after a fresh `PRAGMA quick_check(1)`
+    /// verifies the settled on-disk files. Any verification failure removes the stamp.
     fn drop(&mut self) {
         let Some(verified_at) = self.verified_at else {
             return;
@@ -358,8 +374,27 @@ impl Drop for QuickCheckSession {
         {
             return;
         }
-        if let Some((probe, mark)) = settled_mark(&self.db) {
+        if let Some(limit) = self.close_deadline
+            && Instant::now() >= limit
+        {
+            return remove_stamp(&self.db);
+        }
+        let Some((probe, mark)) = settled_mark(&self.db) else {
+            if stamp_path(&self.db).exists() {
+                remove_stamp(&self.db);
+            }
+            return;
+        };
+        let wait = self.close_deadline.map_or(CLOSE_VERIFY_TIMEOUT, |limit| {
+            limit
+                .saturating_duration_since(Instant::now())
+                .min(CLOSE_VERIFY_TIMEOUT)
+        });
+        if verify_closed_quick_check(&self.db, wait) && LedgerMark::capture(&self.db) == Some(mark)
+        {
             probe.publish(&self.db, mark, verified_at);
+        } else {
+            remove_stamp(&self.db);
         }
     }
 }
@@ -374,14 +409,10 @@ fn trusted_stamp(db: &Path) -> Option<i64> {
 }
 
 impl LedgerStore {
-    /// [`Self::open_with_mode`] that always runs the real `PRAGMA quick_check` (`engram check`,
-    /// the reopen after an ambiguous I/O fault).
     pub fn open_with_full_check(paths: ProjectPaths, read_only: bool) -> Result<Self, DomainError> {
         Self::open_inner(paths, read_only, false, None, QuickCheckPolicy::Forced)
     }
 
-    /// [`Self::open_strict_read_only_until`] that may skip `PRAGMA quick_check` on a trusted
-    /// stamp. It reads the stamp and never creates, replaces or removes it.
     pub fn open_strict_read_only_gated_until(
         paths: ProjectPaths,
         deadline: Option<Instant>,
@@ -389,8 +420,7 @@ impl LedgerStore {
         Self::open_inner(paths, true, true, deadline, QuickCheckPolicy::Gated)
     }
 
-    /// Marks this handle suspect after an integrity or ambiguous I/O fault: its close never
-    /// re-stamps, and a writable handle removes the stamp so the next open runs the real check.
+    /// Marks this handle suspect after a fault: close never re-stamps and writable removes stamp.
     pub fn invalidate_quick_check_stamp(&mut self) {
         self.quick_check.suspect = true;
         if self.quick_check.writable {
@@ -432,18 +462,10 @@ pub(crate) fn take_real_quick_checks() -> usize {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
     use std::fs;
-    use std::sync::Arc;
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-    use rusqlite::Connection;
-    use serde_json::Value;
 
     use super::*;
-    use crate::app::{AppDispatcher, SystemClock};
     use crate::store::{ProjectPaths, build_project_paths, compute_project_key, compute_root_id};
-    use crate::transport::cli_ops::check_ledger;
 
     const TOUCH: &str = "UPDATE lease_state SET current_epoch = current_epoch + 1";
 
@@ -470,12 +492,31 @@ mod tests {
         take_real_quick_checks()
     }
 
+    #[cfg(unix)]
+    use std::collections::BTreeMap;
+    #[cfg(unix)]
+    use std::sync::Arc;
+    #[cfg(unix)]
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    #[cfg(unix)]
+    use rusqlite::Connection;
+    #[cfg(unix)]
+    use serde_json::Value;
+
+    #[cfg(unix)]
+    use crate::app::{AppDispatcher, SystemClock};
+    #[cfg(unix)]
+    use crate::transport::cli_ops::check_ledger;
+
+    #[cfg(unix)]
     fn now_secs() -> i64 {
         let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
         i64::try_from(since.as_secs()).unwrap()
     }
 
     /// Opens writable once so a stamp exists, and asserts it does.
+    #[cfg(unix)]
     fn seed_stamp(paths: &ProjectPaths) {
         drop(LedgerStore::open(paths.clone()).unwrap());
         assert!(
@@ -486,11 +527,13 @@ mod tests {
     }
 
     /// Commits one harmless write through a connection that knows nothing about stamps.
+    #[cfg(unix)]
     fn foreign_commit(paths: &ProjectPaths) {
         let conn = Connection::open(&paths.ledger_db).unwrap();
         conn.execute(TOUCH, []).unwrap();
     }
 
+    #[cfg(unix)]
     fn edit_stamp(paths: &ProjectPaths, edit: impl FnOnce(&mut Value)) {
         let path = stamp_path(&paths.ledger_db);
         let mut value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -500,6 +543,7 @@ mod tests {
 
     /// Every file under the project directory with its bytes; `-shm` holds reader marks that a
     /// plain read rewrites, so only its presence is compared.
+    #[cfg(unix)]
     fn project_snapshot(paths: &ProjectPaths) -> BTreeMap<String, Vec<u8>> {
         fs::read_dir(&paths.project_dir)
             .unwrap()
@@ -517,6 +561,7 @@ mod tests {
             .collect()
     }
 
+    #[cfg(unix)]
     #[test]
     fn second_open_of_an_unchanged_ledger_skips_quick_check() {
         let (_tmp, paths) = make_paths();
@@ -544,6 +589,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_commit_by_a_foreign_connection_forces_the_next_check() {
         let (_tmp, paths) = make_paths();
@@ -555,6 +601,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_writer_close_restamps_so_the_next_read_only_open_skips() {
         let (_tmp, paths) = make_paths();
@@ -587,6 +634,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_read_only_open_checks_on_a_missing_or_stale_stamp_and_writes_nothing() {
         let (_tmp, paths) = make_paths();
@@ -625,6 +673,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn tampering_with_the_database_file_forces_the_check() {
         let (_tmp, paths) = make_paths();
@@ -653,6 +702,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_garbage_or_symlinked_stamp_forces_the_check() {
         let (_tmp, paths) = make_paths();
@@ -673,20 +723,18 @@ mod tests {
             "an unknown stamp version must not be trusted"
         );
 
-        #[cfg(unix)]
-        {
-            seed_stamp(&paths);
-            let real = paths.project_dir.join("real-stamp");
-            fs::rename(&stamp, &real).unwrap();
-            std::os::unix::fs::symlink(&real, &stamp).unwrap();
-            assert_eq!(
-                checks_during(|| LedgerStore::open_with_mode(paths.clone(), true).unwrap()),
-                1,
-                "a symlinked stamp must not be trusted"
-            );
-        }
+        seed_stamp(&paths);
+        let real = paths.project_dir.join("real-stamp");
+        fs::rename(&stamp, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &stamp).unwrap();
+        assert_eq!(
+            checks_during(|| LedgerStore::open_with_mode(paths.clone(), true).unwrap()),
+            1,
+            "a symlinked stamp must not be trusted"
+        );
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_stamp_older_than_a_day_or_from_the_future_forces_the_check() {
         let (_tmp, paths) = make_paths();
@@ -716,6 +764,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn forced_paths_always_run_the_check() {
         let (_tmp, paths) = make_paths();
@@ -746,6 +795,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn invalidating_removes_the_stamp_and_suppresses_the_close_restamp() {
         let (_tmp, paths) = make_paths();
@@ -783,6 +833,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_read_only_handle_never_removes_the_stamp() {
         let (_tmp, paths) = make_paths();
@@ -794,6 +845,7 @@ mod tests {
         assert_eq!(project_snapshot(&paths), before);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_commit_by_another_connection_during_the_session_suppresses_the_restamp() {
         let (_tmp, paths) = make_paths();
@@ -820,6 +872,28 @@ mod tests {
             checks_during(|| LedgerStore::open(paths.clone()).unwrap()),
             1
         );
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn non_unix_always_runs_quick_check_and_never_creates_stamp() {
+        let (_tmp, paths) = make_paths();
+        assert_eq!(
+            checks_during(|| LedgerStore::open(paths.clone()).unwrap()),
+            1
+        );
+        assert!(!stamp_path(&paths.ledger_db).exists());
+        assert_eq!(
+            checks_during(|| LedgerStore::open(paths.clone()).unwrap()),
+            1
+        );
+        assert_eq!(
+            checks_during(|| {
+                LedgerStore::open_strict_read_only_gated_until(paths.clone(), None).unwrap()
+            }),
+            1
+        );
+        assert!(!stamp_path(&paths.ledger_db).exists());
     }
 
     #[test]
@@ -893,5 +967,70 @@ mod tests {
             .pragma_query_value(None, "synchronous", |r| r.get(0))
             .unwrap();
         assert_eq!(level, 2, "engram.db must stay synchronous = FULL");
+    }
+
+    fn corrupt_last_page(db: &Path) {
+        let len = fs::metadata(db).unwrap().len();
+        assert!(
+            len >= 8192,
+            "expected multi-page ledger db, got {len} bytes"
+        );
+        let offset = len - 4096;
+        let mut f = fs::OpenOptions::new().write(true).open(db).unwrap();
+        f.seek(SeekFrom::Start(offset)).unwrap();
+        f.write_all(&[0xFFu8; 4096]).unwrap();
+        f.flush().unwrap();
+    }
+
+    #[test]
+    fn close_does_not_certify_raw_db_corruption_while_writable_handle_is_open() {
+        // Case 1: handle opens cleanly, raw DB page is corrupted on disk before close.
+        let (_tmp, paths) = make_paths();
+        drop(LedgerStore::open(paths.clone()).unwrap());
+        #[cfg(unix)]
+        assert!(stamp_path(&paths.ledger_db).is_file());
+        let store = LedgerStore::open(paths.clone()).unwrap();
+        corrupt_last_page(&paths.ledger_db);
+        drop(store);
+
+        let ro_err = LedgerStore::open_strict_read_only_gated_until(paths.clone(), None)
+            .err()
+            .expect("gated strict read-only reopen must detect corruption");
+        assert_eq!(ro_err.code, crate::contract::ErrorCode::Corrupt);
+        assert!(
+            !stamp_path(&paths.ledger_db).exists(),
+            "close must invalidate stamp instead of certifying corrupted files"
+        );
+        let rw_err = LedgerStore::open(paths.clone())
+            .err()
+            .expect("gated writable reopen must detect corruption");
+        assert_eq!(rw_err.code, crate::contract::ErrorCode::Corrupt);
+
+        // Case 2: handle commits a write, then raw DB page is corrupted before close.
+        let (_tmp2, paths2) = make_paths();
+        drop(LedgerStore::open(paths2.clone()).unwrap());
+        #[cfg(unix)]
+        assert!(stamp_path(&paths2.ledger_db).is_file());
+        let mut writer = LedgerStore::open(paths2.clone()).unwrap();
+        writer
+            .run_write_tx(
+                || 1_795_700_100,
+                |tx, _| {
+                    tx.execute(TOUCH, []).unwrap();
+                    Ok(())
+                },
+            )
+            .unwrap();
+        corrupt_last_page(&paths2.ledger_db);
+        drop(writer);
+
+        let ro_err2 = LedgerStore::open_strict_read_only_gated_until(paths2.clone(), None)
+            .err()
+            .expect("gated strict read-only reopen after writer corruption must fail");
+        assert_eq!(ro_err2.code, crate::contract::ErrorCode::Corrupt);
+        assert!(
+            !stamp_path(&paths2.ledger_db).exists(),
+            "writer close must invalidate stamp when close quick_check detects corruption"
+        );
     }
 }

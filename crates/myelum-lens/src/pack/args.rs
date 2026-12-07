@@ -107,6 +107,13 @@ impl FromStr for TargetSpec {
         let path_part = &raw[..colon];
         let sym_part = &raw[colon + 1..];
         if path_part.is_empty() || path_part.ends_with(['/', '\\']) {
+            if sym_part.starts_with('(') {
+                return Ok(Self {
+                    raw: raw.to_owned(),
+                    path: PathBuf::from(raw),
+                    symbol: None,
+                });
+            }
             return Err("target path before ':' cannot be empty".to_owned());
         }
         if sym_part.is_empty() {
@@ -188,5 +195,17 @@ mod tests {
         let colon_dir_whole: TargetSpec = "dir:v1/lib.rs".parse().unwrap();
         assert_eq!(colon_dir_whole.path, PathBuf::from("dir:v1/lib.rs"));
         assert_eq!(colon_dir_whole.symbol, None);
+
+        let magic_whole: TargetSpec = ":(glob)foo.rs".parse().unwrap();
+        assert_eq!(magic_whole.path, PathBuf::from(":(glob)foo.rs"));
+        assert_eq!(magic_whole.symbol, None);
+
+        let magic_sub: TargetSpec = "sub/:(glob)foo.rs".parse().unwrap();
+        assert_eq!(magic_sub.path, PathBuf::from("sub/:(glob)foo.rs"));
+        assert_eq!(magic_sub.symbol, None);
+
+        let magic_sym: TargetSpec = ":(glob)foo.rs:target".parse().unwrap();
+        assert_eq!(magic_sym.path, PathBuf::from(":(glob)foo.rs"));
+        assert_eq!(magic_sym.symbol.as_deref(), Some("target"));
     }
 }

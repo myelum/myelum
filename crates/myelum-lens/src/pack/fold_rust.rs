@@ -2,8 +2,8 @@
 
 use super::elide::{LeafSpan, emit_leaf};
 use super::fold::{
-    FileMode, FoldCtx, PackedBlock, SigStyle, Trivia, byte_slice, check_deadline,
-    format_indented_full_block, join_enclosing, match_target_symbol, node_slice, within_depth,
+    FoldCtx, PackedBlock, SigStyle, Trivia, byte_slice, check_deadline, format_indented_full_block,
+    join_enclosing, match_target_symbol, node_slice, within_depth,
 };
 use super::omit::{OmitKind, OmitRun};
 use super::rust_items::{
@@ -289,7 +289,7 @@ fn fold_mod_item(
         return fold_container(node, trivia, ctx, next, found);
     }
     // A test module opens up only when a requested target symbol lives inside it.
-    if matches!(ctx.mode, FileMode::TargetSymbols(_)) {
+    if ctx.mode.has_target_symbols() {
         let before = found.len();
         let expanded = fold_container(node, trivia, ctx, next, found)?;
         if found.len() > before {

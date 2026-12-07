@@ -1,9 +1,10 @@
-//! AW9b: `handoff save --auto` — a tier-auto checkpoint of the dirty worktree, or a
+//! AW9b: `handoff save --auto`: a tier-auto checkpoint of the dirty worktree, or a
 //! `{skipped:"clean"}` ok envelope (no write) when the tree is clean.
 
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Instant;
 
 use serde_json::json;
 
@@ -101,7 +102,7 @@ pub(super) fn cmd_handoff_save_auto(
         session: args.session,
         request_id: args.request_id,
     };
-    match resolve_bound_paths(root).and_then(|paths| run_auto_save(paths, budget, input)) {
+    match resolve_bound_paths(root).and_then(|paths| run_auto_save(paths, budget, input, None)) {
         Ok(res) => {
             if write_stdout(&res.json_with_lf).is_err() {
                 return ExitCode::from(ErrorCode::IoError.exit_code());
@@ -128,7 +129,22 @@ pub fn auto_checkpoint(
     story: Option<String>,
     session: Option<String>,
 ) -> Result<DispatchResult, DomainError> {
-    auto_checkpoint_at(resolve_bound_paths(Some(root))?, story, session)
+    auto_checkpoint_at(resolve_bound_paths(Some(root))?, story, session, None)
+}
+
+/// Deadline-bounded variant of [`auto_checkpoint`] for hook lifecycle events (e.g. `SessionEnd`).
+pub fn auto_checkpoint_until(
+    root: &Path,
+    story: Option<String>,
+    session: Option<String>,
+    deadline: Instant,
+) -> Result<DispatchResult, DomainError> {
+    auto_checkpoint_at(
+        resolve_bound_paths(Some(root))?,
+        story,
+        session,
+        Some(deadline),
+    )
 }
 
 /// [`auto_checkpoint`] for already resolved project paths.
@@ -136,21 +152,28 @@ fn auto_checkpoint_at(
     paths: ProjectPaths,
     story: Option<String>,
     session: Option<String>,
+    deadline: Option<Instant>,
 ) -> Result<DispatchResult, DomainError> {
     let input = AutoSaveInput {
         story,
         session,
         request_id: None,
     };
-    run_auto_save(paths, RequestBudget::default(), input)
+    run_auto_save(paths, RequestBudget::default(), input, deadline)
 }
 
 fn run_auto_save(
     paths: ProjectPaths,
     budget: RequestBudget,
     input: AutoSaveInput,
+    deadline: Option<Instant>,
 ) -> Result<DispatchResult, DomainError> {
-    let mut dispatcher = AppDispatcher::open(paths, Capabilities::full(), Arc::new(SystemClock))?;
+    let mut dispatcher = match deadline {
+        Some(limit) => {
+            AppDispatcher::open_until(paths, Capabilities::full(), Arc::new(SystemClock), limit)?
+        }
+        None => AppDispatcher::open(paths, Capabilities::full(), Arc::new(SystemClock))?,
+    };
     let session = input.session.clone().or_else(env_session);
     // A retry answers from its receipt: the worktree may have changed or become clean since.
     if let Some(request_id) = input.request_id.as_deref()
@@ -338,7 +361,8 @@ mod tests {
     fn auto_checkpoint_skips_a_clean_tree_without_writing() {
         let (_tmp, paths) = clean_repo();
 
-        let res = auto_checkpoint_at(paths.clone(), None, Some("sess-hook".to_owned())).unwrap();
+        let res =
+            auto_checkpoint_at(paths.clone(), None, Some("sess-hook".to_owned()), None).unwrap();
 
         assert!(res.ok && res.exit_code == 0, "{}", res.json_with_lf);
         let env = envelope(&res);
@@ -360,7 +384,8 @@ mod tests {
         .unwrap();
         fs::write(paths.root_path.join("notes.txt"), "untracked\n").unwrap();
 
-        let res = auto_checkpoint_at(paths.clone(), None, Some("sess-hook".to_owned())).unwrap();
+        let res =
+            auto_checkpoint_at(paths.clone(), None, Some("sess-hook".to_owned()), None).unwrap();
 
         assert!(res.ok && res.exit_code == 0, "{}", res.json_with_lf);
         let env = envelope(&res);
@@ -380,7 +405,7 @@ mod tests {
 
         // A second checkpoint of the identical dirty tree returns skipped="unchanged".
         let unchanged =
-            auto_checkpoint_at(paths.clone(), None, Some("sess-hook".to_owned())).unwrap();
+            auto_checkpoint_at(paths.clone(), None, Some("sess-hook".to_owned()), None).unwrap();
         assert!(unchanged.ok, "{}", unchanged.json_with_lf);
         let unchanged_env = envelope(&unchanged);
         assert_eq!(
@@ -391,7 +416,8 @@ mod tests {
 
         // Touching a new file produces a fresh checkpoint superseding the first.
         fs::write(paths.root_path.join("extra.txt"), "more\n").unwrap();
-        let again = auto_checkpoint_at(paths.clone(), None, Some("sess-hook".to_owned())).unwrap();
+        let again =
+            auto_checkpoint_at(paths.clone(), None, Some("sess-hook".to_owned()), None).unwrap();
         assert!(again.ok, "{}", again.json_with_lf);
         assert_ne!(envelope(&again)["data"]["handoffId"], id.as_str());
     }
