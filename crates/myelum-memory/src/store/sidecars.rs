@@ -1028,4 +1028,51 @@ mod tests {
         drop(maint);
         drop(ledger_lock);
     }
+
+    #[test]
+    fn timed_out_bounded_writable_close_skips_unbounded_wal_checkpoint() {
+        let (_tmp, paths) = make_paths();
+        let store = LedgerStore::open_writable_until(
+            paths.clone(),
+            Instant::now() + Duration::from_millis(250),
+        )
+        .unwrap();
+
+        // Another connection writes a multi-MB uncheckpointed WAL while `store` stays open,
+        // then closes so `store` becomes the last open connection.
+        let writer = rusqlite::Connection::open(&paths.ledger_db).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA wal_autocheckpoint=0; \
+                 CREATE TABLE IF NOT EXISTS _ckpt_probe(blob BLOB); \
+                 INSERT INTO _ckpt_probe VALUES(zeroblob(4194304));",
+            )
+            .unwrap();
+        drop(writer);
+
+        let wal_path = sidecar_path(&paths.ledger_db, "-wal");
+        let db_before = fs::metadata(&paths.ledger_db).unwrap().len();
+        let wal_before = fs::metadata(&wal_path).unwrap().len();
+        assert!(
+            wal_before >= 4 * 1024 * 1024,
+            "expected multi-MB uncheckpointed WAL, got {wal_before}"
+        );
+
+        let ledger_lock = ensure_sidecar_close_lock(&paths.ledger_db).unwrap();
+        ledger_lock.lock().unwrap();
+        drop(store);
+
+        let db_after = fs::metadata(&paths.ledger_db).unwrap().len();
+        let wal_after = fs::metadata(&wal_path).unwrap().len();
+        assert_eq!(
+            db_after, db_before,
+            "timed-out bounded close must not run last-connection WAL checkpoint"
+        );
+        assert_eq!(
+            wal_after, wal_before,
+            "timed-out bounded close must leave uncheckpointed WAL intact"
+        );
+        assert!(!has_missing_sidecars(&paths.ledger_db));
+        drop(ledger_lock);
+    }
 }

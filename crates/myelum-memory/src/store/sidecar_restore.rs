@@ -10,6 +10,7 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, ErrorCode as SqliteCode, OpenFlags, ffi};
 
 use crate::contract::{DomainError, ErrorCode};
@@ -149,8 +150,9 @@ fn file_label(db: &Path) -> String {
         .collect()
 }
 
-/// Enables SQLite's `SQLITE_FCNTL_PERSIST_WAL` file control on `"main"` so closing `conn`
-/// never unlinks `-wal` or `-shm` sidecars even when `<db>.close.lock` could not be acquired.
+/// Enables SQLite's `SQLITE_FCNTL_PERSIST_WAL` file control on `"main"` AND
+/// `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE` so closing `conn` after a bounded-close timeout neither
+/// unlinks `-wal`/`-shm` sidecars nor runs an unbounded last-connection WAL checkpoint.
 pub(crate) fn enable_persist_wal(conn: &Connection) -> bool {
     let mut persist: c_int = 1;
     // SAFETY: `conn` is a live SQLite connection, `c"main"` is a static NUL-terminated schema
@@ -164,7 +166,11 @@ pub(crate) fn enable_persist_wal(conn: &Connection) -> bool {
             (&raw mut persist).cast::<c_void>(),
         )
     };
-    rc == ffi::SQLITE_OK
+    if rc != ffi::SQLITE_OK {
+        return false;
+    }
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+        .is_ok_and(|enabled| enabled)
 }
 
 /// Encodes an absolute UTF-8 path as a SQLite `file:...?mode=ro&immutable=1` URI.
