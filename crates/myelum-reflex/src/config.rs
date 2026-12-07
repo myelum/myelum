@@ -1,5 +1,6 @@
 //! Runtime configuration loading and validation for the Decisions API client.
 
+use std::ffi::OsString;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -139,17 +140,27 @@ impl Config {
 
     /// Load and validate configuration from an explicit path, `DECIDE_CONFIG`,
     /// or `~/.config/decide/config.json`, applying environment overrides (`DECIDE_BASE_URL`,
-    /// `DECIDE_OFFLINE`, `ENGRAM_RERANK_OFFLINE`).
+    /// `MYELUM_OFFLINE`, `DECIDE_OFFLINE`, `ENGRAM_RERANK_OFFLINE`).
     pub fn load(path: Option<&Path>) -> Result<Self, String> {
-        Self::load_with_env(path, |name| std::env::var(name).ok())
+        Self::load_with_os_env(path, |name| std::env::var_os(name))
     }
 
-    /// Load and validate configuration using an injectable environment lookup (for tests).
+    /// Load and validate configuration using an injectable string environment lookup (for tests).
     pub fn load_with_env<F>(path: Option<&Path>, env_lookup: F) -> Result<Self, String>
     where
         F: Fn(&str) -> Option<String>,
     {
-        let resolved = resolve_config_path_with_env(path, &env_lookup);
+        Self::load_with_os_env(path, |name| env_lookup(name).map(OsString::from))
+    }
+
+    /// Load and validate configuration using an injectable OS-string environment lookup so
+    /// non-UTF-8 offline environment flags fail closed into offline mode.
+    pub fn load_with_os_env<F>(path: Option<&Path>, env_lookup: F) -> Result<Self, String>
+    where
+        F: Fn(&str) -> Option<OsString>,
+    {
+        let str_env = |name: &str| env_lookup(name).and_then(|v| v.to_str().map(str::to_owned));
+        let resolved = resolve_config_path_with_env(path, str_env);
         let mut cfg = if !resolved.is_file() {
             Self::default()
         } else {
@@ -167,18 +178,18 @@ impl Config {
                 .map_err(|err| format!("invalid config {}: {err}", resolved.display()))?
         };
 
-        if let Some(raw_url) = env_lookup(DECIDE_BASE_URL_ENV) {
+        if let Some(raw_url) = str_env(DECIDE_BASE_URL_ENV) {
             let trimmed = raw_url.trim();
             if !trimmed.is_empty() {
                 cfg.base_url = Some(trimmed.to_owned());
             }
         }
-        if let Some(raw_allow) = env_lookup(DECIDE_ALLOW_CUSTOM_BASE_URL_ENV)
+        if let Some(raw_allow) = str_env(DECIDE_ALLOW_CUSTOM_BASE_URL_ENV)
             && is_truthy_flag(&raw_allow)
         {
             cfg.allow_custom_base_url = true;
         }
-        if offline_env_reason_with_env(&env_lookup).is_some() {
+        if myelum_core::offline_env_reason_with_env(&env_lookup).is_some() {
             cfg.offline = true;
         }
 
@@ -189,10 +200,7 @@ impl Config {
 
 /// Return `true` when an environment flag value represents an enabled boolean (`1`, `true`, `yes`, `on`).
 pub fn is_truthy_flag(raw: &str) -> bool {
-    matches!(
-        raw.trim().to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes" | "on"
-    )
+    myelum_core::is_truthy_flag(raw)
 }
 
 /// Return a human-readable reason if an offline environment variable is enabled.
@@ -200,23 +208,13 @@ pub fn offline_env_reason_with_env<F>(env_lookup: F) -> Option<String>
 where
     F: Fn(&str) -> Option<String>,
 {
-    for var in [
-        myelum_core::MYELUM_OFFLINE_ENV,
-        DECIDE_OFFLINE_ENV,
-        ENGRAM_RERANK_OFFLINE_ENV,
-    ] {
-        if let Some(val) = env_lookup(var)
-            && is_truthy_flag(&val)
-        {
-            return Some(format!("offline mode enabled via {var}=1"));
-        }
-    }
-    None
+    myelum_core::offline_env_reason_with_env(|name| env_lookup(name).map(OsString::from))
 }
 
-/// Return `true` if `DECIDE_OFFLINE` or `ENGRAM_RERANK_OFFLINE` is enabled in the environment.
+/// Return `true` if `MYELUM_OFFLINE`, `DECIDE_OFFLINE`, or `ENGRAM_RERANK_OFFLINE` is enabled
+/// (or non-UTF-8, failing closed).
 pub fn is_offline_env() -> bool {
-    offline_env_reason_with_env(|name| std::env::var(name).ok()).is_some()
+    myelum_core::is_offline_env()
 }
 
 fn resolve_config_path_with_env<F>(explicit: Option<&Path>, env_lookup: F) -> PathBuf
@@ -224,7 +222,12 @@ where
     F: Fn(&str) -> Option<String>,
 {
     if let Some(path) = explicit {
-        return expand_tilde_with_env(&path.to_string_lossy(), &env_lookup);
+        return match path.to_str() {
+            Some(s) if s == "~" || s.starts_with("~/") || s.starts_with("~\\") => {
+                expand_tilde_with_env(s, &env_lookup)
+            }
+            _ => path.to_path_buf(),
+        };
     }
     if let Some(from_env) = env_lookup("DECIDE_CONFIG") {
         let trimmed = from_env.trim();
@@ -233,4 +236,34 @@ where
         }
     }
     expand_tilde_with_env(DEFAULT_CONFIG_PATH, &env_lookup)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use tempfile::TempDir;
+
+    #[test]
+    fn non_utf8_offline_env_var_fails_closed() {
+        let tmp = TempDir::new().expect("tempdir");
+        let missing_cfg = tmp.path().join("missing.json");
+        let bad_val = OsStr::from_bytes(b"\xff").to_os_string();
+
+        for var in [
+            myelum_core::MYELUM_OFFLINE_ENV,
+            DECIDE_OFFLINE_ENV,
+            ENGRAM_RERANK_OFFLINE_ENV,
+        ] {
+            let loaded = Config::load_with_os_env(Some(&missing_cfg), |name| {
+                (name == var).then(|| bad_val.clone())
+            })
+            .expect("load config with non-utf8 offline env");
+            assert!(
+                loaded.offline,
+                "expected non-UTF-8 {var} to fail closed into offline mode"
+            );
+        }
+    }
 }

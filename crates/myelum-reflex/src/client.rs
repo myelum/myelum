@@ -8,7 +8,7 @@ use crate::client_http::{
     resolve_api_key_for_url, send_decision_call, send_openrouter_chat_parsed,
 };
 pub(crate) use crate::client_http::{ChatHttpOutcome, is_retryable_status};
-use crate::config::{Config, Provider, offline_env_reason_with_env};
+use crate::config::{Config, Provider};
 use crate::egress::{check_no_egress_sentinel, validate_base_url_with_policy};
 use crate::param_profiles::derive_chat_completions_url;
 use crate::secret::{SecretString, expand_tilde_path};
@@ -127,11 +127,12 @@ impl Client {
     }
 
     /// Compute the effective zero-egress offline reason at dispatch time, enforcing
-    /// explicit client offline state, `DECIDE_OFFLINE`/`ENGRAM_RERANK_OFFLINE` env vars,
-    /// and the CWD `.engram/no-egress` sentinel (cannot be cleared by `with_offline(false)`).
+    /// explicit client offline state, `MYELUM_OFFLINE`/`DECIDE_OFFLINE`/`ENGRAM_RERANK_OFFLINE`
+    /// env vars (failing closed on non-UTF-8), and the CWD `.engram/no-egress` sentinel
+    /// (cannot be cleared by `with_offline(false)`).
     pub fn effective_offline_reason(&self) -> Option<String> {
         let cwd = std::env::current_dir();
-        self.effective_offline_reason_with(|name| std::env::var(name).ok(), cwd.as_deref().ok())
+        self.effective_offline_reason_with_os(|name| std::env::var_os(name), cwd.as_deref().ok())
     }
 
     /// Injectable variant of `effective_offline_reason` for deterministic library-boundary testing.
@@ -143,6 +144,20 @@ impl Client {
     where
         F: Fn(&str) -> Option<String>,
     {
+        self.effective_offline_reason_with_os(
+            |name| env_lookup(name).map(std::ffi::OsString::from),
+            cwd,
+        )
+    }
+
+    fn effective_offline_reason_with_os<F>(
+        &self,
+        env_lookup: F,
+        cwd: Option<&std::path::Path>,
+    ) -> Option<String>
+    where
+        F: Fn(&str) -> Option<std::ffi::OsString>,
+    {
         if self.offline {
             return Some(
                 self.offline_reason
@@ -150,7 +165,7 @@ impl Client {
                     .unwrap_or_else(|| "offline mode enabled (zero-egress)".to_owned()),
             );
         }
-        if let Some(reason) = offline_env_reason_with_env(env_lookup) {
+        if let Some(reason) = myelum_core::offline_env_reason_with_env(&env_lookup) {
             return Some(reason);
         }
         match cwd {

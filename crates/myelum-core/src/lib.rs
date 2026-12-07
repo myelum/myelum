@@ -13,8 +13,9 @@ pub use config::{
 };
 pub use egress::{
     DECIDE_OFFLINE_ENV, ENGRAM_RERANK_OFFLINE_ENV, MYELUM_OFFLINE_ENV, NO_EGRESS_SENTINEL,
-    SentinelCheck, check_egress_allowed, check_egress_allowed_with, check_no_egress_sentinel,
-    is_offline_env, is_truthy_flag, offline_env_reason_with_env,
+    SentinelCheck, check_cwd_and_pwd_sentinel, check_cwd_and_pwd_sentinel_with,
+    check_egress_allowed, check_egress_allowed_with, check_no_egress_sentinel, is_offline_env,
+    is_truthy_flag, offline_env_reason_with_env,
 };
 pub use redact::{
     expand_tilde, expand_tilde_path, expand_tilde_with_env, scrub_home_paths,

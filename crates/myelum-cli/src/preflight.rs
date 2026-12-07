@@ -18,7 +18,7 @@ use engram::contract::{
     BootArgs, ImpactArgs, OperationV1, RequestBudget, RequestV1, WIRE_VERSION, validate_request,
 };
 use engram::transport::cli_ops::resolve_bound_paths;
-use myelum_core::{check_no_egress_sentinel, scrub_home_paths};
+use myelum_core::{check_cwd_and_pwd_sentinel, check_no_egress_sentinel, scrub_home_paths};
 use serde_json::{Value, json};
 
 use crate::dispatch::{RuntimeContext, emit_cli_error};
@@ -160,7 +160,12 @@ fn compute_effective_offline(
     if ctx.effective_offline() || args.offline {
         return true;
     }
-    if check_no_egress_sentinel(target_root).is_blocked() {
+    let root_sentinel = if args.root.is_none() {
+        check_cwd_and_pwd_sentinel(target_root)
+    } else {
+        check_no_egress_sentinel(target_root)
+    };
+    if root_sentinel.is_blocked() {
         return true;
     }
     for raw_path in &args.paths {
@@ -228,6 +233,7 @@ struct ReflexStageOutput {
     route: Value,
     filtered_boot: Option<Value>,
     sockets_dialed: u64,
+    offline: bool,
 }
 
 #[cfg(feature = "reflex")]
@@ -266,21 +272,25 @@ fn run_reflex_stage(
         args.brief.as_str()
     };
     match engram_reflex::batch_preflight(&client, boot_value, brief_text, &opts) {
-        Ok(res) => {
-            let val = serde_json::to_value(&res).unwrap_or_else(|_| json!({ "ok": false }));
-            let filtered_boot = val
-                .get("rerank")
-                .and_then(|r| r.get("packet"))
-                .filter(|p| p.is_object())
-                .cloned();
-            let sockets_dialed = u64::from(!res.offline);
-            ReflexStageOutput {
-                route: val,
-                filtered_boot,
-                sockets_dialed,
-            }
-        }
+        Ok(res) => reflex_stage_from_batch(res, effective_offline),
         Err(err) => reflex_error_output(effective_offline, &err),
+    }
+}
+
+#[cfg(feature = "reflex")]
+fn reflex_stage_from_batch(
+    res: engram_reflex::BatchPreflightResult,
+    effective_offline: bool,
+) -> ReflexStageOutput {
+    let filtered_boot = res.rerank.boot.is_object().then(|| res.rerank.boot.clone());
+    let sockets_dialed = u64::from(res.http_requests);
+    let offline = effective_offline || res.offline;
+    let val = serde_json::to_value(&res).unwrap_or_else(|_| json!({ "ok": false }));
+    ReflexStageOutput {
+        route: val,
+        filtered_boot,
+        sockets_dialed,
+        offline,
     }
 }
 
@@ -316,7 +326,7 @@ fn build_batch_opts(
 
 #[cfg(feature = "reflex")]
 fn build_reflex_client(effective_offline: bool) -> Result<engram_reflex::Client, String> {
-    let mut cfg = engram_reflex::Config::load(None).unwrap_or_default();
+    let mut cfg = engram_reflex::Config::load(None)?;
     if effective_offline {
         cfg.offline = true;
     }
@@ -338,6 +348,7 @@ fn reflex_error_output(effective_offline: bool, err: &str) -> ReflexStageOutput 
         }),
         filtered_boot: None,
         sockets_dialed: 0,
+        offline: effective_offline,
     }
 }
 
@@ -366,6 +377,7 @@ fn local_fallback_route(offline: bool, reason: &str) -> ReflexStageOutput {
         }),
         filtered_boot: None,
         sockets_dialed: 0,
+        offline,
     }
 }
 
@@ -377,11 +389,12 @@ fn build_preflight_envelope(
     reflex_enabled: bool,
     elapsed_ms: u64,
 ) -> Value {
+    let effective_offline = offline || reflex.offline;
     let boot = reflex.filtered_boot.unwrap_or(raw_boot);
     json!({
         "ok": true,
         "schema": "myelum.preflight.v1",
-        "offline": offline,
+        "offline": effective_offline,
         "reflex_enabled": reflex_enabled,
         "reflex_compiled": cfg!(feature = "reflex"),
         "sockets_dialed": reflex.sockets_dialed,
@@ -390,4 +403,82 @@ fn build_preflight_envelope(
         "impact": impact,
         "route": reflex.route,
     })
+}
+
+#[cfg(all(test, feature = "reflex"))]
+mod tests {
+    use super::*;
+    use engram_reflex::{
+        BATCH_PREFLIGHT_SCHEMA, BatchPreflightResult, BatchRerankSection, BatchRerankStats,
+        BatchRouteSection, RouteBackend, Tier,
+    };
+
+    #[test]
+    fn envelope_propagates_rerank_boot_http_requests_and_offline() {
+        let raw_boot = json!({
+            "v": 1,
+            "ok": true,
+            "data": { "hot": [{ "id": "A" }, { "id": "B" }] }
+        });
+        let filtered = json!({
+            "v": 1,
+            "ok": true,
+            "data": { "hot": [{ "id": "A" }] }
+        });
+
+        let sample = BatchPreflightResult {
+            ok: true,
+            schema: BATCH_PREFLIGHT_SCHEMA.to_owned(),
+            backend: RouteBackend::OpenrouterDecisions,
+            model: Some("perplexity/pplx-decider-v1.3:free".to_owned()),
+            fallback_used: false,
+            offline: false,
+            latency_ms: 42,
+            http_requests: 0,
+            rerank: BatchRerankSection {
+                boot: filtered.clone(),
+                stats: BatchRerankStats {
+                    total_hot: 2,
+                    pinned: 1,
+                    candidates: 1,
+                    kept: 1,
+                    kept_candidates: 0,
+                    dropped: 1,
+                    bytes_before: 100,
+                    bytes_after: 50,
+                    est_tokens_saved: 12,
+                    fallback_used: false,
+                    kept_scores: None,
+                    dropped_scores: None,
+                },
+            },
+            route: BatchRouteSection {
+                top_playbooks: Vec::new(),
+                playbook_scores: Vec::new(),
+                min_tier: Tier::Medium,
+                floor_applied: false,
+                mcp_profile: "none".to_owned(),
+                risk_flags: Vec::new(),
+            },
+            error: None,
+        };
+
+        // Case 1: `!res.offline` with `http_requests == 0` must report `sockets_dialed == 0`,
+        // and top-level `boot` must be `res.rerank.boot` (filtered).
+        let stage0 = reflex_stage_from_batch(sample.clone(), false);
+        let env0 = build_preflight_envelope(raw_boot.clone(), None, stage0, false, true, 10);
+        assert_eq!(env0["boot"], filtered);
+        assert_eq!(env0["sockets_dialed"], 0);
+        assert_eq!(env0["offline"], false);
+
+        // Case 2: `http_requests == 1` reports `sockets_dialed == 1`, and `res.offline == true`
+        // propagates into top-level `offline == true`.
+        let mut sample1 = sample;
+        sample1.http_requests = 1;
+        sample1.offline = true;
+        let stage1 = reflex_stage_from_batch(sample1, false);
+        let env1 = build_preflight_envelope(raw_boot, None, stage1, false, true, 10);
+        assert_eq!(env1["sockets_dialed"], 1);
+        assert_eq!(env1["offline"], true);
+    }
 }

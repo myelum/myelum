@@ -633,3 +633,186 @@ fn myelum_toml_parsing_precedence_and_duplicate_rejection() {
     assert_eq!(bad_err["ok"], false);
     assert!(bad_err["error"].as_str().unwrap_or("").contains("unknown"));
 }
+
+#[test]
+fn lens_http_and_http_probe_fail_closed_in_offline_mode() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = make_data_dir(&tmp);
+    fs::create_dir_all(tmp.path().join(".git")).expect("mkdir .git");
+
+    // 1. CLI `--offline` blocks `myelum lens http` fail-closed with exit 2 (never calling curl).
+    let cli_offline = run_myelum(
+        tmp.path(),
+        &data_dir,
+        &[
+            "--offline",
+            "lens",
+            "http",
+            "--loopback",
+            "http://127.0.0.1:1/",
+        ],
+    );
+    assert_eq!(cli_offline.status.code(), Some(2));
+    let cli_err = parse_stderr_json(&cli_offline);
+    assert_eq!(cli_err["ok"], false);
+    assert!(
+        cli_err["error"].as_str().unwrap_or("").contains("offline"),
+        "expected offline reason: {cli_err}"
+    );
+
+    // 2. `myelum.toml` `offline = true` blocks `myelum lens --timeout-ms 1000 http-probe` with exit 2.
+    fs::write(tmp.path().join("myelum.toml"), "offline = true\n").expect("write myelum.toml");
+    let cfg_offline = run_myelum(
+        tmp.path(),
+        &data_dir,
+        &[
+            "lens",
+            "--timeout-ms",
+            "1000",
+            "http-probe",
+            "--loopback",
+            "http://127.0.0.1:1/",
+        ],
+    );
+    assert_eq!(cfg_offline.status.code(), Some(2));
+    let cfg_err = parse_stderr_json(&cfg_offline);
+    assert_eq!(cfg_err["ok"], false);
+    assert!(
+        cfg_err["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("offline mode enabled via config"),
+        "expected config offline reason: {cfg_err}"
+    );
+}
+
+#[test]
+fn decide_visual_check_opt_in_cannot_be_bypassed_by_preceding_config_flag() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = make_data_dir(&tmp);
+    fs::create_dir_all(tmp.path().join(".git")).expect("mkdir .git");
+
+    let blocked = run_myelum(
+        tmp.path(),
+        &data_dir,
+        &[
+            "decide",
+            "--config",
+            "/nonexistent.json",
+            "visual-check",
+            "--image",
+            "/tmp/x.png",
+        ],
+    );
+    assert_eq!(blocked.status.code(), Some(2));
+    let err = parse_stderr_json(&blocked);
+    assert_eq!(err["ok"], false);
+    #[cfg(feature = "reflex")]
+    assert!(
+        err["error"].as_str().unwrap_or("").contains("opt-in"),
+        "expected opt-in gate error: {err}"
+    );
+}
+
+#[cfg(feature = "reflex")]
+#[test]
+fn preflight_propagates_invalid_reflex_config_fail_closed() {
+    let tmp = TempDir::new().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    let data_dir = make_data_dir(&tmp);
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    init_git_repo(&repo);
+    assert!(
+        run_myelum(&repo, &data_dir, &["admin", "init"])
+            .status
+            .success()
+    );
+
+    let decide_cfg_dir = data_dir.join(".config/decide");
+    fs::create_dir_all(&decide_cfg_dir).expect("mkdir decide config dir");
+    fs::write(
+        decide_cfg_dir.join("config.json"),
+        r#"{"secrets_file":"/etc/anthropic.env"}"#,
+    )
+    .expect("write forbidden secrets_file config");
+
+    let out = run_myelum(
+        &repo,
+        &data_dir,
+        &["preflight", "--brief", "verify fail-closed reflex config"],
+    );
+    assert!(out.status.success());
+    let payload = parse_stdout_json(&out);
+    assert_eq!(payload["sockets_dialed"], 0);
+    assert_eq!(payload["route"]["ok"], false);
+    assert!(
+        payload["route"]["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("anthropic.env"),
+        "expected propagated config error: {payload}"
+    );
+}
+
+#[test]
+fn config_show_offline_reason_tilde_init_and_doctor_sqlite_error() {
+    let tmp = TempDir::new().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    let data_dir = make_data_dir(&tmp);
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    init_git_repo(&repo);
+
+    // `--offline` appears in `config show` `offline_reasons`.
+    let show = run_myelum(&repo, &data_dir, &["--offline", "config", "show"]);
+    assert!(show.status.success());
+    let show_json = parse_stdout_json(&show);
+    assert!(
+        show_json["offline_reasons"]
+            .as_array()
+            .is_some_and(|arr| arr
+                .iter()
+                .any(|v| v == "offline mode enabled via --offline")),
+        "expected --offline reason in {show_json}"
+    );
+
+    // `config init --path ~/custom.toml` expands `~` using HOME (set to `data_dir`).
+    let init_tilde = run_myelum(
+        &repo,
+        &data_dir,
+        &["config", "init", "--path", "~/custom.toml"],
+    );
+    assert!(init_tilde.status.success());
+    assert!(data_dir.join("custom.toml").is_file());
+    let init_json = parse_stdout_json(&init_tilde);
+    assert_eq!(init_json["written"], "~/custom.toml");
+
+    // Corrupting engram.db causes `doctor --json` to report `ok: false` and exit non-zero.
+    assert!(
+        run_myelum(&repo, &data_dir, &["admin", "init"])
+            .status
+            .success()
+    );
+    let projects_dir = data_dir.join("projects");
+    let mut corrupted = false;
+    if let Ok(entries) = fs::read_dir(&projects_dir) {
+        for entry in entries.flatten() {
+            let db_path = entry.path().join("engram.db");
+            if db_path.is_file() {
+                fs::write(&db_path, b"not a sqlite database").expect("corrupt engram.db");
+                corrupted = true;
+            }
+        }
+    }
+    assert!(
+        corrupted,
+        "expected engram.db under {}",
+        projects_dir.display()
+    );
+
+    let doc_err = run_myelum(&repo, &data_dir, &["doctor", "--json"]);
+    assert!(!doc_err.status.success());
+    let doc_json = parse_stdout_json(&doc_err);
+    assert_eq!(doc_json["ok"], false);
+    assert_eq!(doc_json["sqlite"]["status"], "error");
+    assert_eq!(doc_json["sqlite"]["ok"], false);
+}

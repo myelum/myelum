@@ -115,6 +115,54 @@ pub fn check_egress_allowed() -> Result<(), String> {
     check_egress_allowed_with(|name| std::env::var_os(name), std::env::current_dir())
 }
 
+/// Check both `cwd` and (when pointing to the same directory) `PWD` for `.engram/no-egress`,
+/// failing closed on invalid or unverifiable `PWD` values so symlink-out shells cannot bypass
+/// an enclosing repository's zero-egress sentinel.
+#[must_use]
+pub fn check_cwd_and_pwd_sentinel_with<F>(cwd: &Path, env_lookup: F) -> SentinelCheck
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    match check_no_egress_sentinel(cwd) {
+        SentinelCheck::Clear => {}
+        triggered => return triggered,
+    }
+    if let Some(pwd_os) = env_lookup("PWD")
+        && !pwd_os.is_empty()
+    {
+        if pwd_os.to_str().is_none() {
+            return SentinelCheck::Indeterminate {
+                path: PathBuf::from("PWD"),
+                reason: "PWD is not valid UTF-8".to_owned(),
+            };
+        }
+        let pwd = PathBuf::from(pwd_os);
+        if !pwd.is_absolute() {
+            return SentinelCheck::Indeterminate {
+                path: pwd,
+                reason: "cannot verify relative PWD".to_owned(),
+            };
+        }
+        match compare_directories(&pwd, cwd) {
+            DirCompare::Same => return check_no_egress_sentinel(&pwd),
+            DirCompare::Different => {}
+            DirCompare::Indeterminate(reason) => {
+                return SentinelCheck::Indeterminate {
+                    path: pwd,
+                    reason: format!("cannot verify PWD: {reason}"),
+                };
+            }
+        }
+    }
+    SentinelCheck::Clear
+}
+
+/// Check both `cwd` and the process `PWD` environment variable for `.engram/no-egress`.
+#[must_use]
+pub fn check_cwd_and_pwd_sentinel(cwd: &Path) -> SentinelCheck {
+    check_cwd_and_pwd_sentinel_with(cwd, |name| std::env::var_os(name))
+}
+
 /// Injectable variant of `check_egress_allowed` for deterministic unit testing.
 pub fn check_egress_allowed_with<F>(
     env_lookup: F,
@@ -128,36 +176,8 @@ where
     }
     let cwd = cwd_result
         .map_err(|err| format!("offline mode (fail-closed): failed to read current_dir: {err}"))?;
-    if let Some(reason) = check_no_egress_sentinel(&cwd).offline_reason() {
+    if let Some(reason) = check_cwd_and_pwd_sentinel_with(&cwd, &env_lookup).offline_reason() {
         return Err(reason);
-    }
-    if let Some(pwd_os) = env_lookup("PWD")
-        && !pwd_os.is_empty()
-    {
-        if pwd_os.to_str().is_none() {
-            return Err("offline mode (fail-closed): PWD is not valid UTF-8".to_owned());
-        }
-        let pwd = PathBuf::from(pwd_os);
-        if !pwd.is_absolute() {
-            return Err(format!(
-                "offline mode (fail-closed): cannot verify relative PWD {}",
-                pwd.display()
-            ));
-        }
-        match compare_directories(&pwd, &cwd) {
-            DirCompare::Same => {
-                if let Some(reason) = check_no_egress_sentinel(&pwd).offline_reason() {
-                    return Err(reason);
-                }
-            }
-            DirCompare::Different => {}
-            DirCompare::Indeterminate(reason) => {
-                return Err(format!(
-                    "offline mode (fail-closed): cannot verify PWD {}: {reason}",
-                    pwd.display()
-                ));
-            }
-        }
     }
     Ok(())
 }

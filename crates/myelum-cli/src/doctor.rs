@@ -13,8 +13,8 @@ use clap::{Parser, Subcommand};
 use engram::app::{AppDispatcher, SystemClock};
 use engram::transport::cli_ops::resolve_bound_paths;
 use myelum_core::{
-    SentinelCheck, check_no_egress_sentinel, offline_env_reason_with_env,
-    render_default_config_toml, scrub_home_paths,
+    SentinelCheck, check_cwd_and_pwd_sentinel, check_no_egress_sentinel, expand_tilde_path,
+    offline_env_reason_with_env, render_default_config_toml, scrub_home_paths,
 };
 use serde_json::{Value, json};
 
@@ -87,12 +87,7 @@ fn show_config(ctx: &RuntimeContext, human: bool) -> ExitCode {
         .source_path
         .as_ref()
         .map(|p| scrub_home_paths(&p.display().to_string()));
-    let reasons: Vec<String> = ctx
-        .loaded
-        .offline_reasons
-        .iter()
-        .map(|r| scrub_home_paths(r))
-        .collect();
+    let reasons = ctx.offline_reasons();
 
     if human {
         let mut out = io::stdout().lock();
@@ -147,6 +142,8 @@ fn show_config(ctx: &RuntimeContext, human: bool) -> ExitCode {
 }
 
 fn init_config(path: &Path, force: bool) -> ExitCode {
+    let expanded = expand_tilde_path(path);
+    let path = expanded.as_path();
     if path.exists() && !force {
         return emit_cli_error(&format!(
             "config file already exists at {}; pass --force to overwrite",
@@ -195,10 +192,15 @@ pub fn run_doctor(subargs: &[OsString], ctx: &RuntimeContext) -> ExitCode {
         },
     };
 
-    let sentinel = check_no_egress_sentinel(&target_dir);
+    let sentinel = if parsed.root.is_none() {
+        check_cwd_and_pwd_sentinel(&target_dir)
+    } else {
+        check_no_egress_sentinel(&target_dir)
+    };
     let sentinel_json = format_sentinel_status(&sentinel);
     let env_offline = offline_env_reason_with_env(|name| std::env::var_os(name));
     let sqlite_check = check_sqlite_readonly(parsed.root.as_deref());
+    let sqlite_ok = sqlite_check["ok"].as_bool().unwrap_or(false);
     let source = ctx
         .loaded
         .source_path
@@ -206,7 +208,7 @@ pub fn run_doctor(subargs: &[OsString], ctx: &RuntimeContext) -> ExitCode {
         .map(|p| scrub_home_paths(&p.display().to_string()));
 
     let report = json!({
-        "ok": true,
+        "ok": sqlite_ok,
         "version": env!("CARGO_PKG_VERSION"),
         "features": {
             "memory": true,
@@ -228,11 +230,17 @@ pub fn run_doctor(subargs: &[OsString], ctx: &RuntimeContext) -> ExitCode {
         "sqlite": sqlite_check,
     });
 
+    let exit_code = if sqlite_ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    };
+
     if parsed.json {
         match serde_json::to_string_pretty(&report) {
             Ok(text) => {
                 let _ = writeln!(io::stdout(), "{text}");
-                return ExitCode::SUCCESS;
+                return exit_code;
             }
             Err(err) => return emit_cli_error(&format!("failed to serialize doctor JSON: {err}")),
         }
@@ -244,7 +252,7 @@ pub fn run_doctor(subargs: &[OsString], ctx: &RuntimeContext) -> ExitCode {
         env_offline.as_deref(),
         &sqlite_check,
     );
-    ExitCode::SUCCESS
+    exit_code
 }
 
 fn print_doctor_human(

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::egress::{check_no_egress_sentinel, is_truthy_flag, offline_env_reason_with_env};
+use crate::egress::{check_cwd_and_pwd_sentinel_with, is_truthy_flag, offline_env_reason_with_env};
 use crate::redact::{expand_tilde_with_env, scrub_home_paths};
 
 /// Default response token budget (`cl100k_base`).
@@ -114,7 +114,7 @@ impl MyelumConfig {
             cfg.offline = true;
             offline_reasons.push(reason);
         }
-        if let Some(reason) = check_no_egress_sentinel(cwd).offline_reason() {
+        if let Some(reason) = check_cwd_and_pwd_sentinel_with(cwd, &env_lookup).offline_reason() {
             cfg.offline = true;
             offline_reasons.push(scrub_home_paths(&reason));
         }
@@ -162,7 +162,12 @@ where
     F: Fn(&str) -> Option<String>,
 {
     if let Some(path) = explicit_path {
-        let expanded = expand_tilde_with_env(&path.to_string_lossy(), env_lookup);
+        let expanded = match path.to_str() {
+            Some(s) if s == "~" || s.starts_with("~/") || s.starts_with("~\\") => {
+                expand_tilde_with_env(s, env_lookup)
+            }
+            _ => path.to_path_buf(),
+        };
         if !expanded.is_file() {
             return Err(scrub_home_paths(&format!(
                 "config file not found: {}",
@@ -444,5 +449,59 @@ mod tests {
     fn default_template_round_trips() {
         let parsed = parse_config_toml(&render_default_config_toml()).expect("round trip");
         assert_eq!(parsed, MyelumConfig::default());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_detects_pwd_symlink_out_of_no_egress_repo() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let open = tmp.path().join("open");
+        let protected = tmp.path().join("protected");
+        fs::create_dir_all(open.join(".git")).expect("open .git");
+        fs::create_dir_all(protected.join(".git")).expect("protected .git");
+        fs::create_dir_all(protected.join(".engram")).expect("protected .engram");
+        fs::write(protected.join(".engram/no-egress"), "").expect("sentinel");
+
+        let link_out = protected.join("link-out");
+        symlink(&open, &link_out).expect("symlink out");
+
+        let loaded = MyelumConfig::load_with_env(None, &open, |name| {
+            (name == "PWD").then(|| link_out.as_os_str().to_os_string())
+        })
+        .expect("load with symlink-out PWD");
+        assert!(loaded.config.offline);
+        assert!(
+            loaded
+                .offline_reasons
+                .iter()
+                .any(|r| r.contains("no-egress")),
+            "expected no-egress reason, got {:?}",
+            loaded.offline_reasons
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_preserves_non_utf8_explicit_config_path() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let tmp = TempDir::new().expect("tempdir");
+        fs::create_dir_all(tmp.path().join(".git")).expect(".git");
+        let raw_name = OsStr::from_bytes(b"cfg-\xff.toml");
+        let non_utf8_path = tmp.path().join(raw_name);
+        fs::write(
+            &non_utf8_path,
+            "offline = true\ndefault_budget_tokens = 1800\n",
+        )
+        .expect("write non-utf8 config");
+
+        let loaded =
+            MyelumConfig::load_with_env(Some(&non_utf8_path), tmp.path(), |_| None).expect("load");
+        assert!(loaded.config.offline);
+        assert_eq!(loaded.config.default_budget_tokens, 1800);
+        assert_eq!(loaded.source_path, Some(non_utf8_path));
     }
 }

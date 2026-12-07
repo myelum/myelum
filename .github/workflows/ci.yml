@@ -23,26 +23,30 @@ jobs:
       - uses: myelum/ci/actions/setup-rust@5d853b59206784a172cc906b8ab86c4a7a4fab44
         with:
           toolchain: "1.99"
+          components: "rustfmt, clippy"
+          tools: "cargo-nextest@0.9.148,cargo-deny@0.20.2"
           cache-key: myelum-linux-gate
       - name: rustfmt check
         run: cargo fmt --all -- --check
       - name: clippy workspace
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: clippy air-gapped myelum-cli
-        run: cargo clippy -p myelum-cli --no-default-features --all-targets -- -D warnings
+        run: cargo clippy --locked -p myelum-cli --no-default-features --all-targets -- -D warnings
       - name: nextest workspace
-        run: cargo nextest run --workspace
+        run: cargo nextest run --locked --workspace
       - name: air-gapped build and zero-HTTP tree check
         run: |
           set -euo pipefail
           cargo build --locked -p myelum-cli --no-default-features
           cargo test --locked -p myelum-cli --no-default-features
-          if cargo tree -p myelum-cli --no-default-features | grep -E 'ureq|rustls|webpki|reqwest|hyper'; then
+          if cargo tree --locked -p myelum-cli --no-default-features | grep -E 'ureq|rustls|webpki|reqwest|hyper'; then
             echo "ERROR: HTTP/TLS crate leaked into air-gapped myelum-cli build" >&2
             exit 1
           fi
       - name: cargo deny
-        run: cargo deny check
+        run: cargo deny --locked check
+      - name: Claude Code ELR Python hook tests
+        run: python3 -m unittest discover -s adapters/claude-code -p 'test_*.py' -v
 
   hygiene:
     uses: myelum/ci/.github/workflows/hygiene-gate.yml@5d853b59206784a172cc906b8ab86c4a7a4fab44

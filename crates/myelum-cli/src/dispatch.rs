@@ -1,6 +1,6 @@
 //! Unified `myelum` top-level flag parsing and subcommand dispatch.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -37,6 +37,24 @@ impl RuntimeContext {
     pub fn effective_visual_enabled(&self) -> bool {
         self.loaded.config.visual_enabled || self.cli_enable_visual
     }
+
+    /// Scrubbed list of active zero-egress offline reasons (including `--offline`).
+    #[must_use]
+    pub fn offline_reasons(&self) -> Vec<String> {
+        let mut reasons: Vec<String> = self
+            .loaded
+            .offline_reasons
+            .iter()
+            .map(|r| scrub_home_paths(r))
+            .collect();
+        if self.cli_offline {
+            let cli_reason = "offline mode enabled via --offline";
+            if !reasons.iter().any(|r| r == cli_reason) {
+                reasons.push(cli_reason.to_owned());
+            }
+        }
+        reasons
+    }
 }
 
 #[derive(Debug, Default)]
@@ -51,7 +69,7 @@ struct TopFlags {
 
 /// Entrypoint for unified `myelum` invocation (after `argv[0]` multi-call check).
 pub fn run(args: Vec<OsString>) -> ExitCode {
-    let (flags, rest) = match parse_top_flags(&args[1..]) {
+    let (flags, rest) = match parse_top_flags(args.get(1..).unwrap_or(&[])) {
         Ok(parsed) => parsed,
         Err(msg) => return emit_cli_error(&msg),
     };
@@ -102,7 +120,7 @@ fn dispatch_subcommand(subcmd: &str, subargs: &[OsString], ctx: &RuntimeContext)
         | "mcp" => run_memory_direct(subcmd, subargs),
 
         // Direct lens commands -> myelum-lens (`engram-lens`)
-        "lens" => run_lens_subcommand(subargs),
+        "lens" => run_lens_subcommand(subargs, ctx),
         "pack" | "ci-slice" => run_lens_direct(subcmd, subargs),
 
         // Direct reflex commands -> myelum-reflex (`decide`)
@@ -132,26 +150,76 @@ fn run_memory_direct(subcmd: &str, subargs: &[OsString]) -> ExitCode {
     engram::transport::cli::run_cli_from_args(argv)
 }
 
-fn run_lens_subcommand(subargs: &[OsString]) -> ExitCode {
+fn run_lens_subcommand(subargs: &[OsString], ctx: &RuntimeContext) -> ExitCode {
+    let resolved = resolve_lens_subcommand(subargs);
+    if ctx.effective_offline()
+        && matches!(resolved.map(|(_, cmd)| cmd), Some("http" | "http-probe"))
+    {
+        let reasons = ctx.offline_reasons();
+        let detail = if reasons.is_empty() {
+            "offline mode active".to_owned()
+        } else {
+            reasons.join("; ")
+        };
+        return emit_cli_error(&format!(
+            "lens http-probe blocked by zero-egress offline mode ({detail})"
+        ));
+    }
+
     let mut argv = Vec::with_capacity(subargs.len() + 1);
     argv.push(OsString::from("engram-lens"));
-    if let Some((first, tail)) = subargs.split_first() {
-        let mapped = match first.to_str() {
-            Some("log") => "ci-slice",
-            Some("http") => "http-probe",
-            Some("pdf") => "pdf-text",
-            Some("cargo") => "run-check",
-            Some("fs") => "files",
-            _ => "",
-        };
-        if mapped.is_empty() {
-            argv.push(first.clone());
+    for (idx, arg) in subargs.iter().enumerate() {
+        if let Some((subcmd_idx, subcmd)) = resolved
+            && idx == subcmd_idx
+        {
+            let mapped = match subcmd {
+                "log" => "ci-slice",
+                "http" => "http-probe",
+                "pdf" => "pdf-text",
+                "cargo" => "run-check",
+                "fs" => "files",
+                _ => "",
+            };
+            if mapped.is_empty() {
+                argv.push(arg.clone());
+            } else {
+                argv.push(OsString::from(mapped));
+            }
         } else {
-            argv.push(OsString::from(mapped));
+            argv.push(arg.clone());
         }
-        argv.extend(tail.iter().cloned());
     }
     engram_lens::run_cli_from_args(argv)
+}
+
+fn resolve_lens_subcommand(subargs: &[OsString]) -> Option<(usize, &str)> {
+    let mut i = 0usize;
+    while i < subargs.len() {
+        let Some(s) = subargs[i].to_str() else {
+            if subargs[i].as_encoded_bytes().starts_with(b"-") {
+                i += 1;
+                continue;
+            }
+            return None;
+        };
+        if s == "--" {
+            return None;
+        }
+        if matches!(s, "--max-bytes" | "--max-lines" | "--timeout-ms") {
+            i += 2;
+            continue;
+        }
+        if s.starts_with("--max-bytes=")
+            || s.starts_with("--max-lines=")
+            || s.starts_with("--timeout-ms=")
+            || s.starts_with('-')
+        {
+            i += 1;
+            continue;
+        }
+        return Some((i, s));
+    }
+    None
 }
 
 fn run_lens_direct(subcmd: &str, subargs: &[OsString]) -> ExitCode {
@@ -195,7 +263,7 @@ fn run_reflex_subcommand(subargs: &[OsString], ctx: &RuntimeContext) -> ExitCode
     {
         let mut argv = Vec::with_capacity(subargs.len() + 2);
         argv.push(OsString::from("decide"));
-        if ctx.effective_offline() && !subargs.iter().any(|arg| arg == "--offline") {
+        if ctx.effective_offline() && !has_offline_flag(subargs) {
             argv.push(OsString::from("--offline"));
         }
         argv.extend(subargs.iter().cloned());
@@ -209,22 +277,91 @@ fn run_reflex_subcommand(subargs: &[OsString], ctx: &RuntimeContext) -> ExitCode
     }
 }
 
-fn requests_visual_command(subargs: &[OsString]) -> bool {
-    for arg in subargs {
-        if let Some(s) = arg.to_str() {
-            if s.starts_with('-') {
-                continue;
-            }
-            return matches!(s, "visual-check" | "check-ui");
+#[cfg(any(feature = "reflex", test))]
+fn has_offline_flag(subargs: &[OsString]) -> bool {
+    let mut i = 0usize;
+    while i < subargs.len() {
+        let Some(s) = subargs[i].to_str() else {
+            i += 1;
+            continue;
+        };
+        if s == "--" {
+            break;
         }
+        if s == "--config" {
+            i += 2;
+            continue;
+        }
+        if s == "--offline" {
+            return true;
+        }
+        i += 1;
     }
     false
+}
+
+fn requests_visual_command(subargs: &[OsString]) -> bool {
+    let mut i = 0usize;
+    while i < subargs.len() {
+        let Some(s) = subargs[i].to_str() else {
+            if subargs[i].as_encoded_bytes().starts_with(b"-") {
+                i += 1;
+                continue;
+            }
+            return false;
+        };
+        if s == "--" {
+            return false;
+        }
+        if s == "--config" {
+            i += 2;
+            continue;
+        }
+        if s.starts_with("--config=") || s.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return matches!(s, "visual-check" | "check-ui");
+    }
+    false
+}
+
+fn strip_config_eq_path(arg: &OsStr) -> Option<Result<PathBuf, String>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        if let Some(rest) = arg.as_bytes().strip_prefix(b"--config=") {
+            return Some(if rest.is_empty() {
+                Err("--config requires a non-empty path".to_owned())
+            } else {
+                Ok(PathBuf::from(OsStr::from_bytes(rest)))
+            });
+        }
+        None
+    }
+    #[cfg(not(unix))]
+    {
+        arg.to_str()
+            .and_then(|s| s.strip_prefix("--config="))
+            .map(|rest| {
+                if rest.is_empty() {
+                    Err("--config requires a non-empty path".to_owned())
+                } else {
+                    Ok(PathBuf::from(rest))
+                }
+            })
+    }
 }
 
 fn parse_top_flags(raw: &[OsString]) -> Result<(TopFlags, Vec<OsString>), String> {
     let mut flags = TopFlags::default();
     let mut i = 0usize;
     while i < raw.len() {
+        if let Some(res) = strip_config_eq_path(&raw[i]) {
+            flags.config = Some(res?);
+            i += 1;
+            continue;
+        }
         let Some(token) = raw[i].to_str() else {
             return Ok((flags, raw[i..].to_vec()));
         };
@@ -257,14 +394,6 @@ fn parse_top_flags(raw: &[OsString]) -> Result<(TopFlags, Vec<OsString>), String
                 flags.config = Some(PathBuf::from(val));
                 i += 2;
             }
-            other if other.starts_with("--config=") => {
-                let path_part = other.trim_start_matches("--config=");
-                if path_part.is_empty() {
-                    return Err("--config requires a non-empty path".to_owned());
-                }
-                flags.config = Some(PathBuf::from(path_part));
-                i += 1;
-            }
             other if other.starts_with('-') => {
                 return Err(format!(
                     "unknown top-level flag '{other}'; pass flags after the subcommand or run `myelum --help`"
@@ -285,7 +414,7 @@ pub fn emit_cli_error(message: &str) -> ExitCode {
 }
 
 const HELP_TEXT: &str = "\
-myelum — Unified local project memory, AST context packer, and optional System-1 reflex CLI
+myelum - Unified local project memory, AST context packer, and optional System-1 reflex CLI
 
 USAGE:
   myelum [TOP-LEVEL FLAGS] <COMMAND> [ARGS...]
@@ -316,3 +445,101 @@ REFLEX COMMANDS (myelum-reflex / decide; optional 'reflex' feature):
 MULTI-CALL COMPATIBILITY:
   Symlinking `engram`, `engram-lens`, or `decide` to `myelum` dispatches directly.
 ";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn os(items: &[&str]) -> Vec<OsString> {
+        items.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn resolves_lens_subcommand_past_global_flags() {
+        assert_eq!(
+            resolve_lens_subcommand(&os(&["http", "--loopback", "http://127.0.0.1:1/"])),
+            Some((0, "http"))
+        );
+        assert_eq!(
+            resolve_lens_subcommand(&os(&[
+                "--timeout-ms",
+                "1000",
+                "--max-bytes=4096",
+                "http-probe",
+                "--loopback"
+            ])),
+            Some((3, "http-probe"))
+        );
+        assert_eq!(resolve_lens_subcommand(&os(&["--", "http-probe"])), None);
+    }
+
+    #[test]
+    fn detects_visual_command_past_value_flags() {
+        assert!(requests_visual_command(&os(&[
+            "--config",
+            "/nonexistent.json",
+            "visual-check",
+            "--image",
+            "/tmp/x.png"
+        ])));
+        assert!(requests_visual_command(&os(&[
+            "--compact",
+            "--config=/nonexistent.json",
+            "check-ui",
+            "--image",
+            "/tmp/x.png"
+        ])));
+        assert!(!requests_visual_command(&os(&[
+            "--config",
+            "visual-check",
+            "route",
+            "--brief",
+            "hi"
+        ])));
+        assert!(!requests_visual_command(&os(&["--", "visual-check"])));
+    }
+
+    #[test]
+    fn has_offline_flag_ignores_config_values_and_post_double_dash() {
+        assert!(has_offline_flag(&os(&["--offline", "route"])));
+        assert!(has_offline_flag(&os(&[
+            "route",
+            "--offline",
+            "--brief",
+            "x"
+        ])));
+        assert!(!has_offline_flag(&os(&[
+            "--config",
+            "--offline",
+            "route",
+            "--brief",
+            "x"
+        ])));
+        assert!(!has_offline_flag(&os(&["route", "--", "--offline"])));
+    }
+
+    #[test]
+    fn empty_argv_does_not_panic() {
+        assert_eq!(run(Vec::new()), ExitCode::SUCCESS);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_config_eq_flag_does_not_bypass_visual_or_top_flags() {
+        use std::os::unix::ffi::OsStrExt;
+        let non_utf8_cfg = OsStr::from_bytes(b"--config=/tmp/\xff.json").to_os_string();
+        assert!(requests_visual_command(&[
+            non_utf8_cfg.clone(),
+            OsString::from("visual-check"),
+            OsString::from("--image"),
+            OsString::from("/tmp/x.png"),
+        ]));
+        let (flags, rest) =
+            parse_top_flags(&[non_utf8_cfg, OsString::from("doctor")]).expect("parse top flags");
+        assert_eq!(
+            flags.config,
+            Some(PathBuf::from(OsStr::from_bytes(b"/tmp/\xff.json")))
+        );
+        assert_eq!(rest, os(&["doctor"]));
+    }
+}

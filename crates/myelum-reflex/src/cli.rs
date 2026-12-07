@@ -8,8 +8,7 @@ use serde_json::Value;
 
 use crate::{
     Client, Config, DECIDE_ALLOW_CUSTOM_BASE_URL_ENV, DecisionRequest, Provider, Question,
-    WorkflowOptions, check_ui, offline_env_reason_with_env, rerank_engram, review_risk,
-    triage_memory,
+    WorkflowOptions, check_ui, rerank_engram, review_risk, triage_memory,
 };
 
 use crate::cli_io::{load_boot_packet, load_diff_input, read_text_arg};
@@ -236,11 +235,11 @@ pub fn execute_cli(cli: &Cli, injected_client: Option<&Client>) -> Result<(Value
         }
         None => {
             let allow_custom = cli.allow_custom_base_url;
-            let cfg = Config::load_with_env(cli.config.as_deref(), |name| {
+            let cfg = Config::load_with_os_env(cli.config.as_deref(), |name| {
                 if allow_custom && name == DECIDE_ALLOW_CUSTOM_BASE_URL_ENV {
-                    return Some("1".to_owned());
+                    return Some(std::ffi::OsString::from("1"));
                 }
-                std::env::var(name).ok()
+                std::env::var_os(name)
             })?;
             let cfg_offline = cfg.offline;
             let mut created = Client::new(cfg)?;
@@ -261,7 +260,7 @@ fn resolve_offline_reason(cli: &Cli, config_offline: bool) -> Option<String> {
     if cli.offline {
         return Some("offline mode enabled via --offline".to_owned());
     }
-    if let Some(reason) = offline_env_reason_with_env(|name| std::env::var(name).ok()) {
+    if let Some(reason) = myelum_core::offline_env_reason_with_env(|name| std::env::var_os(name)) {
         return Some(reason);
     }
     if let Some(reason) = check_command_no_egress(&cli.command).offline_reason() {
