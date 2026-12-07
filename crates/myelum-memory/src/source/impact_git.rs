@@ -275,6 +275,7 @@ fn truncate_to_last_commit_boundary(bytes: &[u8]) -> &[u8] {
     reason = "unit tests for bounded subprocess timeouts, drop cleanup, and byte-cap truncation"
 )]
 mod tests {
+    #[cfg(unix)]
     use super::*;
 
     #[cfg(unix)]

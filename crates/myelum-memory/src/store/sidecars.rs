@@ -912,6 +912,7 @@ mod tests {
         // temporarily widen `-wal` mode to 0644 (any pre-lock `verify_db_and_sidecars` would fail
         // immediately with PermissionDenied before ever waiting on `engram.db.close.lock`).
         let shm = sidecar_path(&paths.ledger_db, "-shm");
+        #[cfg(unix)]
         let wal = sidecar_path(&paths.ledger_db, "-wal");
         if shm.exists() {
             fs::remove_file(&shm).unwrap();

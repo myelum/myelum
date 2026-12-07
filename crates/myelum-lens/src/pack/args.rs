@@ -5,11 +5,9 @@ use clap::{
     builder::{OsStringValueParser, TypedValueParser as _},
     value_parser,
 };
-use std::{
-    ffi::{OsStr, OsString},
-    path::PathBuf,
-    str::FromStr,
-};
+#[cfg(unix)]
+use std::ffi::OsStr;
+use std::{ffi::OsString, path::PathBuf, str::FromStr};
 
 pub const DEFAULT_BUDGET_TOKENS: u32 = 2_500;
 
