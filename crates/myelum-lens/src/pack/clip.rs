@@ -317,6 +317,41 @@ mod tests {
     }
 
     #[test]
+    fn js_multiline_division_after_paren_never_clips_inside_block_comment() {
+        let js = "\
+// src/calc.js:1-12
+function sample(a, b) {
+  const value = (a + b)
+    / 2; /*
+    first line of the comment
+    second line of the comment
+    third line of the comment
+    fourth line of the comment
+  */
+  const extra = value * 2;
+  const more = extra + 1;
+  return more;
+}";
+        let block = PackedBlock::verbatim(js.to_owned(), 1, 12);
+        // Budget allows up through the middle of the block comment plus the full clip marker.
+        let avail = js.find("third line").unwrap_or(0) + 110;
+        assert!(avail < js.len());
+        let clipped = clip(&block, avail, "javascript", "src/calc.js");
+        assert!(
+            clipped.text.starts_with(
+                "// src/calc.js:1-12\nfunction sample(a, b) {\n  const value = (a + b)\n// [clipped: kept 2/12"
+            ),
+            "unexpected clip boundary: {}",
+            clipped.text
+        );
+        assert!(
+            !clipped.text.contains("first line of the comment"),
+            "clipped inside block comment: {}",
+            clipped.text
+        );
+    }
+
+    #[test]
     fn markers_shrink_to_fit_tiny_windows() {
         let block = rust_block();
         let header = "// src/lib.rs:10-33";

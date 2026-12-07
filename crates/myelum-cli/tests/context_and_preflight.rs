@@ -1083,6 +1083,33 @@ fn colon_filenames_resolve_identically_for_impact_and_packing() {
     let blast = section_of(str_at(&both, "text"), "Blast Radius");
     assert!(blast.contains("- src/a: "), "{blast}");
 
+    // When blast is truncated with mixed valid + colon paths, the impact recovery hint
+    // omits the colon filename so executing the hint succeeds against memory.
+    let tight_both = context_json(
+        &repo,
+        &data_dir,
+        &["--path", "src/a:foo", "--path", "src/a", "--budget", "30"],
+    );
+    let tight_hints = strings(&tight_both["expand_hints"]);
+    let impact_hint = tight_hints
+        .iter()
+        .find(|h| h.starts_with("myelum impact --blast "))
+        .unwrap_or_else(|| panic!("expected impact hint in {tight_hints:?}"));
+    assert!(
+        impact_hint.contains(" src/a") && !impact_hint.contains("src/a:foo"),
+        "{impact_hint}"
+    );
+    let impact_args: Vec<&str> = impact_hint.split_whitespace().skip(1).collect();
+    let impact_out = run_myelum(&repo, &data_dir, &impact_args);
+    assert!(
+        impact_out.status.success(),
+        "impact hint failed: {}\nstdout={}\nstderr={}",
+        impact_hint,
+        String::from_utf8_lossy(&impact_out.stdout),
+        String::from_utf8_lossy(&impact_out.stderr)
+    );
+    assert_eq!(parse_json(&impact_out)["ok"], true);
+
     let pre = run_myelum(
         &repo,
         &data_dir,

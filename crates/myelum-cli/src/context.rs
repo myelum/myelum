@@ -16,7 +16,8 @@ use clap::Parser;
 use engram::app::{AppDispatcher, SystemClock};
 use engram::contract::fields::validate_relative_path;
 use engram::contract::{
-    BootArgs, ImpactArgs, OperationV1, RequestBudget, RequestV1, WIRE_VERSION, validate_request,
+    BootArgs, ImpactArgs, MAX_IMPACT_PATHS, OperationV1, RequestBudget, RequestV1, WIRE_VERSION,
+    validate_request,
 };
 use engram::transport::cli_ops::resolve_bound_paths;
 use engram_lens::TargetSpec;
@@ -140,7 +141,7 @@ fn emit_context_output(payload: &Value, as_json: bool, compact: bool) -> ExitCod
 /// precedence packing uses, so `./src/lib.rs` and absolute in-root paths normalize to
 /// `src/lib.rs` and an existing `a:foo` is never misattributed to `a`. Paths outside the root
 /// or unrepresentable by memory's contract (such as colon filenames) are left out; duplicates
-/// are removed and order preserved.
+/// are removed, order is preserved, and the result is capped at `MAX_IMPACT_PATHS`.
 pub fn impact_paths_for(root: &Path, raw_paths: &[String]) -> Vec<String> {
     let Ok(canon_root) = root.canonicalize() else {
         return Vec::new();
@@ -156,6 +157,7 @@ pub fn impact_paths_for(root: &Path, raw_paths: &[String]) -> Vec<String> {
         })
         .filter(|path| validate_relative_path(path, "paths").is_ok())
         .filter(|path| seen.insert(path.clone()))
+        .take(MAX_IMPACT_PATHS)
         .collect()
 }
 
@@ -278,5 +280,21 @@ mod tests {
             impact_paths_for(root, &[esc_file.to_string_lossy().into_owned()]),
             Vec::<String>::new()
         );
+    }
+
+    #[test]
+    fn impact_paths_cap_at_max_impact_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let mut specs = Vec::new();
+        for idx in 0..(MAX_IMPACT_PATHS + 5) {
+            let name = format!("f{idx:02}.rs");
+            std::fs::write(root.join(&name), "pub fn f() {}\n").expect("write file");
+            specs.push(name);
+        }
+        let resolved = impact_paths_for(root, &specs);
+        assert_eq!(resolved.len(), MAX_IMPACT_PATHS);
+        assert_eq!(resolved.first().map(String::as_str), Some("f00.rs"));
+        assert_eq!(resolved.last().map(String::as_str), Some("f31.rs"));
     }
 }

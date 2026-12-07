@@ -60,6 +60,10 @@ struct Lexer {
     cond_parens: Vec<bool>,
     /// JS: the preceding token was a control-flow keyword expecting a `(...)` condition.
     pending_cond_kw: bool,
+    /// JS: last significant byte outside literals and comments, carried across lines.
+    prev: u8,
+    /// JS: whether `/` starts a regex literal rather than division, carried across lines.
+    allow_regex: bool,
 }
 
 impl Lexer {
@@ -77,6 +81,8 @@ impl Lexer {
             carry: Kind::Trivia,
             cond_parens: Vec::new(),
             pending_cond_kw: false,
+            prev: 0,
+            allow_regex: true,
         }
     }
 
@@ -97,9 +103,6 @@ impl Lexer {
         if !continuing && let Some(after) = self.attribute_start(b) {
             (i, in_attr) = (after, true);
         }
-        // Last significant byte outside literals and whether `/` starts a JS regex literal.
-        let mut prev = 0u8;
-        let mut allow_regex = true;
         let mut escaped_eol = false;
         while i < b.len() {
             match self.open {
@@ -163,8 +166,8 @@ impl Lexer {
             kind = Kind::Code;
             if let Some(len) = self.string_start(b, i) {
                 i += len;
-                prev = b'"';
-                allow_regex = false;
+                self.prev = b'"';
+                self.allow_regex = false;
                 self.pending_cond_kw = false;
             } else if self.lang == Lang::Js && is_name_byte(c) {
                 let start = i;
@@ -172,33 +175,33 @@ impl Lexer {
                     i += 1;
                 }
                 let word = &b[start..i];
-                let not_prop = prev != b'.';
-                allow_regex = not_prop && js_regex_keyword(word);
+                let not_prop = self.prev != b'.';
+                self.allow_regex = not_prop && js_regex_keyword(word);
                 self.pending_cond_kw = (not_prop && js_cond_keyword(word))
                     || (self.pending_cond_kw && word == b"await");
-                prev = b[i - 1];
-            } else if c == b'/' && self.lang == Lang::Js && allow_regex {
+                self.prev = b[i - 1];
+            } else if c == b'/' && self.lang == Lang::Js && self.allow_regex {
                 i = skip_regex(b, i);
-                prev = b'/';
-                allow_regex = false;
+                self.prev = b'/';
+                self.allow_regex = false;
                 self.pending_cond_kw = false;
             } else {
                 if self.lang == Lang::Js {
                     if c == b'(' {
                         self.cond_parens.push(self.pending_cond_kw);
                         self.pending_cond_kw = false;
-                        allow_regex = true;
+                        self.allow_regex = true;
                     } else if c == b')' {
-                        allow_regex = self.cond_parens.pop().unwrap_or(false);
+                        self.allow_regex = self.cond_parens.pop().unwrap_or(false);
                         self.pending_cond_kw = false;
                     } else {
-                        allow_regex = regex_allowed(c);
+                        self.allow_regex = regex_allowed(c);
                         self.pending_cond_kw = false;
                     }
                 } else {
-                    allow_regex = regex_allowed(c);
+                    self.allow_regex = regex_allowed(c);
                 }
-                prev = c;
+                self.prev = c;
                 i += 1;
             }
         }
@@ -510,9 +513,31 @@ mod tests {
             "  inside comment",
         ];
         assert_eq!(cut("javascript", &for_await_regex), 2);
-        // Plain expression paren still divides.
+        // Plain expression paren still divides, including across a line break.
         let expr_div = ["const r = (a + b) / 2; /*", "inside comment"];
         assert_eq!(cut("javascript", &expr_div), 1);
+        let multiline_expr_div = [
+            "function sample(a, b) {",
+            "  const value = (a + b)",
+            "    / 2; /*",
+            "    first line of the comment",
+            "    second line of the comment",
+        ];
+        assert_eq!(cut("javascript", &multiline_expr_div), 3);
+        let multiline_prop_div = [
+            "function sample(obj) {",
+            "  const value = obj.",
+            "    return / 2; /*",
+            "    inside comment",
+        ];
+        assert_eq!(cut("javascript", &multiline_prop_div), 3);
+        let multiline_if_regex = [
+            "function check(ok, value) {",
+            "  if (ok)",
+            "    /[\"]/.test(value); /*",
+            "    inside comment",
+        ];
+        assert_eq!(cut("javascript", &multiline_if_regex), 3);
     }
 
     #[test]

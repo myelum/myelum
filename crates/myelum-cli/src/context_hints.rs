@@ -6,6 +6,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use engram::contract::MAX_IMPACT_PATHS;
+use engram::contract::fields::validate_relative_path;
 use engram_lens::{ReadPage, estimate_tokens};
 
 use crate::context_ledger::{Assembled, dynamic_framing_tokens};
@@ -20,7 +22,8 @@ pub(super) struct HintInput<'a> {
     /// Root-relative `path` or `path:symbol` specs, in request order.
     pub specs: &'a [String],
     pub companions: &'a BTreeSet<String>,
-    pub target_files: &'a BTreeSet<String>,
+    /// Validated root-relative paths sent to `impact --blast` (order-preserving, capped at 32).
+    pub impact_paths: &'a [String],
     pub since: Option<&'a str>,
     /// Files whose packed content was degraded or omitted.
     pub clipped_files: &'a [String],
@@ -64,16 +67,25 @@ pub(super) fn expand_hints(packet: &Assembled, input: &HintInput<'_>) -> Vec<Str
         hints.push(format!("myelum boot --budget {budget}"));
     }
     if sections.blast.truncated {
-        let paths: Vec<String> = input.target_files.iter().map(|p| quote(p)).collect();
-        let sep = if input.target_files.iter().any(|p| p.starts_with('-')) {
-            "-- "
-        } else {
-            ""
-        };
-        hints.push(format!(
-            "myelum impact --blast --budget 8000 {sep}{}",
-            paths.join(" ")
-        ));
+        let valid: Vec<&str> = input
+            .impact_paths
+            .iter()
+            .map(String::as_str)
+            .filter(|path| validate_relative_path(path, "paths").is_ok())
+            .take(MAX_IMPACT_PATHS)
+            .collect();
+        if !valid.is_empty() {
+            let paths: Vec<String> = valid.iter().map(|p| quote(p)).collect();
+            let sep = if valid.iter().any(|p| p.starts_with('-')) {
+                "-- "
+            } else {
+                ""
+            };
+            hints.push(format!(
+                "myelum impact --blast --budget 8000 {sep}{}",
+                paths.join(" ")
+            ));
+        }
     }
     hints
 }
@@ -170,5 +182,77 @@ mod tests {
         assert_eq!(quote_path("-a:foo"), "./-a:foo");
         assert_eq!(quote_path("-my file.rs"), "'./-my file.rs'");
         assert_eq!(quote_path("src/lib.rs"), "src/lib.rs");
+    }
+
+    #[test]
+    fn blast_hint_filters_invalid_paths_caps_at_32_and_omits_when_empty() {
+        use crate::context_ledger::{Section, Sections, assemble};
+
+        let sections = Sections {
+            blast: Section {
+                text: "- src/a: 1 caller\n".to_owned(),
+                cap: 10,
+                truncated: true,
+                budget_clipped: true,
+            },
+            ..Sections::default()
+        };
+        let packet = assemble(String::new(), sections, 128);
+        let empty_set = BTreeSet::new();
+        let empty_pages = BTreeMap::new();
+
+        // Only invalid colon path -> blast hint omitted.
+        let invalid_only = vec!["src/a:foo".to_owned()];
+        let hints = expand_hints(
+            &packet,
+            &HintInput {
+                specs: &invalid_only,
+                companions: &empty_set,
+                impact_paths: &invalid_only,
+                since: None,
+                clipped_files: &[],
+                lens_target_hints: &[],
+                read_pages: &empty_pages,
+                code_full_tokens: 0,
+                skeleton_full_tokens: 0,
+            },
+        );
+        assert!(
+            hints.iter().all(|h| !h.starts_with("myelum impact ")),
+            "expected no impact hint for invalid-only paths: {hints:?}"
+        );
+
+        // Mixed valid + invalid + >32 paths -> invalid excluded, capped at 32.
+        let mut mixed = vec!["src/a:foo".to_owned()];
+        for idx in 0..(MAX_IMPACT_PATHS + 4) {
+            mixed.push(format!("src/f{idx:02}.rs"));
+        }
+        let hints = expand_hints(
+            &packet,
+            &HintInput {
+                specs: &mixed,
+                companions: &empty_set,
+                impact_paths: &mixed,
+                since: None,
+                clipped_files: &[],
+                lens_target_hints: &[],
+                read_pages: &empty_pages,
+                code_full_tokens: 0,
+                skeleton_full_tokens: 0,
+            },
+        );
+        let impact_hint = hints
+            .iter()
+            .find(|h| h.starts_with("myelum impact "))
+            .expect("impact hint");
+        assert!(!impact_hint.contains("src/a:foo"), "{impact_hint}");
+        let arg_paths: Vec<&str> = impact_hint
+            .split_whitespace()
+            .skip_while(|t| *t != "8000")
+            .skip(1)
+            .collect();
+        assert_eq!(arg_paths.len(), MAX_IMPACT_PATHS, "{impact_hint}");
+        assert_eq!(arg_paths.first().copied(), Some("src/f00.rs"));
+        assert_eq!(arg_paths.last().copied(), Some("src/f31.rs"));
     }
 }

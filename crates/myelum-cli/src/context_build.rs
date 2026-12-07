@@ -12,7 +12,7 @@ use std::str::FromStr;
 use engram_lens::{CallSiteLines, TargetSpec, estimate_tokens};
 use serde_json::{Value, json};
 
-use crate::context::ContextBuildParams;
+use crate::context::{ContextBuildParams, impact_paths_for};
 use crate::context_format::{
     BlastCallers, confine_existing_file, extract_blast_callers, format_blast_summary,
     format_hot_memories, format_pinned_memories,
@@ -69,6 +69,7 @@ pub fn build_context_from_memory(params: &ContextBuildParams<'_>) -> Result<Valu
     let hints = context_hints(
         &packet,
         &inputs,
+        params.paths,
         params.since,
         &report,
         &prelude.skeleton_report,
@@ -200,6 +201,7 @@ fn build_tail(
 fn context_hints(
     packet: &Assembled,
     inputs: &Inputs,
+    raw_paths: &[String],
     since: Option<&str>,
     code: &PackReport,
     skeletons: &PackReport,
@@ -215,6 +217,7 @@ fn context_hints(
             })
         })
         .collect();
+    let impact_paths = impact_paths_for(&inputs.root, raw_paths);
     let clipped_files: Vec<String> = [
         &code.degraded_targets,
         &skeletons.degraded_targets,
@@ -231,7 +234,7 @@ fn context_hints(
         &HintInput {
             specs: &specs,
             companions: &inputs.companions,
-            target_files: &inputs.target_files,
+            impact_paths: &impact_paths,
             since,
             clipped_files: &clipped_files,
             lens_target_hints: &code.target_hints,
