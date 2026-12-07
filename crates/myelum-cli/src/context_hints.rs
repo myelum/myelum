@@ -6,8 +6,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use engram::contract::MAX_IMPACT_PATHS;
 use engram::contract::fields::validate_relative_path;
+use engram::contract::{MAX_BUDGET_BYTES, MAX_BUDGET_TOKENS, MAX_IMPACT_PATHS};
 use engram_lens::{ReadPage, estimate_tokens};
 
 use crate::context_ledger::{Assembled, dynamic_framing_tokens};
@@ -16,6 +16,11 @@ const MAX_READ_HINTS: usize = 5;
 const MAX_BUDGET: usize = 1_000_000;
 /// Slack over the unbounded pack size for the packer's footer and caller reservations.
 const PACK_SLACK_TOKENS: usize = 48;
+/// Conservative per-batch byte budget for emitted `myelum impact` recovery hints so even very
+/// long paths stay well below `MAX_BUDGET_BYTES` (262,144 B) and never hit `budget_too_small`.
+const IMPACT_HINT_BATCH_BYTES: usize = 65_536;
+/// Fixed per-item overhead estimate (line budget, gates, caller wrapper) in impact JSON.
+const IMPACT_HINT_ITEM_OVERHEAD: usize = 2_000;
 
 /// What the caller asked for, plus what had to be left out.
 pub(super) struct HintInput<'a> {
@@ -76,7 +81,7 @@ pub(super) fn expand_hints(packet: &Assembled, input: &HintInput<'_>) -> Vec<Str
             .map(String::as_str)
             .filter(|path| validate_relative_path(path, "paths").is_ok())
             .collect();
-        for chunk in valid.chunks(MAX_IMPACT_PATHS) {
+        for chunk in impact_hint_chunks(&valid) {
             let paths: Vec<String> = chunk.iter().map(|p| quote(p)).collect();
             let sep = if chunk.iter().any(|p| p.starts_with('-')) {
                 "-- "
@@ -84,7 +89,7 @@ pub(super) fn expand_hints(packet: &Assembled, input: &HintInput<'_>) -> Vec<Str
                 ""
             };
             hints.push(format!(
-                "myelum impact --blast --budget 8000 {sep}{}",
+                "myelum impact --blast --budget {MAX_BUDGET_TOKENS} --budget-bytes {MAX_BUDGET_BYTES} {sep}{}",
                 paths.join(" ")
             ));
         }
@@ -142,6 +147,33 @@ fn rerun_command(input: &HintInput<'_>, budget: usize) -> String {
     );
     parts.push(format!("--budget {budget}"));
     parts.join(" ")
+}
+
+/// Split valid impact paths into batches respecting both `MAX_IMPACT_PATHS` (32) and a
+/// conservative serialized-size ceiling so long paths never overflow a single recovery command.
+fn impact_hint_chunks<'a>(valid: &[&'a str]) -> Vec<Vec<&'a str>> {
+    let mut chunks = Vec::new();
+    let mut cur = Vec::new();
+    let mut est_bytes = 0usize;
+    for &path in valid {
+        let item_est = path
+            .len()
+            .saturating_mul(2)
+            .saturating_add(IMPACT_HINT_ITEM_OVERHEAD);
+        if !cur.is_empty()
+            && (cur.len() >= MAX_IMPACT_PATHS
+                || est_bytes.saturating_add(item_est) > IMPACT_HINT_BATCH_BYTES)
+        {
+            chunks.push(std::mem::take(&mut cur));
+            est_bytes = 0;
+        }
+        cur.push(path);
+        est_bytes = est_bytes.saturating_add(item_est);
+    }
+    if !cur.is_empty() {
+        chunks.push(cur);
+    }
+    chunks
 }
 
 /// Quotes a path/spec argument and prefixes a leading `-` with `./` so Clap never parses it
@@ -253,14 +285,15 @@ mod tests {
         for h in &impact_hints {
             assert!(!h.contains("src/a:foo"), "{h}");
         }
+        let budget_bytes_str = MAX_BUDGET_BYTES.to_string();
         let first_paths: Vec<&str> = impact_hints[0]
             .split_whitespace()
-            .skip_while(|t| *t != "8000")
+            .skip_while(|t| *t != budget_bytes_str)
             .skip(1)
             .collect();
         let second_paths: Vec<&str> = impact_hints[1]
             .split_whitespace()
-            .skip_while(|t| *t != "8000")
+            .skip_while(|t| *t != budget_bytes_str)
             .skip(1)
             .collect();
         assert_eq!(first_paths.len(), MAX_IMPACT_PATHS);

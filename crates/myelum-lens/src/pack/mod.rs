@@ -15,6 +15,7 @@ mod hint;
 mod js_items;
 mod ladder;
 mod lexical;
+mod lexical_ts;
 mod omit;
 mod refs;
 mod report;

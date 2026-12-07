@@ -5,6 +5,10 @@
 //! attribute or decorator argument lists across lines, so a cut never lands inside any of them
 //! and never ends on trivia (blank lines, comments, attributes) that dangles without its item.
 
+use super::lexical_ts::{
+    js_clean_prefixes, js_cond_keyword, js_regex_keyword, regex_allowed, skip_regex,
+};
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Lang {
     Rust,
@@ -35,18 +39,50 @@ enum Kind {
     Trivia,
 }
 
+/// Precomputed clean cut lengths for every prefix `lines[..k]` of a block.
+pub(crate) struct CleanCuts {
+    prefixes: Vec<usize>,
+}
+
+impl CleanCuts {
+    /// Analyzes `lines` (index 0 is the location header) once so any prefix budget can query its
+    /// syntax-clean cut in O(1). For syntactically valid JS/TS/JSX/TSX blocks, uses tree-sitter
+    /// directly; otherwise falls back to the cross-line lexical scanner.
+    pub(crate) fn analyze(lines: &[&str], language: &str) -> Self {
+        if let Some(prefixes) = js_clean_prefixes(lines, language) {
+            return Self { prefixes };
+        }
+        let mut lexer = Lexer::new(language);
+        let mut prefixes = Vec::with_capacity(lines.len() + 1);
+        prefixes.push(1);
+        if !lines.is_empty() {
+            prefixes.push(1);
+        }
+        let mut best = 1;
+        for (idx, line) in lines.iter().enumerate().skip(1) {
+            if lexer.line(line.as_bytes()) == Kind::Code && lexer.is_clean() {
+                best = idx + 1;
+            }
+            prefixes.push(best);
+        }
+        Self { prefixes }
+    }
+
+    /// Clean cut length within `lines[..k]`, never below 1 (the header line).
+    pub(crate) fn cut_within(&self, k: usize) -> usize {
+        self.prefixes
+            .get(k)
+            .copied()
+            .unwrap_or_else(|| self.prefixes.last().copied().unwrap_or(1))
+    }
+}
+
 /// Number of leading `lines` (index 0 is the location header) to keep so the cut lands outside
 /// every string, block comment and attribute, right after the last line of real code. Never
 /// below 1, so a header that fits is always kept.
+#[cfg(test)]
 pub(crate) fn clean_cut(lines: &[&str], language: &str) -> usize {
-    let mut lexer = Lexer::new(language);
-    let mut best = 1;
-    for (idx, line) in lines.iter().enumerate().skip(1) {
-        if lexer.line(line.as_bytes()) == Kind::Code && lexer.is_clean() {
-            best = idx + 1;
-        }
-    }
-    best
+    CleanCuts::analyze(lines, language).cut_within(lines.len())
 }
 
 struct Lexer {
@@ -58,8 +94,12 @@ struct Lexer {
     carry: Kind,
     /// JS: open `(` stack marking whether each paren belongs to `if`/`while`/`for`/`with`.
     cond_parens: Vec<bool>,
+    /// JS: open `{` stack marking whether each brace opens an expression object literal.
+    brace_expr: Vec<bool>,
     /// JS: the preceding token was a control-flow keyword expecting a `(...)` condition.
     pending_cond_kw: bool,
+    /// JS: the preceding token expects a statement block (`else`/`do`/`try`/`finally`/`=>`).
+    expect_block_brace: bool,
     /// JS: last significant byte outside literals and comments, carried across lines.
     prev: u8,
     /// JS: whether `/` starts a regex literal rather than division, carried across lines.
@@ -80,7 +120,9 @@ impl Lexer {
             attr_depth: 0,
             carry: Kind::Trivia,
             cond_parens: Vec::new(),
+            brace_expr: Vec::new(),
             pending_cond_kw: false,
+            expect_block_brace: false,
             prev: 0,
             allow_regex: true,
         }
@@ -169,6 +211,7 @@ impl Lexer {
                 self.prev = b'"';
                 self.allow_regex = false;
                 self.pending_cond_kw = false;
+                self.expect_block_brace = false;
             } else if self.lang == Lang::Js && is_name_byte(c) {
                 let start = i;
                 while i < b.len() && is_name_byte(b[i]) {
@@ -179,35 +222,62 @@ impl Lexer {
                 self.allow_regex = not_prop && js_regex_keyword(word);
                 self.pending_cond_kw = (not_prop && js_cond_keyword(word))
                     || (self.pending_cond_kw && word == b"await");
+                self.expect_block_brace =
+                    not_prop && matches!(word, b"else" | b"do" | b"try" | b"finally");
                 self.prev = b[i - 1];
             } else if c == b'/' && self.lang == Lang::Js && self.allow_regex {
                 i = skip_regex(b, i);
                 self.prev = b'/';
                 self.allow_regex = false;
                 self.pending_cond_kw = false;
+                self.expect_block_brace = false;
             } else if self.lang == Lang::Js && matches!(pair, Some(b"++" | b"--")) {
                 // Postfix `++`/`--` keeps `allow_regex = false` (so `/` still divides);
                 // prefix `++`/`--` keeps `allow_regex = true`.
                 self.prev = c;
                 self.pending_cond_kw = false;
+                self.expect_block_brace = false;
+                i += 2;
+            } else if self.lang == Lang::Js && pair == Some(b"=>") {
+                self.prev = b'>';
+                self.allow_regex = true;
+                self.pending_cond_kw = false;
+                self.expect_block_brace = true;
                 i += 2;
             } else if self.lang == Lang::Js && b.get(i..i + 3) == Some(b"...") {
                 self.prev = b',';
                 self.allow_regex = true;
                 self.pending_cond_kw = false;
+                self.expect_block_brace = false;
                 i += 3;
             } else {
                 if self.lang == Lang::Js {
                     if c == b'(' {
                         self.cond_parens.push(self.pending_cond_kw);
                         self.pending_cond_kw = false;
+                        self.expect_block_brace = false;
                         self.allow_regex = true;
                     } else if c == b')' {
                         self.allow_regex = self.cond_parens.pop().unwrap_or(false);
                         self.pending_cond_kw = false;
+                        self.expect_block_brace = true;
+                    } else if c == b'{' {
+                        let is_expr = self.allow_regex
+                            && !self.expect_block_brace
+                            && !matches!(self.prev, 0 | b'{' | b'}' | b';' | b')');
+                        self.brace_expr.push(is_expr);
+                        self.pending_cond_kw = false;
+                        self.expect_block_brace = false;
+                        self.allow_regex = true;
+                    } else if c == b'}' {
+                        let is_expr = self.brace_expr.pop().unwrap_or(false);
+                        self.allow_regex = !is_expr;
+                        self.pending_cond_kw = false;
+                        self.expect_block_brace = false;
                     } else {
                         self.allow_regex = regex_allowed(c);
                         self.pending_cond_kw = false;
+                        self.expect_block_brace = false;
                     }
                 } else {
                     self.allow_regex = regex_allowed(c);
@@ -356,53 +426,6 @@ fn char_literal_len(b: &[u8], i: usize) -> Option<usize> {
         _ => 4,
     };
     (b.get(i + 1 + width) == Some(&b'\'')).then_some(width + 2)
-}
-
-/// A `/` after an operator, opener or line start begins a JS regex literal, not a division.
-fn regex_allowed(prev: u8) -> bool {
-    prev == 0 || b"(,=:[!&|?{};+-*/%<>~^".contains(&prev)
-}
-
-/// JS keywords that introduce an expression, so a following `/` begins a regex literal.
-fn js_regex_keyword(word: &[u8]) -> bool {
-    matches!(
-        word,
-        b"return"
-            | b"case"
-            | b"throw"
-            | b"in"
-            | b"instanceof"
-            | b"typeof"
-            | b"void"
-            | b"delete"
-            | b"new"
-            | b"yield"
-            | b"await"
-            | b"of"
-            | b"else"
-            | b"do"
-    )
-}
-
-/// JS control-flow keywords whose `(...)` header can be followed directly by a regex statement.
-fn js_cond_keyword(word: &[u8]) -> bool {
-    matches!(word, b"if" | b"while" | b"for" | b"with")
-}
-
-/// Skips a one-line JS regex literal; an unterminated one is treated as a lone `/`.
-fn skip_regex(b: &[u8], start: usize) -> usize {
-    let (mut i, mut class) = (start + 1, false);
-    while i < b.len() {
-        match b[i] {
-            b'\\' => i += 1,
-            b'[' => class = true,
-            b']' => class = false,
-            b'/' if !class => return i + 1,
-            _ => {}
-        }
-        i += 1;
-    }
-    start + 1
 }
 
 #[cfg(test)]
@@ -575,6 +598,29 @@ mod tests {
             "  inside comment",
         ];
         assert_eq!(cut("javascript", &postfix_plus_regex), 2);
+        // Object-literal `{}` ends an expression, so `/` divides; statement block `{}` allows regex.
+        let obj_div = [
+            "function sample() {",
+            "  const y = {} / 2; /*",
+            "  inside comment",
+        ];
+        assert_eq!(cut("javascript", &obj_div), 2);
+        let obj_div_closed = [
+            "function sample() {",
+            "  const y = { a: 1 } / 2; /*",
+            "  inside comment",
+            "  */",
+            "  return y;",
+            "}",
+        ];
+        assert_eq!(cut("javascript", &obj_div_closed), 7);
+        let block_then_regex = [
+            "function sample(ok, s) {",
+            "  if (ok) { run(); }",
+            "  /[\"]/.test(s); /*",
+            "  inside comment",
+        ];
+        assert_eq!(cut("javascript", &block_then_regex), 3);
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! Reads `myelum-memory` (`boot` + `impact --blast`) over ONE shared strict read-only
 //! ledger open and hands both to `context_build` under a single unified token budget.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -16,8 +16,8 @@ use clap::Parser;
 use engram::app::{AppDispatcher, SystemClock};
 use engram::contract::fields::validate_relative_path;
 use engram::contract::{
-    BootArgs, ImpactArgs, MAX_IMPACT_PATHS, OperationV1, RequestBudget, RequestV1, WIRE_VERSION,
-    validate_request,
+    BootArgs, ImpactArgs, MAX_BUDGET_BYTES, MAX_BUDGET_TOKENS, MAX_IMPACT_PATHS, OperationV1,
+    RequestBudget, RequestV1, WIRE_VERSION, validate_request,
 };
 use engram::transport::cli_ops::resolve_bound_paths;
 use engram_lens::TargetSpec;
@@ -191,70 +191,112 @@ pub fn dispatch_on(
     })
 }
 
-/// Dispatch `impact --blast` in batches of `MAX_IMPACT_PATHS` on one already-open dispatcher so
-/// requests with more than 32 valid targets get full blast coverage while each wire request obeys
-/// memory's 32-path limit.
+/// Dispatch `impact --blast` in batches of at most `MAX_IMPACT_PATHS` on one already-open
+/// dispatcher using the server ceiling budget. Any batch that still hits `budget_too_small` is
+/// split in half and retried; failures never abort remaining batches; both `data.items` and
+/// `data.unknown` are merged in request order across all successful batches.
 pub fn dispatch_impact_batched(dispatcher: &mut AppDispatcher, impact_paths: &[String]) -> Value {
-    if impact_paths.len() <= MAX_IMPACT_PATHS {
+    let budget = RequestBudget {
+        tokens: Some(MAX_BUDGET_TOKENS),
+        bytes: Some(MAX_BUDGET_BYTES),
+    };
+    dispatch_impact_with_budget(dispatcher, impact_paths, budget)
+}
+
+fn dispatch_impact_with_budget(
+    dispatcher: &mut AppDispatcher,
+    impact_paths: &[String],
+    budget: RequestBudget,
+) -> Value {
+    if impact_paths.is_empty() {
         return dispatch_on(
             dispatcher,
             OperationV1::Impact(ImpactArgs {
-                paths: impact_paths.to_vec(),
+                paths: Vec::new(),
                 blast: true,
             }),
-            RequestBudget::default(),
+            budget,
         );
     }
-    let mut chunks = impact_paths.chunks(MAX_IMPACT_PATHS);
-    let first = chunks.next().unwrap_or(&[]);
-    let mut merged = dispatch_on(
-        dispatcher,
-        OperationV1::Impact(ImpactArgs {
-            paths: first.to_vec(),
-            blast: true,
-        }),
-        RequestBudget::default(),
-    );
-    if merged.get("ok").and_then(Value::as_bool) != Some(true) {
-        return merged;
-    }
-    let mut truncated = merged
-        .get("truncated")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let mut all_items = merged
-        .pointer_mut("/data/items")
-        .and_then(Value::as_array_mut)
-        .map(std::mem::take)
-        .unwrap_or_default();
-    for chunk in chunks {
-        let next = dispatch_on(
+    let mut queue: VecDeque<&[String]> = impact_paths.chunks(MAX_IMPACT_PATHS).collect();
+    let mut first_ok: Option<Value> = None;
+    let mut first_err: Option<Value> = None;
+    let mut all_items: Vec<Value> = Vec::new();
+    let mut all_unknown: Vec<Value> = Vec::new();
+    let mut seen_unknown: BTreeSet<String> = BTreeSet::new();
+    let mut truncated = false;
+    let mut any_failed = false;
+
+    while let Some(chunk) = queue.pop_front() {
+        let resp = dispatch_on(
             dispatcher,
             OperationV1::Impact(ImpactArgs {
                 paths: chunk.to_vec(),
                 blast: true,
             }),
-            RequestBudget::default(),
+            budget.clone(),
         );
-        if next.get("ok").and_then(Value::as_bool) != Some(true) {
-            truncated = true;
+        if resp.get("ok").and_then(Value::as_bool) == Some(true) {
+            truncated |= resp
+                .get("truncated")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if let Some(items) = resp.pointer("/data/items").and_then(Value::as_array) {
+                all_items.extend(items.iter().cloned());
+            }
+            extend_unique_unknowns(&resp, &mut seen_unknown, &mut all_unknown);
+            if first_ok.is_none() {
+                first_ok = Some(resp);
+            }
             continue;
         }
-        truncated |= next
-            .get("truncated")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        if let Some(items) = next.pointer("/data/items").and_then(Value::as_array) {
-            all_items.extend(items.iter().cloned());
+        let is_budget_err =
+            resp.pointer("/error/code").and_then(Value::as_str) == Some("budget_too_small");
+        if is_budget_err && chunk.len() > 1 {
+            let mid = chunk.len() / 2;
+            queue.push_front(&chunk[mid..]);
+            queue.push_front(&chunk[..mid]);
+            continue;
+        }
+        any_failed = true;
+        truncated = true;
+        if first_err.is_none() {
+            first_err = Some(resp);
         }
     }
+
+    let Some(mut merged) = first_ok else {
+        return first_err.unwrap_or_else(|| {
+            json!({
+                "v": WIRE_VERSION,
+                "ok": false,
+                "error": { "code": "internal_error", "message": "impact dispatch produced no result" }
+            })
+        });
+    };
     if let Some(data) = merged.get_mut("data").and_then(Value::as_object_mut) {
         data.insert("items".to_owned(), Value::Array(all_items));
+        if all_unknown.is_empty() {
+            data.remove("unknown");
+        } else {
+            data.insert("unknown".to_owned(), Value::Array(all_unknown));
+        }
     }
     if let Some(obj) = merged.as_object_mut() {
-        obj.insert("truncated".to_owned(), Value::Bool(truncated));
+        obj.insert("truncated".to_owned(), Value::Bool(truncated || any_failed));
     }
     merged
+}
+
+fn extend_unique_unknowns(resp: &Value, seen: &mut BTreeSet<String>, out: &mut Vec<Value>) {
+    let Some(unknowns) = resp.pointer("/data/unknown").and_then(Value::as_array) else {
+        return;
+    };
+    for entry in unknowns {
+        if entry.as_str().is_none_or(|s| seen.insert(s.to_owned())) {
+            out.push(entry.clone());
+        }
+    }
 }
 
 /// Run `boot` and `impact --blast` over ONE shared strict read-only ledger open.
@@ -354,5 +396,83 @@ mod tests {
         assert_eq!(resolved.len(), MAX_IMPACT_PATHS + 5);
         assert_eq!(resolved.first().map(String::as_str), Some("f00.rs"));
         assert_eq!(resolved.last().map(String::as_str), Some("f36.rs"));
+    }
+
+    #[test]
+    fn batched_impact_splits_budget_failures_and_merges_later_unknowns() {
+        use engram::app::Capabilities;
+        use engram::store::ledger::LedgerStore;
+        use engram::store::{build_project_paths, compute_project_key, compute_root_id};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("repo");
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(repo.join("src")).expect("mkdir src");
+        std::fs::create_dir_all(&data_dir).expect("mkdir data");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700))
+                .expect("chmod 0700 data_dir");
+        }
+        let long_seg = "long_module_segment_".repeat(5);
+        std::fs::create_dir_all(repo.join("src").join(&long_seg)).expect("mkdir long");
+
+        let mut paths = Vec::new();
+        for idx in 0..34 {
+            let rel = format!("src/{long_seg}/file_{idx:02}.rs");
+            std::fs::write(
+                repo.join(&rel),
+                format!("pub fn f_{idx}() -> usize {{ {idx} }}\n"),
+            )
+            .expect("write long file");
+            paths.push(rel);
+        }
+        // Entry #35 (in batch 2) is a live outward-pointing symlink (`data.unknown` in memory).
+        #[cfg(unix)]
+        let _outside = {
+            let outside = tempfile::tempdir().expect("outside tempdir");
+            let ext = outside.path().join("outside.rs");
+            std::fs::write(&ext, "pub fn ext() {}\n").expect("write outside");
+            std::os::unix::fs::symlink(&ext, repo.join("src/escape_batch_two.rs"))
+                .expect("symlink outside");
+            paths.push("src/escape_batch_two.rs".to_owned());
+            outside
+        };
+
+        let canon_repo = repo.canonicalize().expect("canon repo");
+        let key = compute_project_key(None, &canon_repo);
+        let root_id = compute_root_id(&canon_repo);
+        let project_paths = build_project_paths(data_dir, key, root_id, canon_repo);
+        LedgerStore::init_or_register_root(&project_paths, 1_795_700_000).expect("init ledger");
+        let mut dispatcher = AppDispatcher::open(
+            project_paths,
+            Capabilities::read_only(),
+            Arc::new(SystemClock),
+        )
+        .expect("open dispatcher");
+
+        // Tight budget forces `budget_too_small` on full 32-path first batch AND later batch;
+        // halving recovers every valid item and preserves `data.unknown` from batch 2.
+        let tight_budget = RequestBudget {
+            tokens: Some(400),
+            bytes: Some(2_400),
+        };
+        let resp = dispatch_impact_with_budget(&mut dispatcher, &paths, tight_budget);
+        assert_eq!(resp["ok"], true, "{resp}");
+        let items = resp
+            .pointer("/data/items")
+            .and_then(Value::as_array)
+            .expect("items array");
+        assert_eq!(items.len(), 34, "{resp}");
+        #[cfg(unix)]
+        {
+            let unknowns: Vec<&str> = resp
+                .pointer("/data/unknown")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            assert_eq!(unknowns, ["src/escape_batch_two.rs"], "{resp}");
+        }
     }
 }

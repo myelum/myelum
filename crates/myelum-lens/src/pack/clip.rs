@@ -7,7 +7,7 @@
 
 use super::fold::PackedBlock;
 use super::hint::ReadPages;
-use super::lexical::clean_cut;
+use super::lexical::CleanCuts;
 use super::sig::line_range;
 
 /// An oversized block cut to fit, with the number of its source lines no longer shown.
@@ -83,6 +83,7 @@ pub(crate) fn clip_block(
     } else {
         &[Tier::Counts, Tier::Bare]
     };
+    let cuts = CleanCuts::analyze(&lines, language);
     // Each tier keeps the longest syntax-clean prefix its marker leaves room for, and only counts
     // when it still has a marker at that final cut (the lines the cut drops pay for any longer
     // `read` page). The most informative tier wins unless it keeps no body line while a shorter
@@ -91,7 +92,7 @@ pub(crate) fn clip_block(
         .iter()
         .filter_map(|&tier| {
             let k = longest_prefix(tier, cp, &prefix_len, avail, body_total, prov.as_ref())?;
-            let cut = clean_cut(&lines[..k], language);
+            let cut = cuts.cut_within(k);
             Some((
                 cut,
                 marker_text(tier, cp, cut - 1, body_total, prov.as_ref())?,
@@ -378,6 +379,37 @@ function sample(a, b) {
             assert!(
                 !clipped.text.contains("first line of comment"),
                 "op={op} cross={cross_line}: clipped inside comment: {}",
+                clipped.text
+            );
+        }
+    }
+
+    #[test]
+    fn js_object_literal_division_never_clips_inside_block_comment() {
+        for expr in [
+            "  const y = {} / 2; /*",
+            "  const y = { a: 1 } / 2; /*",
+            "  const y = {}\n    / 2; /*",
+        ] {
+            let js = format!(
+                "// src/obj.js:1-14\nfunction sample() {{\n{expr}\n    first line of comment\n    second line of comment\n    third line of comment\n    fourth line of comment\n  */\n  const extra = y * 2;\n  const more = extra + 1;\n  return more;\n}}"
+            );
+            let total = js.lines().count() - 1;
+            let block = PackedBlock::verbatim(js.clone(), 1, total);
+            let avail = js.find("third line").unwrap_or(0) + 110;
+            assert!(avail < js.len(), "expr={expr}");
+            let clipped = clip(&block, avail, "javascript", "src/obj.js");
+            let expected_kept = if expr.contains('\n') { 2 } else { 1 };
+            assert!(
+                clipped
+                    .text
+                    .contains(&format!("// [clipped: kept {expected_kept}/{total}")),
+                "expr={expr}: {}",
+                clipped.text
+            );
+            assert!(
+                !clipped.text.contains("first line of comment"),
+                "expr={expr}: clipped inside comment: {}",
                 clipped.text
             );
         }

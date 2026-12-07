@@ -1319,4 +1319,36 @@ fn impact_batches_33_valid_targets_across_context_and_preflight_pack() {
         );
         assert_eq!(parse_json(&out)["ok"], true);
     }
+
+    // `preflight` (without `--pack`) preserves `data.unknown` entries after the first 32 paths.
+    #[cfg(unix)]
+    {
+        let outside = TempDir::new().expect("outside tempdir");
+        let ext = outside.path().join("ext.rs");
+        fs::write(&ext, "pub fn ext() {}\n").expect("write ext");
+        std::os::unix::fs::symlink(&ext, repo.join("src/escape_batch_two.rs"))
+            .expect("symlink ext");
+        let mut pre_unknown_args = vec!["preflight".to_owned(), "--offline".to_owned()];
+        for f in &files {
+            pre_unknown_args.push("--path".to_owned());
+            pre_unknown_args.push(f.clone());
+        }
+        pre_unknown_args.push("--path".to_owned());
+        pre_unknown_args.push("src/escape_batch_two.rs".to_owned());
+        let pre_unknown_refs: Vec<&str> = pre_unknown_args.iter().map(String::as_str).collect();
+        let pre_unknown = parse_json(&run_myelum(&repo, &data_dir, &pre_unknown_refs));
+        assert_eq!(pre_unknown["impact"]["ok"], true, "{pre_unknown}");
+        assert_eq!(
+            pre_unknown["impact"]["data"]["items"]
+                .as_array()
+                .map(Vec::len),
+            Some(33),
+            "{pre_unknown}"
+        );
+        assert_eq!(
+            strings(&pre_unknown["impact"]["data"]["unknown"]),
+            ["src/escape_batch_two.rs"],
+            "{pre_unknown}"
+        );
+    }
 }
