@@ -10,6 +10,10 @@ use std::path::{Path, PathBuf};
 use engram_lens::CallSiteLines;
 use serde_json::Value;
 
+use crate::context_diag::{
+    append_impact_diagnostics, boot_error_note, fit_blast_lines, is_budget_error_code,
+    is_truncated_packet, packet_error, try_push_line,
+};
 use crate::context_ledger::Section;
 
 const MAX_CO_CHANGED: usize = 5;
@@ -56,10 +60,7 @@ pub(super) fn format_hot_memories(
     let mut lines = Vec::new();
     let boot_err = packet_error(Some(boot));
     if let Some((code, msg)) = boot_err {
-        lines.push(format!(
-            "- note: memory boot unavailable ({code}): {}",
-            collapse_ws(msg)
-        ));
+        lines.push(boot_error_note(code, msg, budget_tokens));
     }
     for item in array_at(Some(boot), "/data/hot") {
         if item.get("pinned").and_then(Value::as_bool) == Some(true) {
@@ -117,93 +118,21 @@ pub(super) fn format_blast_summary(
     omitted_paths: &[String],
     budget_tokens: usize,
 ) -> (Section, bool) {
-    let mut lines = Vec::new();
-    let diag = append_impact_diagnostics(impact, omitted_paths, &mut lines);
+    let mut diag_lines = Vec::new();
+    let diag = append_impact_diagnostics(impact, omitted_paths, &mut diag_lines);
+    let mut item_lines = Vec::new();
     let mut capped = false;
     for item in array_at(impact, "/data/items") {
-        capped |= append_blast_item_lines(item, &mut lines);
+        capped |= append_blast_item_lines(item, &mut item_lines);
     }
-    append_gate_lines(impact, &mut lines);
-    let mut section = lines_section(lines.into_iter(), budget_tokens);
+    append_gate_lines(impact, &mut item_lines);
+    let mut section = fit_blast_lines(&diag_lines, item_lines, budget_tokens);
     if diag.budget_err {
         section.mark_budget_clipped();
     }
     let recoverable = !diag.non_budget_err && (diag.partial || capped || section.budget_clipped);
     section.truncated |= diag.incomplete || capped;
     (section, recoverable)
-}
-
-#[derive(Default)]
-struct ImpactDiagnostics {
-    partial: bool,
-    budget_err: bool,
-    non_budget_err: bool,
-    incomplete: bool,
-}
-
-fn append_impact_diagnostics(
-    impact: Option<&Value>,
-    omitted_paths: &[String],
-    lines: &mut Vec<String>,
-) -> ImpactDiagnostics {
-    let mut diag = ImpactDiagnostics::default();
-    if let Some((code, msg)) = packet_error(impact) {
-        lines.push(format!(
-            "- note: impact unavailable ({code}): {}",
-            collapse_ws(msg)
-        ));
-        if is_budget_error_code(code) {
-            diag.budget_err = true;
-        } else {
-            diag.non_budget_err = true;
-        }
-        diag.incomplete = true;
-    } else if impact.is_none() && omitted_paths.is_empty() {
-        lines.push("- note: impact unavailable; blast coverage is absent".to_owned());
-        diag.non_budget_err = true;
-        diag.incomplete = true;
-    }
-    if is_truncated_packet(impact) {
-        lines
-            .push("- note: impact packet truncated; caller/co-change lists are partial".to_owned());
-        diag.partial = true;
-        diag.incomplete = true;
-    }
-    if !omitted_paths.is_empty() {
-        lines.push(format!(
-            "- note: impact omitted unrepresentable path(s): {}; blast coverage is partial",
-            omitted_paths.join(", ")
-        ));
-        diag.incomplete = true;
-    }
-    let unknown = impact_unknown_paths(impact);
-    if !unknown.is_empty() {
-        lines.push(format!(
-            "- note: impact unknown path(s): {}; blast coverage is partial",
-            unknown.join(", ")
-        ));
-        diag.incomplete = true;
-    }
-    let failed = impact_failed_paths(impact);
-    if !failed.is_empty() {
-        let labels: Vec<String> = failed
-            .iter()
-            .map(|entry| {
-                let path = str_of(entry, "path");
-                let code = str_of(entry, "code");
-                if is_budget_error_code(code) {
-                    diag.budget_err = true;
-                }
-                format!("{path} ({code})")
-            })
-            .collect();
-        lines.push(format!(
-            "- note: impact failed path(s): {}; blast coverage is partial",
-            labels.join(", ")
-        ));
-        diag.incomplete = true;
-    }
-    diag
 }
 
 /// Returns true when a display cap left out callers or co-changed files.
@@ -351,23 +280,16 @@ pub(super) fn confine_existing_file(raw: &Path, canon_root: &Path) -> Option<Str
     )
 }
 
-/// Keep whole leading lines that fit `budget_tokens`; report any that did not.
 fn lines_section(lines: impl Iterator<Item = String>, budget_tokens: usize) -> Section {
     let mut section = Section {
         cap: budget_tokens,
         ..Section::default()
     };
     for line in lines {
-        let sep = usize::from(!section.text.is_empty());
-        let next = section.text.len().saturating_add(sep + line.len());
-        if next.div_ceil(4) > budget_tokens {
+        if !try_push_line(&mut section, &line, budget_tokens) {
             section.mark_budget_clipped();
             break;
         }
-        if !section.text.is_empty() {
-            section.text.push('\n');
-        }
-        section.text.push_str(&line);
     }
     section
 }
@@ -382,57 +304,6 @@ fn array_at<'a>(value: Option<&'a Value>, pointer: &str) -> impl Iterator<Item =
 
 fn str_of<'a>(item: &'a Value, key: &str) -> &'a str {
     item.get(key).and_then(Value::as_str).unwrap_or("")
-}
-
-pub(super) fn is_budget_error_code(code: &str) -> bool {
-    matches!(code, "budget_too_small" | "pins_over_budget")
-}
-
-pub(super) fn packet_error(packet: Option<&Value>) -> Option<(&str, &str)> {
-    let val = packet?;
-    let is_err =
-        val.get("ok").and_then(Value::as_bool) == Some(false) || val.get("error").is_some();
-    if !is_err {
-        return None;
-    }
-    let code = val
-        .pointer("/error/code")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown_error");
-    let msg = val
-        .pointer("/error/message")
-        .and_then(Value::as_str)
-        .or_else(|| val.get("error").and_then(Value::as_str))
-        .unwrap_or("memory operation failed");
-    Some((code, msg))
-}
-
-pub(super) fn packet_error_json(packet: Option<&Value>) -> Value {
-    match packet_error(packet) {
-        Some((code, msg)) => serde_json::json!({
-            "code": code,
-            "message": collapse_ws(msg),
-        }),
-        None => Value::Null,
-    }
-}
-
-pub(super) fn impact_unknown_paths(impact: Option<&Value>) -> Vec<String> {
-    array_at(impact, "/data/unknown")
-        .filter_map(Value::as_str)
-        .map(str::to_owned)
-        .collect()
-}
-
-pub(super) fn impact_failed_paths(impact: Option<&Value>) -> Vec<Value> {
-    array_at(impact, "/data/failed").cloned().collect()
-}
-
-fn is_truncated_packet(packet: Option<&Value>) -> bool {
-    packet
-        .and_then(|v| v.get("truncated"))
-        .and_then(Value::as_bool)
-        == Some(true)
 }
 
 fn collapse_ws(raw: &str) -> String {
@@ -563,6 +434,54 @@ mod tests {
                 .contains("impact failed path(s): src/bad:x (invalid_input)"),
             "{}",
             blast_partial.text
+        );
+    }
+
+    #[test]
+    fn long_diagnostic_lists_stay_bounded_and_preserve_valid_blast_results() {
+        let many_unknowns: Vec<String> = (0..40)
+            .map(|i| format!("src/very_long_directory_segment_alpha_beta/unknown_{i:02}.rs"))
+            .collect();
+        let impact = json!({
+            "ok": true,
+            "truncated": false,
+            "data": {
+                "items": [{
+                    "path": "src/a.rs",
+                    "callers": [{ "path": "src/c.rs", "line": 7, "symbol": "f" }],
+                    "gates": [gate("required", "cargo test")]
+                }],
+                "unknown": many_unknowns
+            }
+        });
+        // Medium tight budget: capped unknown list (+37 more) AND valid item/gate all appear.
+        let (med, _) = format_blast_summary(Some(&impact), &[], 100);
+        assert!(med.truncated, "{}", med.text);
+        assert!(med.text.contains("(+37 more)"), "{}", med.text);
+        assert!(
+            med.text.contains("- src/a.rs: direct_callers=1"),
+            "{}",
+            med.text
+        );
+        assert!(
+            med.text.contains("- gate(required): cargo test"),
+            "{}",
+            med.text
+        );
+
+        // Very tight budget where full diagnostic line overflows: compact fallback + valid item
+        // STILL both appear instead of hiding both.
+        let (tight, _) = format_blast_summary(Some(&impact), &[], 20);
+        assert!(tight.truncated && tight.budget_clipped, "{}", tight.text);
+        assert!(
+            tight.text.contains("- note: impact unknown paths (40)"),
+            "{}",
+            tight.text
+        );
+        assert!(
+            tight.text.contains("- src/a.rs: direct_callers=1"),
+            "{}",
+            tight.text
         );
     }
 }

@@ -1389,6 +1389,38 @@ fn impact_batches_33_valid_targets_across_context_and_preflight_pack() {
     assert_eq!(failed.len(), 1, "{pre_invalid}");
     assert_eq!(failed[0]["path"], "src/bad:path");
     assert_eq!(failed[0]["code"], "invalid_input");
+
+    // `preflight` (without `--pack`) isolates a secret-screened path in batch 1 without
+    // echoing the secret or discarding valid siblings in batch 1 or batch 2.
+    let secret = "ghp_0123456789abcdef0123456789abcdef0123";
+    let mut pre_secret_args = vec![
+        "preflight".to_owned(),
+        "--offline".to_owned(),
+        "--path".to_owned(),
+        format!("src/{secret}.rs"),
+    ];
+    for f in &files {
+        pre_secret_args.push("--path".to_owned());
+        pre_secret_args.push(f.clone());
+    }
+    let pre_secret_refs: Vec<&str> = pre_secret_args.iter().map(String::as_str).collect();
+    let pre_secret = parse_json(&run_myelum(&repo, &data_dir, &pre_secret_refs));
+    assert!(!pre_secret.to_string().contains(secret), "{pre_secret}");
+    assert_eq!(pre_secret["impact"]["ok"], true, "{pre_secret}");
+    assert_eq!(pre_secret["impact"]["truncated"], true, "{pre_secret}");
+    assert_eq!(
+        pre_secret["impact"]["data"]["items"]
+            .as_array()
+            .map(Vec::len),
+        Some(33),
+        "{pre_secret}"
+    );
+    let sec_failed = pre_secret["impact"]["data"]["failed"]
+        .as_array()
+        .expect("secret data.failed");
+    assert_eq!(sec_failed.len(), 1, "{pre_secret}");
+    assert_eq!(sec_failed[0]["path"], "<redacted:secret_blocked>");
+    assert_eq!(sec_failed[0]["code"], "secret_blocked");
 }
 
 #[test]
@@ -1477,6 +1509,18 @@ fn context_surfaces_unregistered_root_and_per_path_impact_hints_recover_capped_c
         "index failed: {}",
         String::from_utf8_lossy(&idx.stderr)
     );
+    // Verify the emitted `migration_required` recovery command is directly executable.
+    let mig_out = run_myelum(
+        &repo,
+        &data_dir,
+        &["memory", "migrate", "--backup-dir", ".engram/backups"],
+    );
+    assert!(
+        mig_out.status.success(),
+        "migrate hint failed: {}",
+        String::from_utf8_lossy(&mig_out.stderr)
+    );
+    assert_eq!(parse_json(&mig_out)["ok"], true);
 
     // 3. With 7 callers (>5 display cap) on each of two files, per-path impact hints recover
     // every caller with `ok: true` and `truncated: false`.

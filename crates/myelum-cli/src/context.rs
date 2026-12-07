@@ -15,6 +15,7 @@ use std::time::Instant;
 use clap::Parser;
 use engram::app::{AppDispatcher, SystemClock};
 use engram::contract::fields::validate_relative_path;
+use engram::contract::secrets::detect_secret;
 use engram::contract::{
     BootArgs, ImpactArgs, MAX_BUDGET_BYTES, MAX_BUDGET_TOKENS, MAX_IMPACT_PATHS, OperationV1,
     RequestBudget, RequestV1, WIRE_VERSION, validate_request,
@@ -237,13 +238,15 @@ impl ImpactMerge {
 
     fn finish(self) -> Value {
         let Some(mut merged) = self.first_ok else {
-            return self.first_err.unwrap_or_else(|| {
+            let mut err = self.first_err.unwrap_or_else(|| {
                 json!({
                     "v": WIRE_VERSION,
                     "ok": false,
                     "error": { "code": "internal_error", "message": "impact dispatch produced no result" }
                 })
             });
+            attach_failed_details(&mut err, self.failed);
+            return err;
         };
         if let Some(data) = merged.get_mut("data").and_then(Value::as_object_mut) {
             data.insert("items".to_owned(), Value::Array(self.items));
@@ -307,8 +310,10 @@ fn dispatch_impact_with_budget(
             continue;
         }
         let err_code = resp.pointer("/error/code").and_then(Value::as_str);
-        if matches!(err_code, Some("budget_too_small" | "invalid_input"))
-            && split_chunk(chunk, &mut queue)
+        if matches!(
+            err_code,
+            Some("budget_too_small" | "invalid_input" | "secret_blocked")
+        ) && split_chunk(chunk, &mut queue)
         {
             continue;
         }
@@ -316,6 +321,21 @@ fn dispatch_impact_with_budget(
     }
 
     merge.finish()
+}
+
+fn attach_failed_details(err: &mut Value, failed: Vec<Value>) {
+    if failed.is_empty() {
+        return;
+    }
+    let Some(err_obj) = err.get_mut("error").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let details = err_obj
+        .entry("details".to_owned())
+        .or_insert_with(|| json!({}));
+    if let Some(details_obj) = details.as_object_mut() {
+        details_obj.insert("failed".to_owned(), Value::Array(failed));
+    }
 }
 
 fn split_chunk<'a>(chunk: &'a [String], queue: &mut VecDeque<&'a [String]>) -> bool {
@@ -338,14 +358,29 @@ fn record_failed_chunk(
         .pointer("/error/code")
         .and_then(Value::as_str)
         .unwrap_or("internal_error");
-    let message = resp
+    let raw_msg = resp
         .pointer("/error/message")
         .and_then(Value::as_str)
         .unwrap_or("impact request failed");
+    let message = if detect_secret(raw_msg).is_some() {
+        "path rejected by secret screening".to_owned()
+    } else {
+        scrub_home_paths(raw_msg)
+    };
     for path in chunk {
-        if seen.insert(path.clone()) {
+        let is_secret = code == "secret_blocked" || detect_secret(path).is_some();
+        if is_secret {
             out.push(json!({
-                "path": path,
+                "path": "<redacted:secret_blocked>",
+                "code": code,
+                "message": message,
+            }));
+            continue;
+        }
+        let safe_path = scrub_home_paths(path);
+        if seen.insert(safe_path.clone()) {
+            out.push(json!({
+                "path": safe_path,
                 "code": code,
                 "message": message,
             }));
@@ -688,5 +723,52 @@ mod tests {
         assert_eq!(failed.len(), 1, "{partial}");
         assert_eq!(failed[0]["path"], "src/bad:path");
         assert_eq!(failed[0]["code"], "invalid_input");
+    }
+
+    #[test]
+    fn batched_impact_isolates_secret_paths_redacts_them_and_keeps_all_failed_diagnostics() {
+        let (_dir, mut dispatcher) = open_caller_fixture();
+        let secret = "ghp_0123456789abcdef0123456789abcdef0123";
+        let secret_path = format!("src/{secret}.rs");
+
+        // Mixed secret + valid siblings: valid siblings succeed and secret is never echoed.
+        let mixed = vec![
+            secret_path.clone(),
+            "src/a.rs".to_owned(),
+            "src/b.rs".to_owned(),
+        ];
+        let partial = dispatch_impact_batched(&mut dispatcher, &mixed);
+        assert_eq!(partial["ok"], true, "{partial}");
+        assert_eq!(partial["truncated"], true, "{partial}");
+        assert!(!partial.to_string().contains(secret), "{partial}");
+        let ok_paths: Vec<&str> = partial["data"]["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .filter_map(|i| i["path"].as_str())
+            .collect();
+        assert_eq!(ok_paths, ["src/a.rs", "src/b.rs"], "{partial}");
+        let failed = partial["data"]["failed"].as_array().expect("failed");
+        assert_eq!(failed.len(), 1, "{partial}");
+        assert_eq!(failed[0]["path"], "<redacted:secret_blocked>");
+        assert_eq!(failed[0]["code"], "secret_blocked");
+
+        // All-failed batch preserves per-path diagnostics under `error.details.failed` and
+        // redacts secret-bearing paths.
+        let all_bad = vec!["src/bad:1".to_owned(), secret_path, "src/bad:2".to_owned()];
+        let err = dispatch_impact_batched(&mut dispatcher, &all_bad);
+        assert_eq!(err["ok"], false, "{err}");
+        assert!(!err.to_string().contains(secret), "{err}");
+        let details_failed = err
+            .pointer("/error/details/failed")
+            .and_then(Value::as_array)
+            .expect("error.details.failed");
+        assert_eq!(details_failed.len(), 3, "{err}");
+        assert_eq!(details_failed[0]["path"], "src/bad:1");
+        assert_eq!(details_failed[0]["code"], "invalid_input");
+        assert_eq!(details_failed[1]["path"], "<redacted:secret_blocked>");
+        assert_eq!(details_failed[1]["code"], "secret_blocked");
+        assert_eq!(details_failed[2]["path"], "src/bad:2");
+        assert_eq!(details_failed[2]["code"], "invalid_input");
     }
 }

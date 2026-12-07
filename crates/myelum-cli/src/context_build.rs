@@ -14,10 +14,12 @@ use engram_lens::{CallSiteLines, TargetSpec, estimate_tokens};
 use serde_json::{Value, json};
 
 use crate::context::{ContextBuildParams, impact_paths_for};
+use crate::context_diag::{
+    impact_failed_paths, impact_unknown_paths, packet_error, packet_error_json, safe_diag_path,
+};
 use crate::context_format::{
     BlastCallers, confine_existing_file, extract_blast_callers, format_blast_summary,
-    format_hot_memories, format_pinned_memories, impact_failed_paths, impact_unknown_paths,
-    packet_error, packet_error_json,
+    format_hot_memories, format_pinned_memories,
 };
 use crate::context_hints::{HintInput, expand_hints};
 use crate::context_ledger::{
@@ -154,7 +156,7 @@ fn build_tail(
         .target_files
         .iter()
         .filter(|path| validate_relative_path(path, "paths").is_err())
-        .cloned()
+        .map(|path| safe_diag_path(path))
         .collect();
     let hot_within =
         |cap| format_hot_memories(params.boot, params.impact, &prelude.pinned_ids, cap);

@@ -10,7 +10,7 @@ use engram::contract::fields::validate_relative_path;
 use engram::contract::{MAX_BUDGET_BYTES, MAX_BUDGET_TOKENS};
 use engram_lens::{ReadPage, estimate_tokens};
 
-use crate::context_format::is_budget_error_code;
+use crate::context_diag::is_budget_error_code;
 use crate::context_ledger::{Assembled, dynamic_framing_tokens};
 
 const MAX_READ_HINTS: usize = 5;
@@ -114,9 +114,9 @@ fn append_memory_error_hints(input: &HintInput<'_>, hints: &mut Vec<String>) {
 
 fn memory_error_recovery_hint(code: &str) -> Option<&'static str> {
     match code {
-        "budget_too_small" | "pins_over_budget" | "invalid_input" => None,
+        "budget_too_small" | "pins_over_budget" | "invalid_input" | "secret_blocked" => None,
         "unregistered_root" => Some("myelum memory init"),
-        "migration_required" => Some("myelum memory migrate"),
+        "migration_required" => Some("myelum memory migrate --backup-dir .engram/backups"),
         _ => Some("myelum doctor"),
     }
 }
@@ -350,5 +350,10 @@ mod tests {
             },
         );
         assert_eq!(hints, ["myelum memory init"]);
+        assert_eq!(
+            memory_error_recovery_hint("migration_required"),
+            Some("myelum memory migrate --backup-dir .engram/backups")
+        );
+        assert_eq!(memory_error_recovery_hint("secret_blocked"), None);
     }
 }

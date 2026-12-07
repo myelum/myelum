@@ -11,6 +11,7 @@
 mod cli_args;
 mod context;
 mod context_build;
+mod context_diag;
 mod context_format;
 mod context_hints;
 mod context_ledger;
