@@ -217,24 +217,28 @@ impl SourceEngine {
     }
 }
 
+const SIDECAR_RETRY_WAIT: Duration = Duration::from_millis(10);
+
+fn capped_sidecar_retry_wait(now: Instant, deadline: Option<Instant>) -> Option<Duration> {
+    match deadline {
+        Some(dl) if now >= dl => None,
+        Some(dl) => Some(SIDECAR_RETRY_WAIT.min(dl.saturating_duration_since(now))),
+        None => Some(SIDECAR_RETRY_WAIT),
+    }
+}
+
 fn wait_for_missing_cache_sidecars(
     cache_db_path: &std::path::Path,
     deadline: Option<Instant>,
 ) -> Option<CacheOpenResult> {
-    const SIDECAR_RETRY_WAIT: Duration = Duration::from_millis(10);
-    if let Some(dl) = deadline {
-        let now = Instant::now();
-        if now >= dl {
-            return Some(CacheOpenResult::Busy);
-        }
-        std::thread::sleep(SIDECAR_RETRY_WAIT.min(dl.saturating_duration_since(now)));
-        if Instant::now() >= dl {
-            return Some(CacheOpenResult::Busy);
-        }
-    } else {
-        // Give a concurrent writable close one 10 ms window to restore `-wal`/`-shm`
-        // before failing closed as unreadable (matching `retry_sidecar_block_once`).
-        std::thread::sleep(SIDECAR_RETRY_WAIT);
+    let Some(wait) = capped_sidecar_retry_wait(Instant::now(), deadline) else {
+        return Some(CacheOpenResult::Busy);
+    };
+    // Give a concurrent writable close up to one 10 ms window (capped by caller deadline)
+    // to restore `-wal`/`-shm` before failing closed as unreadable.
+    std::thread::sleep(wait);
+    if deadline.is_some_and(|dl| Instant::now() >= dl) {
+        return Some(CacheOpenResult::Busy);
     }
     has_missing_sidecars(cache_db_path).then(|| {
         CacheOpenResult::Unreadable(DomainError::new(
@@ -344,6 +348,28 @@ mod tests {
             t0.elapsed() < Duration::from_millis(8),
             "expired deadline must not sleep 10 ms (took {:?})",
             t0.elapsed()
+        );
+    }
+
+    #[test]
+    fn capped_sidecar_retry_wait_clamps_deterministically_without_scheduler_timing() {
+        let now = Instant::now();
+        assert_eq!(
+            capped_sidecar_retry_wait(now, None),
+            Some(Duration::from_millis(10))
+        );
+        assert_eq!(capped_sidecar_retry_wait(now, Some(now)), None);
+        assert_eq!(
+            capped_sidecar_retry_wait(now, now.checked_sub(Duration::from_millis(1))),
+            None
+        );
+        assert_eq!(
+            capped_sidecar_retry_wait(now, Some(now + Duration::from_millis(2))),
+            Some(Duration::from_millis(2))
+        );
+        assert_eq!(
+            capped_sidecar_retry_wait(now, Some(now + Duration::from_millis(25))),
+            Some(Duration::from_millis(10))
         );
     }
 

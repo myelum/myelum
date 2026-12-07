@@ -439,4 +439,58 @@ mod tests {
             budget.bytes
         );
     }
+
+    #[test]
+    fn final_pass_releases_token_rejected_candidates_and_keeps_small_later_item() {
+        let budget = EffectiveBudget {
+            tokens: 256,
+            bytes: 16_384,
+        };
+        let mut ordinary = Vec::with_capacity(66);
+        ordinary.push(make_item("FIT-FIRST", "small first entry".to_owned()));
+        for i in 0..64 {
+            // ~520 bytes (well under 16 KiB byte cap) but >256 cl100k tokens so rejection
+            // happens strictly on the token branch (`inc.try_accept == false`).
+            ordinary.push(make_item(&format!("TOK-{i:03}"), "a!b@c#d$".repeat(64)));
+        }
+        ordinary.push(make_item("FIT-LAST", "ok".to_owned()));
+
+        let base_data = BootData {
+            snapshot: "b".repeat(64),
+            as_of: "2026-12-07T12:00:00Z".to_owned(),
+            hot: Vec::new(),
+            ready: Vec::new(),
+            focus: None,
+            latest_handoff: None,
+            scoped_omitted: 0,
+            agent_rows_omitted: 0,
+        };
+        let mut cache = PreparedHotCache::new(ordinary.len());
+
+        let mut st1 = PackState {
+            data: base_data.clone(),
+            best_encoded: try_fit_boot(&base_data, false, budget).unwrap().unwrap(),
+            truncated: false,
+            budget,
+        };
+        pack_ordinary_hot(&mut st1, &ordinary, &mut cache, true).unwrap();
+        assert!(st1.truncated);
+
+        let mut st2 = PackState {
+            data: base_data.clone(),
+            best_encoded: try_fit_boot(&base_data, true, budget).unwrap().unwrap(),
+            truncated: true,
+            budget,
+        };
+        pack_ordinary_hot(&mut st2, &ordinary, &mut cache, false).unwrap();
+
+        let kept_ids: Vec<&str> = st2.data.hot.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(kept_ids, vec!["FIT-FIRST", "FIT-LAST"]);
+        assert_eq!(cache.retained_count(), 2);
+        assert!(
+            cache.retained_bytes() < 512,
+            "token-rejected candidates leaked into cache ({} bytes)",
+            cache.retained_bytes()
+        );
+    }
 }
