@@ -935,7 +935,7 @@ mod tests {
             "subdir of separate-git-dir repo must be Clear"
         );
 
-        // Linked worktree attached to separate-git-dir repo must also remain Clear when no sentinel exists.
+        // Linked worktree attached to separate-git-dir repo fails closed until core.worktree is set.
         let wt_gitdir = metadata.join("worktrees/w1");
         let wt = tmp.path().join("sep-wt");
         fs::create_dir_all(&wt_gitdir).expect("wt gitdir");
@@ -946,10 +946,21 @@ mod tests {
             format!("gitdir: {}\n", wt_gitdir.display()),
         )
         .expect("wt .git");
+        assert!(
+            matches!(
+                check_no_egress_sentinel(&wt),
+                SentinelCheck::Indeterminate { .. }
+            ),
+            "linked worktree of separate-git-dir repo without core.worktree must fail closed"
+        );
+
+        // Once metadata/config declares core.worktree, the linked worktree resolves the main repo cleanly.
+        fs::write(metadata.join("config"), "[core]\n\tworktree = ..\n")
+            .expect("write core.worktree");
         assert_eq!(
             check_no_egress_sentinel(&wt),
             SentinelCheck::Clear,
-            "linked worktree of separate-git-dir repo must be Clear without sentinel"
+            "linked worktree of separate-git-dir repo with core.worktree must be Clear without sentinel"
         );
 
         // Adding repo/.engram/no-egress must block both repo and its linked worktree.
@@ -967,5 +978,87 @@ mod tests {
             check_no_egress_sentinel(&wt),
             SentinelCheck::Found(ref p) if p.ends_with(".engram/no-egress")
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn external_moved_symlinked_dot_git_linked_worktree_fails_closed_unless_core_worktree_configured()
+     {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let external_gitdata = tmp.path().join("external/gitdata");
+        let wt_gitdir = external_gitdata.join("worktrees/wt");
+        fs::create_dir_all(&wt_gitdir).expect("external wt gitdir");
+        fs::write(wt_gitdir.join("commondir"), "../..\n").expect("commondir");
+        fs::write(
+            external_gitdata.join("config"),
+            "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+        )
+        .expect("git config without core.worktree");
+
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).expect("repo");
+        symlink(&external_gitdata, repo.join(".git")).expect("symlink repo/.git");
+        fs::create_dir_all(repo.join(".engram")).expect("repo .engram");
+        fs::write(repo.join(".engram/no-egress"), "").expect("repo sentinel");
+
+        // Exact Git behavior: `git -C repo worktree add` resolves the symlink and writes
+        // `wt/.git` pointing directly to `external/gitdata/worktrees/wt` (no `.git` in path).
+        let wt = tmp.path().join("wt");
+        fs::create_dir_all(&wt).expect("wt");
+        fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}\n", wt_gitdir.display()),
+        )
+        .expect("wt .git");
+
+        let check = check_no_egress_sentinel(&wt);
+        assert!(
+            matches!(check, SentinelCheck::Indeterminate { .. }),
+            "linked worktree with non-.git commondir and no core.worktree must fail closed (Indeterminate), got: {check:?}"
+        );
+        assert!(check.is_blocked());
+
+        // When external/gitdata/config explicitly sets `core.worktree = <repo>`, the main repo
+        // sentinel is resolved and returns Found (Blocked).
+        fs::write(
+            external_gitdata.join("config"),
+            format!(
+                "[core]\n\trepositoryformatversion = 0\n\tworktree = {}\n",
+                repo.display()
+            ),
+        )
+        .expect("git config with absolute core.worktree");
+        let blocked_abs = check_no_egress_sentinel(&wt);
+        assert!(
+            matches!(blocked_abs, SentinelCheck::Found(ref p) if p.ends_with(".engram/no-egress")),
+            "linked worktree with core.worktree pointing to protected repo must return Found, got: {blocked_abs:?}"
+        );
+        assert!(blocked_abs.is_blocked());
+
+        // Relative core.worktree (resolved relative to commondir) must also enforce parent sentinel.
+        fs::write(
+            external_gitdata.join("config"),
+            "[core]\n\tworktree = ../../repo\n",
+        )
+        .expect("git config with relative core.worktree");
+        let blocked_rel = check_no_egress_sentinel(&wt);
+        assert!(
+            matches!(blocked_rel, SentinelCheck::Found(ref p) if p.ends_with(".engram/no-egress")),
+            "linked worktree with relative core.worktree must return Found, got: {blocked_rel:?}"
+        );
+
+        // Broken core.worktree must fail closed (Indeterminate).
+        fs::write(
+            external_gitdata.join("config"),
+            "[core]\n\tworktree = ../../nonexistent-repo\n",
+        )
+        .expect("git config with broken core.worktree");
+        let broken_check = check_no_egress_sentinel(&wt);
+        assert!(
+            matches!(broken_check, SentinelCheck::Indeterminate { .. }),
+            "broken core.worktree must fail closed, got: {broken_check:?}"
+        );
     }
 }

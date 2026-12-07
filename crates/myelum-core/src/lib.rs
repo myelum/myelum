@@ -8,6 +8,7 @@ mod config_load;
 mod config_toml;
 pub mod egress;
 mod egress_fs;
+mod egress_git;
 pub mod redact;
 pub mod sha256;
 pub mod trust;

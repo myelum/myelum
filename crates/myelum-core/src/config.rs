@@ -165,7 +165,8 @@ pub fn normalize_provider_name(raw: &str) -> Result<&'static str, String> {
             Ok("openai-compatible")
         }
         other => Err(format!(
-            "invalid config: unsupported reflex.provider {other:?}; expected 'openrouter', 'gemini', or 'openai-compatible'"
+            "invalid config: unsupported reflex.provider {:?}; expected 'openrouter', 'gemini', or 'openai-compatible'",
+            crate::redact::sanitize_urls_in_text(other)
         )),
     }
 }
@@ -988,6 +989,25 @@ mod tests {
                 assert!(
                     !err.contains(secret),
                     "validation error leaked {secret:?} for {bad_url:?}: {err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unquoted_toml_parse_errors_never_echo_url_or_api_key_credentials() {
+        for raw_toml in [
+            "[reflex]\nbase_url = https://gw.example/foo;marker_secret/v1?key=query_secret\n",
+            "[reflex]\nbase_url = https://user:pw;marker_secret@gw.example/v1\n",
+            "[reflex]\nbase_url = https://gw.example/foo]marker_secret/v1?key=query_secret\n",
+            "[reflex]\napi_key_env = sk_live_marker_secret\n",
+        ] {
+            let err = parse_config_toml(raw_toml)
+                .expect_err(&format!("expected parse error for {raw_toml:?}"));
+            for secret in ["marker_secret", "query_secret", "pw"] {
+                assert!(
+                    !err.contains(secret),
+                    "TOML parse error leaked {secret:?} for {raw_toml:?}: {err}"
                 );
             }
         }

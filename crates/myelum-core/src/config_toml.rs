@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use crate::config::{MyelumConfig, normalize_provider_name};
-use crate::redact::sanitize_url_for_display;
+use crate::redact::{sanitize_url_for_display, sanitize_urls_in_text};
 
 /// Parsed `myelum.toml` paired with the exact canonical keys explicitly specified in the file.
 pub(crate) struct ParsedConfig {
@@ -132,7 +132,7 @@ fn parse_section_header(line: &str, line_no: usize) -> Result<Option<String>, St
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
     {
-        return Err(format!("line {line_no}: invalid section name {name:?}"));
+        return Err(format!("line {line_no}: invalid section name"));
     }
     Ok(Some(name.to_owned()))
 }
@@ -159,7 +159,10 @@ fn canonicalize_key(
         "visual.enabled" | "visual_enabled" => Ok("visual.enabled"),
         "default_budget_tokens" | "budget.default_tokens" => Ok("default_budget_tokens"),
         "preflight_timeout_ms" | "preflight.timeout_ms" => Ok("preflight_timeout_ms"),
-        other => Err(format!("line {line_no}: unknown config key '{other}'")),
+        other => Err(format!(
+            "line {line_no}: unknown config key '{}'",
+            sanitize_urls_in_text(other)
+        )),
     }
 }
 
@@ -170,16 +173,16 @@ fn apply_key_value(
     line_no: usize,
 ) -> Result<(), String> {
     match canonical {
-        "offline" => cfg.offline = parse_toml_bool(raw_val, line_no)?,
-        "reflex.enabled" => cfg.reflex_enabled = parse_toml_bool(raw_val, line_no)?,
+        "offline" => cfg.offline = parse_toml_bool(canonical, raw_val, line_no)?,
+        "reflex.enabled" => cfg.reflex_enabled = parse_toml_bool(canonical, raw_val, line_no)?,
         "reflex.provider" => {
-            let parsed = parse_toml_string(raw_val, line_no)?;
+            let parsed = parse_toml_string(canonical, raw_val, line_no)?;
             let normalized =
                 normalize_provider_name(&parsed).map_err(|err| format!("line {line_no}: {err}"))?;
             cfg.reflex.provider = Some(normalized.to_owned());
         }
         "reflex.base_url" => {
-            let parsed = parse_toml_string(raw_val, line_no)?;
+            let parsed = parse_toml_string(canonical, raw_val, line_no)?;
             let trimmed = parsed.trim();
             cfg.reflex.base_url = if trimmed.is_empty() {
                 None
@@ -188,69 +191,71 @@ fn apply_key_value(
             };
         }
         "reflex.allow_custom_base_url" => {
-            cfg.reflex.allow_custom_base_url = parse_toml_bool(raw_val, line_no)?;
+            cfg.reflex.allow_custom_base_url = parse_toml_bool(canonical, raw_val, line_no)?;
         }
         "reflex.decision_model" => {
-            cfg.reflex.decision_model = Some(parse_toml_string(raw_val, line_no)?);
+            cfg.reflex.decision_model = Some(parse_toml_string(canonical, raw_val, line_no)?);
         }
         "reflex.extract_model" => {
-            cfg.reflex.extract_model = Some(parse_toml_string(raw_val, line_no)?);
+            cfg.reflex.extract_model = Some(parse_toml_string(canonical, raw_val, line_no)?);
         }
         "reflex.api_key_env" => {
-            cfg.reflex.api_key_env = Some(parse_toml_string(raw_val, line_no)?);
+            cfg.reflex.api_key_env = Some(parse_toml_string(canonical, raw_val, line_no)?);
         }
         "reflex.timeout_ms" => {
-            cfg.reflex.timeout_ms = Some(parse_toml_u64(raw_val, line_no)?);
+            cfg.reflex.timeout_ms = Some(parse_toml_u64(canonical, raw_val, line_no)?);
         }
-        "visual.enabled" => cfg.visual_enabled = parse_toml_bool(raw_val, line_no)?,
+        "visual.enabled" => cfg.visual_enabled = parse_toml_bool(canonical, raw_val, line_no)?,
         "default_budget_tokens" => {
-            cfg.default_budget_tokens = parse_toml_usize(raw_val, line_no)?;
+            cfg.default_budget_tokens = parse_toml_usize(canonical, raw_val, line_no)?;
         }
         "preflight_timeout_ms" => {
-            cfg.preflight_timeout_ms = parse_toml_u64(raw_val, line_no)?;
+            cfg.preflight_timeout_ms = parse_toml_u64(canonical, raw_val, line_no)?;
         }
         other => return Err(format!("line {line_no}: unknown config key '{other}'")),
     }
     Ok(())
 }
 
-fn parse_toml_bool(raw: &str, line_no: usize) -> Result<bool, String> {
+fn parse_toml_bool(key: &str, raw: &str, line_no: usize) -> Result<bool, String> {
     match raw {
         "true" => Ok(true),
         "false" => Ok(false),
-        other => Err(format!(
-            "line {line_no}: expected boolean 'true' or 'false', got {other:?}"
+        _ => Err(format!(
+            "line {line_no}: expected boolean 'true' or 'false' for '{key}'"
         )),
     }
 }
 
-fn parse_toml_u64(raw: &str, line_no: usize) -> Result<u64, String> {
+fn parse_toml_u64(key: &str, raw: &str, line_no: usize) -> Result<u64, String> {
     let cleaned = raw.replace('_', "");
     if cleaned.is_empty() || !cleaned.bytes().all(|b| b.is_ascii_digit()) {
         return Err(format!(
-            "line {line_no}: expected unsigned integer, got {raw:?}"
+            "line {line_no}: expected unsigned integer for '{key}'"
         ));
     }
     cleaned
         .parse::<u64>()
-        .map_err(|err| format!("line {line_no}: invalid integer {raw:?}: {err}"))
+        .map_err(|err| format!("line {line_no}: invalid integer for '{key}': {err}"))
 }
 
-fn parse_toml_usize(raw: &str, line_no: usize) -> Result<usize, String> {
-    let v = parse_toml_u64(raw, line_no)?;
-    usize::try_from(v).map_err(|_| format!("line {line_no}: integer out of range: {raw:?}"))
+fn parse_toml_usize(key: &str, raw: &str, line_no: usize) -> Result<usize, String> {
+    let v = parse_toml_u64(key, raw, line_no)?;
+    usize::try_from(v).map_err(|_| format!("line {line_no}: integer out of range for '{key}'"))
 }
 
-fn parse_toml_string(raw: &str, line_no: usize) -> Result<String, String> {
+fn parse_toml_string(key: &str, raw: &str, line_no: usize) -> Result<String, String> {
     if let Some(inner) = raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
         if inner.contains('\'') || inner.chars().any(|c| c.is_control() && c != '\t') {
-            return Err(format!("line {line_no}: invalid literal string {raw:?}"));
+            return Err(format!(
+                "line {line_no}: invalid literal string for '{key}'"
+            ));
         }
         return Ok(inner.to_owned());
     }
     let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
         return Err(format!(
-            "line {line_no}: expected quoted string, got {raw:?}"
+            "line {line_no}: expected quoted string for '{key}'"
         ));
     };
     let mut out = String::with_capacity(inner.len());

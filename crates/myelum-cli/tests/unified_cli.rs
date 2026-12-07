@@ -1863,4 +1863,101 @@ fn cli_validation_errors_never_leak_url_path_or_query_credentials() {
         !unquoted_stderr.contains("unquoted_secret") && !unquoted_stderr.contains("q_leak"),
         "emit_cli_error leaked raw URL in syntax error: {unquoted_stderr}"
     );
+
+    // Malformed unquoted URLs with `;` or `]` must never leak credentials via config parse errors.
+    for (idx, raw_url) in [
+        "https://gw.example/foo;marker_secret/v1?key=query_secret",
+        "https://user:pw;marker_secret@gw.example/v1",
+        "https://gw.example/foo]marker_secret/v1?key=query_secret",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let bad_syntax_cfg = tmp.path().join(format!("unquoted-delim-{idx}.toml"));
+        fs::write(&bad_syntax_cfg, format!("[reflex]\nbase_url = {raw_url}\n"))
+            .expect("write malformed url toml");
+        let res = run_myelum(
+            &repo,
+            &data_dir,
+            &[
+                "--config",
+                bad_syntax_cfg.to_str().expect("utf8"),
+                "config",
+                "show",
+            ],
+        );
+        assert_eq!(res.status.code(), Some(2));
+        let stderr_text = String::from_utf8_lossy(&res.stderr);
+        for secret in ["marker_secret", "query_secret", "pw"] {
+            assert!(
+                !stderr_text.contains(secret),
+                "CLI stderr leaked {secret:?} for unquoted {raw_url:?}: {stderr_text}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn git_worktree_on_moved_symlinked_dot_git_fails_closed_until_core_worktree_set() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = make_data_dir(&tmp);
+    let repo = tmp.path().join("repo");
+    let external = tmp.path().join("external");
+    let gitdata = external.join("gitdata");
+    let wt = tmp.path().join("wt");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    fs::create_dir_all(&external).expect("mkdir external");
+    init_git_repo(&repo);
+
+    // Move repo/.git -> external/gitdata and symlink repo/.git -> external/gitdata
+    fs::rename(repo.join(".git"), &gitdata).expect("move .git to external/gitdata");
+    symlink(&gitdata, repo.join(".git")).expect("symlink repo/.git");
+    fs::create_dir_all(repo.join(".engram")).expect("mkdir .engram");
+    fs::write(repo.join(".engram/no-egress"), "").expect("write sentinel");
+
+    // Run real `git -C repo worktree add -b test <wt>`
+    let add_wt = Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["worktree", "add", "-q", "-b", "test"])
+        .arg(&wt)
+        .status()
+        .expect("git worktree add");
+    assert!(add_wt.success(), "git worktree add failed");
+
+    // Without core.worktree in external/gitdata/config, myelum MUST fail closed (indeterminate).
+    let doc_indet = run_myelum(&wt, &data_dir, &["doctor", "--json"]);
+    assert!(
+        doc_indet.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&doc_indet.stderr)
+    );
+    let indet_json = parse_stdout_json(&doc_indet);
+    assert_eq!(indet_json["egress"]["sentinel"]["status"], "indeterminate");
+    assert_eq!(indet_json["egress"]["sentinel"]["blocked"], true);
+    assert_eq!(indet_json["config"]["offline"], true);
+
+    // Setting core.worktree = <repo> in external/gitdata/config resolves repo/.engram/no-egress.
+    let set_wt = Command::new("git")
+        .arg("--git-dir")
+        .arg(&gitdata)
+        .args(["config", "core.worktree"])
+        .arg(&repo)
+        .status()
+        .expect("git config core.worktree");
+    assert!(set_wt.success(), "git config core.worktree failed");
+
+    let doc_blocked = run_myelum(&wt, &data_dir, &["doctor", "--json"]);
+    assert!(
+        doc_blocked.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&doc_blocked.stderr)
+    );
+    let blocked_json = parse_stdout_json(&doc_blocked);
+    assert_eq!(blocked_json["egress"]["sentinel"]["status"], "blocked");
+    assert_eq!(blocked_json["egress"]["sentinel"]["blocked"], true);
+    assert_eq!(blocked_json["config"]["offline"], true);
 }

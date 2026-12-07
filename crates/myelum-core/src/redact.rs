@@ -192,11 +192,7 @@ pub fn sanitize_url_for_display(raw: &str) -> String {
     let host_port = raw_authority
         .rsplit_once('@')
         .map_or(raw_authority, |(_, hp)| hp);
-    if host_port.is_empty()
-        || host_port
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control())
-    {
+    if !is_safe_host_port(host_port) {
         return "<redacted-url>".to_owned();
     }
 
@@ -236,6 +232,39 @@ pub fn sanitize_urls_in_text(text: &str) -> String {
     out
 }
 
+fn is_safe_host_port(host_port: &str) -> bool {
+    if host_port.is_empty() {
+        return false;
+    }
+    if let Some(after_open) = host_port.strip_prefix('[') {
+        let Some((ipv6, tail)) = after_open.split_once(']') else {
+            return false;
+        };
+        if ipv6.is_empty()
+            || !ipv6.contains(':')
+            || !ipv6.bytes().all(|b| b.is_ascii_hexdigit() || b == b':')
+        {
+            return false;
+        }
+        return tail.is_empty()
+            || tail
+                .strip_prefix(':')
+                .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    }
+    let (host, port_opt) = match host_port.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (host_port, None),
+    };
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+    {
+        return false;
+    }
+    port_opt.is_none_or(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
 fn find_url_token_end(after_start: &str) -> usize {
     let scheme_len = if after_start
         .get(..8)
@@ -248,16 +277,25 @@ fn find_url_token_end(after_start: &str) -> usize {
     let mut in_authority = true;
     let mut at_host_start = true;
     let mut in_ipv6_host = false;
+    let mut raw_end = after_start.len();
     for (rel_idx, ch) in after_start.get(scheme_len..).unwrap_or("").char_indices() {
-        if ch.is_whitespace() || matches!(ch, '"' | '\'' | ',' | ';' | ')' | '}') {
-            return scheme_len + rel_idx;
+        let abs_idx = scheme_len + rel_idx;
+        if ch.is_whitespace() || matches!(ch, '"' | '\'') {
+            raw_end = abs_idx;
+            break;
         }
-        if ch == ']' {
-            if in_ipv6_host {
-                in_ipv6_host = false;
+        if ch == ']' && in_ipv6_host {
+            in_ipv6_host = false;
+            continue;
+        }
+        if matches!(ch, ';' | ',' | ']' | ')' | '}') {
+            let next_tail = after_start.get(abs_idx + 1..).unwrap_or("");
+            if has_url_continuation(next_tail) {
+                at_host_start = false;
                 continue;
             }
-            return scheme_len + rel_idx;
+            raw_end = abs_idx;
+            break;
         }
         if in_authority {
             if matches!(ch, '/' | '?' | '#') {
@@ -272,7 +310,38 @@ fn find_url_token_end(after_start: &str) -> usize {
             }
         }
     }
-    after_start.len()
+    trim_trailing_sentence_punct(after_start, scheme_len, raw_end)
+}
+
+fn trim_trailing_sentence_punct(text: &str, min_end: usize, mut end: usize) -> usize {
+    let bytes = text.as_bytes();
+    while end > min_end && matches!(bytes[end - 1], b';' | b',' | b'.' | b':') {
+        end -= 1;
+    }
+    end
+}
+
+fn is_url_continuation_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric()
+        || matches!(
+            ch,
+            '/' | '?' | '#' | '&' | '=' | '@' | '_' | '-' | '~' | '%' | '+' | '!' | '$' | '*'
+        )
+}
+
+fn has_url_continuation(tail: &str) -> bool {
+    let after_delims = tail.trim_start_matches([';', ',', ']', ')', '}']);
+    let mut chars = after_delims.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if is_url_continuation_char(first) {
+        return true;
+    }
+    if matches!(first, '.' | ':') {
+        return chars.next().is_some_and(is_url_continuation_char);
+    }
+    false
 }
 
 fn find_next_http_scheme(text: &str) -> Option<usize> {
@@ -431,6 +500,79 @@ mod tests {
         assert_eq!(
             sanitize_urls_in_text("[https://gw.example/secret_marker/v1]"),
             "[https://gw.example/<redacted>/v1]"
+        );
+    }
+
+    #[test]
+    fn sanitize_urls_handles_semicolons_brackets_and_userinfo_credentials() {
+        let cases = [
+            (
+                "bad url https://gw.example/foo;marker_secret/v1?key=query_secret here",
+                "bad url https://gw.example/<redacted>/v1 here",
+            ),
+            (
+                "bad url https://user:pw;marker_secret@gw.example/v1 here",
+                "bad url https://gw.example/v1 here",
+            ),
+            (
+                "bad url https://gw.example/foo]marker_secret/v1?key=query_secret here",
+                "bad url https://gw.example/<redacted>/v1 here",
+            ),
+            (
+                "see https://gw.example/foo;marker_secret/v1?key=query_secret; next",
+                "see https://gw.example/<redacted>/v1; next",
+            ),
+            (
+                "[https://gw.example/foo]marker_secret/v1?key=query_secret]; next",
+                "[https://gw.example/<redacted>/v1]; next",
+            ),
+            (
+                "see https://gw.example/secret_path/v1.",
+                "see https://gw.example/<redacted>/v1.",
+            ),
+            (
+                "bad url https://user:pw;marker_secret@[::1]:8080/foo;bar/v1?k=query_secret here",
+                "bad url https://[::1]:8080/<redacted>/v1 here",
+            ),
+            (
+                "bad url https://gw.example/foo,marker_secret/v1?key=query_secret here",
+                "bad url https://gw.example/<redacted>/v1 here",
+            ),
+            (
+                "([https://gw.example/secret_path/v1]); next",
+                "([https://gw.example/<redacted>/v1]); next",
+            ),
+            (
+                "see https://a.example/s/v1, https://b.example/t/v1: done",
+                "see https://a.example/<redacted>/v1, https://b.example/<redacted>/v1: done",
+            ),
+        ];
+        for (input, expected) in cases {
+            let out = sanitize_urls_in_text(input);
+            assert_eq!(out, expected, "input: {input:?}");
+            for secret in ["marker_secret", "query_secret", "pw"] {
+                assert!(
+                    !out.contains(secret),
+                    "sanitized text leaked {secret:?} for {input:?}: {out}"
+                );
+            }
+        }
+
+        assert_eq!(
+            sanitize_url_for_display("https://user:pw;marker_secret@gw.example/v1"),
+            "https://gw.example/v1"
+        );
+        assert_eq!(
+            sanitize_url_for_display("https://gw.example/foo;marker_secret/v1?key=query_secret"),
+            "https://gw.example/<redacted>/v1"
+        );
+        assert_eq!(
+            sanitize_url_for_display("https://gw.example/foo]marker_secret/v1?key=query_secret"),
+            "https://gw.example/<redacted>/v1"
+        );
+        assert_eq!(
+            sanitize_url_for_display("https://user:pw;marker_secret/v1"),
+            "<redacted-url>"
         );
     }
 }
