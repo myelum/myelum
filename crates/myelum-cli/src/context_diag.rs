@@ -110,20 +110,21 @@ fn push_diag_list(
 /// Fit diagnostic notes and blast items into `budget_tokens`.
 ///
 /// Prefers full diagnostic notes, but degrades them to their compact form whenever doing so
-/// allows more valid caller/gate lines to fit, and skips oversized individual item lines so
-/// shorter following entries (such as gates) are not hidden.
+/// retains more valid caller/gate lines or (at equal item count) more warning notes, and skips
+/// oversized individual item lines so shorter following entries (such as gates) are not hidden.
 pub(super) fn fit_blast_lines(
     diag_lines: &[(String, String)],
     item_lines: Vec<String>,
     budget_tokens: usize,
 ) -> Section {
-    let (full_sec, full_items) = render_blast_layout(diag_lines, &item_lines, budget_tokens, false);
-    if diag_lines.is_empty() || full_items == item_lines.len() {
+    let (full_sec, full_diags, full_items) =
+        render_blast_layout(diag_lines, &item_lines, budget_tokens, false);
+    if diag_lines.is_empty() || (full_diags == diag_lines.len() && full_items == item_lines.len()) {
         return full_sec;
     }
-    let (compact_sec, compact_items) =
+    let (compact_sec, compact_diags, compact_items) =
         render_blast_layout(diag_lines, &item_lines, budget_tokens, true);
-    if compact_items > full_items {
+    if (compact_items, compact_diags) > (full_items, full_diags) {
         compact_sec
     } else {
         full_sec
@@ -135,17 +136,21 @@ fn render_blast_layout(
     item_lines: &[String],
     budget_tokens: usize,
     force_compact: bool,
-) -> (Section, usize) {
+) -> (Section, usize, usize) {
     let mut section = Section {
         cap: budget_tokens,
         ..Section::default()
     };
+    let mut kept_diags = 0usize;
     for (full, compact) in diag_lines {
         if !force_compact && try_push_line(&mut section, full, budget_tokens) {
+            kept_diags += 1;
             continue;
         }
         section.mark_budget_clipped();
-        let _ = try_push_line(&mut section, compact, budget_tokens);
+        if try_push_line(&mut section, compact, budget_tokens) {
+            kept_diags += 1;
+        }
     }
     let mut kept_items = 0usize;
     let mut last_target_kept = true;
@@ -167,7 +172,7 @@ fn render_blast_layout(
             }
         }
     }
-    (section, kept_items)
+    (section, kept_diags, kept_items)
 }
 
 pub(super) fn try_push_line(section: &mut Section, line: &str, budget_tokens: usize) -> bool {

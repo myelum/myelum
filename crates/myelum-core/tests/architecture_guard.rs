@@ -82,4 +82,11 @@ fn sentinel_check_enum_and_max_symlink_hops_exist_only_in_myelum_core() {
         vec!["myelum-core/src/sha256.rs".to_owned()],
         "struct Sha256 must exist ONLY in crates/myelum-core/src/sha256.rs"
     );
+
+    let secret_owners = find_symbol_owners("pub fn detect_secret(");
+    assert_eq!(
+        secret_owners,
+        vec!["myelum-core/src/secrets.rs".to_owned()],
+        "pub fn detect_secret must exist ONLY in crates/myelum-core/src/secrets.rs"
+    );
 }

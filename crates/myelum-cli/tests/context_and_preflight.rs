@@ -1590,12 +1590,18 @@ fn context_rejects_secret_target_paths_and_preserves_explicit_root_in_all_hints(
         &data_dir,
         &["preflight", "--pack", "--offline", "--path", &secret_rel],
     );
+    assert!(
+        !secret_pre.status.success(),
+        "preflight --pack must fail closed on secret target"
+    );
     let pre_stdout = String::from_utf8_lossy(&secret_pre.stdout);
     let pre_stderr = String::from_utf8_lossy(&secret_pre.stderr);
     assert!(!pre_stdout.contains(secret), "{pre_stdout}");
     assert!(!pre_stderr.contains(secret), "{pre_stderr}");
     let pre_json = parse_json(&secret_pre);
+    assert_eq!(pre_json["ok"], false, "{pre_json}");
     assert_eq!(pre_json["packed"]["ok"], false, "{pre_json}");
+    assert_eq!(pre_json["sockets_dialed"], 0, "{pre_json}");
 
     // 2. Running `context --root <repo>` from a DIFFERENT cwd emits `--root`-qualified hints
     // that execute cleanly from `other_cwd`.
@@ -1721,4 +1727,273 @@ fn context_rejects_secret_target_paths_and_preserves_explicit_root_in_all_hints(
             String::from_utf8_lossy(&res.stderr)
         );
     }
+
+    // 4. Secret-bearing explicit `--root` (direct dir or symlink) must never leak into hints.
+    let secret_dir = tmp.path().join(format!("{secret}_dir"));
+    fs::create_dir_all(secret_dir.join("src")).expect("mkdir secret_dir");
+    fs::write(secret_dir.join("src/big.rs"), &big).expect("write secret_dir big.rs");
+    let secret_dir_str = secret_dir.to_str().expect("utf8 secret_dir");
+    let sec_dir_ctx = run_myelum(
+        &other_cwd,
+        &data_dir,
+        &[
+            "context",
+            "--root",
+            secret_dir_str,
+            "--path",
+            "src/big.rs",
+            "--budget",
+            "60",
+            "--json",
+        ],
+    );
+    assert!(sec_dir_ctx.status.success(), "{sec_dir_ctx:?}");
+    assert!(
+        !String::from_utf8_lossy(&sec_dir_ctx.stdout).contains(secret),
+        "secret leaked in context output"
+    );
+    assert!(
+        !String::from_utf8_lossy(&sec_dir_ctx.stderr).contains(secret),
+        "secret leaked in context stderr"
+    );
+    for fmt in ["text", "json"] {
+        let sec_dir_pack = run_myelum(
+            &other_cwd,
+            &data_dir,
+            &[
+                "pack",
+                "--root",
+                secret_dir_str,
+                "--target",
+                "src/big.rs",
+                "--budget-tokens",
+                "60",
+                "--format",
+                fmt,
+            ],
+        );
+        assert!(sec_dir_pack.status.success(), "{sec_dir_pack:?}");
+        assert!(
+            !String::from_utf8_lossy(&sec_dir_pack.stdout).contains(secret),
+            "secret leaked in lens {fmt} output"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        let secret_link = tmp.path().join(format!("{secret}_link"));
+        std::os::unix::fs::symlink(&repo, &secret_link).expect("symlink secret_link");
+        let secret_link_str = secret_link.to_str().expect("utf8 secret_link");
+        let sym_ctx = run_myelum(
+            &other_cwd,
+            &data_dir,
+            &[
+                "context",
+                "--root",
+                secret_link_str,
+                "--path",
+                "src/big.rs",
+                "--budget",
+                "60",
+                "--json",
+            ],
+        );
+        assert!(sym_ctx.status.success(), "{sym_ctx:?}");
+        let sym_stdout = String::from_utf8_lossy(&sym_ctx.stdout);
+        assert!(
+            !sym_stdout.contains(secret),
+            "secret symlink leaked: {sym_stdout}"
+        );
+        let sym_json = parse_json(&sym_ctx);
+        for hint in strings(&sym_json["expand_hints"]) {
+            assert!(!hint.contains(secret), "secret in hint: {hint}");
+            let args: Vec<&str> = hint
+                .split_whitespace()
+                .skip(1)
+                .map(|w| w.trim_matches('\''))
+                .collect();
+            let res = run_myelum(&other_cwd, &data_dir, &args);
+            assert!(
+                res.status.success(),
+                "clean canonical hint failed: {hint}\nstderr={}",
+                String::from_utf8_lossy(&res.stderr)
+            );
+        }
+        for fmt in ["text", "json"] {
+            let sym_pack = run_myelum(
+                &other_cwd,
+                &data_dir,
+                &[
+                    "pack",
+                    "--root",
+                    secret_link_str,
+                    "--target",
+                    "src/big.rs",
+                    "--budget-tokens",
+                    "60",
+                    "--format",
+                    fmt,
+                ],
+            );
+            assert!(sym_pack.status.success(), "{sym_pack:?}");
+            let out_str = String::from_utf8_lossy(&sym_pack.stdout);
+            assert!(
+                !out_str.contains(secret),
+                "secret symlink leaked in lens {fmt}: {out_str}"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "reflex")]
+#[test]
+fn preflight_pack_screens_secret_targets_before_routing_and_fails_top_level_ok() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::thread;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().expect("addr").port();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let hits_bg = Arc::clone(&hits);
+    let bodies_bg = Arc::clone(&bodies);
+
+    let _srv = thread::spawn(move || {
+        for _ in 0..4 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            hits_bg.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 8192];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            if let Ok(mut guard) = bodies_bg.lock() {
+                guard.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+            }
+            let body = r#"{"choices":[{"message":{"content":"{\"selected\":[]}"}}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = make_data_dir(&tmp);
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join("src")).expect("mkdir src");
+    fs::write(repo.join("src/ok.rs"), "pub fn ok() -> u32 { 1 }\n").expect("write ok.rs");
+    let secret = "ghp_0123456789abcdef0123456789abcdef0123";
+    let secret_rel = format!("src/{secret}.rs");
+    fs::write(repo.join(&secret_rel), "pub fn s() -> u32 { 2 }\n").expect("write secret file");
+
+    assert!(
+        run_myelum(&repo, &data_dir, &["admin", "init"])
+            .status
+            .success()
+    );
+    assert!(
+        run_myelum(
+            &repo,
+            &data_dir,
+            &[
+                "remember",
+                "--kind",
+                "decision",
+                "--title",
+                "Keep secrets local",
+                "--text",
+                "Never send secret paths to routing.",
+            ],
+        )
+        .status
+        .success()
+    );
+
+    let cfg = tmp.path().join("myelum.toml");
+    fs::write(
+        &cfg,
+        format!(
+            r#"
+offline = false
+[reflex]
+enabled = true
+provider = "openai-compatible"
+base_url = "http://127.0.0.1:{port}/v1"
+decision_model = "local-model-v1"
+extract_model = "local-extract-v1"
+api_key_env = "MYELUM_TEST_SECRET_SCREEN_KEY"
+timeout_ms = 2000
+"#
+        ),
+    )
+    .expect("write cfg");
+    let cfg_str = cfg.to_str().expect("utf8 cfg");
+
+    let run_online = |args: &[&str]| -> Output {
+        let mut cmd = Command::new(myelum_bin());
+        cmd.current_dir(&repo)
+            .args(["--config", cfg_str])
+            .args(args)
+            .env("ENGRAM_DATA_DIR", &data_dir)
+            .env("HOME", &data_dir)
+            .env("MYELUM_TEST_SECRET_SCREEN_KEY", "mock-key-123")
+            .env_remove("DECIDE_OFFLINE")
+            .env_remove("ENGRAM_RERANK_OFFLINE")
+            .env_remove("MYELUM_OFFLINE");
+        cmd.output().expect("run online preflight")
+    };
+
+    // 1. `preflight --pack` with secret target fails BEFORE dialing reflex and sets top-level ok=false.
+    let sec_pack = run_online(&["preflight", "--pack", "--path", &secret_rel]);
+    assert!(!sec_pack.status.success(), "must fail closed");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "reflex must NOT be dialed when packed target fails secret screening"
+    );
+    let sec_pack_out = String::from_utf8_lossy(&sec_pack.stdout);
+    assert!(!sec_pack_out.contains(secret), "{sec_pack_out}");
+    let sec_pack_json = parse_json(&sec_pack);
+    assert_eq!(sec_pack_json["ok"], false, "{sec_pack_json}");
+    assert_eq!(sec_pack_json["packed"]["ok"], false, "{sec_pack_json}");
+    assert_eq!(sec_pack_json["sockets_dialed"], 0, "{sec_pack_json}");
+
+    // 2. Runtime packing failure (bad `--since` rev) ALSO sets top-level ok=false and exits non-zero.
+    let bad_since = run_myelum(
+        &repo,
+        &data_dir,
+        &[
+            "preflight",
+            "--pack",
+            "--offline",
+            "--path",
+            "src/ok.rs",
+            "--since",
+            "nonexistent-rev-xyz-999",
+        ],
+    );
+    assert!(
+        !bad_since.status.success(),
+        "bad --since must fail top-level"
+    );
+    let bad_since_json = parse_json(&bad_since);
+    assert_eq!(bad_since_json["ok"], false, "{bad_since_json}");
+    assert_eq!(bad_since_json["packed"]["ok"], false, "{bad_since_json}");
+
+    // 3. Online `preflight` (without `--pack`) strips secret paths before sending routing request.
+    let no_pack = run_online(&["preflight", "--path", &secret_rel, "--path", "src/ok.rs"]);
+    let no_pack_out = String::from_utf8_lossy(&no_pack.stdout);
+    assert!(!no_pack_out.contains(secret), "{no_pack_out}");
+    let seen_bodies = bodies.lock().expect("lock bodies").join("\n");
+    assert!(
+        !seen_bodies.contains(secret),
+        "secret path reached online reflex server: {seen_bodies}"
+    );
 }

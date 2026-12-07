@@ -10,6 +10,7 @@ pub mod egress;
 mod egress_fs;
 mod egress_git;
 pub mod redact;
+pub mod secrets;
 pub mod sha256;
 pub mod trust;
 mod trust_json;
@@ -30,6 +31,9 @@ pub use egress::{
 pub use redact::{
     expand_tilde, expand_tilde_path, expand_tilde_with_env, sanitize_url_for_display,
     sanitize_urls_in_text, scrub_home_paths, scrub_home_paths_with_env,
+};
+pub use secrets::{
+    REDACTED_SECRET_LABEL, SecretMatch, detect_secret, safe_hint_root, safe_path_label,
 };
 pub use sha256::{Sha256, sha256_bytes, sha256_hex};
 pub use trust::{

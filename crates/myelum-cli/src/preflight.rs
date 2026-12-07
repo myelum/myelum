@@ -20,10 +20,13 @@ use crate::context::{
     ContextBuildParams, dispatch_impact_batched, dispatch_on, impact_paths_for,
     open_gated_ro_dispatcher,
 };
-use crate::context_build::build_context_from_memory;
+use crate::context_build::{build_context_from_memory, validate_context_inputs};
 use crate::dispatch::{RuntimeContext, emit_cli_error};
-#[cfg(feature = "reflex")]
-use crate::reflex_bridge::build_reflex_client;
+use crate::preflight_reflex::{
+    ReflexStageOutput, ReflexStageRequest, local_fallback_route, run_reflex_stage,
+};
+#[cfg(all(test, feature = "reflex"))]
+use crate::preflight_reflex::{reflex_error_output, reflex_stage_from_batch};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -104,21 +107,40 @@ pub fn run(subargs: &[OsString], ctx: &RuntimeContext) -> ExitCode {
         .budget
         .unwrap_or(ctx.loaded.config.default_budget_tokens);
 
-    let (boot_value, impact_value, reflex_output) =
-        run_memory_and_reflex(&args, &target_root, ctx, effective_offline, budget_tokens);
-
-    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let mut payload = build_preflight_envelope(
-        boot_value,
-        impact_value,
-        reflex_output,
-        effective_offline,
-        ctx.effective_reflex_enabled(),
-        elapsed_ms,
-    );
-    if args.pack {
-        attach_packed_section(&mut payload, &args, &target_root, budget_tokens, elapsed_ms);
-    }
+    let payload = if let Some(err) = pack_validation_error(&args, &target_root, budget_tokens) {
+        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let mut env = build_preflight_envelope(
+            Value::Null,
+            None,
+            local_fallback_route(effective_offline, "packed context input validation failed"),
+            effective_offline,
+            ctx.effective_reflex_enabled(),
+            elapsed_ms,
+        );
+        if let Some(obj) = env.as_object_mut() {
+            obj.insert(
+                "packed".to_owned(),
+                json!({ "ok": false, "error": scrub_home_paths(&err) }),
+            );
+        }
+        env
+    } else {
+        let (boot_value, impact_value, reflex_output) =
+            run_memory_and_reflex(&args, &target_root, ctx, effective_offline, budget_tokens);
+        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let mut env = build_preflight_envelope(
+            boot_value,
+            impact_value,
+            reflex_output,
+            effective_offline,
+            ctx.effective_reflex_enabled(),
+            elapsed_ms,
+        );
+        if args.pack {
+            attach_packed_section(&mut env, &args, &target_root, budget_tokens, elapsed_ms);
+        }
+        env
+    };
 
     let ok = payload.get("ok").and_then(Value::as_bool) == Some(true);
     let rendered = if args.compact {
@@ -180,7 +202,18 @@ fn run_memory_and_reflex(
                 Err(err_val) => err_val,
             }))
         };
-        let reflex_res = run_reflex_stage(&boot_value, args, ctx, effective_offline, timeout_ms);
+        let reflex_res = run_reflex_stage(&ReflexStageRequest {
+            boot_value: &boot_value,
+            brief: &args.brief,
+            role: args.role.as_deref(),
+            context: args.context.as_deref(),
+            tier: args.tier.as_deref(),
+            paths: &args.paths,
+            target_root,
+            ctx,
+            effective_offline,
+            timeout_ms,
+        });
         let impact = impact_handle.map(|h| match h.join() {
             Ok(val) => val,
             Err(_) => json!({ "ok": false, "error": "impact worker panicked" }),
@@ -223,9 +256,27 @@ fn attach_packed_section(
     if has_omitted && let Some(imp) = payload.get_mut("impact").and_then(Value::as_object_mut) {
         imp.insert("truncated".to_owned(), json!(true));
     }
+    let packed_ok = packed.get("ok").and_then(Value::as_bool) == Some(true);
     if let Some(obj) = payload.as_object_mut() {
+        if !packed_ok {
+            obj.insert("ok".to_owned(), json!(false));
+        }
         obj.insert("packed".to_owned(), packed);
     }
+}
+
+fn pack_validation_error(
+    args: &PreflightArgs,
+    target_root: &Path,
+    budget_tokens: usize,
+) -> Option<String> {
+    if !args.pack {
+        return None;
+    }
+    if args.paths.is_empty() {
+        return Some("--pack requires at least one --path".to_owned());
+    }
+    validate_context_inputs(target_root, &args.paths, &[], budget_tokens).err()
 }
 
 fn resolve_target_root(explicit: Option<&Path>) -> Result<PathBuf, String> {
@@ -259,152 +310,6 @@ fn compute_effective_offline(
         }
     }
     false
-}
-
-struct ReflexStageOutput {
-    route: Value,
-    filtered_boot: Option<Value>,
-    sockets_dialed: u64,
-    offline: bool,
-}
-
-#[cfg(feature = "reflex")]
-fn run_reflex_stage(
-    boot_value: &Value,
-    args: &PreflightArgs,
-    ctx: &RuntimeContext,
-    effective_offline: bool,
-    timeout_ms: u64,
-) -> ReflexStageOutput {
-    if !ctx.effective_reflex_enabled() {
-        return local_fallback_route(
-            effective_offline,
-            "reflex disabled by config or --no-reflex",
-        );
-    }
-    if boot_value.get("ok").and_then(Value::as_bool) != Some(true) {
-        return local_fallback_route(
-            effective_offline,
-            "boot packet unavailable; skipped reflex batch-preflight",
-        );
-    }
-
-    let opts = match build_batch_opts(args, effective_offline, timeout_ms) {
-        Ok(o) => o,
-        Err(err) => return reflex_error_output(effective_offline, &err, 0),
-    };
-    let client = match build_reflex_client(&ctx.loaded.config.reflex, effective_offline) {
-        Ok(c) => c,
-        Err(err) => return reflex_error_output(effective_offline, &err, 0),
-    };
-
-    let brief_text = if args.brief.trim().is_empty() {
-        "session preflight"
-    } else {
-        args.brief.as_str()
-    };
-    let result = engram_reflex::batch_preflight(&client, boot_value, brief_text, &opts);
-    let dialed = client.sockets_dialed();
-    match result {
-        Ok(res) => reflex_stage_from_batch(res, effective_offline, dialed),
-        Err(err) => reflex_error_output(effective_offline, &err, dialed),
-    }
-}
-
-#[cfg(feature = "reflex")]
-fn reflex_stage_from_batch(
-    res: engram_reflex::BatchPreflightResult,
-    effective_offline: bool,
-    client_sockets_dialed: u64,
-) -> ReflexStageOutput {
-    let filtered_boot = res.rerank.boot.is_object().then(|| res.rerank.boot.clone());
-    let sockets_dialed = u64::from(res.http_requests).max(client_sockets_dialed);
-    let offline = effective_offline || res.offline;
-    let val = serde_json::to_value(&res).unwrap_or_else(|_| json!({ "ok": false }));
-    ReflexStageOutput {
-        route: val,
-        filtered_boot,
-        sockets_dialed,
-        offline,
-    }
-}
-
-#[cfg(feature = "reflex")]
-fn build_batch_opts(
-    args: &PreflightArgs,
-    effective_offline: bool,
-    timeout_ms: u64,
-) -> Result<engram_reflex::BatchPreflightOptions, String> {
-    use std::str::FromStr as _;
-
-    let requested_tier = match args.tier.as_deref() {
-        Some(raw) => Some(engram_reflex::Tier::from_str(raw)?),
-        None => None,
-    };
-    Ok(engram_reflex::BatchPreflightOptions {
-        role: args.role.clone(),
-        context: args.context.clone(),
-        paths: args.paths.clone(),
-        requested_tier,
-        manifest_path: None,
-        playbooks_dir: None,
-        roles_path: None,
-        max_playbooks: None,
-        min_score: None,
-        min_hot: None,
-        top_k: None,
-        model: None,
-        timeout_ms: Some(timeout_ms),
-        offline: effective_offline,
-    })
-}
-
-#[cfg(feature = "reflex")]
-fn reflex_error_output(
-    effective_offline: bool,
-    err: &str,
-    sockets_dialed: u64,
-) -> ReflexStageOutput {
-    ReflexStageOutput {
-        route: json!({
-            "ok": false,
-            "offline": effective_offline,
-            "sockets_dialed": sockets_dialed,
-            "error": scrub_home_paths(err),
-        }),
-        filtered_boot: None,
-        sockets_dialed,
-        offline: effective_offline,
-    }
-}
-
-#[cfg(not(feature = "reflex"))]
-fn run_reflex_stage(
-    _boot_value: &Value,
-    _args: &PreflightArgs,
-    _ctx: &RuntimeContext,
-    effective_offline: bool,
-    _timeout_ms: u64,
-) -> ReflexStageOutput {
-    local_fallback_route(
-        effective_offline,
-        "air-gapped build without reflex feature; using deterministic local fallback",
-    )
-}
-
-fn local_fallback_route(offline: bool, reason: &str) -> ReflexStageOutput {
-    ReflexStageOutput {
-        route: json!({
-            "ok": true,
-            "offline": offline,
-            "backend": "local_fallback",
-            "sockets_dialed": 0,
-            "note": reason,
-        }),
-        filtered_boot: None,
-        sockets_dialed: 0,
-        offline,
-    }
 }
 
 fn build_preflight_envelope(

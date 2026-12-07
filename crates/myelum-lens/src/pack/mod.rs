@@ -79,13 +79,19 @@ pub(crate) fn run_report(args: &PackArgs, deadline: Instant) -> io::Result<PackR
 
     let explicit_root = match &args.root {
         Some(dir) => {
-            let canon = dir
-                .canonicalize()
-                .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", dir.display())))?;
+            let canon = dir.canonicalize().map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("{}: {e}", myelum_core::safe_path_label(dir)),
+                )
+            })?;
             if !canon.is_dir() {
                 return Err(io::Error::new(
                     io::ErrorKind::NotADirectory,
-                    format!("{}: --root must be a directory", dir.display()),
+                    format!(
+                        "{}: --root must be a directory",
+                        myelum_core::safe_path_label(dir)
+                    ),
                 ));
             }
             Some(canon)
@@ -94,12 +100,9 @@ pub(crate) fn run_report(args: &PackArgs, deadline: Instant) -> io::Result<PackR
     };
     let cwd = env::current_dir()?.canonicalize()?;
     let root = explicit_root.as_deref();
-    let hint_root: Option<std::sync::Arc<str>> = match (&args.root, root) {
-        (Some(raw), Some(canon)) if canon != cwd => {
-            Some(std::sync::Arc::from(raw.to_string_lossy().into_owned()))
-        }
-        _ => None,
-    };
+    let hint_root: Option<std::sync::Arc<str>> = root
+        .and_then(|canon| myelum_core::safe_hint_root(args.root.as_deref(), canon, Some(&cwd)))
+        .map(std::sync::Arc::from);
     let (targets, callers) = build_plans(args, root, &cwd, deadline)?;
     let revision = args
         .since

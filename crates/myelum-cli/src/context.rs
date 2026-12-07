@@ -25,9 +25,8 @@ use engram_lens::TargetSpec;
 use myelum_core::scrub_home_paths;
 use serde_json::{Value, json};
 
-use crate::context_build::build_context_from_memory;
+use crate::context_build::{build_context_from_memory, validate_context_inputs};
 use crate::context_format::confine_existing_file;
-use crate::context_ledger::check_budget;
 use crate::dispatch::{RuntimeContext, emit_cli_error};
 
 #[derive(Debug, Parser)]
@@ -95,7 +94,9 @@ pub fn run(subargs: &[OsString], ctx: &RuntimeContext) -> ExitCode {
     let budget_tokens = args
         .budget
         .unwrap_or(ctx.loaded.config.default_budget_tokens);
-    if let Err(err) = check_budget(budget_tokens) {
+    if let Err(err) =
+        validate_context_inputs(&target_root, &args.paths, &args.skeletons, budget_tokens)
+    {
         return emit_cli_error(&err);
     }
     let impact_paths = impact_paths_for(&target_root, &args.paths);

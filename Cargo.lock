@@ -1825,6 +1825,7 @@ dependencies = [
  "hex",
  "ignore",
  "jiff",
+ "myelum-core",
  "proptest",
  "regex-syntax",
  "rusqlite",

@@ -89,17 +89,43 @@ pub fn build_context_from_memory(params: &ContextBuildParams<'_>) -> Result<Valu
     Ok(payload)
 }
 
+/// Validate root confinement, budget bounds, and secret screening before any memory or reflex I/O.
+pub(crate) fn validate_context_inputs(
+    root: &Path,
+    paths: &[String],
+    skeletons: &[String],
+    budget_tokens: usize,
+) -> Result<(), String> {
+    resolve_inputs_raw(root, paths, skeletons, budget_tokens).map(|_| ())
+}
+
 fn resolve_inputs(params: &ContextBuildParams<'_>) -> Result<Inputs, String> {
-    check_budget(params.budget_tokens)?;
-    let root = params
-        .root
-        .canonicalize()
-        .map_err(|e| format!("failed to canonicalize root {}: {e}", params.root.display()))?;
-    let specs = parse_target_specs(params.paths, &root)?;
+    resolve_inputs_raw(
+        params.root,
+        params.paths,
+        params.skeletons,
+        params.budget_tokens,
+    )
+}
+
+fn resolve_inputs_raw(
+    raw_root: &Path,
+    raw_paths: &[String],
+    raw_skeletons: &[String],
+    budget_tokens: usize,
+) -> Result<Inputs, String> {
+    check_budget(budget_tokens)?;
+    let root = raw_root.canonicalize().map_err(|e| {
+        format!(
+            "failed to canonicalize root {}: {e}",
+            safe_diag_path(&raw_root.to_string_lossy())
+        )
+    })?;
+    let specs = parse_target_specs(raw_paths, &root)?;
     let target_files = resolve_confined_targets(&specs, &root)?;
-    let companions = resolve_companions(params.skeletons, &root, &target_files)?;
+    let companions = resolve_companions(raw_skeletons, &root, &target_files)?;
     Ok(Inputs {
-        budget: params.budget_tokens,
+        budget: budget_tokens,
         root,
         specs,
         target_files,
@@ -262,7 +288,8 @@ fn context_hints(
     .collect();
     let mut read_pages = skeletons.read_pages.clone();
     read_pages.extend(code.read_pages.clone());
-    let hint_root = resolve_hint_root(params.explicit_root, &inputs.root);
+    let cwd = std::env::current_dir().and_then(|d| d.canonicalize()).ok();
+    let hint_root = myelum_core::safe_hint_root(params.explicit_root, &inputs.root, cwd.as_deref());
     let boot_error_code = packet_error(Some(params.boot)).map(|(code, _)| code);
     let impact_error_code = packet_error(params.impact).map(|(code, _)| code);
     let impact_failed_codes: Vec<String> = impact_failed_paths(params.impact)
@@ -355,20 +382,6 @@ fn parse_target_specs(raw_paths: &[String], canon_root: &Path) -> Result<Vec<Tar
         .iter()
         .map(|raw| Ok(TargetSpec::from_str(raw)?.with_literal_precedence(canon_root)))
         .collect()
-}
-
-fn resolve_hint_root(explicit_root: Option<&Path>, canon_root: &Path) -> Option<String> {
-    let raw = explicit_root?;
-    let same_as_cwd = std::env::current_dir()
-        .and_then(|d| d.canonicalize())
-        .ok()
-        .as_deref()
-        == Some(canon_root);
-    if same_as_cwd {
-        None
-    } else {
-        Some(raw.to_string_lossy().into_owned())
-    }
 }
 
 fn resolve_target_spec(

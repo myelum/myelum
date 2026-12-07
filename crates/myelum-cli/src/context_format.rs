@@ -505,4 +505,41 @@ mod tests {
             tight.text
         );
     }
+
+    #[test]
+    fn all_failed_impact_degrades_to_compact_notes_instead_of_dropping_failed_warning() {
+        let impact = json!({
+            "ok": false,
+            "error": {
+                "code": "invalid_input",
+                "message": "one or more requested impact paths failed contract validation in strict read-only mode",
+                "details": {
+                    "failed": [{
+                        "path": "src/bad:target.rs",
+                        "code": "invalid_input",
+                        "message": "bad path"
+                    }]
+                }
+            }
+        });
+        // Budget (30 tokens = 120 bytes) fits the long full unavailable note alone (~120 bytes)
+        // which would drop the failed-paths note, while compact versions of BOTH notes fit (~71 bytes).
+        let (sec, recoverable) = format_blast_summary(Some(&impact), &[], 30);
+        assert!(
+            sec.truncated && sec.budget_clipped && !recoverable,
+            "{}",
+            sec.text
+        );
+        assert!(
+            sec.text
+                .contains("- note: impact unavailable (invalid_input)"),
+            "{}",
+            sec.text
+        );
+        assert!(
+            sec.text.contains("- note: impact failed paths (1)"),
+            "{}",
+            sec.text
+        );
+    }
 }
