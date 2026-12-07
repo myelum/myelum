@@ -705,6 +705,7 @@ fn companion_skeletons_are_sorted_confined_deduped_and_replace_caller_sections()
     // Root confinement: traversal, absolute escapes, and symlink escapes all fail.
     let outside = tmp.path().join("outside.rs");
     fs::write(&outside, "pub fn secret_outside() {}\n").expect("write outside");
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut escapes = vec![
         "../outside.rs".to_owned(),
         outside.to_str().expect("utf8").to_owned(),
@@ -1294,7 +1295,8 @@ fn impact_batches_33_valid_targets_across_context_and_preflight_pack() {
         "{pre}"
     );
 
-    // At tight budget, blast truncation emits two valid <=32-path impact hints that both succeed.
+    // At tight budget, blast truncation emits one per-path impact hint each and every one
+    // succeeds with `truncated: false`.
     let mut tight_args: Vec<String> = Vec::new();
     for f in &files {
         tight_args.push("--path".to_owned());
@@ -1308,16 +1310,22 @@ fn impact_batches_33_valid_targets_across_context_and_preflight_pack() {
         .into_iter()
         .filter(|h| h.starts_with("myelum impact --blast "))
         .collect();
-    assert_eq!(impact_hints.len(), 2, "{impact_hints:?}");
-    for hint in &impact_hints {
+    assert_eq!(impact_hints.len(), 33, "{impact_hints:?}");
+    for hint in [
+        impact_hints[0],
+        impact_hints[16],
+        *impact_hints.last().expect("last hint"),
+    ] {
         let args: Vec<&str> = hint.split_whitespace().skip(1).collect();
         let out = run_myelum(&repo, &data_dir, &args);
         assert!(
             out.status.success(),
-            "chunked impact hint failed: {hint}\nstderr={}",
+            "per-path impact hint failed: {hint}\nstderr={}",
             String::from_utf8_lossy(&out.stderr)
         );
-        assert_eq!(parse_json(&out)["ok"], true);
+        let parsed = parse_json(&out);
+        assert_eq!(parsed["ok"], true, "{parsed}");
+        assert_eq!(parsed["truncated"], false, "{parsed}");
     }
 
     // `preflight` (without `--pack`) preserves `data.unknown` entries after the first 32 paths.
@@ -1349,6 +1357,165 @@ fn impact_batches_33_valid_targets_across_context_and_preflight_pack() {
             strings(&pre_unknown["impact"]["data"]["unknown"]),
             ["src/escape_batch_two.rs"],
             "{pre_unknown}"
+        );
+    }
+
+    // `preflight` (without `--pack`) isolates an invalid path in batch 1 into `data.failed`
+    // without discarding valid siblings in batch 1 or batch 2.
+    let mut pre_invalid_args = vec![
+        "preflight".to_owned(),
+        "--offline".to_owned(),
+        "--path".to_owned(),
+        "src/bad:path".to_owned(),
+    ];
+    for f in &files {
+        pre_invalid_args.push("--path".to_owned());
+        pre_invalid_args.push(f.clone());
+    }
+    let pre_invalid_refs: Vec<&str> = pre_invalid_args.iter().map(String::as_str).collect();
+    let pre_invalid = parse_json(&run_myelum(&repo, &data_dir, &pre_invalid_refs));
+    assert_eq!(pre_invalid["impact"]["ok"], true, "{pre_invalid}");
+    assert_eq!(pre_invalid["impact"]["truncated"], true, "{pre_invalid}");
+    assert_eq!(
+        pre_invalid["impact"]["data"]["items"]
+            .as_array()
+            .map(Vec::len),
+        Some(33),
+        "{pre_invalid}"
+    );
+    let failed = pre_invalid["impact"]["data"]["failed"]
+        .as_array()
+        .expect("data.failed array");
+    assert_eq!(failed.len(), 1, "{pre_invalid}");
+    assert_eq!(failed[0]["path"], "src/bad:path");
+    assert_eq!(failed[0]["code"], "invalid_input");
+}
+
+#[test]
+fn context_surfaces_unregistered_root_and_per_path_impact_hints_recover_capped_callers() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = make_data_dir(&tmp);
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join("src")).expect("mkdir src");
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("Cargo.toml");
+    fs::write(repo.join("src/a.rs"), "pub fn alpha_fn() -> u32 { 1 }\n").expect("a.rs");
+    fs::write(repo.join("src/b.rs"), "pub fn beta_fn() -> u32 { 2 }\n").expect("b.rs");
+    for idx in 0..7 {
+        fs::write(
+            repo.join(format!("src/call_a_{idx}.rs")),
+            format!("pub fn ca_{idx}() -> u32 {{ crate::a::alpha_fn() }}\n"),
+        )
+        .expect("call_a");
+        fs::write(
+            repo.join(format!("src/call_b_{idx}.rs")),
+            format!("pub fn cb_{idx}() -> u32 {{ crate::b::beta_fn() }}\n"),
+        )
+        .expect("call_b");
+    }
+
+    // 1. Before `myelum init`, `context` must not claim `truncated: false` with absent memory.
+    let unreg = context_json(
+        &repo,
+        &data_dir,
+        &["--path", "src/a.rs", "--budget", "4000"],
+    );
+    assert_eq!(unreg["ok"], true, "{unreg}");
+    assert_eq!(unreg["boot_ok"], false, "{unreg}");
+    assert_eq!(unreg["impact_ok"], false, "{unreg}");
+    assert_eq!(unreg["boot_error"]["code"], "unregistered_root", "{unreg}");
+    assert_eq!(
+        unreg["impact_error"]["code"], "unregistered_root",
+        "{unreg}"
+    );
+    assert_eq!(unreg["truncated"], true, "{unreg}");
+    assert_eq!(unreg["budget_ledger"]["truncated"], true, "{unreg}");
+    assert_eq!(
+        unreg["budget_ledger"]["sections"]["pinned_memories"]["truncated"], true,
+        "{unreg}"
+    );
+    assert_eq!(
+        unreg["budget_ledger"]["sections"]["hot_memories"]["truncated"], true,
+        "{unreg}"
+    );
+    assert_eq!(
+        unreg["budget_ledger"]["sections"]["blast_radius"]["truncated"], true,
+        "{unreg}"
+    );
+    let unreg_text = str_at(&unreg, "text");
+    assert!(
+        unreg_text.contains("memory boot unavailable (unregistered_root)"),
+        "{unreg_text}"
+    );
+    assert!(
+        unreg_text.contains("impact unavailable (unregistered_root)"),
+        "{unreg_text}"
+    );
+    assert_eq!(
+        strings(&unreg["expand_hints"]),
+        ["myelum memory init"],
+        "{unreg}"
+    );
+
+    // 2. Running the emitted recovery hint (`myelum memory init`) restores full coverage.
+    let init_args: Vec<&str> = strings(&unreg["expand_hints"])[0]
+        .split_whitespace()
+        .skip(1)
+        .collect();
+    let init_out = run_myelum(&repo, &data_dir, &init_args);
+    assert!(
+        init_out.status.success(),
+        "init hint failed: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    let idx = run_myelum(&repo, &data_dir, &["admin", "index", "--all"]);
+    assert!(
+        idx.status.success(),
+        "index failed: {}",
+        String::from_utf8_lossy(&idx.stderr)
+    );
+
+    // 3. With 7 callers (>5 display cap) on each of two files, per-path impact hints recover
+    // every caller with `ok: true` and `truncated: false`.
+    let capped = context_json(
+        &repo,
+        &data_dir,
+        &[
+            "--path", "src/a.rs", "--path", "src/b.rs", "--budget", "4000",
+        ],
+    );
+    assert_eq!(capped["boot_ok"], true, "{capped}");
+    assert_eq!(capped["impact_ok"], true, "{capped}");
+    assert!(capped["boot_error"].is_null(), "{capped}");
+    assert!(capped["impact_error"].is_null(), "{capped}");
+    assert_eq!(capped["truncated"], true, "{capped}");
+    let impact_hints: Vec<&str> = strings(&capped["expand_hints"])
+        .into_iter()
+        .filter(|h| h.starts_with("myelum impact --blast "))
+        .collect();
+    assert_eq!(impact_hints.len(), 2, "{impact_hints:?}");
+    for (hint, expected_path) in impact_hints.iter().zip(["src/a.rs", "src/b.rs"]) {
+        assert!(hint.ends_with(expected_path), "{hint}");
+        let args: Vec<&str> = hint.split_whitespace().skip(1).collect();
+        let out = run_myelum(&repo, &data_dir, &args);
+        assert!(
+            out.status.success(),
+            "impact hint failed: {hint}\nstderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed = parse_json(&out);
+        assert_eq!(parsed["ok"], true, "{parsed}");
+        assert_eq!(parsed["truncated"], false, "{parsed}");
+        let items = parsed["data"]["items"].as_array().expect("items");
+        assert_eq!(items.len(), 1, "{parsed}");
+        assert_eq!(items[0]["path"], expected_path, "{parsed}");
+        assert_eq!(
+            items[0]["callers"].as_array().map(Vec::len),
+            Some(7),
+            "{parsed}"
         );
     }
 }

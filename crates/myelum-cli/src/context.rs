@@ -107,7 +107,7 @@ pub fn run(subargs: &[OsString], ctx: &RuntimeContext) -> ExitCode {
         budget_tokens,
         since: args.since.as_deref(),
         boot: &boot_value,
-        impact: Some(&impact_value),
+        impact: impact_value.as_ref(),
         elapsed_ms,
     };
     let payload = match build_context_from_memory(&params) {
@@ -192,15 +192,80 @@ pub fn dispatch_on(
 }
 
 /// Dispatch `impact --blast` in batches of at most `MAX_IMPACT_PATHS` on one already-open
-/// dispatcher using the server ceiling budget. Any batch that still hits `budget_too_small` is
-/// split in half and retried; failures never abort remaining batches; both `data.items` and
-/// `data.unknown` are merged in request order across all successful batches.
+/// dispatcher using the server ceiling budget. Multi-path batches that return `truncated: true`,
+/// `budget_too_small`, or `invalid_input` are split in half and retried so valid sibling paths
+/// keep full blast coverage while unrecoverable paths are isolated in `data.failed`.
 pub fn dispatch_impact_batched(dispatcher: &mut AppDispatcher, impact_paths: &[String]) -> Value {
     let budget = RequestBudget {
         tokens: Some(MAX_BUDGET_TOKENS),
         bytes: Some(MAX_BUDGET_BYTES),
     };
     dispatch_impact_with_budget(dispatcher, impact_paths, budget)
+}
+
+#[derive(Default)]
+struct ImpactMerge {
+    first_ok: Option<Value>,
+    first_err: Option<Value>,
+    items: Vec<Value>,
+    unknown: Vec<Value>,
+    seen_unknown: BTreeSet<String>,
+    failed: Vec<Value>,
+    seen_failed: BTreeSet<String>,
+    truncated: bool,
+}
+
+impl ImpactMerge {
+    fn absorb_ok(&mut self, resp: Value, resp_truncated: bool) {
+        self.truncated |= resp_truncated;
+        if let Some(items) = resp.pointer("/data/items").and_then(Value::as_array) {
+            self.items.extend(items.iter().cloned());
+        }
+        extend_unique_unknowns(&resp, &mut self.seen_unknown, &mut self.unknown);
+        if self.first_ok.is_none() {
+            self.first_ok = Some(resp);
+        }
+    }
+
+    fn absorb_failure(&mut self, chunk: &[String], resp: Value) {
+        record_failed_chunk(chunk, &resp, &mut self.seen_failed, &mut self.failed);
+        self.truncated = true;
+        if self.first_err.is_none() {
+            self.first_err = Some(resp);
+        }
+    }
+
+    fn finish(self) -> Value {
+        let Some(mut merged) = self.first_ok else {
+            return self.first_err.unwrap_or_else(|| {
+                json!({
+                    "v": WIRE_VERSION,
+                    "ok": false,
+                    "error": { "code": "internal_error", "message": "impact dispatch produced no result" }
+                })
+            });
+        };
+        if let Some(data) = merged.get_mut("data").and_then(Value::as_object_mut) {
+            data.insert("items".to_owned(), Value::Array(self.items));
+            if self.unknown.is_empty() {
+                data.remove("unknown");
+            } else {
+                data.insert("unknown".to_owned(), Value::Array(self.unknown));
+            }
+            if self.failed.is_empty() {
+                data.remove("failed");
+            } else {
+                data.insert("failed".to_owned(), Value::Array(self.failed));
+            }
+        }
+        if let Some(obj) = merged.as_object_mut() {
+            obj.insert(
+                "truncated".to_owned(),
+                Value::Bool(self.truncated || !self.seen_failed.is_empty()),
+            );
+        }
+        merged
+    }
 }
 
 fn dispatch_impact_with_budget(
@@ -219,13 +284,7 @@ fn dispatch_impact_with_budget(
         );
     }
     let mut queue: VecDeque<&[String]> = impact_paths.chunks(MAX_IMPACT_PATHS).collect();
-    let mut first_ok: Option<Value> = None;
-    let mut first_err: Option<Value> = None;
-    let mut all_items: Vec<Value> = Vec::new();
-    let mut all_unknown: Vec<Value> = Vec::new();
-    let mut seen_unknown: BTreeSet<String> = BTreeSet::new();
-    let mut truncated = false;
-    let mut any_failed = false;
+    let mut merge = ImpactMerge::default();
 
     while let Some(chunk) = queue.pop_front() {
         let resp = dispatch_on(
@@ -237,55 +296,61 @@ fn dispatch_impact_with_budget(
             budget.clone(),
         );
         if resp.get("ok").and_then(Value::as_bool) == Some(true) {
-            truncated |= resp
+            let resp_truncated = resp
                 .get("truncated")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            if let Some(items) = resp.pointer("/data/items").and_then(Value::as_array) {
-                all_items.extend(items.iter().cloned());
+            if resp_truncated && split_chunk(chunk, &mut queue) {
+                continue;
             }
-            extend_unique_unknowns(&resp, &mut seen_unknown, &mut all_unknown);
-            if first_ok.is_none() {
-                first_ok = Some(resp);
-            }
+            merge.absorb_ok(resp, resp_truncated);
             continue;
         }
-        let is_budget_err =
-            resp.pointer("/error/code").and_then(Value::as_str) == Some("budget_too_small");
-        if is_budget_err && chunk.len() > 1 {
-            let mid = chunk.len() / 2;
-            queue.push_front(&chunk[mid..]);
-            queue.push_front(&chunk[..mid]);
+        let err_code = resp.pointer("/error/code").and_then(Value::as_str);
+        if matches!(err_code, Some("budget_too_small" | "invalid_input"))
+            && split_chunk(chunk, &mut queue)
+        {
             continue;
         }
-        any_failed = true;
-        truncated = true;
-        if first_err.is_none() {
-            first_err = Some(resp);
-        }
+        merge.absorb_failure(chunk, resp);
     }
 
-    let Some(mut merged) = first_ok else {
-        return first_err.unwrap_or_else(|| {
-            json!({
-                "v": WIRE_VERSION,
-                "ok": false,
-                "error": { "code": "internal_error", "message": "impact dispatch produced no result" }
-            })
-        });
-    };
-    if let Some(data) = merged.get_mut("data").and_then(Value::as_object_mut) {
-        data.insert("items".to_owned(), Value::Array(all_items));
-        if all_unknown.is_empty() {
-            data.remove("unknown");
-        } else {
-            data.insert("unknown".to_owned(), Value::Array(all_unknown));
+    merge.finish()
+}
+
+fn split_chunk<'a>(chunk: &'a [String], queue: &mut VecDeque<&'a [String]>) -> bool {
+    if chunk.len() <= 1 {
+        return false;
+    }
+    let mid = chunk.len() / 2;
+    queue.push_front(&chunk[mid..]);
+    queue.push_front(&chunk[..mid]);
+    true
+}
+
+fn record_failed_chunk(
+    chunk: &[String],
+    resp: &Value,
+    seen: &mut BTreeSet<String>,
+    out: &mut Vec<Value>,
+) {
+    let code = resp
+        .pointer("/error/code")
+        .and_then(Value::as_str)
+        .unwrap_or("internal_error");
+    let message = resp
+        .pointer("/error/message")
+        .and_then(Value::as_str)
+        .unwrap_or("impact request failed");
+    for path in chunk {
+        if seen.insert(path.clone()) {
+            out.push(json!({
+                "path": path,
+                "code": code,
+                "message": message,
+            }));
         }
     }
-    if let Some(obj) = merged.as_object_mut() {
-        obj.insert("truncated".to_owned(), Value::Bool(truncated || any_failed));
-    }
-    merged
 }
 
 fn extend_unique_unknowns(resp: &Value, seen: &mut BTreeSet<String>, out: &mut Vec<Value>) {
@@ -304,10 +369,10 @@ pub fn run_boot_and_impact_single_open(
     root: Option<&Path>,
     impact_paths: &[String],
     boot_budget: usize,
-) -> (Value, Value) {
+) -> (Value, Option<Value>) {
     let mut dispatcher = match open_gated_ro_dispatcher(root) {
         Ok(d) => d,
-        Err(err_val) => return (err_val.clone(), err_val),
+        Err(err_val) => return (err_val.clone(), Some(err_val)),
     };
     let boot = dispatch_on(
         &mut dispatcher,
@@ -317,7 +382,11 @@ pub fn run_boot_and_impact_single_open(
             bytes: None,
         },
     );
-    let impact = dispatch_impact_batched(&mut dispatcher, impact_paths);
+    let impact = if impact_paths.is_empty() {
+        None
+    } else {
+        Some(dispatch_impact_batched(&mut dispatcher, impact_paths))
+    };
     (boot, impact)
 }
 
@@ -474,5 +543,150 @@ mod tests {
                 .unwrap_or_default();
             assert_eq!(unknowns, ["src/escape_batch_two.rs"], "{resp}");
         }
+    }
+
+    fn open_caller_fixture() -> (tempfile::TempDir, AppDispatcher) {
+        use engram::app::Capabilities;
+        use engram::store::ledger::LedgerStore;
+        use engram::store::{build_project_paths, compute_project_key, compute_root_id};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("repo");
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(repo.join("src")).expect("mkdir src");
+        std::fs::create_dir_all(&data_dir).expect("mkdir data");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700))
+                .expect("chmod 0700 data_dir");
+        }
+        std::fs::write(
+            repo.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .expect("write Cargo.toml");
+        std::fs::write(repo.join("src/a.rs"), "pub fn alpha_fn() -> u32 { 1 }\n").expect("a.rs");
+        std::fs::write(repo.join("src/b.rs"), "pub fn beta_fn() -> u32 { 2 }\n").expect("b.rs");
+        for idx in 0..8 {
+            std::fs::write(
+                repo.join(format!("src/call_a_{idx}.rs")),
+                format!("pub fn ca_{idx}() -> u32 {{ crate::a::alpha_fn() }}\n"),
+            )
+            .expect("call_a");
+            std::fs::write(
+                repo.join(format!("src/call_b_{idx}.rs")),
+                format!("pub fn cb_{idx}() -> u32 {{ crate::b::beta_fn() }}\n"),
+            )
+            .expect("call_b");
+        }
+        let canon_repo = repo.canonicalize().expect("canon repo");
+        let key = compute_project_key(None, &canon_repo);
+        let root_id = compute_root_id(&canon_repo);
+        let project_paths = build_project_paths(data_dir, key, root_id, canon_repo);
+        LedgerStore::init_or_register_root(&project_paths, 1_795_700_000).expect("init ledger");
+        let mut rw = AppDispatcher::open(
+            project_paths.clone(),
+            Capabilities::full(),
+            Arc::new(SystemClock),
+        )
+        .expect("open rw dispatcher");
+        let indexed = dispatch_on(
+            &mut rw,
+            OperationV1::Index(engram::contract::IndexArgs {
+                path: None,
+                cursor: None,
+                all: true,
+            }),
+            RequestBudget {
+                tokens: Some(MAX_BUDGET_TOKENS),
+                bytes: Some(MAX_BUDGET_BYTES),
+            },
+        );
+        assert_eq!(indexed["ok"], true, "{indexed}");
+        drop(rw);
+        let dispatcher = AppDispatcher::open(
+            project_paths,
+            Capabilities::read_only(),
+            Arc::new(SystemClock),
+        )
+        .expect("open dispatcher");
+        (dir, dispatcher)
+    }
+
+    #[test]
+    fn batched_impact_splits_truncated_multi_path_responses_and_recovers_callers() {
+        let (_dir, mut dispatcher) = open_caller_fixture();
+        let pair = vec!["src/a.rs".to_owned(), "src/b.rs".to_owned()];
+        let full_pair = dispatch_on(
+            &mut dispatcher,
+            OperationV1::Impact(ImpactArgs {
+                paths: pair.clone(),
+                blast: true,
+            }),
+            RequestBudget {
+                tokens: Some(MAX_BUDGET_TOKENS),
+                bytes: Some(MAX_BUDGET_BYTES),
+            },
+        );
+        assert_eq!(full_pair["ok"], true, "{full_pair}");
+        assert_eq!(full_pair["truncated"], false, "{full_pair}");
+        let full_bytes = serde_json::to_string(&full_pair).expect("ser").len();
+        // Slightly below full 2-item size forces `pack_impact_envelope` to trim callers and
+        // return `ok: true, truncated: true` while leaving ample room for each 1-path split.
+        let trunc_budget = RequestBudget {
+            tokens: Some(MAX_BUDGET_TOKENS),
+            bytes: Some(full_bytes - 200),
+        };
+        let raw_combined = dispatch_on(
+            &mut dispatcher,
+            OperationV1::Impact(ImpactArgs {
+                paths: pair.clone(),
+                blast: true,
+            }),
+            trunc_budget.clone(),
+        );
+        assert_eq!(raw_combined["ok"], true, "{raw_combined}");
+        assert_eq!(
+            raw_combined["truncated"], true,
+            "combined request must truncate to exercise retry split: {raw_combined}"
+        );
+
+        let recovered = dispatch_impact_with_budget(&mut dispatcher, &pair, trunc_budget);
+        assert_eq!(recovered["ok"], true, "{recovered}");
+        assert_eq!(recovered["truncated"], false, "{recovered}");
+        let items = recovered["data"]["items"].as_array().expect("items");
+        assert_eq!(items.len(), 2, "{recovered}");
+        for item in items {
+            assert_eq!(
+                item["callers"].as_array().map(Vec::len),
+                Some(8),
+                "{recovered}"
+            );
+        }
+    }
+
+    #[test]
+    fn batched_impact_isolates_invalid_paths_into_data_failed() {
+        let (_dir, mut dispatcher) = open_caller_fixture();
+        let mixed = vec![
+            "src/bad:path".to_owned(),
+            "src/a.rs".to_owned(),
+            "src/b.rs".to_owned(),
+        ];
+        let partial = dispatch_impact_batched(&mut dispatcher, &mixed);
+        assert_eq!(partial["ok"], true, "{partial}");
+        assert_eq!(partial["truncated"], true, "{partial}");
+        let ok_paths: Vec<&str> = partial["data"]["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .filter_map(|i| i["path"].as_str())
+            .collect();
+        assert_eq!(ok_paths, ["src/a.rs", "src/b.rs"], "{partial}");
+        let failed = partial["data"]["failed"].as_array().expect("failed");
+        assert_eq!(failed.len(), 1, "{partial}");
+        assert_eq!(failed[0]["path"], "src/bad:path");
+        assert_eq!(failed[0]["code"], "invalid_input");
     }
 }

@@ -7,20 +7,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use engram::contract::fields::validate_relative_path;
-use engram::contract::{MAX_BUDGET_BYTES, MAX_BUDGET_TOKENS, MAX_IMPACT_PATHS};
+use engram::contract::{MAX_BUDGET_BYTES, MAX_BUDGET_TOKENS};
 use engram_lens::{ReadPage, estimate_tokens};
 
+use crate::context_format::is_budget_error_code;
 use crate::context_ledger::{Assembled, dynamic_framing_tokens};
 
 const MAX_READ_HINTS: usize = 5;
 const MAX_BUDGET: usize = 1_000_000;
 /// Slack over the unbounded pack size for the packer's footer and caller reservations.
 const PACK_SLACK_TOKENS: usize = 48;
-/// Conservative per-batch byte budget for emitted `myelum impact` recovery hints so even very
-/// long paths stay well below `MAX_BUDGET_BYTES` (262,144 B) and never hit `budget_too_small`.
-const IMPACT_HINT_BATCH_BYTES: usize = 65_536;
-/// Fixed per-item overhead estimate (line budget, gates, caller wrapper) in impact JSON.
-const IMPACT_HINT_ITEM_OVERHEAD: usize = 2_000;
 
 /// What the caller asked for, plus what had to be left out.
 pub(super) struct HintInput<'a> {
@@ -32,6 +28,12 @@ pub(super) struct HintInput<'a> {
     /// True when valid impact results were truncated/capped/budget-clipped and can be recovered
     /// by running `myelum impact --blast`.
     pub blast_recoverable: bool,
+    /// Structured error code from `boot` when `boot.ok == false`.
+    pub boot_error_code: Option<&'a str>,
+    /// Structured error code from `impact` when `impact.ok == false`.
+    pub impact_error_code: Option<&'a str>,
+    /// Error codes from `impact.data.failed` entries on partial batch failure.
+    pub impact_failed_codes: &'a [String],
     pub since: Option<&'a str>,
     /// Files whose packed content was degraded or omitted.
     pub clipped_files: &'a [String],
@@ -66,35 +68,63 @@ pub(super) fn expand_hints(packet: &Assembled, input: &HintInput<'_>) -> Vec<Str
     );
     if !sections.code.budget_clipped && sections.code.truncated {
         for hint in input.lens_target_hints.iter().take(MAX_READ_HINTS) {
-            if !hints.contains(hint) {
-                hints.push(hint.clone());
-            }
+            push_unique(&mut hints, hint.clone());
         }
     }
-    if sections.pinned.truncated || sections.hot.truncated {
-        hints.push(format!("myelum boot --budget {budget}"));
+    if (sections.pinned.budget_clipped || sections.hot.budget_clipped)
+        && input.boot_error_code.is_none_or(is_budget_error_code)
+    {
+        push_unique(&mut hints, format!("myelum boot --budget {budget}"));
     }
-    if sections.blast.budget_clipped || input.blast_recoverable {
-        let valid: Vec<&str> = input
+    append_memory_error_hints(input, &mut hints);
+    if (sections.blast.budget_clipped || input.blast_recoverable)
+        && input.impact_error_code.is_none_or(is_budget_error_code)
+    {
+        for path in input
             .impact_paths
             .iter()
             .map(String::as_str)
             .filter(|path| validate_relative_path(path, "paths").is_ok())
-            .collect();
-        for chunk in impact_hint_chunks(&valid) {
-            let paths: Vec<String> = chunk.iter().map(|p| quote(p)).collect();
-            let sep = if chunk.iter().any(|p| p.starts_with('-')) {
-                "-- "
-            } else {
-                ""
-            };
-            hints.push(format!(
-                "myelum impact --blast --budget {MAX_BUDGET_TOKENS} --budget-bytes {MAX_BUDGET_BYTES} {sep}{}",
-                paths.join(" ")
-            ));
+        {
+            let sep = if path.starts_with('-') { "-- " } else { "" };
+            push_unique(
+                &mut hints,
+                format!(
+                    "myelum impact --blast --budget {MAX_BUDGET_TOKENS} --budget-bytes {MAX_BUDGET_BYTES} {sep}{}",
+                    quote(path)
+                ),
+            );
         }
     }
     hints
+}
+
+fn append_memory_error_hints(input: &HintInput<'_>, hints: &mut Vec<String>) {
+    let codes = input
+        .boot_error_code
+        .into_iter()
+        .chain(input.impact_error_code)
+        .chain(input.impact_failed_codes.iter().map(String::as_str));
+    for code in codes {
+        if let Some(cmd) = memory_error_recovery_hint(code) {
+            push_unique(hints, cmd.to_owned());
+        }
+    }
+}
+
+fn memory_error_recovery_hint(code: &str) -> Option<&'static str> {
+    match code {
+        "budget_too_small" | "pins_over_budget" | "invalid_input" => None,
+        "unregistered_root" => Some("myelum memory init"),
+        "migration_required" => Some("myelum memory migrate"),
+        _ => Some("myelum doctor"),
+    }
+}
+
+fn push_unique(hints: &mut Vec<String>, hint: String) {
+    if !hints.contains(&hint) {
+        hints.push(hint);
+    }
 }
 
 /// Round up to the next 100 a budget large enough for whatever the budget clipped (it may
@@ -149,33 +179,6 @@ fn rerun_command(input: &HintInput<'_>, budget: usize) -> String {
     parts.join(" ")
 }
 
-/// Split valid impact paths into batches respecting both `MAX_IMPACT_PATHS` (32) and a
-/// conservative serialized-size ceiling so long paths never overflow a single recovery command.
-fn impact_hint_chunks<'a>(valid: &[&'a str]) -> Vec<Vec<&'a str>> {
-    let mut chunks = Vec::new();
-    let mut cur = Vec::new();
-    let mut est_bytes = 0usize;
-    for &path in valid {
-        let item_est = path
-            .len()
-            .saturating_mul(2)
-            .saturating_add(IMPACT_HINT_ITEM_OVERHEAD);
-        if !cur.is_empty()
-            && (cur.len() >= MAX_IMPACT_PATHS
-                || est_bytes.saturating_add(item_est) > IMPACT_HINT_BATCH_BYTES)
-        {
-            chunks.push(std::mem::take(&mut cur));
-            est_bytes = 0;
-        }
-        cur.push(path);
-        est_bytes = est_bytes.saturating_add(item_est);
-    }
-    if !cur.is_empty() {
-        chunks.push(cur);
-    }
-    chunks
-}
-
 /// Quotes a path/spec argument and prefixes a leading `-` with `./` so Clap never parses it
 /// as an option flag.
 fn quote_path(raw: &str) -> String {
@@ -219,8 +222,9 @@ mod tests {
     }
 
     #[test]
-    fn blast_hint_filters_invalid_paths_caps_at_32_and_omits_when_empty() {
+    fn blast_hint_filters_invalid_paths_emits_one_per_path_and_omits_when_empty() {
         use crate::context_ledger::{Section, Sections, assemble};
+        use engram::contract::MAX_IMPACT_PATHS;
 
         let sections = Sections {
             blast: Section {
@@ -244,6 +248,9 @@ mod tests {
                 companions: &empty_set,
                 impact_paths: &invalid_only,
                 blast_recoverable: true,
+                boot_error_code: None,
+                impact_error_code: None,
+                impact_failed_codes: &[],
                 since: None,
                 clipped_files: &[],
                 lens_target_hints: &[],
@@ -257,7 +264,7 @@ mod tests {
             "expected no impact hint for invalid-only paths: {hints:?}"
         );
 
-        // Mixed valid + invalid + >32 paths -> invalid excluded, emitted in valid <=32 chunks.
+        // Mixed valid + invalid + >32 paths -> invalid excluded, one per-path hint each.
         let mut mixed = vec!["src/a:foo".to_owned()];
         for idx in 0..(MAX_IMPACT_PATHS + 4) {
             mixed.push(format!("src/f{idx:02}.rs"));
@@ -269,6 +276,9 @@ mod tests {
                 companions: &empty_set,
                 impact_paths: &mixed,
                 blast_recoverable: true,
+                boot_error_code: None,
+                impact_error_code: None,
+                impact_failed_codes: &[],
                 since: None,
                 clipped_files: &[],
                 lens_target_hints: &[],
@@ -281,26 +291,64 @@ mod tests {
             .iter()
             .filter(|h| h.starts_with("myelum impact "))
             .collect();
-        assert_eq!(impact_hints.len(), 2, "{impact_hints:?}");
-        for h in &impact_hints {
-            assert!(!h.contains("src/a:foo"), "{h}");
-        }
+        assert_eq!(impact_hints.len(), MAX_IMPACT_PATHS + 4, "{impact_hints:?}");
         let budget_bytes_str = MAX_BUDGET_BYTES.to_string();
-        let first_paths: Vec<&str> = impact_hints[0]
-            .split_whitespace()
-            .skip_while(|t| *t != budget_bytes_str)
-            .skip(1)
-            .collect();
-        let second_paths: Vec<&str> = impact_hints[1]
-            .split_whitespace()
-            .skip_while(|t| *t != budget_bytes_str)
-            .skip(1)
-            .collect();
-        assert_eq!(first_paths.len(), MAX_IMPACT_PATHS);
-        assert_eq!(first_paths.first().copied(), Some("src/f00.rs"));
-        assert_eq!(first_paths.last().copied(), Some("src/f31.rs"));
-        assert_eq!(second_paths.len(), 4);
-        assert_eq!(second_paths.first().copied(), Some("src/f32.rs"));
-        assert_eq!(second_paths.last().copied(), Some("src/f35.rs"));
+        for (idx, h) in impact_hints.iter().enumerate() {
+            assert!(!h.contains("src/a:foo"), "{h}");
+            let paths: Vec<&str> = h
+                .split_whitespace()
+                .skip_while(|t| *t != budget_bytes_str)
+                .skip(1)
+                .collect();
+            assert_eq!(paths, [format!("src/f{idx:02}.rs")], "{h}");
+        }
+    }
+
+    #[test]
+    fn non_budget_memory_errors_emit_targeted_recovery_hints_without_budget_reruns() {
+        use crate::context_ledger::{Section, Sections, assemble};
+
+        let sections = Sections {
+            pinned: Section {
+                truncated: true,
+                ..Section::default()
+            },
+            hot: Section {
+                text: "- note: memory boot unavailable (unregistered_root): missing".to_owned(),
+                cap: 100,
+                truncated: true,
+                budget_clipped: false,
+            },
+            blast: Section {
+                text: "- note: impact unavailable (unregistered_root): missing".to_owned(),
+                cap: 100,
+                truncated: true,
+                budget_clipped: false,
+            },
+            ..Sections::default()
+        };
+        let packet = assemble(String::new(), sections, 500);
+        let empty_set = BTreeSet::new();
+        let empty_pages = BTreeMap::new();
+        let specs = vec!["src/core.rs".to_owned()];
+        let hints = expand_hints(
+            &packet,
+            &HintInput {
+                specs: &specs,
+                companions: &empty_set,
+                impact_paths: &specs,
+                blast_recoverable: false,
+                boot_error_code: Some("unregistered_root"),
+                impact_error_code: Some("unregistered_root"),
+                impact_failed_codes: &[],
+                since: None,
+                clipped_files: &[],
+                lens_target_hints: &[],
+                read_pages: &empty_pages,
+                code_full_tokens: 0,
+                skeleton_full_tokens: 0,
+            },
+        );
+        assert_eq!(hints, ["myelum memory init"]);
     }
 }

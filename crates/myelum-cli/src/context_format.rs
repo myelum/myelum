@@ -36,8 +36,12 @@ pub(super) fn format_pinned_memories(
         .map(|(id, _)| id.clone())
         .collect();
     let mut section = lines_section(rows.into_iter().map(|(_, line)| line), budget_tokens);
-    if is_budget_error(Some(boot)) {
-        section.mark_budget_clipped();
+    if let Some((code, _)) = packet_error(Some(boot)) {
+        if is_budget_error_code(code) {
+            section.mark_budget_clipped();
+        } else {
+            section.truncated = true;
+        }
     }
     (section, ids)
 }
@@ -50,6 +54,13 @@ pub(super) fn format_hot_memories(
 ) -> Section {
     let mut seen = exclude_ids.clone();
     let mut lines = Vec::new();
+    let boot_err = packet_error(Some(boot));
+    if let Some((code, msg)) = boot_err {
+        lines.push(format!(
+            "- note: memory boot unavailable ({code}): {}",
+            collapse_ws(msg)
+        ));
+    }
     for item in array_at(Some(boot), "/data/hot") {
         if item.get("pinned").and_then(Value::as_bool) == Some(true) {
             continue;
@@ -64,8 +75,10 @@ pub(super) fn format_hot_memories(
     }
     let mut section = lines_section(lines.into_iter(), budget_tokens);
     // The boot packet itself drops unpinned memories first when it runs out of budget.
-    if is_truncated_packet(Some(boot)) || is_budget_error(Some(boot)) {
+    if is_truncated_packet(Some(boot)) || boot_err.is_some_and(|(c, _)| is_budget_error_code(c)) {
         section.mark_budget_clipped();
+    } else if boot_err.is_some() {
+        section.truncated = true;
     }
     section
 }
@@ -98,37 +111,99 @@ fn format_memory_line(item: &Value) -> String {
 /// Per-file caller and co-change lines followed by one deduplicated gate list.
 /// Returns `(section, blast_recoverable)` where `blast_recoverable` is true when valid impact
 /// entries were truncated, capped, or budget-clipped (so rerunning `myelum impact` can recover
-/// them, as opposed to paths unrepresentable by memory's contract).
+/// them, as opposed to non-budget errors or paths unrepresentable by memory's contract).
 pub(super) fn format_blast_summary(
     impact: Option<&Value>,
     omitted_paths: &[String],
     budget_tokens: usize,
 ) -> (Section, bool) {
     let mut lines = Vec::new();
-    let partial = is_truncated_packet(impact);
-    if partial {
-        lines
-            .push("- note: impact packet truncated; caller/co-change lists are partial".to_owned());
-    }
-    if !omitted_paths.is_empty() {
-        lines.push(format!(
-            "- note: impact omitted unrepresentable path(s): {}; blast coverage is partial",
-            omitted_paths.join(", ")
-        ));
-    }
+    let diag = append_impact_diagnostics(impact, omitted_paths, &mut lines);
     let mut capped = false;
     for item in array_at(impact, "/data/items") {
         capped |= append_blast_item_lines(item, &mut lines);
     }
     append_gate_lines(impact, &mut lines);
     let mut section = lines_section(lines.into_iter(), budget_tokens);
-    let budget_err = is_budget_error(impact);
-    if budget_err {
+    if diag.budget_err {
         section.mark_budget_clipped();
     }
-    let recoverable = partial || capped || section.budget_clipped;
-    section.truncated |= partial || capped || !omitted_paths.is_empty();
+    let recoverable = !diag.non_budget_err && (diag.partial || capped || section.budget_clipped);
+    section.truncated |= diag.incomplete || capped;
     (section, recoverable)
+}
+
+#[derive(Default)]
+struct ImpactDiagnostics {
+    partial: bool,
+    budget_err: bool,
+    non_budget_err: bool,
+    incomplete: bool,
+}
+
+fn append_impact_diagnostics(
+    impact: Option<&Value>,
+    omitted_paths: &[String],
+    lines: &mut Vec<String>,
+) -> ImpactDiagnostics {
+    let mut diag = ImpactDiagnostics::default();
+    if let Some((code, msg)) = packet_error(impact) {
+        lines.push(format!(
+            "- note: impact unavailable ({code}): {}",
+            collapse_ws(msg)
+        ));
+        if is_budget_error_code(code) {
+            diag.budget_err = true;
+        } else {
+            diag.non_budget_err = true;
+        }
+        diag.incomplete = true;
+    } else if impact.is_none() && omitted_paths.is_empty() {
+        lines.push("- note: impact unavailable; blast coverage is absent".to_owned());
+        diag.non_budget_err = true;
+        diag.incomplete = true;
+    }
+    if is_truncated_packet(impact) {
+        lines
+            .push("- note: impact packet truncated; caller/co-change lists are partial".to_owned());
+        diag.partial = true;
+        diag.incomplete = true;
+    }
+    if !omitted_paths.is_empty() {
+        lines.push(format!(
+            "- note: impact omitted unrepresentable path(s): {}; blast coverage is partial",
+            omitted_paths.join(", ")
+        ));
+        diag.incomplete = true;
+    }
+    let unknown = impact_unknown_paths(impact);
+    if !unknown.is_empty() {
+        lines.push(format!(
+            "- note: impact unknown path(s): {}; blast coverage is partial",
+            unknown.join(", ")
+        ));
+        diag.incomplete = true;
+    }
+    let failed = impact_failed_paths(impact);
+    if !failed.is_empty() {
+        let labels: Vec<String> = failed
+            .iter()
+            .map(|entry| {
+                let path = str_of(entry, "path");
+                let code = str_of(entry, "code");
+                if is_budget_error_code(code) {
+                    diag.budget_err = true;
+                }
+                format!("{path} ({code})")
+            })
+            .collect();
+        lines.push(format!(
+            "- note: impact failed path(s): {}; blast coverage is partial",
+            labels.join(", ")
+        ));
+        diag.incomplete = true;
+    }
+    diag
 }
 
 /// Returns true when a display cap left out callers or co-changed files.
@@ -309,18 +384,55 @@ fn str_of<'a>(item: &'a Value, key: &str) -> &'a str {
     item.get(key).and_then(Value::as_str).unwrap_or("")
 }
 
+pub(super) fn is_budget_error_code(code: &str) -> bool {
+    matches!(code, "budget_too_small" | "pins_over_budget")
+}
+
+pub(super) fn packet_error(packet: Option<&Value>) -> Option<(&str, &str)> {
+    let val = packet?;
+    let is_err =
+        val.get("ok").and_then(Value::as_bool) == Some(false) || val.get("error").is_some();
+    if !is_err {
+        return None;
+    }
+    let code = val
+        .pointer("/error/code")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown_error");
+    let msg = val
+        .pointer("/error/message")
+        .and_then(Value::as_str)
+        .or_else(|| val.get("error").and_then(Value::as_str))
+        .unwrap_or("memory operation failed");
+    Some((code, msg))
+}
+
+pub(super) fn packet_error_json(packet: Option<&Value>) -> Value {
+    match packet_error(packet) {
+        Some((code, msg)) => serde_json::json!({
+            "code": code,
+            "message": collapse_ws(msg),
+        }),
+        None => Value::Null,
+    }
+}
+
+pub(super) fn impact_unknown_paths(impact: Option<&Value>) -> Vec<String> {
+    array_at(impact, "/data/unknown")
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
+}
+
+pub(super) fn impact_failed_paths(impact: Option<&Value>) -> Vec<Value> {
+    array_at(impact, "/data/failed").cloned().collect()
+}
+
 fn is_truncated_packet(packet: Option<&Value>) -> bool {
     packet
         .and_then(|v| v.get("truncated"))
         .and_then(Value::as_bool)
         == Some(true)
-}
-
-fn is_budget_error(packet: Option<&Value>) -> bool {
-    packet
-        .and_then(|v| v.pointer("/error/code"))
-        .and_then(Value::as_str)
-        == Some("budget_too_small")
 }
 
 fn collapse_ws(raw: &str) -> String {
@@ -399,5 +511,58 @@ mod tests {
         let impact = json!({ "data": { "items": [{ "path": "a.rs" }] } });
         let (blast, recoverable) = format_blast_summary(Some(&impact), &[], 1);
         assert!(blast.text.is_empty() && blast.budget_clipped && recoverable);
+    }
+
+    #[test]
+    fn non_budget_errors_unknowns_and_failed_paths_surface_in_text_and_truncation() {
+        let unregistered = json!({
+            "ok": false,
+            "error": { "code": "unregistered_root", "message": "root not registered" }
+        });
+        let (pinned, _) = format_pinned_memories(&unregistered, 200);
+        assert!(pinned.truncated && !pinned.budget_clipped);
+        let hot = format_hot_memories(&unregistered, None, &BTreeSet::new(), 200);
+        assert!(hot.truncated && !hot.budget_clipped);
+        assert!(
+            hot.text
+                .contains("memory boot unavailable (unregistered_root)"),
+            "{}",
+            hot.text
+        );
+        let (blast, recoverable) = format_blast_summary(Some(&unregistered), &[], 200);
+        assert!(blast.truncated && !blast.budget_clipped && !recoverable);
+        assert!(
+            blast
+                .text
+                .contains("impact unavailable (unregistered_root)"),
+            "{}",
+            blast.text
+        );
+
+        let partial = json!({
+            "ok": true,
+            "truncated": false,
+            "data": {
+                "items": [{ "path": "src/a.rs", "callers": [] }],
+                "unknown": ["src/ghost.rs"],
+                "failed": [{ "path": "src/bad:x", "code": "invalid_input", "message": "bad" }]
+            }
+        });
+        let (blast_partial, rec_partial) = format_blast_summary(Some(&partial), &[], 500);
+        assert!(blast_partial.truncated && !blast_partial.budget_clipped && !rec_partial);
+        assert!(
+            blast_partial
+                .text
+                .contains("impact unknown path(s): src/ghost.rs"),
+            "{}",
+            blast_partial.text
+        );
+        assert!(
+            blast_partial
+                .text
+                .contains("impact failed path(s): src/bad:x (invalid_input)"),
+            "{}",
+            blast_partial.text
+        );
     }
 }

@@ -16,7 +16,8 @@ use serde_json::{Value, json};
 use crate::context::{ContextBuildParams, impact_paths_for};
 use crate::context_format::{
     BlastCallers, confine_existing_file, extract_blast_callers, format_blast_summary,
-    format_hot_memories, format_pinned_memories,
+    format_hot_memories, format_pinned_memories, impact_failed_paths, impact_unknown_paths,
+    packet_error, packet_error_json,
 };
 use crate::context_hints::{HintInput, expand_hints};
 use crate::context_ledger::{
@@ -252,6 +253,12 @@ fn context_hints(
     .collect();
     let mut read_pages = skeletons.read_pages.clone();
     read_pages.extend(code.read_pages.clone());
+    let boot_error_code = packet_error(Some(params.boot)).map(|(code, _)| code);
+    let impact_error_code = packet_error(params.impact).map(|(code, _)| code);
+    let impact_failed_codes: Vec<String> = impact_failed_paths(params.impact)
+        .iter()
+        .filter_map(|e| e.get("code").and_then(Value::as_str).map(str::to_owned))
+        .collect();
     expand_hints(
         packet,
         &HintInput {
@@ -259,6 +266,9 @@ fn context_hints(
             companions: &inputs.companions,
             impact_paths: &impact_paths,
             blast_recoverable,
+            boot_error_code,
+            impact_error_code,
+            impact_failed_codes: &impact_failed_codes,
             since: params.since,
             clipped_files: &clipped_files,
             lens_target_hints: &code.target_hints,
@@ -284,6 +294,10 @@ fn context_payload(
     let mut ledger = packet.ledger_json();
     ledger["sections"]["packed_code"]["folded_items"] = json!(report.folded_items);
     ledger["sections"]["packed_code"]["raw_tokens"] = json!(report.raw_tokens);
+    let boot_error = packet_error_json(Some(params.boot));
+    let impact_error = packet_error_json(params.impact);
+    let unknown_paths = impact_unknown_paths(params.impact);
+    let failed_paths = impact_failed_paths(params.impact);
     json!({
         "ok": true,
         "schema": "myelum.context.v1",
@@ -295,6 +309,8 @@ fn context_payload(
         "degraded_targets": report.degraded_targets,
         "omitted_callers": report.omitted_callers,
         "impact_omitted_paths": impact_omitted_paths,
+        "impact_unknown_paths": unknown_paths,
+        "impact_failed_paths": failed_paths,
         "budget_ledger": ledger,
         "callers": blast.callers,
         "call_sites": call_sites,
@@ -302,7 +318,9 @@ fn context_payload(
         "dynamic": packet.dynamic,
         "text": packet.text,
         "boot_ok": params.boot.get("ok").and_then(Value::as_bool) == Some(true),
+        "boot_error": boot_error,
         "impact_ok": params.impact.and_then(|v| v.get("ok")).and_then(Value::as_bool) == Some(true),
+        "impact_error": impact_error,
         "elapsed_ms": params.elapsed_ms,
     })
 }
@@ -368,4 +386,87 @@ fn resolve_companions(
         }
     }
     Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_context_surfaces_boot_error_unknown_and_failed_impact_in_payload_and_hints() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("src")).expect("mkdir src");
+        std::fs::write(root.join("src/a.rs"), "pub fn a() -> u32 { 1 }\n").expect("write a.rs");
+
+        let boot_err = json!({
+            "v": 1,
+            "ok": false,
+            "error": { "code": "corrupt", "message": "ledger checksum mismatch" }
+        });
+        let impact_partial = json!({
+            "v": 1,
+            "ok": true,
+            "truncated": false,
+            "data": {
+                "items": [{ "path": "src/a.rs", "callers": [] }],
+                "unknown": ["src/ghost.rs"],
+                "failed": [{ "path": "src/bad:x", "code": "invalid_input", "message": "bad path" }]
+            }
+        });
+        let paths = vec!["src/a.rs".to_owned()];
+        let params = ContextBuildParams {
+            root,
+            paths: &paths,
+            skeletons: &[],
+            budget_tokens: 4000,
+            since: None,
+            boot: &boot_err,
+            impact: Some(&impact_partial),
+            elapsed_ms: 1,
+        };
+        let payload = build_context_from_memory(&params).expect("build context");
+        assert_eq!(payload["ok"], true, "{payload}");
+        assert_eq!(payload["truncated"], true, "{payload}");
+        assert_eq!(payload["boot_ok"], false, "{payload}");
+        assert_eq!(payload["boot_error"]["code"], "corrupt", "{payload}");
+        assert_eq!(payload["impact_ok"], true, "{payload}");
+        assert!(payload["impact_error"].is_null(), "{payload}");
+        assert_eq!(
+            payload["impact_unknown_paths"],
+            json!(["src/ghost.rs"]),
+            "{payload}"
+        );
+        assert_eq!(
+            payload["impact_failed_paths"][0]["path"], "src/bad:x",
+            "{payload}"
+        );
+        assert_eq!(
+            payload["budget_ledger"]["sections"]["pinned_memories"]["truncated"], true,
+            "{payload}"
+        );
+        assert_eq!(
+            payload["budget_ledger"]["sections"]["hot_memories"]["truncated"], true,
+            "{payload}"
+        );
+        assert_eq!(
+            payload["budget_ledger"]["sections"]["blast_radius"]["truncated"], true,
+            "{payload}"
+        );
+        let text = payload["text"].as_str().expect("text");
+        assert!(text.contains("memory boot unavailable (corrupt)"), "{text}");
+        assert!(
+            text.contains("impact unknown path(s): src/ghost.rs"),
+            "{text}"
+        );
+        assert!(
+            text.contains("impact failed path(s): src/bad:x (invalid_input)"),
+            "{text}"
+        );
+        assert_eq!(
+            payload["expand_hints"],
+            json!(["myelum doctor"]),
+            "{payload}"
+        );
+    }
 }
