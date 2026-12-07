@@ -13,8 +13,8 @@ use std::time::Duration;
 use engram_reflex::{
     BatchPreflightOptions, Client, Config, DecisionRequest, ExtractBackend, ExtractOptions,
     ExtractSchema, Provider, Question, RerankResult, RolesCatalog, RouteBackend, RouteOptions,
-    WorkflowOptions, apply_myelum_reflex_overrides, batch_preflight, extract, rerank_engram,
-    route_with_catalogs,
+    WorkflowOptions, apply_myelum_reflex_overrides, batch_preflight, extract, parse_http_url,
+    rerank_engram, route_with_catalogs, validate_openai_compat_base_url,
 };
 use myelum_core::ReflexConfig;
 use serde_json::{Value, json};
@@ -23,6 +23,7 @@ use tempfile::TempDir;
 struct CapturedRequest {
     path: String,
     auth_header: Option<String>,
+    goog_key_header: Option<String>,
     body: Value,
 }
 
@@ -123,11 +124,14 @@ fn read_http_request(stream: &mut std::net::TcpStream) -> CapturedRequest {
         .unwrap_or("")
         .to_owned();
     let mut auth_header = None;
+    let mut goog_key_header = None;
     for line in lines {
-        if let Some((k, v)) = line.split_once(':')
-            && k.eq_ignore_ascii_case("authorization")
-        {
-            auth_header = Some(v.trim().to_owned());
+        if let Some((k, v)) = line.split_once(':') {
+            if k.eq_ignore_ascii_case("authorization") {
+                auth_header = Some(v.trim().to_owned());
+            } else if k.eq_ignore_ascii_case("x-goog-api-key") {
+                goog_key_header = Some(v.trim().to_owned());
+            }
         }
     }
     let body_bytes = &buf[end..buf.len().min(end + content_len)];
@@ -135,6 +139,7 @@ fn read_http_request(stream: &mut std::net::TcpStream) -> CapturedRequest {
     CapturedRequest {
         path,
         auth_header,
+        goog_key_header,
         body,
     }
 }
@@ -604,4 +609,373 @@ fn validates_url_policy_secret_names_and_override_precedence() {
             .expect("explicit config");
     assert_eq!(explicit.default_text_provider, Provider::OpenRouter);
     assert_eq!(explicit.default_text_model, "from-json");
+}
+
+#[test]
+fn p1_1_error_diagnostics_never_echo_untrusted_upstream_values() {
+    let secret_id = "SECRET_ECHO_ID_TOKEN_999999";
+    let secret_choice = "SECRET_CHOICE_LEAK_888888";
+    let server = spawn_mock_server(3, move |req| {
+        let user = req.body["messages"][1]["content"].as_str().unwrap_or("");
+        let content = if user.contains("case_bad_id") {
+            json!({ "answers": [{ "id": secret_id, "yes": true, "prob": 0.9 }] }).to_string()
+        } else if user.contains("case_bad_choice") {
+            json!({ "answers": [{ "id": 0, "choice": secret_choice, "prob": 0.9 }] }).to_string()
+        } else {
+            json!({ "answers": [{ "id": 0, "score": 987654.321 }] }).to_string()
+        };
+        (200, chat_completion_envelope("local-m", &content))
+    });
+
+    let client = Client::new(Config {
+        default_text_provider: Provider::OpenAiCompatible,
+        default_text_model: "local-m".to_owned(),
+        base_url: Some(server.base_url.clone()),
+        timeout_ms: 3000,
+        ..Config::default()
+    })
+    .expect("client");
+
+    let mut q_id = BTreeMap::new();
+    q_id.insert("q".to_owned(), Question::noul("Is safe?"));
+    let r1 = client.decide(&DecisionRequest {
+        text: "case_bad_id".to_owned(),
+        questions: q_id,
+        ..DecisionRequest::default()
+    });
+    assert!(!r1.ok);
+    let e1 = r1.error.unwrap_or_default();
+    assert_eq!(e1, "unknown answer id in model response");
+    assert!(!e1.contains(secret_id));
+
+    let mut q_choice = BTreeMap::new();
+    q_choice.insert("c".to_owned(), Question::choice_options("Pick", ["a", "b"]));
+    let r2 = client.decide(&DecisionRequest {
+        text: "case_bad_choice".to_owned(),
+        questions: q_choice,
+        ..DecisionRequest::default()
+    });
+    assert!(!r2.ok);
+    let e2 = r2.error.unwrap_or_default();
+    assert_eq!(e2, "choice answer is not a valid option");
+    assert!(!e2.contains(secret_choice));
+
+    let mut q_score = BTreeMap::new();
+    q_score.insert(
+        "s".to_owned(),
+        Question::score("Rate", ["0: a", "1: b", "2: c", "3: d"]),
+    );
+    let r3 = client.decide(&DecisionRequest {
+        text: "case_bad_score".to_owned(),
+        questions: q_score,
+        ..DecisionRequest::default()
+    });
+    assert!(!r3.ok);
+    let e3 = r3.error.unwrap_or_default();
+    assert_eq!(e3, "score answer outside finite 0.0..=3 range");
+    assert!(!e3.contains("987654"));
+}
+
+#[test]
+fn p1_2_duplicate_json_keys_in_outer_or_inner_response_fail_closed() {
+    let cases = [
+        chat_completion_envelope("m", r#"{"answers":[{"id":0,"yes":true,"yes":false,"prob":0.95}]}"#),
+        chat_completion_envelope(
+            "m",
+            r#"{"answers":[{"id":0,"yes":true,"prob":0.95}],"answers":[{"id":0,"yes":false,"prob":0.95}]}"#,
+        ),
+        r#"{"id":"x","model":"m","choices":[{"message":{"content":"{\"answers\":[{\"id\":0,\"yes\":true,\"prob\":0.95}]}"}}],"choices":[]}"#.to_owned(),
+    ];
+
+    for raw_resp in cases {
+        let server = spawn_mock_server(1, move |_| (200, raw_resp.clone()));
+        let client = Client::new(Config {
+            default_text_provider: Provider::OpenAiCompatible,
+            default_text_model: "m".to_owned(),
+            base_url: Some(server.base_url.clone()),
+            timeout_ms: 3000,
+            ..Config::default()
+        })
+        .expect("client");
+
+        let mut qs = BTreeMap::new();
+        qs.insert("q".to_owned(), Question::noul("Safe?"));
+        let resp = client.decide(&DecisionRequest {
+            text: "test".to_owned(),
+            questions: qs,
+            ..DecisionRequest::default()
+        });
+        assert!(!resp.ok, "duplicate JSON keys must fail closed");
+    }
+}
+
+#[test]
+fn p1_3_and_p1_4_api_key_env_honored_all_providers_and_loopback_errors_fail_closed() {
+    let tmp = TempDir::new().expect("tempdir");
+    let secrets = tmp.path().join("keys.env");
+    fs::write(
+        &secrets,
+        "CUSTOM_OR_KEY=or-custom-token-123\nCUSTOM_GEM_KEY=gem-custom-token-456\n",
+    )
+    .expect("write keys");
+    let secrets_str = secrets.to_string_lossy().into_owned();
+
+    let server = spawn_mock_server(2, |_| {
+        let ok_body = json!({
+            "model": "test-model",
+            "answers": { "q": { "type": "noul", "noul": 0.9, "confidence": 0.9 } }
+        })
+        .to_string();
+        (200, ok_body)
+    });
+    let endpoint = server.base_url.clone();
+
+    // 1. OpenRouter honors custom `api_key_env`.
+    let or_client = Client::new(Config {
+        default_text_provider: Provider::OpenRouter,
+        api_key_env: Some("CUSTOM_OR_KEY".to_owned()),
+        secrets_file: secrets_str.clone(),
+        ..Config::default()
+    })
+    .expect("or client")
+    .with_endpoints(endpoint.clone(), endpoint.clone());
+    let mut qs = BTreeMap::new();
+    qs.insert("q".to_owned(), Question::noul("Check?"));
+    let or_resp = or_client.decide(&DecisionRequest {
+        text: "hi".to_owned(),
+        questions: qs.clone(),
+        provider: Some(Provider::OpenRouter),
+        ..DecisionRequest::default()
+    });
+    assert!(or_resp.ok, "or failed: {:?}", or_resp.error);
+
+    // 2. Gemini honors custom `api_key_env`.
+    let gem_client = Client::new(Config {
+        default_text_provider: Provider::Gemini,
+        api_key_env: Some("CUSTOM_GEM_KEY".to_owned()),
+        secrets_file: secrets_str.clone(),
+        ..Config::default()
+    })
+    .expect("gem client")
+    .with_endpoints(endpoint.clone(), endpoint.clone());
+    let gem_resp = gem_client.decide(&DecisionRequest {
+        text: "hi".to_owned(),
+        questions: qs.clone(),
+        provider: Some(Provider::Gemini),
+        ..DecisionRequest::default()
+    });
+    assert!(gem_resp.ok, "gem failed: {:?}", gem_resp.error);
+
+    let captured = server.requests.lock().expect("lock");
+    assert_eq!(captured.len(), 2);
+    assert_eq!(
+        captured[0].auth_header.as_deref(),
+        Some("Bearer or-custom-token-123")
+    );
+    assert_eq!(
+        captured[1].goog_key_header.as_deref(),
+        Some("gem-custom-token-456")
+    );
+}
+
+#[test]
+fn p1_3_empty_and_p1_4_missing_api_key_env_fail_closed_without_dialing() {
+    let tmp = TempDir::new().expect("tempdir");
+    let secrets = tmp.path().join("keys.env");
+    fs::write(&secrets, "OTHER_KEY=unused\n").expect("write keys");
+    let secrets_str = secrets.to_string_lossy().into_owned();
+
+    let server = spawn_mock_server(1, |_| (200, "{}".to_owned()));
+    let endpoint = server.base_url.clone();
+    let mut qs = BTreeMap::new();
+    qs.insert("q".to_owned(), Question::noul("Check?"));
+
+    // P1-3: Empty `api_key_env = ""` on OpenRouter fails closed (0 dials).
+    let empty_or = Client::new(Config {
+        default_text_provider: Provider::OpenRouter,
+        api_key_env: Some(String::new()),
+        secrets_file: secrets_str.clone(),
+        ..Config::default()
+    })
+    .expect("empty or")
+    .with_endpoints(endpoint.clone(), endpoint.clone());
+    let r_empty = empty_or.decide(&DecisionRequest {
+        text: "hi".to_owned(),
+        questions: qs.clone(),
+        provider: Some(Provider::OpenRouter),
+        ..DecisionRequest::default()
+    });
+    assert!(!r_empty.ok);
+    assert!(
+        r_empty
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("api_key_env is empty")
+    );
+    assert_eq!(server.hits.load(Ordering::SeqCst), 0);
+
+    // P1-4: Explicit missing `api_key_env` on loopback fails closed (0 dials).
+    let missing_local = Client::new(Config {
+        default_text_provider: Provider::OpenAiCompatible,
+        default_text_model: "local-vllm".to_owned(),
+        base_url: Some(endpoint),
+        api_key_env: Some("MISSING_LOCAL_VLLM_KEY_999".to_owned()),
+        secrets_file: secrets_str,
+        ..Config::default()
+    })
+    .expect("missing local");
+    let r_missing = missing_local.decide(&DecisionRequest {
+        text: "hi".to_owned(),
+        questions: qs,
+        ..DecisionRequest::default()
+    });
+    assert!(!r_missing.ok);
+    assert!(
+        r_missing
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("MISSING_LOCAL_VLLM_KEY_999")
+    );
+    assert_eq!(server.hits.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn p2_1_and_p2_2_reject_query_urls_bad_ipv6_and_whitespace_model_slugs() {
+    // P2-1: Reject `?` query strings and invalid IPv6 literals.
+    for bad in [
+        "https://api.openai.com/v1?api_key=abc",
+        "http://127.0.0.1:11434/v1?x=1",
+        "http://[not-ipv6]:8080/v1",
+        "http://[::1%eth0]:8080/v1",
+        "http://[127.0.0.1]:8080/v1",
+        "http://[]:8080/v1",
+    ] {
+        assert!(
+            parse_http_url(bad).is_err(),
+            "parse_http_url must reject {bad}"
+        );
+        assert!(
+            validate_openai_compat_base_url(bad, true).is_err(),
+            "validate_openai_compat_base_url must reject {bad}"
+        );
+    }
+
+    // P2-2: Reject whitespace / control characters in all Config model fields.
+    assert!(
+        Config {
+            default_text_model: "bad model".to_owned(),
+            ..Config::default()
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        Config {
+            paid_text_model: "bad\nmodel".to_owned(),
+            ..Config::default()
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        Config {
+            long_context_model: "bad\tmodel".to_owned(),
+            ..Config::default()
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        Config {
+            default_multimodal_model: "bad\rmodel".to_owned(),
+            ..Config::default()
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        Config {
+            extract_model: Some("bad model".to_owned()),
+            ..Config::default()
+        }
+        .validate()
+        .is_err()
+    );
+}
+
+#[test]
+fn p2_3_explicit_openrouter_decision_model_and_timeout_honored() {
+    let server = spawn_mock_server(2, |req| {
+        if req.path.ends_with("/chat/completions") {
+            return (200, json!({ "model": "m", "choices": [] }).to_string());
+        }
+        let mut answers = serde_json::Map::new();
+        if let Some(qs) = req.body["questions"].as_object() {
+            for (qid, spec) in qs {
+                if spec["type"] == "score" {
+                    answers.insert(qid.clone(), json!({ "type": "score", "score": 2.0 }));
+                } else {
+                    answers.insert(
+                        qid.clone(),
+                        json!({ "type": "noul", "noul": 0.1, "confidence": 0.9 }),
+                    );
+                }
+            }
+        }
+        (
+            200,
+            json!({ "model": req.body["model"], "answers": answers }).to_string(),
+        )
+    });
+
+    let mut cfg = Config::default();
+    let reflex = ReflexConfig {
+        provider: Some("openrouter".to_owned()),
+        decision_model: Some("perplexity/pplx-decider-v1.3:free".to_owned()),
+        timeout_ms: Some(3200),
+        ..ReflexConfig::default()
+    };
+    apply_myelum_reflex_overrides(&mut cfg, &reflex).expect("apply");
+    assert!(cfg.explicit_decision_model);
+    assert!(cfg.explicit_timeout_ms);
+
+    let client = Client::new(cfg)
+        .expect("client")
+        .with_endpoints(
+            format!("{}/decisions", server.base_url),
+            format!("{}/gemini", server.base_url),
+        )
+        .with_api_key(
+            Provider::OpenRouter,
+            engram_reflex::SecretString::new("test-or-key"),
+        );
+
+    let routed = route_with_catalogs(
+        &client,
+        "Fix bug",
+        &engram_reflex::builtin_playbooks(),
+        &RolesCatalog::absent(),
+        &RouteOptions::default(),
+        std::time::Instant::now(),
+    )
+    .expect("route");
+    assert_eq!(routed.backend, RouteBackend::OpenrouterDecisions);
+    assert_eq!(
+        routed.model.as_deref(),
+        Some("perplexity/pplx-decider-v1.3:free")
+    );
+
+    let ext_err = extract(
+        &client,
+        ExtractSchema::FailureV1,
+        "error[E0308]: mismatch",
+        &ExtractOptions::default(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        ext_err,
+        "chat completion response missing choices[0].message.content string"
+    );
 }

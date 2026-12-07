@@ -200,11 +200,13 @@ fn resolve_extract_dispatch(
     opts: &ExtractOptions,
 ) -> (String, Option<String>, ExtractBackend, u64) {
     let is_compat = client.config().default_text_provider == Provider::OpenAiCompatible;
-    let timeout_ms = opts.timeout_ms.unwrap_or(if is_compat {
-        client.config().timeout_ms
-    } else {
-        DEFAULT_EXTRACT_TIMEOUT_MS
-    });
+    let timeout_ms =
+        opts.timeout_ms
+            .unwrap_or(if is_compat || client.config().explicit_timeout_ms {
+                client.config().timeout_ms
+            } else {
+                DEFAULT_EXTRACT_TIMEOUT_MS
+            });
     let cfg_default = client
         .config()
         .extract_model
@@ -412,7 +414,7 @@ fn parse_chat_completion_strict(
         .and_then(|m| m.get("content"))
         .and_then(Value::as_str)
         .ok_or_else(|| {
-            "OpenRouter response missing choices[0].message.content string".to_owned()
+            "chat completion response missing choices[0].message.content string".to_owned()
         })?;
 
     let data = parse_strict_data(schema, content)?;

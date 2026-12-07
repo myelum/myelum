@@ -236,7 +236,7 @@ pub fn parse_http_url(raw: &str) -> Result<ParsedUrl, String> {
     if trimmed.is_empty()
         || trimmed
             .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || c == '#')
+            .any(|c| c.is_whitespace() || c.is_control() || c == '#' || c == '?')
     {
         return Err(format!("invalid base_url: {trimmed:?}"));
     }
@@ -250,7 +250,7 @@ pub fn parse_http_url(raw: &str) -> Result<ParsedUrl, String> {
         ));
     };
 
-    let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let authority_end = rest.find('/').unwrap_or(rest.len());
     let authority = &rest[..authority_end];
     if authority.is_empty() || authority.contains('@') {
         return Err(format!(
@@ -275,12 +275,18 @@ fn parse_host_port<'a>(
         let Some(close_idx) = after_open.find(']') else {
             return Err(format!("unclosed IPv6 host in base_url: {full_url:?}"));
         };
+        let ipv6_inner = &after_open[..close_idx];
+        if ipv6_inner.is_empty()
+            || !ipv6_inner.contains(':')
+            || !ipv6_inner
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b':')
+        {
+            return Err(format!("invalid IPv6 host in base_url: {full_url:?}"));
+        }
         let host = &authority[..=close_idx + 1];
         let tail = &after_open[close_idx + 1..];
         let port = parse_optional_port(tail, full_url)?;
-        if host.len() <= 2 {
-            return Err(format!("empty IPv6 host in base_url: {full_url:?}"));
-        }
         return Ok((host, port));
     }
 

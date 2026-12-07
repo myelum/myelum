@@ -264,7 +264,7 @@ fn parse_structural_http_url(raw: &str) -> Result<(&'static str, String), String
     if trimmed.is_empty()
         || trimmed
             .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || c == '#')
+            .any(|c| c.is_whitespace() || c.is_control() || c == '#' || c == '?')
     {
         return Err(format!(
             "invalid config: invalid reflex.base_url {trimmed:?}"
@@ -280,7 +280,7 @@ fn parse_structural_http_url(raw: &str) -> Result<(&'static str, String), String
         ));
     };
 
-    let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let authority_end = rest.find('/').unwrap_or(rest.len());
     let authority = &rest[..authority_end];
     if authority.is_empty() || authority.contains('@') {
         return Err(format!(
@@ -299,13 +299,19 @@ fn parse_authority_host<'a>(authority: &'a str, full_url: &str) -> Result<&'a st
                 "invalid config: unclosed IPv6 host in reflex.base_url {full_url:?}"
             ));
         };
-        let host = &authority[..=close_idx + 1];
-        let tail = &after_open[close_idx + 1..];
-        if host.len() <= 2 {
+        let ipv6_inner = &after_open[..close_idx];
+        if ipv6_inner.is_empty()
+            || !ipv6_inner.contains(':')
+            || !ipv6_inner
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b':')
+        {
             return Err(format!(
-                "invalid config: empty IPv6 host in reflex.base_url {full_url:?}"
+                "invalid config: invalid IPv6 host in reflex.base_url {full_url:?}"
             ));
         }
+        let host = &authority[..=close_idx + 1];
+        let tail = &after_open[close_idx + 1..];
         if !tail.is_empty() {
             let Some(port_str) = tail.strip_prefix(':') else {
                 return Err(format!(

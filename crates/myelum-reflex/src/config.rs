@@ -119,6 +119,10 @@ pub struct Config {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
     pub offline: bool,
+    #[serde(skip)]
+    pub explicit_decision_model: bool,
+    #[serde(skip)]
+    pub explicit_timeout_ms: bool,
 }
 
 impl Default for Config {
@@ -137,6 +141,8 @@ impl Default for Config {
             extract_model: None,
             api_key_env: None,
             offline: false,
+            explicit_decision_model: false,
+            explicit_timeout_ms: false,
         }
     }
 }
@@ -144,11 +150,15 @@ impl Default for Config {
 impl Config {
     /// Validate all configuration invariants at startup.
     pub fn validate(&self) -> Result<(), String> {
-        if self.default_text_model.trim().is_empty() {
-            return Err("empty default_text_model".to_owned());
-        }
-        if self.default_multimodal_model.trim().is_empty() {
-            return Err("empty default_multimodal_model".to_owned());
+        myelum_core::validate_model_slug("default_text_model", &self.default_text_model)?;
+        myelum_core::validate_model_slug("paid_text_model", &self.paid_text_model)?;
+        myelum_core::validate_model_slug("long_context_model", &self.long_context_model)?;
+        myelum_core::validate_model_slug(
+            "default_multimodal_model",
+            &self.default_multimodal_model,
+        )?;
+        if let Some(ref model) = self.extract_model {
+            myelum_core::validate_model_slug("extract_model", model)?;
         }
         if self.timeout_ms == 0 {
             return Err("timeout_ms must be a positive integer".to_owned());
@@ -284,6 +294,7 @@ pub fn apply_myelum_reflex_overrides(
         let trimmed = model.trim();
         if !trimmed.is_empty() {
             base.default_text_model = trimmed.to_owned();
+            base.explicit_decision_model = true;
         }
     }
     if let Some(ref model) = reflex.extract_model {
@@ -297,6 +308,7 @@ pub fn apply_myelum_reflex_overrides(
     }
     if let Some(ms) = reflex.timeout_ms {
         base.timeout_ms = ms;
+        base.explicit_timeout_ms = true;
     }
     Ok(())
 }

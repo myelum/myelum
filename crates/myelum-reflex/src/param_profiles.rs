@@ -300,7 +300,8 @@ pub(crate) fn resolve_route_dispatch(
         return (Provider::OpenAiCompatible, model, "", cfg.timeout_ms);
     }
     let default_cfg_model = Config::default().default_text_model;
-    let base_default = if cfg.default_text_model != default_cfg_model {
+    let base_default = if cfg.explicit_decision_model || cfg.default_text_model != default_cfg_model
+    {
         cfg.default_text_model.as_str()
     } else {
         DEFAULT_ROUTE_MODEL
@@ -308,11 +309,16 @@ pub(crate) fn resolve_route_dispatch(
     let model = resolve_env_model_with(explicit_model, env_var, base_default, |n| {
         std::env::var(n).ok()
     });
+    let default_timeout = if cfg.explicit_timeout_ms {
+        cfg.timeout_ms
+    } else {
+        openrouter_default_timeout_ms
+    };
     (
         Provider::OpenRouter,
         model,
         DEFAULT_ROUTE_FALLBACK_MODEL,
-        openrouter_default_timeout_ms,
+        default_timeout,
     )
 }
 

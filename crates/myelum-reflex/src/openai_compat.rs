@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Value, json};
 
+use crate::cli_v21::{parse_json_no_duplicate_keys, parse_json_slice_no_duplicate_keys};
 use crate::config::{OPENAI_COMPAT_DEFAULT_BASE_URL, Provider};
 use crate::egress::parse_http_url;
 use crate::media::ContentBlock;
@@ -74,7 +75,7 @@ pub(crate) fn parse_decision_chat_response(
     questions: &BTreeMap<String, Question>,
     raw_bytes: &[u8],
 ) -> Result<DecisionResponse, String> {
-    let envelope: Value = serde_json::from_slice(raw_bytes)
+    let envelope: Value = parse_json_slice_no_duplicate_keys(raw_bytes)
         .map_err(|_| "provider returned invalid JSON response".to_owned())?;
     let resolved_model = envelope
         .get("model")
@@ -99,7 +100,7 @@ pub(crate) fn parse_decision_chat_response(
         })?;
 
     let stripped = strip_markdown_json_fence(raw_content);
-    let parsed: Value = serde_json::from_str(stripped)
+    let parsed: Value = parse_json_no_duplicate_keys(stripped)
         .map_err(|_| "openai-compatible response content is not valid JSON".to_owned())?;
     let raw_answers = parsed
         .as_object()
@@ -115,11 +116,11 @@ pub(crate) fn parse_decision_chat_response(
             .ok_or_else(|| "openai-compatible answer entry must be a JSON object".to_owned())?;
         let qid = resolve_answer_qid(obj.get("id"), &ordered_keys, questions)?;
         if answers.contains_key(&qid) {
-            return Err(format!("duplicate answer id {qid:?} in model response"));
+            return Err("duplicate answer id in model response".to_owned());
         }
         let spec = questions
             .get(&qid)
-            .ok_or_else(|| format!("unknown answer id {qid:?} in model response"))?;
+            .ok_or_else(|| "unknown answer id in model response".to_owned())?;
         answers.insert(qid, parse_typed_answer(spec, obj)?);
     }
 
@@ -253,11 +254,12 @@ fn resolve_answer_qid(
 ) -> Result<String, String> {
     let id_val = raw_id.ok_or_else(|| "openai-compatible answer entry missing 'id'".to_owned())?;
     if let Some(idx) = id_val.as_u64() {
-        let i = usize::try_from(idx).map_err(|_| format!("answer id {idx} out of range"))?;
+        let i =
+            usize::try_from(idx).map_err(|_| "unknown answer id in model response".to_owned())?;
         return ordered_keys
             .get(i)
             .map(|k| (*k).clone())
-            .ok_or_else(|| format!("unknown answer id {idx}"));
+            .ok_or_else(|| "unknown answer id in model response".to_owned());
     }
     if let Some(s) = id_val.as_str() {
         if questions.contains_key(s) {
@@ -268,7 +270,7 @@ fn resolve_answer_qid(
         {
             return Ok((*key).clone());
         }
-        return Err(format!("unknown answer id {s:?}"));
+        return Err("unknown answer id in model response".to_owned());
     }
     Err("openai-compatible answer 'id' must be an integer or string".to_owned())
 }
@@ -325,7 +327,7 @@ fn parse_choice_answer(
         .and_then(Value::as_str)
         .ok_or_else(|| "choice answer missing string 'choice' field".to_owned())?;
     if !criteria.contains_key(choice) {
-        return Err(format!("choice answer {choice:?} is not a valid option"));
+        return Err("choice answer is not a valid option".to_owned());
     }
     let prob = obj
         .get("prob")
@@ -353,7 +355,7 @@ fn parse_score_answer(criteria: &[String], obj: &Map<String, Value>) -> Result<A
     let max_score = criteria.len().saturating_sub(1) as f64;
     if !score.is_finite() || !(0.0..=max_score).contains(&score) {
         return Err(format!(
-            "score answer {score} outside finite 0.0..={max_score} range"
+            "score answer outside finite 0.0..={max_score} range"
         ));
     }
     let legend = criteria

@@ -159,25 +159,20 @@ pub(crate) fn resolve_optional_api_key_for_url(
     {
         return Ok(Some(secret.clone()));
     }
-    if provider == Provider::OpenAiCompatible {
-        let is_loopback = myelum_core::is_loopback_http_url(url);
-        if let Some(ref env_var) = config.api_key_env {
-            let trimmed = env_var.trim();
-            if trimmed.is_empty() {
-                if is_loopback {
-                    return Ok(None);
-                }
-                return Err(
-                    "missing API key for remote openai-compatible endpoint (api_key_env is empty)"
-                        .to_owned(),
-                );
+    let is_loopback = myelum_core::is_loopback_http_url(url);
+    if let Some(ref env_var) = config.api_key_env {
+        let trimmed = env_var.trim();
+        if trimmed.is_empty() {
+            if provider == Provider::OpenAiCompatible && is_loopback {
+                return Ok(None);
             }
-            return match load_named_api_key(trimmed, &config.secrets_file) {
-                Ok(secret) => Ok(Some(secret)),
-                Err(_) if is_loopback => Ok(None),
-                Err(err) => Err(err),
-            };
+            return Err(format!(
+                "missing API key for {provider} endpoint (api_key_env is empty)"
+            ));
         }
+        return load_named_api_key(trimmed, &config.secrets_file).map(Some);
+    }
+    if provider == Provider::OpenAiCompatible {
         if is_loopback {
             return Ok(None);
         }

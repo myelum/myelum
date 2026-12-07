@@ -30,7 +30,19 @@ const MAX_CONFIG_BYTES: usize = 256 * 1024;
 const MAX_ENV_VAR_NAME_LEN: usize = 64;
 
 /// Secret-like prefixes rejected in `reflex.api_key_env` even if they use underscores.
-const FORBIDDEN_SECRET_PREFIXES: [&str; 6] = ["sk_", "ghp_", "github_pat_", "AIza", "hf_", "npm_"];
+const FORBIDDEN_SECRET_PREFIXES: [&str; 11] = [
+    "sk_",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "AIza",
+    "AKIA",
+    "hf_",
+    "npm_",
+];
 
 /// Provider-agnostic `[reflex]` configuration in `myelum.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,6 +148,16 @@ pub fn validate_api_key_env_name(raw: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Validate that a model slug is non-empty and contains no whitespace or control characters.
+pub fn validate_model_slug(field: &str, raw: &str) -> Result<(), String> {
+    if raw.is_empty() || raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!(
+            "invalid config: {field} must be non-empty and contain no whitespace or control characters"
+        ));
+    }
+    Ok(())
+}
+
 impl ReflexConfig {
     /// Validate all `[reflex]` invariants.
     pub fn validate(&self) -> Result<(), String> {
@@ -152,15 +174,11 @@ impl ReflexConfig {
         {
             validate_reflex_base_url(url)?;
         }
-        if let Some(ref model) = self.decision_model
-            && model.trim().is_empty()
-        {
-            return Err("invalid config: reflex.decision_model cannot be empty".to_owned());
+        if let Some(ref model) = self.decision_model {
+            validate_model_slug("reflex.decision_model", model)?;
         }
-        if let Some(ref model) = self.extract_model
-            && model.trim().is_empty()
-        {
-            return Err("invalid config: reflex.extract_model cannot be empty".to_owned());
+        if let Some(ref model) = self.extract_model {
+            validate_model_slug("reflex.extract_model", model)?;
         }
         if let Some(ms) = self.timeout_ms
             && !(100..=120_000).contains(&ms)
@@ -408,6 +426,11 @@ mod tests {
             "sk-proj-1234567890",
             "sk_live_abcdef",
             "ghp_123456",
+            "gho_123456",
+            "ghu_123456",
+            "ghs_123456",
+            "ghr_123456",
+            "AKIAIOSFODNN7EXAMPLE",
             "AIzaSyTest123",
             "MY-KEY-WITH-DASH",
             "MY KEY",
@@ -422,10 +445,44 @@ mod tests {
             );
         }
 
+        for good_env in ["MY_API_KEY", "OPENAI_API_KEY", "HF_TOKEN", "WORK_AI_KEY"] {
+            assert!(
+                parse_config_toml(&format!("[reflex]\napi_key_env = \"{good_env}\"\n")).is_ok(),
+                "expected {good_env:?} to be accepted"
+            );
+        }
+
+        for bad_model in ["gpt 4o", "model\nline", "model\tname", ""] {
+            assert!(
+                ReflexConfig {
+                    decision_model: Some(bad_model.to_owned()),
+                    ..ReflexConfig::default()
+                }
+                .validate()
+                .is_err(),
+                "expected decision_model rejection for {bad_model:?}"
+            );
+            assert!(
+                ReflexConfig {
+                    extract_model: Some(bad_model.to_owned()),
+                    ..ReflexConfig::default()
+                }
+                .validate()
+                .is_err(),
+                "expected extract_model rejection for {bad_model:?}"
+            );
+        }
+
         let anthropic_err =
             parse_config_toml("[reflex]\napi_key_env = \"ANTHROPIC_API_KEY\"\n").unwrap_err();
         assert!(anthropic_err.contains("forbidden"), "{anthropic_err}");
+        assert!(parse_config_toml("[reflex]\nprovider = \"unknown\"\n").is_err());
+        assert!(parse_config_toml("[reflex]\ntimeout_ms = 50\n").is_err());
+        assert!(parse_config_toml("[reflex]\ntimeout_ms = 200000\n").is_err());
+    }
 
+    #[test]
+    fn rejects_bad_urls_queries_and_invalid_ipv6() {
         for bad_url in [
             "http://api.openai.com/v1",
             "http://169.254.169.254/latest/meta-data",
@@ -436,6 +493,12 @@ mod tests {
             "http://user:pass@127.0.0.1:11434/v1",
             "ftp://127.0.0.1:11434/v1",
             "http://127.0.0.1:0/v1",
+            "https://api.openai.com/v1?api_key=abc",
+            "http://127.0.0.1:11434/v1?foo=bar",
+            "http://[not-ipv6]:8080/v1",
+            "http://[::1%eth0]:8080/v1",
+            "http://[127.0.0.1]:8080/v1",
+            "http://[]:8080/v1",
         ] {
             assert!(
                 parse_config_toml(&format!("[reflex]\nbase_url = \"{bad_url}\"\n")).is_err(),
@@ -451,10 +514,6 @@ mod tests {
         assert!(!is_loopback_http_url("http://127.0.0.1.evil.com/v1"));
         assert!(!is_loopback_http_url("http://user:pass@127.0.0.1:11434/v1"));
         assert!(!is_loopback_http_url("https://api.openai.com/v1"));
-
-        assert!(parse_config_toml("[reflex]\nprovider = \"unknown\"\n").is_err());
-        assert!(parse_config_toml("[reflex]\ntimeout_ms = 50\n").is_err());
-        assert!(parse_config_toml("[reflex]\ntimeout_ms = 200000\n").is_err());
     }
 
     #[test]

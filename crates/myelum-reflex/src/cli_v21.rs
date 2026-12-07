@@ -354,8 +354,14 @@ fn parse_json_paths(val: Option<&Value>) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-fn parse_json_no_duplicate_keys(raw: &str) -> Result<Value, String> {
+pub(crate) fn parse_json_no_duplicate_keys(raw: &str) -> Result<Value, String> {
     serde_json::from_str::<StrictValue>(raw)
+        .map(|v| v.0)
+        .map_err(|err| err.to_string())
+}
+
+pub(crate) fn parse_json_slice_no_duplicate_keys(raw: &[u8]) -> Result<Value, String> {
+    serde_json::from_slice::<StrictValue>(raw)
         .map(|v| v.0)
         .map_err(|err| err.to_string())
 }
