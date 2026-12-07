@@ -1,7 +1,7 @@
 //! Application dispatch for `impact` (v1.6 RT8 + v1.8 D923 `--blast` radar).
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::app::match_op::Probes;
 use crate::app::{AppDispatcher, Capabilities, Clock};
@@ -16,6 +16,13 @@ use crate::store::ProjectPaths;
 use crate::store::ledger::LedgerStore;
 use crate::store::ledger_sets::StoredMemoryRev;
 
+/// Bounded wall-clock deadline for forced-`quick_check` strict read-only opens (`myelum doctor`).
+const DOCTOR_RO_OPEN_DEADLINE: Duration = Duration::from_millis(1000);
+/// Bounded wall-clock deadline for gated interactive strict read-only opens (`impact --blast`,
+/// `context`), matching `sqlite_deadline::bounded_busy_timeout` (250 ms) so loaded CI runners
+/// do not fail cold SQLite opens at 50 ms while contended close-lock waits stay tightly bounded.
+const INTERACTIVE_RO_OPEN_DEADLINE: Duration = Duration::from_millis(250);
+
 impl AppDispatcher {
     /// Strictly zero-write dispatcher open for `impact --blast`: opens `engram.db` read-only
     /// without creating missing WAL sidecars and sets `Capabilities::read_only()`.
@@ -26,7 +33,12 @@ impl AppDispatcher {
         paths: ProjectPaths,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, DomainError> {
-        Self::open_strict_with(paths, clock, LedgerStore::open_strict_read_only_until)
+        Self::open_strict_with(
+            paths,
+            clock,
+            DOCTOR_RO_OPEN_DEADLINE,
+            LedgerStore::open_strict_read_only_until,
+        )
     }
 
     /// [`Self::open_strict_read_only`] that skips `PRAGMA quick_check` when the ledger's change
@@ -35,15 +47,21 @@ impl AppDispatcher {
         paths: ProjectPaths,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, DomainError> {
-        Self::open_strict_with(paths, clock, LedgerStore::open_strict_read_only_gated_until)
+        Self::open_strict_with(
+            paths,
+            clock,
+            INTERACTIVE_RO_OPEN_DEADLINE,
+            LedgerStore::open_strict_read_only_gated_until,
+        )
     }
 
     fn open_strict_with(
         paths: ProjectPaths,
         clock: Arc<dyn Clock>,
+        open_budget: Duration,
         open_ledger: fn(ProjectPaths, Option<Instant>) -> Result<LedgerStore, DomainError>,
     ) -> Result<Self, DomainError> {
-        let deadline = Instant::now() + L2_SERVICE_DEADLINE;
+        let deadline = Instant::now() + open_budget;
         let ledger = open_ledger(paths.clone(), Some(deadline))?;
         let mut source = SourceEngine::new(
             paths.root_path.clone(),
@@ -296,6 +314,50 @@ mod tests {
         assert!(
             memories.iter().all(|m| m["status"] == "unknown"),
             "post-deadline symbol predicates must short-circuit to unknown: {memories:?}"
+        );
+    }
+
+    #[test]
+    fn strict_read_only_gated_open_bounds_contended_ledger_close_lock() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("repo");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/core.rs"), "pub fn alpha() {}\n").unwrap();
+        let canonical = fs::canonicalize(&root).unwrap();
+        let paths = build_project_paths(
+            tmp.path().join("data"),
+            compute_project_key(None, &canonical),
+            compute_root_id(&canonical),
+            canonical,
+        );
+        let _ = seed_four_symbol_predicates(&paths);
+
+        let close_lock_path = {
+            let mut os = paths.ledger_db.as_os_str().to_os_string();
+            os.push(".close.lock");
+            std::path::PathBuf::from(os)
+        };
+        let held_lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&close_lock_path)
+            .unwrap();
+        held_lock.lock().unwrap();
+
+        let t0 = Instant::now();
+        let err = AppDispatcher::open_strict_read_only_gated(paths, Arc::new(FixedClock))
+            .err()
+            .expect("contended ledger close lock must fail within interactive deadline");
+        let elapsed = t0.elapsed();
+        drop(held_lock);
+
+        assert_eq!(err.code, crate::contract::ErrorCode::Busy, "{err:?}");
+        assert!(
+            elapsed
+                >= super::INTERACTIVE_RO_OPEN_DEADLINE.saturating_sub(Duration::from_millis(25))
+                && elapsed < Duration::from_millis(600),
+            "gated open waited {elapsed:?} (expected ~{:?})",
+            super::INTERACTIVE_RO_OPEN_DEADLINE
         );
     }
 }

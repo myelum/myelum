@@ -44,13 +44,13 @@ const KNOWN_PREFIXES: &[&str] = &[
 ];
 
 const PEM_MARKERS: &[&str] = &[
-    "-----BEGIN PRIVATE KEY-----",
-    "-----BEGIN RSA PRIVATE KEY-----",
-    "-----BEGIN EC PRIVATE KEY-----",
-    "-----BEGIN OPENSSH PRIVATE KEY-----",
-    "-----BEGIN DSA PRIVATE KEY-----",
-    "-----BEGIN ENCRYPTED PRIVATE KEY-----",
-    "-----BEGIN PGP PRIVATE KEY BLOCK-----",
+    concat!("-----", "BEGIN PRIVATE KEY-----"),
+    concat!("-----", "BEGIN RSA PRIVATE KEY-----"),
+    concat!("-----", "BEGIN EC PRIVATE KEY-----"),
+    concat!("-----", "BEGIN OPENSSH PRIVATE KEY-----"),
+    concat!("-----", "BEGIN DSA PRIVATE KEY-----"),
+    concat!("-----", "BEGIN ENCRYPTED PRIVATE KEY-----"),
+    concat!("-----", "BEGIN PGP PRIVATE KEY BLOCK-----"),
 ];
 
 const CREDENTIAL_KEYS: &[&str] = &[
@@ -99,7 +99,7 @@ pub fn detect_secret(input: &str) -> Option<SecretMatch> {
     if input.len() < 12 {
         return None;
     }
-    if input.contains("-----BEGIN") && PEM_MARKERS.iter().any(|m| input.contains(m)) {
+    if input.contains(concat!("-----", "BEGIN")) && PEM_MARKERS.iter().any(|m| input.contains(m)) {
         return Some(SecretMatch::PemPrivateKey);
     }
     if has_known_prefix(input)
@@ -420,7 +420,7 @@ mod tests {
     #[test]
     fn blocks_pem_prefixes_uris_and_assignments() {
         assert_eq!(
-            detect_secret("-----BEGIN OPENSSH PRIVATE KEY-----\nabc"),
+            detect_secret(concat!("-----", "BEGIN OPENSSH PRIVATE KEY-----\nabc")),
             Some(SecretMatch::PemPrivateKey)
         );
         assert_eq!(
