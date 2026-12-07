@@ -9,10 +9,12 @@ use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
+use crate::config::MyelumConfig;
 use crate::config_load::read_bounded_config_bytes;
 use crate::config_toml::parse_config_toml_with_keys;
 use crate::egress_fs::normalize_lexical;
@@ -24,11 +26,17 @@ use crate::trust_json::{parse_trust_store_json, serialize_trust_store_json};
 pub const DEFAULT_TRUST_STORE_PATH: &str = "~/.local/share/myelum/trusted-configs.json";
 
 /// Project-local `myelum.toml` keys that require explicit trust pinning (or user/explicit config).
-pub const SENSITIVE_PROJECT_KEYS: [&str; 3] = [
+///
+/// Note: `visual.enabled` only requires trust pinning when set to `true` (`enabled = false` is safe).
+pub const SENSITIVE_PROJECT_KEYS: [&str; 5] = [
+    "reflex.provider",
     "reflex.base_url",
     "reflex.allow_custom_base_url",
     "reflex.api_key_env",
+    "visual.enabled",
 ];
+
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 const MAX_TRUST_STORE_BYTES: usize = 1024 * 1024;
 
@@ -126,7 +134,7 @@ pub fn pin_trusted_config(config_path: &Path, store_path: &Path) -> Result<Trust
             canonical.display()
         ))
     })?;
-    let sensitive_fields = collect_sensitive_keys(&parsed.present_keys);
+    let sensitive_fields = collect_sensitive_fields(&parsed.config, &parsed.present_keys);
     let key = path_to_store_key(&canonical)?;
     let digest = sha256_hex(&raw_bytes);
 
@@ -184,7 +192,10 @@ pub fn inspect_trusted_config(
         scrub_home_paths(&format!("failed to parse {}: {err}", config_path.display()))
     })?;
     let check = verify_config_bytes(config_path, &raw_bytes, store_path)?;
-    Ok((check, collect_sensitive_keys(&parsed.present_keys)))
+    Ok((
+        check,
+        collect_sensitive_fields(&parsed.config, &parsed.present_keys),
+    ))
 }
 
 /// Return any sensitive project-local keys present in `present_keys`, in deterministic order.
@@ -193,6 +204,28 @@ pub fn collect_sensitive_keys(present_keys: &BTreeSet<&'static str>) -> Vec<Stri
     SENSITIVE_PROJECT_KEYS
         .iter()
         .filter(|k| present_keys.contains(**k))
+        .map(|k| (*k).to_owned())
+        .collect()
+}
+
+/// Return trust-gated project-local fields taking value semantics into account
+/// (`visual.enabled` is sensitive only when `true`).
+#[must_use]
+pub fn collect_sensitive_fields(
+    config: &MyelumConfig,
+    present_keys: &BTreeSet<&'static str>,
+) -> Vec<String> {
+    SENSITIVE_PROJECT_KEYS
+        .iter()
+        .filter(|&&k| {
+            if !present_keys.contains(k) {
+                return false;
+            }
+            if k == "visual.enabled" {
+                return config.visual_enabled;
+            }
+            true
+        })
         .map(|k| (*k).to_owned())
         .collect()
 }
@@ -318,10 +351,11 @@ fn save_trust_store_atomic(
 
 fn unique_temp_path(parent: &Path) -> PathBuf {
     let pid = std::process::id();
+    let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    parent.join(format!(".trusted-configs.json.tmp.{pid}.{nanos}"))
+    parent.join(format!(".trusted-configs.json.tmp.{pid}.{nanos}.{seq}"))
 }
 
 fn write_temp_file_0600(tmp_path: &Path, data: &[u8]) -> Result<(), String> {
@@ -382,10 +416,16 @@ mod tests {
 
         let before = inspect_trusted_config(&cfg, &store).expect("inspect before");
         assert_eq!(before.0.state, TrustState::Untrusted);
-        assert_eq!(before.1, vec!["reflex.base_url".to_owned()]);
+        assert_eq!(
+            before.1,
+            vec!["reflex.provider".to_owned(), "reflex.base_url".to_owned()]
+        );
 
         let pinned = pin_trusted_config(&cfg, &store).expect("pin");
-        assert_eq!(pinned.sensitive_fields, vec!["reflex.base_url".to_owned()]);
+        assert_eq!(
+            pinned.sensitive_fields,
+            vec!["reflex.provider".to_owned(), "reflex.base_url".to_owned()]
+        );
         assert_eq!(pinned.sha256.len(), 64);
 
         #[cfg(unix)]

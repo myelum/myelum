@@ -27,8 +27,8 @@ pub use egress::{
     trace_cwd_and_pwd_sentinel_with, trace_no_egress_sentinel,
 };
 pub use redact::{
-    expand_tilde, expand_tilde_path, expand_tilde_with_env, scrub_home_paths,
-    scrub_home_paths_with_env,
+    expand_tilde, expand_tilde_path, expand_tilde_with_env, sanitize_url_for_display,
+    sanitize_urls_in_text, scrub_home_paths, scrub_home_paths_with_env,
 };
 pub use sha256::{Sha256, sha256_bytes, sha256_hex};
 pub use trust::{

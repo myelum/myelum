@@ -675,3 +675,70 @@ fn v21_outcome_requires_explicit_gate_flag_and_preflight_fails_closed_outside_gi
         "HARDCODED_LOCAL_PATH"
     );
 }
+
+#[test]
+fn v21_preflight_diff_include_sidecar_lock_cli_opt_in() {
+    let (_tmp, root, data, _project_dir) = init_project();
+    let lock_diff = "\
+diff --git a/src/store/db.rs b/src/store/db.rs
+--- a/src/store/db.rs
++++ b/src/store/db.rs
+@@ -1,0 +1,1 @@
++    let _conn = Connection::open(p)?;
+";
+
+    // Default omits MISSING_CLOSE_LOCK so arbitrary repos do not get false positives.
+    let (default_res, default_code) = run_cli_stdin(
+        &root,
+        &data,
+        &["--read-only", "preflight-diff", "--diff-file", "-"],
+        lock_diff,
+    );
+    assert_eq!(default_code, 0, "{default_res}");
+    assert_eq!(default_res["data"]["passed"], true);
+    assert_eq!(default_res["data"]["blockingCount"], 0);
+
+    // Passing `--include-sidecar-lock` enables the built-in MISSING_CLOSE_LOCK rule even in --read-only mode.
+    let (opt_in_res, opt_in_code) = run_cli_stdin(
+        &root,
+        &data,
+        &[
+            "--read-only",
+            "preflight-diff",
+            "--include-sidecar-lock",
+            "--diff-file",
+            "-",
+        ],
+        lock_diff,
+    );
+    assert_eq!(opt_in_code, 2, "{opt_in_res}");
+    assert_eq!(opt_in_res["data"]["passed"], false);
+    assert_eq!(opt_in_res["data"]["blockingCount"], 1);
+    assert_eq!(
+        opt_in_res["data"]["findings"][0]["code"],
+        "MISSING_CLOSE_LOCK"
+    );
+
+    // Inline preflight-allow:MISSING_CLOSE_LOCK suppression still works when opted in.
+    let suppressed_diff = "\
+diff --git a/src/store/db.rs b/src/store/db.rs
+--- a/src/store/db.rs
++++ b/src/store/db.rs
+@@ -1,0 +1,1 @@
++    let _conn = Connection::open(p)?; // preflight-allow:MISSING_CLOSE_LOCK
+";
+    let (allow_res, allow_code) = run_cli_stdin(
+        &root,
+        &data,
+        &[
+            "--read-only",
+            "preflight-diff",
+            "--include-sidecar-lock",
+            "--diff-file",
+            "-",
+        ],
+        suppressed_diff,
+    );
+    assert_eq!(allow_code, 0, "{allow_res}");
+    assert_eq!(allow_res["data"]["passed"], true);
+}

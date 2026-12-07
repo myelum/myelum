@@ -16,10 +16,10 @@ use crate::egress::{
     check_cwd_and_pwd_sentinel_with, check_no_egress_sentinel, is_truthy_flag,
     offline_env_reason_with_env, resolve_git_pointer_roots,
 };
-use crate::egress_fs::normalize_lexical;
+use crate::egress_fs::{GitMarkerKind, classify_git_marker};
 use crate::redact::{expand_tilde_with_env, scrub_home_paths};
 use crate::trust::{
-    TrustState, collect_sensitive_keys, resolve_trust_store_path_with_env, verify_config_bytes,
+    TrustState, collect_sensitive_fields, resolve_trust_store_path_with_env, verify_config_bytes,
 };
 
 /// Locate the project-local `myelum.toml` anchored at `anchor_root` (or `cwd`), walking up
@@ -27,7 +27,7 @@ use crate::trust::{
 #[must_use]
 pub fn find_project_config_for_anchor(cwd: &Path, anchor_root: Option<&Path>) -> Option<PathBuf> {
     let str_env = |name: &str| std::env::var(name).ok();
-    let anchor = resolve_anchor_dir(cwd, anchor_root, &str_env);
+    let (anchor, _) = resolve_anchor_dir(cwd, anchor_root, &str_env).ok()?;
     discover_project_configs(&anchor).into_iter().next()
 }
 
@@ -48,7 +48,7 @@ where
     let mut project_config_path = None;
     let mut project_trust = ProjectTrustReport::default();
     let mut offline_reasons = Vec::new();
-    let anchor_dir = resolve_anchor_dir(cwd, anchor_root, &str_env);
+    let (anchor_dir, raw_anchor) = resolve_anchor_dir(cwd, anchor_root, &str_env)?;
 
     let source_path = if let Some(path) = explicit_path {
         let expanded = expand_explicit_path(path, &str_env);
@@ -59,20 +59,15 @@ where
             )));
         }
         let parsed = parse_file_with_keys(&expanded)?;
-        overlay_config(&mut cfg, &parsed.config, &parsed.present_keys, false);
-        record_sources(
-            &mut field_sources,
-            &parsed.present_keys,
-            "explicit",
-            &expanded,
-        );
+        let applied = overlay_config(&mut cfg, &parsed.config, &parsed.present_keys, false);
+        record_sources(&mut field_sources, &applied, "explicit", &expanded);
         Some(expanded)
     } else {
         let user_path = expand_tilde_with_env(DEFAULT_USER_CONFIG_PATH, str_env);
         if user_path.is_file() {
             let parsed = parse_file_with_keys(&user_path)?;
-            overlay_config(&mut cfg, &parsed.config, &parsed.present_keys, false);
-            record_sources(&mut field_sources, &parsed.present_keys, "user", &user_path);
+            let applied = overlay_config(&mut cfg, &parsed.config, &parsed.present_keys, false);
+            record_sources(&mut field_sources, &applied, "user", &user_path);
             user_config_path = Some(user_path);
         }
 
@@ -91,7 +86,7 @@ where
             )?;
             project_config_path = Some(primary.clone());
         }
-        apply_ancestor_offline_locks(
+        apply_ancestor_monotonic_locks(
             &candidates,
             user_config_path.as_deref(),
             &mut cfg,
@@ -103,10 +98,17 @@ where
             .or_else(|| user_config_path.clone())
     };
 
+    let mut extra_sentinels: Vec<&Path> = Vec::new();
+    if let Some(ref raw) = raw_anchor {
+        extra_sentinels.push(raw.as_path());
+    }
+    if anchor_root.is_some() {
+        extra_sentinels.push(anchor_dir.as_path());
+    }
     apply_runtime_overrides(
         &mut cfg,
         cwd,
-        anchor_root.map(|_| anchor_dir.as_path()),
+        &extra_sentinels,
         &env_lookup,
         &mut field_sources,
         &mut offline_reasons,
@@ -123,7 +125,7 @@ where
     })
 }
 
-fn apply_ancestor_offline_locks(
+fn apply_ancestor_monotonic_locks(
     candidates: &[PathBuf],
     user_config_path: Option<&Path>,
     cfg: &mut MyelumConfig,
@@ -134,21 +136,37 @@ fn apply_ancestor_offline_locks(
         if is_same_canonical_file(ancestor_cfg, user_config_path) {
             continue;
         }
-        if let Ok(parsed) = parse_file_with_keys(ancestor_cfg)
-            && parsed.config.offline
-        {
+        let Ok(parsed) = parse_file_with_keys(ancestor_cfg) else {
+            continue;
+        };
+        if parsed.config.offline {
+            if !cfg.offline {
+                field_sources.insert(
+                    "offline".to_owned(),
+                    format!(
+                        "project:{}",
+                        scrub_home_paths(&ancestor_cfg.display().to_string())
+                    ),
+                );
+            }
             cfg.offline = true;
+            offline_reasons.push(scrub_home_paths(&format!(
+                "offline mode enabled via repo-root config {}",
+                ancestor_cfg.display()
+            )));
+        }
+        if parsed.present_keys.contains("reflex.enabled")
+            && !parsed.config.reflex_enabled
+            && cfg.reflex_enabled
+        {
+            cfg.reflex_enabled = false;
             field_sources.insert(
-                "offline".to_owned(),
+                "reflex.enabled".to_owned(),
                 format!(
                     "project:{}",
                     scrub_home_paths(&ancestor_cfg.display().to_string())
                 ),
             );
-            offline_reasons.push(scrub_home_paths(&format!(
-                "offline mode enabled via repo-root config {}",
-                ancestor_cfg.display()
-            )));
         }
     }
 }
@@ -170,7 +188,7 @@ fn apply_project_config(
     })?;
     let parsed = parse_config_toml_with_keys(&raw_text)
         .map_err(|err| scrub_home_paths(&format!("failed to parse {}: {err}", path.display())))?;
-    let sensitive = collect_sensitive_keys(&parsed.present_keys);
+    let sensitive = collect_sensitive_fields(&parsed.config, &parsed.present_keys);
     let check_res = verify_config_bytes(path, &raw_bytes, store_path);
 
     let (state, sha256, pinned_sha256, verify_err) = match check_res {
@@ -195,8 +213,8 @@ fn apply_project_config(
         return if fail_on_untrusted { Err(msg) } else { Ok(()) };
     }
 
-    overlay_config(cfg, &parsed.config, &parsed.present_keys, true);
-    record_sources(field_sources, &parsed.present_keys, "project", path);
+    let applied = overlay_config(cfg, &parsed.config, &parsed.present_keys, true);
+    record_sources(field_sources, &applied, "project", path);
     Ok(())
 }
 
@@ -232,7 +250,7 @@ fn format_untrusted_error(
 fn apply_runtime_overrides<F>(
     cfg: &mut MyelumConfig,
     cwd: &Path,
-    anchor_root: Option<&Path>,
+    extra_sentinels: &[&Path],
     env_lookup: &F,
     field_sources: &mut BTreeMap<String, String>,
     offline_reasons: &mut Vec<String>,
@@ -253,15 +271,16 @@ where
         field_sources.insert("offline".to_owned(), "sentinel".to_owned());
         offline_reasons.push(scrub_home_paths(&reason));
     }
-    if let Some(root_dir) = anchor_root
-        && root_dir != cwd
-        && let Some(reason) = check_no_egress_sentinel(root_dir).offline_reason()
-    {
-        cfg.offline = true;
-        field_sources.insert("offline".to_owned(), "sentinel".to_owned());
-        let scrubbed = scrub_home_paths(&reason);
-        if !offline_reasons.iter().any(|r| r == &scrubbed) {
-            offline_reasons.push(scrubbed);
+    for &candidate in extra_sentinels {
+        if candidate != cwd
+            && let Some(reason) = check_no_egress_sentinel(candidate).offline_reason()
+        {
+            cfg.offline = true;
+            field_sources.insert("offline".to_owned(), "sentinel".to_owned());
+            let scrubbed = scrub_home_paths(&reason);
+            if !offline_reasons.iter().any(|r| r == &scrubbed) {
+                offline_reasons.push(scrubbed);
+            }
         }
     }
     if let Some(raw_no_reflex) = env_lookup("MYELUM_NO_REFLEX") {
@@ -291,25 +310,40 @@ fn record_sources(
     }
 }
 
-fn resolve_anchor_dir<F>(cwd: &Path, anchor_root: Option<&Path>, env_lookup: &F) -> PathBuf
+fn resolve_anchor_dir<F>(
+    cwd: &Path,
+    anchor_root: Option<&Path>,
+    env_lookup: &F,
+) -> Result<(PathBuf, Option<PathBuf>), String>
 where
     F: Fn(&str) -> Option<String>,
 {
-    let Some(raw) = anchor_root else {
-        return cwd.to_path_buf();
+    let (raw_abs, raw_opt) = match anchor_root {
+        Some(raw) => {
+            let expanded = expand_explicit_path(raw, env_lookup);
+            let joined = if expanded.is_absolute() {
+                expanded
+            } else {
+                cwd.join(expanded)
+            };
+            (joined.clone(), Some(joined))
+        }
+        None => (cwd.to_path_buf(), None),
     };
-    let expanded = expand_explicit_path(raw, env_lookup);
-    let abs = if expanded.is_absolute() {
-        expanded
-    } else {
-        normalize_lexical(&cwd.join(expanded))
-    };
-    if abs.is_file()
-        && let Some(parent) = abs.parent()
+    let canonical = fs::canonicalize(&raw_abs).map_err(|err| {
+        scrub_home_paths(&format!(
+            "failed to resolve anchor path {}: {err}",
+            raw_abs.display()
+        ))
+    })?;
+    let anchor_dir = if canonical.is_file()
+        && let Some(parent) = canonical.parent()
     {
-        return parent.to_path_buf();
-    }
-    abs
+        parent.to_path_buf()
+    } else {
+        canonical
+    };
+    Ok((anchor_dir, raw_opt))
 }
 
 fn discover_project_configs(anchor: &Path) -> Vec<PathBuf> {
@@ -321,13 +355,18 @@ fn discover_project_configs(anchor: &Path) -> Vec<PathBuf> {
         }
         let git_marker = dir.join(".git");
         if let Ok(meta) = fs::symlink_metadata(&git_marker) {
-            let linked = if meta.file_type().is_file() {
-                resolve_git_pointer_roots(dir, &git_marker).unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            enclosing_git = Some((dir.to_path_buf(), linked));
-            break;
+            match classify_git_marker(&git_marker, &meta) {
+                GitMarkerKind::Dir => {
+                    enclosing_git = Some((dir.to_path_buf(), Vec::new()));
+                    break;
+                }
+                GitMarkerKind::PointerFile => {
+                    let linked = resolve_git_pointer_roots(dir, &git_marker).unwrap_or_default();
+                    enclosing_git = Some((dir.to_path_buf(), linked));
+                    break;
+                }
+                GitMarkerKind::SymlinkDir | GitMarkerKind::Error(_) => {}
+            }
         }
     }
 

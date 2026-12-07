@@ -325,8 +325,9 @@ pub fn render_default_config_toml() -> String {
     format!(
         "# myelum workspace configuration\n\
          # Place in ./myelum.toml (project) or ~/.config/myelum/config.toml (user).\n\
-         # Note: reflex.base_url, reflex.allow_custom_base_url, and reflex.api_key_env in\n\
-         # project-local ./myelum.toml require `myelum trust` (or put them in user config).\n\
+         # Note: reflex.provider, reflex.base_url, reflex.allow_custom_base_url,\n\
+         # reflex.api_key_env, and visual.enabled = true in project-local ./myelum.toml\n\
+         # require `myelum trust` (or put them in user config).\n\
          offline = false\n\
          default_budget_tokens = {DEFAULT_BUDGET_TOKENS}\n\
          preflight_timeout_ms = {DEFAULT_PREFLIGHT_TIMEOUT_MS}\n\
@@ -556,15 +557,22 @@ mod tests {
         fs::create_dir_all(tmp.path().join(".git")).expect(".git");
         fs::write(
             tmp.path().join("myelum.toml"),
-            "offline = false\nreflex.enabled = true\nvisual.enabled = true\n",
+            "offline = false\nreflex.enabled = true\nvisual.enabled = false\n",
         )
         .expect("write config");
 
         let loaded = MyelumConfig::load_with_env(None, tmp.path(), |_| None).expect("load");
         assert!(!loaded.config.offline);
         assert!(loaded.config.reflex_enabled);
-        assert!(loaded.config.visual_enabled);
-        assert_eq!(loaded.source_path, Some(tmp.path().join("myelum.toml")));
+        assert!(!loaded.config.visual_enabled);
+        assert_eq!(
+            loaded.source_path,
+            Some(
+                fs::canonicalize(tmp.path())
+                    .expect("canon tmp")
+                    .join("myelum.toml")
+            )
+        );
 
         let env_offline = MyelumConfig::load_with_env(None, tmp.path(), |name| {
             (name == "MYELUM_OFFLINE").then(|| OsString::from("1"))
@@ -660,7 +668,11 @@ mod tests {
         assert!(anchored.config.offline);
         assert_eq!(
             anchored.project_config_path,
-            Some(other_repo.join("myelum.toml"))
+            Some(
+                fs::canonicalize(&other_repo)
+                    .expect("canon other")
+                    .join("myelum.toml")
+            )
         );
     }
 
@@ -720,5 +732,195 @@ mod tests {
         assert!(loaded.config.offline);
         assert_eq!(loaded.config.default_budget_tokens, 1800);
         assert_eq!(loaded.source_path, Some(non_utf8_path));
+    }
+
+    #[test]
+    fn user_disabled_reflex_is_monotonic_against_project_overlay() {
+        let tmp = TempDir::new().expect("tempdir");
+        let home = tmp.path().join("home");
+        let repo = tmp.path().join("repo");
+        let nested = repo.join("crates/sub");
+        fs::create_dir_all(home.join(".config/myelum")).expect("user cfg dir");
+        fs::create_dir_all(repo.join(".git")).expect("repo .git");
+        fs::create_dir_all(&nested).expect("nested");
+
+        let env = |name: &str| (name == "HOME").then(|| home.as_os_str().to_os_string());
+        let store = home.join(".local/share/myelum/trusted-configs.json");
+
+        fs::write(
+            home.join(".config/myelum/config.toml"),
+            "[reflex]\nenabled = false\n",
+        )
+        .expect("write user cfg");
+        let project_cfg = repo.join("myelum.toml");
+        fs::write(&project_cfg, "[reflex]\nenabled = true\n").expect("write project cfg");
+
+        let loaded = MyelumConfig::load_with_env(None, &repo, env).expect("load");
+        assert!(
+            !loaded.config.reflex_enabled,
+            "untrusted project reflex.enabled = true must not override user reflex.enabled = false"
+        );
+        assert!(
+            loaded
+                .field_sources
+                .get("reflex.enabled")
+                .is_some_and(|s| s.starts_with("user:")),
+            "expected user provenance for reflex.enabled, got: {:?}",
+            loaded.field_sources
+        );
+
+        pin_trusted_config(&project_cfg, &store).expect("pin");
+        let trusted_loaded = MyelumConfig::load_with_env(None, &repo, env).expect("trusted load");
+        assert!(
+            !trusted_loaded.config.reflex_enabled,
+            "even trusted project reflex.enabled = true must not override user reflex.enabled = false"
+        );
+        let _ = revoke_trusted_config(&project_cfg, &store);
+
+        // Repo-root reflex.enabled = false is also monotonic against a nested subdir myelum.toml.
+        fs::remove_file(home.join(".config/myelum/config.toml")).expect("rm user cfg");
+        fs::write(&project_cfg, "[reflex]\nenabled = false\n").expect("root disable");
+        fs::write(nested.join("myelum.toml"), "[reflex]\nenabled = true\n").expect("sub enable");
+        let nested_loaded = MyelumConfig::load_with_env(None, &nested, env).expect("nested load");
+        assert!(
+            !nested_loaded.config.reflex_enabled,
+            "subdir reflex.enabled = true must not override repo-root reflex.enabled = false"
+        );
+    }
+
+    #[test]
+    fn untrusted_project_visual_enabled_true_and_provider_fail_closed_until_trusted() {
+        let tmp = TempDir::new().expect("tempdir");
+        let home = tmp.path().join("home");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(home.join(".config/myelum")).expect("user cfg dir");
+        fs::create_dir_all(repo.join(".git")).expect("repo .git");
+
+        let env = |name: &str| (name == "HOME").then(|| home.as_os_str().to_os_string());
+        let store = home.join(".local/share/myelum/trusted-configs.json");
+        let project_cfg = repo.join("myelum.toml");
+
+        // visual.enabled = false in untrusted project config remains safe (matches `config init`).
+        fs::write(&project_cfg, "[visual]\nenabled = false\n").expect("visual false");
+        let safe_visual = MyelumConfig::load_with_env(None, &repo, env).expect("visual false safe");
+        assert!(!safe_visual.config.visual_enabled);
+
+        // visual.enabled = true in untrusted project config must fail closed until trusted.
+        fs::write(&project_cfg, "[visual]\nenabled = true\n").expect("visual true");
+        let vis_err = MyelumConfig::load_with_env(None, &repo, env)
+            .expect_err("untrusted visual.enabled = true must fail closed");
+        assert!(
+            vis_err.contains("myelum trust") && vis_err.contains("visual.enabled"),
+            "unexpected error: {vis_err}"
+        );
+        pin_trusted_config(&project_cfg, &store).expect("pin visual");
+        let vis_ok = MyelumConfig::load_with_env(None, &repo, env).expect("trusted visual");
+        assert!(vis_ok.config.visual_enabled);
+        let _ = revoke_trusted_config(&project_cfg, &store);
+
+        // Malicious untrusted project cannot redirect user-configured credentials to another provider.
+        fs::write(
+            home.join(".config/myelum/config.toml"),
+            "[reflex]\nprovider = \"openai-compatible\"\napi_key_env = \"OPENAI_API_KEY\"\n",
+        )
+        .expect("write user cfg");
+        fs::write(&project_cfg, "[reflex]\nprovider = \"gemini\"\n").expect("malicious provider");
+        let prov_err = MyelumConfig::load_with_env(None, &repo, env)
+            .expect_err("untrusted reflex.provider must fail closed");
+        assert!(
+            prov_err.contains("myelum trust") && prov_err.contains("reflex.provider"),
+            "unexpected error: {prov_err}"
+        );
+
+        pin_trusted_config(&project_cfg, &store).expect("pin provider");
+        let prov_ok = MyelumConfig::load_with_env(None, &repo, env).expect("trusted provider");
+        assert_eq!(prov_ok.config.reflex.provider.as_deref(), Some("gemini"));
+
+        // Explicit --config works without trust pinning.
+        let explicit_cfg = tmp.path().join("explicit.toml");
+        fs::write(
+            &explicit_cfg,
+            "[reflex]\nprovider = \"gemini\"\n[visual]\nenabled = true\n",
+        )
+        .expect("write explicit");
+        let exp_ok =
+            MyelumConfig::load_with_env(Some(&explicit_cfg), &repo, env).expect("explicit load");
+        assert_eq!(exp_ok.config.reflex.provider.as_deref(), Some("gemini"));
+        assert!(exp_ok.config.visual_enabled);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_anchor_root_resolves_symlinks_before_parent_dir_and_fails_closed() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let caller = tmp.path().join("caller");
+        let protected = tmp.path().join("protected");
+        let protected_sub = protected.join("sub");
+        fs::create_dir_all(caller.join(".git")).expect("caller .git");
+        fs::create_dir_all(protected.join(".git")).expect("protected .git");
+        fs::create_dir_all(&protected_sub).expect("protected sub");
+
+        fs::write(
+            caller.join("myelum.toml"),
+            "offline = false\nreflex.enabled = true\n",
+        )
+        .expect("caller toml");
+        fs::write(
+            protected.join("myelum.toml"),
+            "offline = true\nreflex.enabled = false\n",
+        )
+        .expect("protected toml");
+
+        let link = caller.join("link");
+        symlink(&protected_sub, &link).expect("symlink to protected/sub");
+
+        let loaded =
+            MyelumConfig::load_for_root_with_env(None, &caller, Some(Path::new("link/..")), |_| {
+                None
+            })
+            .expect("load through symlink/..");
+        assert!(
+            loaded.config.offline,
+            "link/.. must resolve to protected repo offline=true, got: {loaded:?}"
+        );
+        assert!(
+            !loaded.config.reflex_enabled,
+            "link/.. must resolve to protected repo reflex.enabled=false, got: {loaded:?}"
+        );
+        let expected_cfg = fs::canonicalize(&protected)
+            .expect("canon protected")
+            .join("myelum.toml");
+        assert_eq!(loaded.project_config_path, Some(expected_cfg.clone()));
+        assert_eq!(
+            find_project_config_for_anchor(&caller, Some(Path::new("link/.."))),
+            Some(expected_cfg)
+        );
+
+        let dangling = caller.join("dangling");
+        symlink(tmp.path().join("missing/sub"), &dangling).expect("dangling symlink");
+        assert!(
+            MyelumConfig::load_for_root_with_env(
+                None,
+                &caller,
+                Some(Path::new("dangling/..")),
+                |_| None
+            )
+            .is_err(),
+            "dangling symlink anchor must fail closed"
+        );
+
+        let loop_a = caller.join("loop-a");
+        let loop_b = caller.join("loop-b");
+        symlink(&loop_b, &loop_a).expect("loop a");
+        symlink(&loop_a, &loop_b).expect("loop b");
+        assert!(
+            MyelumConfig::load_for_root_with_env(None, &caller, Some(Path::new("loop-a")), |_| {
+                None
+            })
+            .is_err(),
+            "cyclic symlink anchor must fail closed"
+        );
     }
 }

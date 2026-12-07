@@ -151,6 +151,108 @@ fn replace_path_prefix(text: &str, prefix: &str) -> String {
     out
 }
 
+/// Standard safe API path suffixes preserved by `sanitize_url_for_display` (longest first).
+const SAFE_URL_SUFFIXES: [&str; 6] = [
+    "/v1/chat/completions",
+    "/api/v1/chat/completions",
+    "/api/alpha/decisions",
+    "/v1beta/decisions",
+    "/api/v1",
+    "/v1",
+];
+
+/// Sanitize an HTTP(S) URL for safe diagnostic display (`doctor --explain-egress`, `config show`).
+///
+/// Preserves scheme, host, and port (origin) plus standard API suffixes (`/v1`,
+/// `/v1/chat/completions`, `/api/v1`, `/api/alpha/decisions`, `/v1beta/decisions`).
+/// Strips any userinfo (`user:pass@`), query string (`?...`), and fragment (`#...`),
+/// and replaces custom path segments with `/<redacted>`.
+#[must_use]
+pub fn sanitize_url_for_display(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let (scheme, rest) = if trimmed
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
+        ("https", trimmed.get(8..).unwrap_or(""))
+    } else if trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+    {
+        ("http", trimmed.get(7..).unwrap_or(""))
+    } else {
+        return "<redacted-url>".to_owned();
+    };
+
+    let before_qf = rest.split(['?', '#']).next().unwrap_or("");
+    let (raw_authority, raw_path_tail) = match before_qf.split_once('/') {
+        Some((auth, tail)) => (auth, Some(tail)),
+        None => (before_qf, None),
+    };
+    let host_port = raw_authority
+        .rsplit_once('@')
+        .map_or(raw_authority, |(_, hp)| hp);
+    if host_port.is_empty() || host_port.chars().any(char::is_whitespace) {
+        return "<redacted-url>".to_owned();
+    }
+
+    let Some(tail) = raw_path_tail else {
+        return format!("{scheme}://{host_port}");
+    };
+    let trimmed_tail = tail.trim_end_matches('/');
+    if trimmed_tail.is_empty() {
+        return format!("{scheme}://{host_port}");
+    }
+    let path = format!("/{trimmed_tail}");
+    for suffix in SAFE_URL_SUFFIXES {
+        if path == suffix {
+            return format!("{scheme}://{host_port}{suffix}");
+        }
+        if path.strip_suffix(suffix).is_some() {
+            return format!("{scheme}://{host_port}/<redacted>{suffix}");
+        }
+    }
+    format!("{scheme}://{host_port}/<redacted>")
+}
+
+/// Sanitize every embedded `http://` or `https://` URL token inside a diagnostic text string.
+#[must_use]
+pub fn sanitize_urls_in_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = find_next_http_scheme(rest) {
+        out.push_str(rest.get(..idx).unwrap_or(""));
+        let after_start = rest.get(idx..).unwrap_or("");
+        let end = after_start
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}')
+            })
+            .unwrap_or(after_start.len());
+        let token = after_start.get(..end).unwrap_or("");
+        out.push_str(&sanitize_url_for_display(token));
+        rest = after_start.get(end..).unwrap_or("");
+    }
+    out.push_str(rest);
+    out
+}
+
+fn find_next_http_scheme(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    for i in 0..bytes.len() {
+        if let Some(slice) = text.get(i..)
+            && (slice
+                .get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+                || slice
+                    .get(..7)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("http://")))
+        {
+            return Some(i);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -200,6 +302,74 @@ mod tests {
         assert_eq!(
             expand_tilde_with_env("/etc/myelum.toml", env),
             PathBuf::from("/etc/myelum.toml")
+        );
+    }
+
+    #[test]
+    fn sanitizes_url_path_credentials_userinfo_query_and_preserves_safe_suffixes() {
+        assert_eq!(
+            sanitize_url_for_display("https://gw.example/tok_live_secret123/v1"),
+            "https://gw.example/<redacted>/v1"
+        );
+        assert_eq!(
+            sanitize_url_for_display("https://gw.example/a/b/secret/v1/chat/completions"),
+            "https://gw.example/<redacted>/v1/chat/completions"
+        );
+        assert_eq!(
+            sanitize_url_for_display("https://gw.example/secret/api/v1"),
+            "https://gw.example/<redacted>/api/v1"
+        );
+        assert_eq!(
+            sanitize_url_for_display("https://gw.example/secret/api/alpha/decisions"),
+            "https://gw.example/<redacted>/api/alpha/decisions"
+        );
+        assert_eq!(
+            sanitize_url_for_display("https://gw.example/tok_live_secret123"),
+            "https://gw.example/<redacted>"
+        );
+        assert_eq!(
+            sanitize_url_for_display("https://gw.example/secret-v1"),
+            "https://gw.example/<redacted>"
+        );
+        assert_eq!(
+            sanitize_url_for_display("https://gw.example/v1/secret-tail"),
+            "https://gw.example/<redacted>"
+        );
+        assert_eq!(
+            sanitize_url_for_display(
+                "https://user:pass@gw.example:8443/tok_live_secret123/v1?key=abc#frag"
+            ),
+            "https://gw.example:8443/<redacted>/v1"
+        );
+        assert_eq!(
+            sanitize_url_for_display("http://[::1]:8080/secret/v1"),
+            "http://[::1]:8080/<redacted>/v1"
+        );
+        assert_eq!(
+            sanitize_url_for_display("https://api.openai.com/v1"),
+            "https://api.openai.com/v1"
+        );
+        assert_eq!(
+            sanitize_url_for_display("https://openrouter.ai/api/alpha/decisions"),
+            "https://openrouter.ai/api/alpha/decisions"
+        );
+        assert_eq!(
+            sanitize_url_for_display("https://generativelanguage.googleapis.com/v1beta/decisions"),
+            "https://generativelanguage.googleapis.com/v1beta/decisions"
+        );
+        assert_eq!(
+            sanitize_url_for_display("https://gw.example/"),
+            "https://gw.example"
+        );
+        assert_eq!(
+            sanitize_url_for_display("ftp://user:secret@gw.example/v1"),
+            "<redacted-url>"
+        );
+        assert_eq!(
+            sanitize_urls_in_text(
+                "untrusted base_url \"https://gw.example/tok_live_secret123/v1\": denied"
+            ),
+            "untrusted base_url \"https://gw.example/<redacted>/v1\": denied"
         );
     }
 }

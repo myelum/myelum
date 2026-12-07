@@ -1,7 +1,8 @@
 //! Operator CLI subcommand `engram preflight-diff`: deterministic anti-R18 unified-diff gate.
 //!
 //! Strictly read-only on `telemetry.db` when evaluating diffs (merges DB-stored `review_antipatterns`
-//! with the 4 canonical Terra R16/R18 built-in rules, and works even before `telemetry.db` exists).
+//! with the 3 universal Terra R16/R18 built-in rules plus opt-in `--include-sidecar-lock`, and works
+//! even before `telemetry.db` exists).
 
 use std::fs;
 use std::io::{self, Read};
@@ -14,6 +15,7 @@ use crate::app::{Clock, SystemClock};
 use crate::contract::{DomainError, EnvelopeOk, ErrorCode, WIRE_VERSION, encode_envelope_with_lf};
 use crate::core::preflight_diff::{
     AntipatternKind, AntipatternRule, AntipatternSeverity, evaluate_preflight_diff,
+    opt_in_sidecar_lock_rule,
 };
 use crate::store::outcomes::{load_review_antipatterns, upsert_review_antipattern};
 use crate::transport::cli_ops::{
@@ -32,6 +34,9 @@ pub(super) struct PreflightDiffArgs {
     /// Read unified diff from a file path, or `-` for stdin.
     #[arg(long, conflicts_with = "base")]
     pub(super) diff_file: Option<PathBuf>,
+    /// Opt into the built-in `MISSING_CLOSE_LOCK` rule enforcing `close.lock` SQLite sidecar fencing.
+    #[arg(long)]
+    pub(super) include_sidecar_lock: bool,
     /// Register or update a custom `review_antipatterns` rule code in `telemetry.db`.
     #[arg(long, requires_all = ["rule_add_pattern", "rule_add_message"])]
     pub(super) rule_add_code: Option<String>,
@@ -88,7 +93,12 @@ pub(super) fn cmd_preflight_diff(
         }
     }
 
-    match run_diff_gate(root, args.diff_file.as_deref(), args.base.as_deref()) {
+    match run_diff_gate(
+        root,
+        args.diff_file.as_deref(),
+        args.base.as_deref(),
+        args.include_sidecar_lock,
+    ) {
         Ok((val, passed)) => emit_preflight_envelope(val, passed),
         Err(err) => emit_domain_error(&err),
     }
@@ -108,9 +118,14 @@ fn run_diff_gate(
     root: Option<&Path>,
     diff_file: Option<&Path>,
     base_ref: Option<&str>,
+    include_sidecar_lock: bool,
 ) -> Result<(serde_json::Value, bool), DomainError> {
     let diff_text = load_diff_text(root, diff_file, base_ref)?;
-    let extra_rules = load_db_rules_readonly(root)?;
+    let mut extra_rules = Vec::new();
+    if include_sidecar_lock {
+        extra_rules.push(opt_in_sidecar_lock_rule());
+    }
+    extra_rules.extend(load_db_rules_readonly(root)?);
     let report = evaluate_preflight_diff(&diff_text, &extra_rules);
     let passed = report.passed;
     let val = serde_json::to_value(&report).map_err(|_| {

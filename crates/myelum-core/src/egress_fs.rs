@@ -1,12 +1,53 @@
 //! Filesystem-aware path resolution, Git worktree/submodule `.git` pointer
 //! resolution, and directory identity comparison used by `egress` and `config_load`.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, ErrorKind, Read as _};
 use std::path::{Component, Path, PathBuf};
 
+use crate::egress::SentinelTraceStep;
+use crate::redact::scrub_home_paths;
+
 /// Maximum bytes read from a `.git` or `commondir` pointer file.
 const MAX_GIT_POINTER_BYTES: usize = 4096;
+
+pub(crate) struct WalkState<'a> {
+    pub(crate) visited_roots: BTreeSet<PathBuf>,
+    pub(crate) active_roots: Vec<PathBuf>,
+    pub(crate) active_git_files: Vec<PathBuf>,
+    pub(crate) trace: Option<&'a mut Vec<SentinelTraceStep>>,
+}
+
+impl<'a> WalkState<'a> {
+    pub(crate) fn new(trace: Option<&'a mut Vec<SentinelTraceStep>>) -> Self {
+        Self {
+            visited_roots: BTreeSet::new(),
+            active_roots: Vec::new(),
+            active_git_files: Vec::new(),
+            trace,
+        }
+    }
+
+    pub(crate) fn record(&mut self, path: &Path, event: &str, detail: Option<&str>) {
+        if let Some(steps) = self.trace.as_deref_mut() {
+            record_trace_step(steps, path, event, detail);
+        }
+    }
+}
+
+pub(crate) fn record_trace_step(
+    steps: &mut Vec<SentinelTraceStep>,
+    path: &Path,
+    event: &str,
+    detail: Option<&str>,
+) {
+    steps.push(SentinelTraceStep {
+        path: scrub_home_paths(&path.display().to_string()),
+        event: event.to_owned(),
+        detail: detail.map(scrub_home_paths),
+    });
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum DirCompare {
@@ -63,9 +104,13 @@ pub(crate) fn resolve_git_pointer_parent_roots(
     }
 
     let gitdir_candidate = join_if_relative(worktree_dir, Path::new(raw_gitdir));
-    let mut hops = 0usize;
-    let mut visited = Vec::new();
-    let gitdir = resolve_fs_aware(&gitdir_candidate, max_hops, &mut hops, &mut visited)?;
+    let gitdir = verify_git_pointer_dir(&gitdir_candidate, "gitdir", max_hops)?;
+    if fs::canonicalize(worktree_dir).ok().as_deref() == Some(gitdir.as_path()) {
+        return Err((
+            git_file.to_path_buf(),
+            "cyclic .git pointer (gitdir targets worktree itself)".to_owned(),
+        ));
+    }
 
     let mut roots = Vec::new();
     collect_commondir_parent(&gitdir, max_hops, &mut roots)?;
@@ -77,7 +122,39 @@ pub(crate) fn resolve_git_pointer_parent_roots(
             push_unique(&mut roots, parent.to_path_buf());
         }
     }
+    if roots.is_empty() {
+        push_unique(&mut roots, gitdir);
+    }
     Ok(roots)
+}
+
+fn verify_git_pointer_dir(
+    candidate: &Path,
+    label: &str,
+    max_hops: usize,
+) -> Result<PathBuf, (PathBuf, String)> {
+    let mut hops = 0usize;
+    let mut visited = Vec::new();
+    let _ = resolve_fs_aware(candidate, max_hops, &mut hops, &mut visited)?;
+    let canonical = fs::canonicalize(candidate).map_err(|err| {
+        (
+            candidate.to_path_buf(),
+            format!("broken {label} target: {err}"),
+        )
+    })?;
+    let meta = fs::metadata(&canonical).map_err(|err| {
+        (
+            canonical.clone(),
+            format!("unreadable {label} target: {err}"),
+        )
+    })?;
+    if !meta.is_dir() {
+        return Err((
+            canonical,
+            format!("invalid {label} target: expected directory"),
+        ));
+    }
+    Ok(canonical)
 }
 
 fn collect_commondir_parent(
@@ -88,8 +165,20 @@ fn collect_commondir_parent(
     let commondir_file = gitdir.join("commondir");
     match fs::symlink_metadata(&commondir_file) {
         Ok(_) => {}
-        Err(err) if is_absent_error(&err) => return Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err((commondir_file, err.to_string())),
+    }
+    let meta = fs::metadata(&commondir_file).map_err(|err| {
+        (
+            commondir_file.clone(),
+            format!("unreadable git commondir file: {err}"),
+        )
+    })?;
+    if !meta.is_file() {
+        return Err((
+            commondir_file,
+            "invalid git commondir entry: expected regular file".to_owned(),
+        ));
     }
     let raw_common = read_bounded_small_file(&commondir_file)?;
     let common_rel = raw_common.lines().next().unwrap_or("").trim();
@@ -100,13 +189,15 @@ fn collect_commondir_parent(
         ));
     }
     let common_candidate = join_if_relative(gitdir, Path::new(common_rel));
-    let mut hops = 0usize;
-    let mut visited = Vec::new();
-    let common_dir = resolve_fs_aware(&common_candidate, max_hops, &mut hops, &mut visited)?;
-    if let Some(parent) = common_dir.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        push_unique(roots, parent.to_path_buf());
+    let common_dir = verify_git_pointer_dir(&common_candidate, "git commondir", max_hops)?;
+    if common_dir.file_name().and_then(|n| n.to_str()) == Some(".git") {
+        if let Some(parent) = common_dir.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            push_unique(roots, parent.to_path_buf());
+        }
+    } else {
+        push_unique(roots, common_dir);
     }
     Ok(())
 }

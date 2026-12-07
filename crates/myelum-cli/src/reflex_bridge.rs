@@ -4,7 +4,9 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 
-use myelum_core::{SentinelTrace, is_truthy_flag, scrub_home_paths};
+#[cfg(feature = "reflex")]
+use myelum_core::sanitize_urls_in_text;
+use myelum_core::{SentinelTrace, is_truthy_flag, sanitize_url_for_display, scrub_home_paths};
 use serde_json::{Value, json};
 
 use crate::dispatch::RuntimeContext;
@@ -59,7 +61,8 @@ pub fn reflex_status_json(ctx: &RuntimeContext) -> Value {
                         engram_reflex::DEFAULT_EXTRACT_MODEL
                     },
                 );
-            let base_url = engram_reflex::effective_base_url_for_config(&cfg);
+            let base_url =
+                sanitize_url_for_display(&engram_reflex::effective_base_url_for_config(&cfg));
             let api_key_env = engram_reflex::effective_api_key_env_for_config(&cfg);
             let api_key_present = engram_reflex::has_api_key_configured(&cfg);
             json!({
@@ -75,16 +78,18 @@ pub fn reflex_status_json(ctx: &RuntimeContext) -> Value {
         }
         Err(err) => {
             let r = &ctx.loaded.config.reflex;
+            let safe_base_url = r.base_url.as_deref().map(sanitize_url_for_display);
+            let safe_err = sanitize_urls_in_text(&scrub_home_paths(&err));
             json!({
                 "provider": r.provider,
                 "decision_model": r.decision_model,
                 "extract_model": r.extract_model,
-                "base_url": r.base_url,
+                "base_url": safe_base_url,
                 "allow_custom_base_url": r.allow_custom_base_url,
                 "timeout_ms": r.timeout_ms,
                 "api_key_env": r.api_key_env,
                 "api_key_present": false,
-                "config_error": scrub_home_paths(&err),
+                "config_error": safe_err,
             })
         }
     }
@@ -102,11 +107,12 @@ pub fn reflex_status_json(ctx: &RuntimeContext) -> Value {
     let api_key_present = api_key_env
         .and_then(|name| std::env::var(name).ok())
         .is_some_and(|val| !val.trim().is_empty());
+    let safe_base_url = r.base_url.as_deref().map(sanitize_url_for_display);
     json!({
         "provider": r.provider.as_deref().unwrap_or("disabled"),
         "decision_model": r.decision_model,
         "extract_model": r.extract_model,
-        "base_url": r.base_url,
+        "base_url": safe_base_url,
         "allow_custom_base_url": r.allow_custom_base_url,
         "timeout_ms": r.timeout_ms,
         "api_key_env": api_key_env,

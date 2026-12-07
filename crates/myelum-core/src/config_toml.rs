@@ -66,25 +66,31 @@ pub(crate) fn parse_config_toml_with_keys(input: &str) -> Result<ParsedConfig, S
     })
 }
 
-/// Overlay only keys present in `present_keys` from `src` onto `dst`.
+/// Overlay only keys present in `present_keys` from `src` onto `dst`, returning the keys actually applied.
 ///
-/// When `monotonic_offline` is `true`, an existing `dst.offline = true` cannot be downgraded to `false`.
+/// When `monotonic_restrictions` is `true`, an existing `dst.offline = true` cannot be downgraded
+/// to `false`, and an existing `dst.reflex_enabled = false` cannot be re-enabled to `true`.
 pub(crate) fn overlay_config(
     dst: &mut MyelumConfig,
     src: &MyelumConfig,
     present_keys: &BTreeSet<&'static str>,
-    monotonic_offline: bool,
-) {
+    monotonic_restrictions: bool,
+) -> BTreeSet<&'static str> {
+    let mut applied = BTreeSet::new();
     for &key in present_keys {
         match key {
             "offline" => {
-                dst.offline = if monotonic_offline {
-                    dst.offline || src.offline
-                } else {
-                    src.offline
-                };
+                if monotonic_restrictions && dst.offline && !src.offline {
+                    continue;
+                }
+                dst.offline = src.offline;
             }
-            "reflex.enabled" => dst.reflex_enabled = src.reflex_enabled,
+            "reflex.enabled" => {
+                if monotonic_restrictions && !dst.reflex_enabled && src.reflex_enabled {
+                    continue;
+                }
+                dst.reflex_enabled = src.reflex_enabled;
+            }
             "reflex.provider" => dst.reflex.provider.clone_from(&src.reflex.provider),
             "reflex.base_url" => dst.reflex.base_url.clone_from(&src.reflex.base_url),
             "reflex.allow_custom_base_url" => {
@@ -105,9 +111,11 @@ pub(crate) fn overlay_config(
             "visual.enabled" => dst.visual_enabled = src.visual_enabled,
             "default_budget_tokens" => dst.default_budget_tokens = src.default_budget_tokens,
             "preflight_timeout_ms" => dst.preflight_timeout_ms = src.preflight_timeout_ms,
-            _ => {}
+            _ => continue,
         }
+        applied.insert(key);
     }
+    applied
 }
 
 fn parse_section_header(line: &str, line_no: usize) -> Result<Option<String>, String> {

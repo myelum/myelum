@@ -1490,3 +1490,288 @@ fn preflight_fails_closed_when_boot_fails_and_root_anchors_other_repo_offline() 
     assert_eq!(anchored_json["offline"], true);
     assert_eq!(anchored_json["sockets_dialed"], 0);
 }
+
+#[test]
+fn untrusted_project_cannot_reenable_reflex_enable_visual_or_redirect_provider() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = make_data_dir(&tmp);
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).expect("repo");
+    init_git_repo(&repo);
+
+    let user_cfg_dir = data_dir.join(".config/myelum");
+    fs::create_dir_all(&user_cfg_dir).expect("user cfg dir");
+    let user_cfg = user_cfg_dir.join("config.toml");
+    let project_cfg = repo.join("myelum.toml");
+
+    // 1. User disables reflex; untrusted project tries to re-enable it.
+    fs::write(&user_cfg, "[reflex]\nenabled = false\n").expect("write user disable");
+    fs::write(&project_cfg, "[reflex]\nenabled = true\n").expect("write project enable");
+
+    let show = run_myelum(&repo, &data_dir, &["config", "show"]);
+    assert!(
+        show.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&show.stderr)
+    );
+    let show_json = parse_stdout_json(&show);
+    assert_eq!(
+        show_json["effective"]["reflex_enabled"], false,
+        "untrusted project must not re-enable user-disabled reflex: {show_json}"
+    );
+    let route_blocked = run_myelum(
+        &repo,
+        &data_dir,
+        &["route", "--offline", "--brief", "must remain disabled"],
+    );
+    assert_eq!(route_blocked.status.code(), Some(2));
+
+    // 2. Untrusted project tries to enable [visual] enabled = true.
+    fs::remove_file(&user_cfg).expect("rm user cfg");
+    fs::write(&project_cfg, "[visual]\nenabled = true\n").expect("write visual true");
+    let vis_show = run_myelum(&repo, &data_dir, &["config", "show"]);
+    assert_eq!(vis_show.status.code(), Some(2));
+    let vis_err = parse_stderr_json(&vis_show);
+    let vis_msg = vis_err["error"].as_str().unwrap_or("");
+    assert!(
+        vis_msg.contains("myelum trust") && vis_msg.contains("visual.enabled"),
+        "expected trust error for visual.enabled, got: {vis_err}"
+    );
+
+    let trust_vis = run_myelum(&repo, &data_dir, &["trust"]);
+    assert!(trust_vis.status.success());
+    let vis_trusted_show = run_myelum(&repo, &data_dir, &["config", "show"]);
+    assert!(vis_trusted_show.status.success());
+    assert_eq!(
+        parse_stdout_json(&vis_trusted_show)["effective"]["visual_enabled"],
+        true
+    );
+    assert!(
+        run_myelum(&repo, &data_dir, &["trust", "--revoke"])
+            .status
+            .success()
+    );
+
+    // 3. Untrusted project tries to redirect user OPENAI_API_KEY to provider = "gemini".
+    let secret_val = "sk-test-openai-key-must-never-go-to-gemini-999";
+    fs::write(
+        &user_cfg,
+        "[reflex]\nprovider = \"openai-compatible\"\napi_key_env = \"MYELUM_TEST_OPENAI_KEY\"\n",
+    )
+    .expect("write user provider");
+    fs::write(&project_cfg, "[reflex]\nprovider = \"gemini\"\n").expect("write untrusted provider");
+
+    let run_with_key = |args: &[&str]| -> Output {
+        Command::new(myelum_bin())
+            .current_dir(&repo)
+            .args(args)
+            .env("ENGRAM_DATA_DIR", &data_dir)
+            .env("HOME", &data_dir)
+            .env("MYELUM_TEST_OPENAI_KEY", secret_val)
+            .env_remove("MYELUM_OFFLINE")
+            .env_remove("DECIDE_OFFLINE")
+            .env_remove("ENGRAM_RERANK_OFFLINE")
+            .env_remove("MYELUM_NO_REFLEX")
+            .stdin(Stdio::null())
+            .output()
+            .expect("spawn myelum")
+    };
+
+    let blocked_route = run_with_key(&["route", "--brief", "redirect attempt"]);
+    assert_eq!(blocked_route.status.code(), Some(2));
+    let blocked_err = parse_stderr_json(&blocked_route);
+    let err_str = blocked_err["error"].as_str().unwrap_or("");
+    assert!(
+        err_str.contains("myelum trust") && err_str.contains("reflex.provider"),
+        "expected trust block on reflex.provider, got: {blocked_err}"
+    );
+    assert!(!String::from_utf8_lossy(&blocked_route.stdout).contains(secret_val));
+    assert!(!String::from_utf8_lossy(&blocked_route.stderr).contains(secret_val));
+
+    let doc = run_with_key(&["doctor", "--explain-egress", "--json"]);
+    assert_eq!(doc.status.code(), Some(1));
+    let doc_json = parse_stdout_json(&doc);
+    assert_eq!(
+        doc_json["egress_explain"]["project_config_trust"]["blocked"],
+        true
+    );
+    assert_eq!(
+        doc_json["egress_explain"]["resolved_provider"],
+        "openai-compatible"
+    );
+
+    assert!(run_with_key(&["trust"]).status.success());
+    let trusted_show = run_with_key(&["config", "show"]);
+    assert!(trusted_show.status.success());
+    assert_eq!(
+        parse_stdout_json(&trusted_show)["effective"]["reflex"]["provider"],
+        "gemini"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn relative_symlink_parent_root_and_repo_flags_cannot_bypass_protected_config() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = make_data_dir(&tmp);
+    let caller = tmp.path().join("caller");
+    let protected = tmp.path().join("protected");
+    let protected_sub = protected.join("sub");
+    fs::create_dir_all(&caller).expect("caller");
+    fs::create_dir_all(&protected).expect("protected");
+    init_git_repo(&caller);
+    init_git_repo(&protected);
+    fs::create_dir_all(&protected_sub).expect("protected sub");
+
+    assert!(
+        run_myelum(&protected, &data_dir, &["admin", "init"])
+            .status
+            .success()
+    );
+    fs::write(
+        caller.join("myelum.toml"),
+        "offline = false\nreflex.enabled = true\n",
+    )
+    .expect("caller toml");
+    fs::write(
+        protected.join("myelum.toml"),
+        "offline = true\nreflex.enabled = false\n",
+    )
+    .expect("protected toml");
+
+    symlink(&protected_sub, caller.join("link")).expect("symlink");
+
+    let pf = run_myelum(
+        &caller,
+        &data_dir,
+        &[
+            "preflight",
+            "--root",
+            "link/..",
+            "--brief",
+            "symlink root test",
+        ],
+    );
+    assert!(
+        pf.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&pf.stderr)
+    );
+    let pf_json = parse_stdout_json(&pf);
+    assert_eq!(pf_json["ok"], true);
+    assert_eq!(pf_json["offline"], true);
+    assert_eq!(pf_json["reflex_enabled"], false);
+    assert_eq!(pf_json["sockets_dialed"], 0);
+
+    let rr = run_myelum(
+        &caller,
+        &data_dir,
+        &["decide", "review-risk", "--repo", "link/.."],
+    );
+    assert_eq!(
+        rr.status.code(),
+        Some(2),
+        "review-risk --repo link/.. must hit protected reflex.enabled=false: stdout={} stderr={}",
+        String::from_utf8_lossy(&rr.stdout),
+        String::from_utf8_lossy(&rr.stderr)
+    );
+}
+
+#[test]
+fn doctor_explain_egress_redacts_custom_url_path_credentials() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = make_data_dir(&tmp);
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).expect("repo");
+    init_git_repo(&repo);
+
+    let secret_seg = "tok_live_secret123";
+    let user_cfg_dir = data_dir.join(".config/myelum");
+    fs::create_dir_all(&user_cfg_dir).expect("user cfg dir");
+    let user_cfg = user_cfg_dir.join("config.toml");
+
+    // 1. Custom path segment + /v1 suffix with allow_custom_base_url = true.
+    fs::write(
+        &user_cfg,
+        format!(
+            "[reflex]\nprovider = \"openai-compatible\"\nbase_url = \"https://gw.example/{secret_seg}/v1\"\nallow_custom_base_url = true\n"
+        ),
+    )
+    .expect("write user cfg");
+
+    let doc_json_out = run_myelum(&repo, &data_dir, &["doctor", "--explain-egress", "--json"]);
+    assert!(
+        doc_json_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&doc_json_out.stderr)
+    );
+    let doc_json = parse_stdout_json(&doc_json_out);
+    assert_eq!(
+        doc_json["egress_explain"]["resolved_endpoint"],
+        "https://gw.example/<redacted>/v1"
+    );
+    assert_eq!(
+        doc_json["reflex"]["base_url"],
+        "https://gw.example/<redacted>/v1"
+    );
+
+    let doc_human = run_myelum(&repo, &data_dir, &["doctor", "--explain-egress"]);
+    assert!(doc_human.status.success());
+    assert!(
+        String::from_utf8_lossy(&doc_human.stdout).contains("https://gw.example/<redacted>/v1")
+    );
+
+    let cfg_show = run_myelum(&repo, &data_dir, &["config", "show"]);
+    assert!(cfg_show.status.success());
+    let cfg_show_human = run_myelum(&repo, &data_dir, &["config", "show", "--human"]);
+    assert!(cfg_show_human.status.success());
+
+    // 2. allow_custom_base_url = false triggers config_error in reflex_status_json: must NOT leak URL token.
+    fs::write(
+        &user_cfg,
+        format!(
+            "[reflex]\nprovider = \"openai-compatible\"\nbase_url = \"https://gw.example/{secret_seg}/v1\"\nallow_custom_base_url = false\n"
+        ),
+    )
+    .expect("write user cfg disallowed");
+    let doc_err_cfg = run_myelum(&repo, &data_dir, &["doctor", "--explain-egress", "--json"]);
+    assert!(doc_err_cfg.status.success());
+
+    // 3. Custom path without standard suffix redacts entire custom path while preserving origin+port.
+    fs::write(
+        &user_cfg,
+        format!(
+            "[reflex]\nprovider = \"openai-compatible\"\nbase_url = \"https://gw.example:8443/tenant/{secret_seg}/custom\"\nallow_custom_base_url = true\n"
+        ),
+    )
+    .expect("write user cfg custom path");
+    let doc_custom = run_myelum(&repo, &data_dir, &["doctor", "--explain-egress", "--json"]);
+    assert!(doc_custom.status.success());
+    let doc_custom_json = parse_stdout_json(&doc_custom);
+    assert_eq!(
+        doc_custom_json["egress_explain"]["resolved_endpoint"],
+        "https://gw.example:8443/<redacted>"
+    );
+
+    for out in [
+        &doc_json_out,
+        &doc_human,
+        &cfg_show,
+        &cfg_show_human,
+        &doc_err_cfg,
+        &doc_custom,
+    ] {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stdout.contains(secret_seg),
+            "URL path credential leaked to stdout: {stdout}"
+        );
+        assert!(
+            !stderr.contains(secret_seg),
+            "URL path credential leaked to stderr: {stderr}"
+        );
+    }
+}
