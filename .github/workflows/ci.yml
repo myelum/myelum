@@ -20,12 +20,27 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install system CLI backends for lens integration tests
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends poppler-utils ripgrep fd-find
+          sudo ln -sf /usr/bin/fdfind /usr/local/bin/fd
       - uses: myelum/ci/actions/setup-rust@5d853b59206784a172cc906b8ab86c4a7a4fab44
         with:
           toolchain: "1.99"
           components: "rustfmt, clippy"
-          tools: "cargo-nextest@0.9.148,cargo-deny@0.20.2"
+          tools: "cargo-nextest@0.9.148,cargo-deny@0.20.2,jaq@3.2.0,cargo-binstall@1.29.0"
           cache-key: myelum-linux-gate
+      - name: Install Rust CLI backends for lens integration tests
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cargo binstall --no-confirm --locked eza du-dust tokei ast-grep difftastic sd
+          for bin in rg fd eza dust tokei ast-grep jaq difft sd pdfinfo pdftotext; do
+            command -v "$bin" >/dev/null || { echo "missing backend: $bin" >&2; exit 1; }
+          done
       - name: rustfmt check
         run: cargo fmt --all -- --check
       - name: clippy workspace
