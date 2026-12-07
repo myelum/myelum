@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
-use myelum_core::{LoadedConfig, MyelumConfig, scrub_home_paths};
+use myelum_core::{LoadedConfig, MyelumConfig, sanitize_urls_in_text, scrub_home_paths};
 use serde_json::json;
 
 #[cfg(feature = "reflex")]
@@ -333,7 +333,7 @@ fn run_reflex_subcommand(subargs: &[OsString], ctx: &RuntimeContext) -> ExitCode
 
 /// Emit a scrubbed structured JSON error on stderr and return exit code 2.
 pub fn emit_cli_error(message: &str) -> ExitCode {
-    let scrubbed = scrub_home_paths(message);
+    let scrubbed = scrub_home_paths(&sanitize_urls_in_text(message));
     let payload = json!({ "ok": false, "error": scrubbed });
     let _ = writeln!(io::stderr(), "{payload}");
     ExitCode::from(2)

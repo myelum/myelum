@@ -192,7 +192,11 @@ pub fn sanitize_url_for_display(raw: &str) -> String {
     let host_port = raw_authority
         .rsplit_once('@')
         .map_or(raw_authority, |(_, hp)| hp);
-    if host_port.is_empty() || host_port.chars().any(char::is_whitespace) {
+    if host_port.is_empty()
+        || host_port
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
         return "<redacted-url>".to_owned();
     }
 
@@ -223,17 +227,52 @@ pub fn sanitize_urls_in_text(text: &str) -> String {
     while let Some(idx) = find_next_http_scheme(rest) {
         out.push_str(rest.get(..idx).unwrap_or(""));
         let after_start = rest.get(idx..).unwrap_or("");
-        let end = after_start
-            .find(|c: char| {
-                c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}')
-            })
-            .unwrap_or(after_start.len());
+        let end = find_url_token_end(after_start);
         let token = after_start.get(..end).unwrap_or("");
         out.push_str(&sanitize_url_for_display(token));
         rest = after_start.get(end..).unwrap_or("");
     }
     out.push_str(rest);
     out
+}
+
+fn find_url_token_end(after_start: &str) -> usize {
+    let scheme_len = if after_start
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
+        8
+    } else {
+        7
+    };
+    let mut in_authority = true;
+    let mut at_host_start = true;
+    let mut in_ipv6_host = false;
+    for (rel_idx, ch) in after_start.get(scheme_len..).unwrap_or("").char_indices() {
+        if ch.is_whitespace() || matches!(ch, '"' | '\'' | ',' | ';' | ')' | '}') {
+            return scheme_len + rel_idx;
+        }
+        if ch == ']' {
+            if in_ipv6_host {
+                in_ipv6_host = false;
+                continue;
+            }
+            return scheme_len + rel_idx;
+        }
+        if in_authority {
+            if matches!(ch, '/' | '?' | '#') {
+                in_authority = false;
+                at_host_start = false;
+                in_ipv6_host = false;
+            } else if ch == '[' && at_host_start {
+                in_ipv6_host = true;
+                at_host_start = false;
+            } else {
+                at_host_start = ch == '@' && !in_ipv6_host;
+            }
+        }
+    }
+    after_start.len()
 }
 
 fn find_next_http_scheme(text: &str) -> Option<usize> {
@@ -370,6 +409,28 @@ mod tests {
                 "untrusted base_url \"https://gw.example/tok_live_secret123/v1\": denied"
             ),
             "untrusted base_url \"https://gw.example/<redacted>/v1\": denied"
+        );
+    }
+
+    #[test]
+    fn sanitize_urls_in_text_preserves_ipv6_hosts_and_outer_brackets() {
+        assert_eq!(
+            sanitize_urls_in_text("bad url https://[::1]:8080/secret_marker/v1 here"),
+            "bad url https://[::1]:8080/<redacted>/v1 here"
+        );
+        assert_eq!(
+            sanitize_urls_in_text(
+                "bad url https://user:pw_leak@[::1]:8080/secret_marker/v1?k=q_leak here"
+            ),
+            "bad url https://[::1]:8080/<redacted>/v1 here"
+        );
+        assert_eq!(
+            sanitize_urls_in_text("[https://[::1]:8080/secret_marker/v1]"),
+            "[https://[::1]:8080/<redacted>/v1]"
+        );
+        assert_eq!(
+            sanitize_urls_in_text("[https://gw.example/secret_marker/v1]"),
+            "[https://gw.example/<redacted>/v1]"
         );
     }
 }

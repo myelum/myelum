@@ -356,7 +356,7 @@ fn discover_project_configs(anchor: &Path) -> Vec<PathBuf> {
         let git_marker = dir.join(".git");
         if let Ok(meta) = fs::symlink_metadata(&git_marker) {
             match classify_git_marker(&git_marker, &meta) {
-                GitMarkerKind::Dir => {
+                GitMarkerKind::Dir | GitMarkerKind::SymlinkDir => {
                     enclosing_git = Some((dir.to_path_buf(), Vec::new()));
                     break;
                 }
@@ -365,7 +365,7 @@ fn discover_project_configs(anchor: &Path) -> Vec<PathBuf> {
                     enclosing_git = Some((dir.to_path_buf(), linked));
                     break;
                 }
-                GitMarkerKind::SymlinkDir | GitMarkerKind::Error(_) => {}
+                GitMarkerKind::Error(_) => {}
             }
         }
     }

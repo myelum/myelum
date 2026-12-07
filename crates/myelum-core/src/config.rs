@@ -923,4 +923,73 @@ mod tests {
             "cyclic symlink anchor must fail closed"
         );
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_dot_git_dir_preserves_repo_root_config_from_subdirectories() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let gitdata = tmp.path().join("gitdata");
+        let repo = tmp.path().join("repo");
+        let sub = repo.join("sub/nested");
+        fs::create_dir_all(&gitdata).expect("gitdata");
+        fs::create_dir_all(&sub).expect("sub");
+        symlink(&gitdata, repo.join(".git")).expect("symlink .git -> gitdata");
+        fs::write(
+            repo.join("myelum.toml"),
+            "offline = true\n[reflex]\nenabled = false\n",
+        )
+        .expect("write repo myelum.toml");
+
+        let loaded = MyelumConfig::load_with_env(None, &sub, |_| None).expect("load from subdir");
+        assert!(
+            loaded.config.offline,
+            "subdir under symlinked .git repo must inherit repo-root offline = true: {loaded:?}"
+        );
+        assert!(
+            !loaded.config.reflex_enabled,
+            "subdir under symlinked .git repo must inherit repo-root reflex.enabled = false: {loaded:?}"
+        );
+        let expected_cfg = fs::canonicalize(&repo)
+            .expect("canon repo")
+            .join("myelum.toml");
+        assert_eq!(loaded.project_config_path, Some(expected_cfg.clone()));
+        assert_eq!(
+            find_project_config_for_anchor(&sub, None),
+            Some(expected_cfg)
+        );
+
+        // Subdirectory myelum.toml cannot downgrade repo-root offline=true or reflex.enabled=false.
+        fs::write(
+            sub.join("myelum.toml"),
+            "offline = false\n[reflex]\nenabled = true\n",
+        )
+        .expect("write sub myelum.toml");
+        let sub_loaded =
+            MyelumConfig::load_with_env(None, &sub, |_| None).expect("load with sub override");
+        assert!(sub_loaded.config.offline);
+        assert!(!sub_loaded.config.reflex_enabled);
+    }
+
+    #[test]
+    fn base_url_validation_errors_never_leak_path_query_or_userinfo_credentials() {
+        for bad_url in [
+            "https://gw.example/tok_secret/v1?api_key=leak123",
+            "https://user:pass_secret@gw.example/tok_secret/v1",
+            "http://gw.example/tok_secret/v1",
+            "https://gw.example:0/tok_secret/v1",
+            "https://[::1]:bad/tok_secret/v1",
+            "ftp://user:pass_secret@gw.example/tok_secret/v1?api_key=leak123",
+        ] {
+            let err = parse_config_toml(&format!("[reflex]\nbase_url = \"{bad_url}\"\n"))
+                .expect_err(&format!("expected error for {bad_url:?}"));
+            for secret in ["tok_secret", "leak123", "pass_secret"] {
+                assert!(
+                    !err.contains(secret),
+                    "validation error leaked {secret:?} for {bad_url:?}: {err}"
+                );
+            }
+        }
+    }
 }

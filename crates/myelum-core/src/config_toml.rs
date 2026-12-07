@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 
 use crate::config::{MyelumConfig, normalize_provider_name};
+use crate::redact::sanitize_url_for_display;
 
 /// Parsed `myelum.toml` paired with the exact canonical keys explicitly specified in the file.
 pub(crate) struct ParsedConfig {
@@ -313,8 +314,9 @@ pub fn is_loopback_http_url(url: &str) -> bool {
 pub fn validate_reflex_base_url(url: &str) -> Result<(), String> {
     let (scheme, host) = parse_structural_http_url(url)?;
     if scheme == "http" && !is_strict_loopback_host(&host) {
+        let safe = sanitize_url_for_display(url);
         return Err(format!(
-            "invalid config: reflex.base_url {url:?} uses plaintext http:// for non-loopback host; \
+            "invalid config: reflex.base_url {safe:?} uses plaintext http:// for non-loopback host; \
              only strict loopback (127.0.0.1, localhost, [::1]) may use http://"
         ));
     }
@@ -327,14 +329,13 @@ fn is_strict_loopback_host(host: &str) -> bool {
 
 fn parse_structural_http_url(raw: &str) -> Result<(&'static str, String), String> {
     let trimmed = raw.trim();
+    let safe = sanitize_url_for_display(trimmed);
     if trimmed.is_empty()
         || trimmed
             .chars()
             .any(|c| c.is_whitespace() || c.is_control() || c == '#' || c == '?')
     {
-        return Err(format!(
-            "invalid config: invalid reflex.base_url {trimmed:?}"
-        ));
+        return Err(format!("invalid config: invalid reflex.base_url {safe:?}"));
     }
     let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
         ("https", r)
@@ -342,7 +343,7 @@ fn parse_structural_http_url(raw: &str) -> Result<(&'static str, String), String
         ("http", r)
     } else {
         return Err(format!(
-            "invalid config: reflex.base_url must start with https:// or http://, got {trimmed:?}"
+            "invalid config: reflex.base_url must start with https:// or http://, got {safe:?}"
         ));
     };
 
@@ -350,11 +351,11 @@ fn parse_structural_http_url(raw: &str) -> Result<(&'static str, String), String
     let authority = &rest[..authority_end];
     if authority.is_empty() || authority.contains('@') {
         return Err(format!(
-            "invalid config: reflex.base_url must not contain credentials or empty host: {trimmed:?}"
+            "invalid config: reflex.base_url must not contain credentials or empty host: {safe:?}"
         ));
     }
 
-    let host = parse_authority_host(authority, trimmed)?;
+    let host = parse_authority_host(authority, &safe)?;
     Ok((scheme, host.to_ascii_lowercase()))
 }
 

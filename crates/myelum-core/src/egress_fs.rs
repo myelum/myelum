@@ -12,10 +12,17 @@ use crate::redact::scrub_home_paths;
 /// Maximum bytes read from a `.git` or `commondir` pointer file.
 const MAX_GIT_POINTER_BYTES: usize = 4096;
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum GitFileVisitAction {
+    Follow,
+    Skip(&'static str),
+    Cycle,
+}
+
 pub(crate) struct WalkState<'a> {
     pub(crate) visited_roots: BTreeSet<PathBuf>,
-    pub(crate) active_roots: Vec<PathBuf>,
-    pub(crate) active_git_files: Vec<PathBuf>,
+    pub(crate) visited_git_files: BTreeSet<PathBuf>,
+    pub(crate) active_git_files: Vec<(PathBuf, PathBuf)>,
     pub(crate) trace: Option<&'a mut Vec<SentinelTraceStep>>,
 }
 
@@ -23,7 +30,7 @@ impl<'a> WalkState<'a> {
     pub(crate) fn new(trace: Option<&'a mut Vec<SentinelTraceStep>>) -> Self {
         Self {
             visited_roots: BTreeSet::new(),
-            active_roots: Vec::new(),
+            visited_git_files: BTreeSet::new(),
             active_git_files: Vec::new(),
             trace,
         }
@@ -33,6 +40,33 @@ impl<'a> WalkState<'a> {
         if let Some(steps) = self.trace.as_deref_mut() {
             record_trace_step(steps, path, event, detail);
         }
+    }
+
+    pub(crate) fn classify_git_file_visit(
+        &self,
+        canon_marker: &Path,
+        is_direct_target: bool,
+    ) -> GitFileVisitAction {
+        if let Some(pos) = self
+            .active_git_files
+            .iter()
+            .position(|(marker, _)| marker == canon_marker)
+        {
+            let parent_dir = &self.active_git_files[pos].1;
+            let same_subtree = !is_direct_target
+                && self.active_git_files[pos + 1..]
+                    .iter()
+                    .all(|(_, sub_dir)| sub_dir.starts_with(parent_dir));
+            return if same_subtree {
+                GitFileVisitAction::Skip("git_pointer_ancestor_skip")
+            } else {
+                GitFileVisitAction::Cycle
+            };
+        }
+        if self.visited_git_files.contains(canon_marker) {
+            return GitFileVisitAction::Skip("git_pointer_visited_skip");
+        }
+        GitFileVisitAction::Follow
     }
 }
 
@@ -104,8 +138,10 @@ pub(crate) fn resolve_git_pointer_parent_roots(
     }
 
     let gitdir_candidate = join_if_relative(worktree_dir, Path::new(raw_gitdir));
-    let gitdir = verify_git_pointer_dir(&gitdir_candidate, "gitdir", max_hops)?;
-    if fs::canonicalize(worktree_dir).ok().as_deref() == Some(gitdir.as_path()) {
+    let lexical_gitdir = normalize_lexical(&gitdir_candidate);
+    let (gitdir, gitdir_visited) = verify_git_pointer_dir(&gitdir_candidate, "gitdir", max_hops)?;
+    let canon_worktree = fs::canonicalize(worktree_dir).ok();
+    if canon_worktree.as_deref() == Some(gitdir.as_path()) {
         return Err((
             git_file.to_path_buf(),
             "cyclic .git pointer (gitdir targets worktree itself)".to_owned(),
@@ -113,16 +149,21 @@ pub(crate) fn resolve_git_pointer_parent_roots(
     }
 
     let mut roots = Vec::new();
-    collect_commondir_parent(&gitdir, max_hops, &mut roots)?;
-    for anc in gitdir.ancestors() {
-        if anc.file_name().and_then(|n| n.to_str()) == Some(".git")
-            && let Some(parent) = anc.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            push_unique(&mut roots, parent.to_path_buf());
-        }
+    let common_dir = collect_commondir_parent(&gitdir, &lexical_gitdir, max_hops, &mut roots)?;
+    if let Some(ref common) = common_dir
+        && canon_worktree.as_deref() == Some(common.as_path())
+    {
+        return Err((
+            git_file.to_path_buf(),
+            "cyclic .git pointer (commondir targets worktree itself)".to_owned(),
+        ));
     }
-    if roots.is_empty() {
+    collect_dot_git_ancestor_roots(&lexical_gitdir, &mut roots);
+    for visited in &gitdir_visited {
+        collect_dot_git_ancestor_roots(visited, &mut roots);
+    }
+    let canonical_had_dot_git = collect_dot_git_ancestor_roots(&gitdir, &mut roots);
+    if roots.is_empty() || (common_dir.is_none() && !canonical_had_dot_git) {
         push_unique(&mut roots, gitdir);
     }
     Ok(roots)
@@ -132,7 +173,7 @@ fn verify_git_pointer_dir(
     candidate: &Path,
     label: &str,
     max_hops: usize,
-) -> Result<PathBuf, (PathBuf, String)> {
+) -> Result<(PathBuf, Vec<PathBuf>), (PathBuf, String)> {
     let mut hops = 0usize;
     let mut visited = Vec::new();
     let _ = resolve_fs_aware(candidate, max_hops, &mut hops, &mut visited)?;
@@ -154,18 +195,19 @@ fn verify_git_pointer_dir(
             format!("invalid {label} target: expected directory"),
         ));
     }
-    Ok(canonical)
+    Ok((canonical, visited))
 }
 
 fn collect_commondir_parent(
     gitdir: &Path,
+    lexical_gitdir: &Path,
     max_hops: usize,
     roots: &mut Vec<PathBuf>,
-) -> Result<(), (PathBuf, String)> {
+) -> Result<Option<PathBuf>, (PathBuf, String)> {
     let commondir_file = gitdir.join("commondir");
     match fs::symlink_metadata(&commondir_file) {
         Ok(_) => {}
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err((commondir_file, err.to_string())),
     }
     let meta = fs::metadata(&commondir_file).map_err(|err| {
@@ -189,17 +231,35 @@ fn collect_commondir_parent(
         ));
     }
     let common_candidate = join_if_relative(gitdir, Path::new(common_rel));
-    let common_dir = verify_git_pointer_dir(&common_candidate, "git commondir", max_hops)?;
-    if common_dir.file_name().and_then(|n| n.to_str()) == Some(".git") {
-        if let Some(parent) = common_dir.parent()
+    let (common_dir, common_visited) =
+        verify_git_pointer_dir(&common_candidate, "git commondir", max_hops)?;
+
+    let lexical_from_gitdir =
+        normalize_lexical(&join_if_relative(lexical_gitdir, Path::new(common_rel)));
+    let lexical_from_canon = normalize_lexical(&common_candidate);
+    collect_dot_git_ancestor_roots(&lexical_from_gitdir, roots);
+    collect_dot_git_ancestor_roots(&lexical_from_canon, roots);
+    for visited in &common_visited {
+        collect_dot_git_ancestor_roots(visited, roots);
+    }
+    if !collect_dot_git_ancestor_roots(&common_dir, roots) {
+        push_unique(roots, common_dir.clone());
+    }
+    Ok(Some(common_dir))
+}
+
+fn collect_dot_git_ancestor_roots(path: &Path, roots: &mut Vec<PathBuf>) -> bool {
+    let mut found = false;
+    for anc in path.ancestors() {
+        if anc.file_name().and_then(|n| n.to_str()) == Some(".git")
+            && let Some(parent) = anc.parent()
             && !parent.as_os_str().is_empty()
         {
             push_unique(roots, parent.to_path_buf());
+            found = true;
         }
-    } else {
-        push_unique(roots, common_dir);
     }
-    Ok(())
+    found
 }
 
 fn push_unique(out: &mut Vec<PathBuf>, item: PathBuf) {

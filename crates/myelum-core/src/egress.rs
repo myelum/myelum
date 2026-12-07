@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::egress_fs::{
-    DirCompare, GitMarkerKind, WalkState, classify_git_marker, compare_directories,
-    is_absent_error, normalize_lexical, record_trace_step, resolve_fs_aware,
+    DirCompare, GitFileVisitAction, GitMarkerKind, WalkState, classify_git_marker,
+    compare_directories, is_absent_error, normalize_lexical, record_trace_step, resolve_fs_aware,
     resolve_git_pointer_parent_roots,
 };
 
@@ -74,6 +74,13 @@ impl SentinelCheck {
     #[must_use]
     pub fn is_blocked(&self) -> bool {
         !matches!(self, Self::Clear)
+    }
+
+    fn indeterminate(path: PathBuf, reason: impl Into<String>) -> Self {
+        Self::Indeterminate {
+            path,
+            reason: reason.into(),
+        }
     }
 }
 
@@ -168,19 +175,13 @@ where
 fn trace_pwd_sentinel(cwd: &Path, pwd_os: &OsString, trace: &mut SentinelTrace) {
     if pwd_os.to_str().is_none() {
         record_trace_step(&mut trace.steps, Path::new("PWD"), "pwd_invalid_utf8", None);
-        trace.check = SentinelCheck::Indeterminate {
-            path: PathBuf::from("PWD"),
-            reason: "PWD is not valid UTF-8".to_owned(),
-        };
+        trace.check = SentinelCheck::indeterminate(PathBuf::from("PWD"), "PWD is not valid UTF-8");
         return;
     }
     let pwd = PathBuf::from(pwd_os);
     if !pwd.is_absolute() {
         record_trace_step(&mut trace.steps, &pwd, "pwd_relative_fail_closed", None);
-        trace.check = SentinelCheck::Indeterminate {
-            path: pwd,
-            reason: "cannot verify relative PWD".to_owned(),
-        };
+        trace.check = SentinelCheck::indeterminate(pwd, "cannot verify relative PWD");
         return;
     }
     match compare_directories(&pwd, cwd) {
@@ -194,10 +195,7 @@ fn trace_pwd_sentinel(cwd: &Path, pwd_os: &OsString, trace: &mut SentinelTrace) 
         }
         DirCompare::Indeterminate(reason) => {
             record_trace_step(&mut trace.steps, &pwd, "pwd_indeterminate", Some(&reason));
-            trace.check = SentinelCheck::Indeterminate {
-                path: pwd,
-                reason: format!("cannot verify PWD: {reason}"),
-            };
+            trace.check = SentinelCheck::indeterminate(pwd, format!("cannot verify PWD: {reason}"));
         }
     }
 }
@@ -264,7 +262,7 @@ fn check_no_egress_inner(
     };
 
     let lexical = normalize_lexical(&raw_abs);
-    match walk_ancestors(&lexical, depth, state) {
+    match walk_ancestors(&lexical, depth, depth > 0, state) {
         SentinelCheck::Clear => {}
         triggered => return triggered,
     }
@@ -280,12 +278,13 @@ fn check_no_egress_inner(
             }
         };
 
-    for candidate in visited_points
+    for (candidate, is_direct) in visited_points
         .into_iter()
-        .chain(std::iter::once(fs_resolved))
+        .map(|p| (p, false))
+        .chain(std::iter::once((fs_resolved, depth > 0)))
     {
         if candidate != lexical {
-            let res = walk_ancestors(&candidate, depth, state);
+            let res = walk_ancestors(&candidate, depth, is_direct, state);
             if res.is_blocked() {
                 return res;
             }
@@ -294,8 +293,17 @@ fn check_no_egress_inner(
     SentinelCheck::Clear
 }
 
-fn walk_ancestors(start: &Path, depth: usize, state: &mut WalkState<'_>) -> SentinelCheck {
-    for dir in start.ancestors().filter(|d| !d.as_os_str().is_empty()) {
+fn walk_ancestors(
+    start: &Path,
+    depth: usize,
+    check_direct_target: bool,
+    state: &mut WalkState<'_>,
+) -> SentinelCheck {
+    for (idx, dir) in start
+        .ancestors()
+        .filter(|d| !d.as_os_str().is_empty())
+        .enumerate()
+    {
         let dir_is_symlink = match fs::symlink_metadata(dir) {
             Ok(meta) => meta.file_type().is_symlink(),
             Err(err) if is_absent_error(&err) => false,
@@ -306,13 +314,13 @@ fn walk_ancestors(start: &Path, depth: usize, state: &mut WalkState<'_>) -> Sent
                 };
             }
         };
-        if let Some(triggered) = check_dir_sentinel(dir, state.trace.as_deref_mut()) {
+        if let Some(triggered) = check_dir_sentinel(dir, state) {
             return triggered;
         }
         if dir_is_symlink {
             continue;
         }
-        match inspect_git_marker(dir, depth, state) {
+        match inspect_git_marker(dir, depth, check_direct_target && idx == 0, state) {
             GitWalkAction::Continue => {}
             GitWalkAction::StopAtRepoRoot => break,
             GitWalkAction::Triggered(res) => return res,
@@ -321,29 +329,20 @@ fn walk_ancestors(start: &Path, depth: usize, state: &mut WalkState<'_>) -> Sent
     SentinelCheck::Clear
 }
 
-fn check_dir_sentinel(
-    dir: &Path,
-    trace: Option<&mut Vec<SentinelTraceStep>>,
-) -> Option<SentinelCheck> {
+fn check_dir_sentinel(dir: &Path, state: &mut WalkState<'_>) -> Option<SentinelCheck> {
     let sentinel = dir.join(".engram").join("no-egress");
     match fs::symlink_metadata(&sentinel) {
         Ok(_) => {
-            if let Some(steps) = trace {
-                record_trace_step(steps, &sentinel, "sentinel_found", None);
-            }
+            state.record(&sentinel, "sentinel_found", None);
             Some(SentinelCheck::Found(sentinel))
         }
         Err(err) if is_absent_error(&err) => {
-            if let Some(steps) = trace {
-                record_trace_step(steps, dir, "checked_clear", None);
-            }
+            state.record(dir, "checked_clear", None);
             None
         }
         Err(err) => {
             let reason = err.to_string();
-            if let Some(steps) = trace {
-                record_trace_step(steps, &sentinel, "sentinel_indeterminate", Some(&reason));
-            }
+            state.record(&sentinel, "sentinel_indeterminate", Some(&reason));
             Some(SentinelCheck::Indeterminate {
                 path: sentinel,
                 reason,
@@ -358,16 +357,21 @@ enum GitWalkAction {
     Triggered(SentinelCheck),
 }
 
-fn inspect_git_marker(dir: &Path, depth: usize, state: &mut WalkState<'_>) -> GitWalkAction {
+fn inspect_git_marker(
+    dir: &Path,
+    depth: usize,
+    is_direct_target: bool,
+    state: &mut WalkState<'_>,
+) -> GitWalkAction {
     let git_marker = dir.join(".git");
     let meta = match fs::symlink_metadata(&git_marker) {
         Ok(m) => m,
         Err(err) if is_absent_error(&err) => return GitWalkAction::Continue,
         Err(err) => {
-            return GitWalkAction::Triggered(SentinelCheck::Indeterminate {
-                path: git_marker,
-                reason: err.to_string(),
-            });
+            return GitWalkAction::Triggered(SentinelCheck::indeterminate(
+                git_marker,
+                err.to_string(),
+            ));
         }
     };
 
@@ -381,31 +385,41 @@ fn inspect_git_marker(dir: &Path, depth: usize, state: &mut WalkState<'_>) -> Gi
             return GitWalkAction::Continue;
         }
         GitMarkerKind::Error(reason) => {
-            return GitWalkAction::Triggered(SentinelCheck::Indeterminate {
-                path: git_marker,
-                reason,
-            });
+            return GitWalkAction::Triggered(SentinelCheck::indeterminate(git_marker, reason));
         }
         GitMarkerKind::PointerFile => {}
     }
 
     let canon_marker = fs::canonicalize(&git_marker).unwrap_or_else(|_| git_marker.clone());
-    if state.active_git_files.iter().any(|p| p == &canon_marker) {
-        return GitWalkAction::Triggered(SentinelCheck::Indeterminate {
-            path: git_marker,
-            reason: "cyclic .git pointer detected".to_owned(),
-        });
+    match state.classify_git_file_visit(&canon_marker, is_direct_target) {
+        GitFileVisitAction::Skip(event) => {
+            state.record(&git_marker, event, None);
+            return GitWalkAction::Continue;
+        }
+        GitFileVisitAction::Cycle => {
+            return GitWalkAction::Triggered(SentinelCheck::indeterminate(
+                git_marker,
+                "cyclic .git pointer detected",
+            ));
+        }
+        GitFileVisitAction::Follow => {}
     }
 
     let linked_roots = match resolve_git_pointer_parent_roots(dir, &git_marker, MAX_SYMLINK_HOPS) {
         Ok(roots) => roots,
         Err((path, reason)) => {
-            return GitWalkAction::Triggered(SentinelCheck::Indeterminate { path, reason });
+            return GitWalkAction::Triggered(SentinelCheck::indeterminate(path, reason));
         }
     };
-    state.active_git_files.push(canon_marker);
+    let canon_dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    state
+        .active_git_files
+        .push((canon_marker.clone(), canon_dir));
     let outcome = walk_linked_roots(linked_roots, depth, state);
     state.active_git_files.pop();
+    if matches!(outcome, GitWalkAction::Continue) {
+        state.visited_git_files.insert(canon_marker);
+    }
     outcome
 }
 
@@ -416,26 +430,20 @@ fn walk_linked_roots(
 ) -> GitWalkAction {
     for linked_root in linked_roots {
         state.record(&linked_root, "git_pointer_parent_root", None);
-        if state.active_roots.iter().any(|p| p == &linked_root) {
-            return GitWalkAction::Triggered(SentinelCheck::Indeterminate {
-                path: linked_root,
-                reason: "cyclic .git pointer detected".to_owned(),
-            });
-        }
         if depth >= MAX_GIT_POINTER_DEPTH {
-            return GitWalkAction::Triggered(SentinelCheck::Indeterminate {
-                path: linked_root,
-                reason: "git worktree/submodule pointer depth exceeded".to_owned(),
-            });
+            return GitWalkAction::Triggered(SentinelCheck::indeterminate(
+                linked_root,
+                "git worktree/submodule pointer depth exceeded",
+            ));
         }
-        if state.visited_roots.insert(linked_root.clone()) {
-            state.active_roots.push(linked_root.clone());
-            let check = check_no_egress_inner(&linked_root, depth + 1, state);
-            state.active_roots.pop();
-            if check.is_blocked() {
-                return GitWalkAction::Triggered(check);
-            }
+        if state.visited_roots.contains(&linked_root) {
+            continue;
         }
+        let check = check_no_egress_inner(&linked_root, depth + 1, state);
+        if check.is_blocked() {
+            return GitWalkAction::Triggered(check);
+        }
+        state.visited_roots.insert(linked_root);
     }
     GitWalkAction::Continue
 }
@@ -840,5 +848,124 @@ mod tests {
                 SentinelCheck::Indeterminate { .. }
             ));
         }
+
+        // Indirect two-hop cycle via subdirectories must still return Indeterminate.
+        let ind_a = tmp.path().join("ind-a");
+        let ind_a_sub = ind_a.join("sub");
+        let ind_b = tmp.path().join("ind-b");
+        let ind_b_sub = ind_b.join("sub");
+        fs::create_dir_all(&ind_a_sub).expect("ind a sub");
+        fs::create_dir_all(&ind_b_sub).expect("ind b sub");
+        fs::write(ind_a.join(".git"), "gitdir: ../ind-b/sub\n").expect("ind a .git");
+        fs::write(ind_b.join(".git"), "gitdir: ../ind-a/sub\n").expect("ind b .git");
+        assert!(matches!(
+            check_no_egress_sentinel(&ind_a),
+            SentinelCheck::Indeterminate { .. }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_worktree_through_symlinked_dot_git_enforces_parent_no_egress() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let ext_gitdata = tmp.path().join("ext/gitdata");
+        let ext_wt_gitdir = ext_gitdata.join("worktrees/w1");
+        fs::create_dir_all(&ext_wt_gitdir).expect("ext wt gitdir");
+        fs::write(ext_wt_gitdir.join("commondir"), "../..\n").expect("commondir");
+
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).expect("repo");
+        symlink(&ext_gitdata, repo.join(".git")).expect("symlink repo/.git -> ext/gitdata");
+        fs::create_dir_all(repo.join(".engram")).expect("repo .engram");
+        fs::write(repo.join(".engram/no-egress"), "").expect("repo sentinel");
+
+        let wt = tmp.path().join("wt");
+        let wt_sub = wt.join("src");
+        fs::create_dir_all(&wt_sub).expect("wt sub");
+        fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}\n", repo.join(".git/worktrees/w1").display()),
+        )
+        .expect("wt .git");
+
+        let check = check_no_egress_sentinel(&wt);
+        assert!(
+            matches!(check, SentinelCheck::Found(ref p) if p.ends_with(".engram/no-egress")),
+            "linked worktree through symlinked repo/.git must find repo/.engram/no-egress, got: {check:?}"
+        );
+        assert!(check.is_blocked());
+
+        let sub_check = check_no_egress_sentinel(&wt_sub);
+        assert!(
+            matches!(sub_check, SentinelCheck::Found(ref p) if p.ends_with(".engram/no-egress")),
+            "subdir in linked worktree must find repo/.engram/no-egress, got: {sub_check:?}"
+        );
+
+        // Relative gitdir through symlinked repo/.git must also enforce repo/.engram/no-egress.
+        let rel_wt = tmp.path().join("rel-wt");
+        fs::create_dir_all(&rel_wt).expect("rel wt");
+        fs::write(rel_wt.join(".git"), "gitdir: ../repo/.git/worktrees/w1\n").expect("rel wt .git");
+        let rel_check = check_no_egress_sentinel(&rel_wt);
+        assert!(
+            matches!(rel_check, SentinelCheck::Found(ref p) if p.ends_with(".engram/no-egress")),
+            "relative linked worktree through symlinked repo/.git must block, got: {rel_check:?}"
+        );
+    }
+
+    #[test]
+    fn separate_git_dir_inside_worktree_is_clear_and_enforces_sentinel() {
+        let tmp = TempDir::new().expect("tempdir");
+        let repo = tmp.path().join("sep-repo");
+        let metadata = repo.join("metadata");
+        let src = repo.join("src");
+        fs::create_dir_all(&metadata).expect("metadata");
+        fs::create_dir_all(&src).expect("src");
+        fs::write(repo.join(".git"), "gitdir: metadata\n").expect("sep .git");
+
+        assert_eq!(
+            check_no_egress_sentinel(&repo),
+            SentinelCheck::Clear,
+            "valid separate-git-dir inside worktree must not be flagged as cyclic"
+        );
+        assert_eq!(
+            check_no_egress_sentinel(&src),
+            SentinelCheck::Clear,
+            "subdir of separate-git-dir repo must be Clear"
+        );
+
+        // Linked worktree attached to separate-git-dir repo must also remain Clear when no sentinel exists.
+        let wt_gitdir = metadata.join("worktrees/w1");
+        let wt = tmp.path().join("sep-wt");
+        fs::create_dir_all(&wt_gitdir).expect("wt gitdir");
+        fs::write(wt_gitdir.join("commondir"), "../..\n").expect("wt commondir");
+        fs::create_dir_all(&wt).expect("wt");
+        fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}\n", wt_gitdir.display()),
+        )
+        .expect("wt .git");
+        assert_eq!(
+            check_no_egress_sentinel(&wt),
+            SentinelCheck::Clear,
+            "linked worktree of separate-git-dir repo must be Clear without sentinel"
+        );
+
+        // Adding repo/.engram/no-egress must block both repo and its linked worktree.
+        fs::create_dir_all(repo.join(".engram")).expect("engram");
+        fs::write(repo.join(".engram/no-egress"), "").expect("sentinel");
+        assert!(matches!(
+            check_no_egress_sentinel(&repo),
+            SentinelCheck::Found(ref p) if p.ends_with(".engram/no-egress")
+        ));
+        assert!(matches!(
+            check_no_egress_sentinel(&src),
+            SentinelCheck::Found(ref p) if p.ends_with(".engram/no-egress")
+        ));
+        assert!(matches!(
+            check_no_egress_sentinel(&wt),
+            SentinelCheck::Found(ref p) if p.ends_with(".engram/no-egress")
+        ));
     }
 }

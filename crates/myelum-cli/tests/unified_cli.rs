@@ -1775,3 +1775,92 @@ fn doctor_explain_egress_redacts_custom_url_path_credentials() {
         );
     }
 }
+
+#[test]
+fn cli_validation_errors_never_leak_url_path_or_query_credentials() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = make_data_dir(&tmp);
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).expect("repo");
+    init_git_repo(&repo);
+
+    let bad_cfg = tmp.path().join("bad-url.toml");
+    fs::write(
+        &bad_cfg,
+        "[reflex]\nbase_url = \"https://gw.example/tok_secret/v1?api_key=leak123\"\n",
+    )
+    .expect("write bad-url.toml");
+
+    let out = run_myelum(
+        &repo,
+        &data_dir,
+        &[
+            "--config",
+            bad_cfg.to_str().expect("utf8"),
+            "config",
+            "show",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("tok_secret") && !stderr.contains("leak123"),
+        "CLI stderr leaked URL credentials: {stderr}"
+    );
+    let err_json = parse_stderr_json(&out);
+    assert_eq!(err_json["ok"], false);
+    assert!(
+        err_json["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("https://gw.example/<redacted>/v1"),
+        "expected sanitized URL in CLI error: {err_json}"
+    );
+
+    let bad_ipv6_cfg = tmp.path().join("bad-ipv6-url.toml");
+    fs::write(
+        &bad_ipv6_cfg,
+        "[reflex]\nbase_url = \"https://[::1]:8080/secret_marker/v1?api_key=leak456\"\n",
+    )
+    .expect("write bad-ipv6-url.toml");
+    let ipv6_out = run_myelum(
+        &repo,
+        &data_dir,
+        &[
+            "--config",
+            bad_ipv6_cfg.to_str().expect("utf8"),
+            "config",
+            "show",
+        ],
+    );
+    assert_eq!(ipv6_out.status.code(), Some(2));
+    let ipv6_stderr = String::from_utf8_lossy(&ipv6_out.stderr);
+    assert!(
+        !ipv6_stderr.contains("secret_marker") && !ipv6_stderr.contains("leak456"),
+        "CLI stderr leaked IPv6 URL credentials: {ipv6_stderr}"
+    );
+
+    // Defense-in-depth: even a TOML syntax error containing a raw URL is sanitized by emit_cli_error.
+    let unquoted_cfg = tmp.path().join("unquoted-url.toml");
+    fs::write(
+        &unquoted_cfg,
+        "[reflex]\nbase_url = https://[::1]:8080/unquoted_secret/v1?k=q_leak\n",
+    )
+    .expect("write unquoted-url.toml");
+    let unquoted_out = run_myelum(
+        &repo,
+        &data_dir,
+        &[
+            "--config",
+            unquoted_cfg.to_str().expect("utf8"),
+            "config",
+            "show",
+        ],
+    );
+    assert_eq!(unquoted_out.status.code(), Some(2));
+    let unquoted_stderr = String::from_utf8_lossy(&unquoted_out.stderr);
+    assert!(
+        !unquoted_stderr.contains("unquoted_secret") && !unquoted_stderr.contains("q_leak"),
+        "emit_cli_error leaked raw URL in syntax error: {unquoted_stderr}"
+    );
+}
