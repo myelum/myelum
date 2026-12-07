@@ -1,0 +1,48 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag vX.Y.Z (empty reads Cargo.toml version)"
+        required: false
+        type: string
+        default: ""
+      dry-run:
+        description: "Build, checksum, and attest without publishing"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    permissions:
+      contents: write
+      actions: read
+      id-token: write
+      attestations: write
+    uses: myelum/ci/.github/workflows/rust-cli-release.yml@5d853b59206784a172cc906b8ab86c4a7a4fab44
+    with:
+      tag: ${{ inputs.tag || '' }}
+      package: myelum-cli
+      binary-name: myelum
+      asset-prefix: myelum
+      targets: '["x86_64-unknown-linux-gnu","aarch64-unknown-linux-gnu","x86_64-pc-windows-msvc"]'
+      toolchain: "1.99.0"
+      require-green-workflow: ci.yml
+      auditable: true
+      attest: true
+      dry-run: ${{ inputs.dry-run || false }}
+      release-title-prefix: myelum
+      notes-dir: release-notes
+      environment: release
