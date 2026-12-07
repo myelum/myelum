@@ -4,10 +4,11 @@ use super::TargetPlan;
 use super::budget::{PackedSection, blocks_units};
 use super::elide::{FoldAux, KeepPolicy, LadderPlan, LeafInfo, LeafState, LineIndex, Survey};
 use super::fold::{
-    FileMode, FoldCtx, FoldedFile, Lang, Parsed, check_deadline, node_slice, parse_source,
+    FileMode, FoldCtx, FoldedFile, Parsed, check_deadline, hidden_in, node_slice, parse_source,
     render_parsed,
 };
 use super::read_source;
+use super::refs::{collect_text_references, collect_tree_references, is_ident_kind};
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
@@ -91,7 +92,9 @@ impl SourceFile {
             let plan = LadderPlan::new(KeepPolicy::KeptWindow, false);
             self.render(FileMode::Ladder(&plan), keep_lines, None)?
         };
-        Ok(self.make_section(Vec::new(), folded))
+        let mut section = self.make_section(Vec::new(), folded);
+        section.keep_lines = keep_lines.iter().copied().collect();
+        Ok(section)
     }
 
     /// Render this file as a target under `allocated_units`, degrading by folding bodies if needed.
@@ -130,18 +133,22 @@ impl SourceFile {
             && !plan.whole_file
             && changes.is_none()
         {
-            return Ok(self.make_section(requested_symbols, rendered));
+            let mut section = self.make_section(requested_symbols, rendered);
+            section.symbol_only = true;
+            return Ok(section);
         }
 
         // Whole-file or `--since` target.
         if let Some(changed_lines) = changes {
-            let folded = self.render_ladder(
+            let (folded, steps) = self.render_ladder(
                 KeepPolicy::KeptFull,
                 changed_lines,
                 &plan.symbols,
                 allocated_units,
             )?;
-            return Ok(self.make_section(requested_symbols, folded));
+            let mut section = self.make_section(requested_symbols, folded);
+            section.budget_degraded = steps > 0;
+            return Ok(section);
         }
 
         // Plain whole-file target: emit verbatim when it already fits in the allocated budget.
@@ -150,25 +157,29 @@ impl SourceFile {
             return Ok(self.make_section(requested_symbols, full));
         }
 
-        let degraded =
+        let (degraded, steps) =
             self.render_ladder(KeepPolicy::AllFull, &empty, &plan.symbols, allocated_units)?;
-        Ok(self.make_section(requested_symbols, degraded))
+        let mut section = self.make_section(requested_symbols, degraded);
+        section.budget_degraded = steps > 0 || hidden_in(&section.blocks) > 0;
+        Ok(section)
     }
 
+    /// Renders under a ladder plan, applying degradation steps until `allocated_units` fit.
+    /// Also returns how many steps were applied.
     fn render_ladder(
         &self,
         policy: KeepPolicy,
         keep_lines: &BTreeSet<usize>,
         target_symbols: &BTreeSet<String>,
         allocated_units: usize,
-    ) -> io::Result<FoldedFile> {
+    ) -> io::Result<(FoldedFile, usize)> {
         if !self.parsed.has_tree() {
             let mode = if policy == KeepPolicy::KeptFull && keep_lines.is_empty() {
                 FileMode::FoldAll
             } else {
                 FileMode::FullFile
             };
-            return self.render(mode, keep_lines, None);
+            return Ok((self.render(mode, keep_lines, None)?, 0));
         }
 
         let mut plan = LadderPlan::new(policy, true).with_target_symbols(target_symbols.clone());
@@ -176,7 +187,7 @@ impl SourceFile {
         let mut rendered = self.render(FileMode::Ladder(&plan), keep_lines, Some(&survey_cell))?;
         let mut current_units = blocks_units(&rendered.blocks);
         if current_units <= allocated_units {
-            return Ok(rendered);
+            return Ok((rendered, 0));
         }
 
         let survey = survey_cell.into_inner();
@@ -200,9 +211,10 @@ impl SourceFile {
                 break;
             }
             plan.overrides.insert(step.id, step.target_state);
+            applied += 1;
             rendered = self.render(FileMode::Ladder(&plan), keep_lines, None)?;
         }
-        Ok(rendered)
+        Ok((rendered, applied))
     }
 
     fn render(
@@ -231,6 +243,9 @@ impl SourceFile {
             raw_bytes: self.source.len(),
             blocks: folded.blocks,
             folded_items: folded.folded_items,
+            symbol_only: false,
+            budget_degraded: false,
+            keep_lines: Vec::new(),
         }
     }
 
@@ -367,76 +382,4 @@ fn plan_degradation_steps(
     }
     steps.sort_by_key(|step| step.key);
     steps
-}
-
-fn is_ident_kind(lang: Lang, kind: &str) -> bool {
-    match lang {
-        Lang::Rust => matches!(
-            kind,
-            "identifier" | "type_identifier" | "field_identifier" | "shorthand_field_identifier"
-        ),
-        Lang::TypeScript | Lang::Tsx | Lang::JavaScript | Lang::Jsx => matches!(
-            kind,
-            "identifier"
-                | "property_identifier"
-                | "type_identifier"
-                | "shorthand_property_identifier"
-                | "shorthand_property_identifier_pattern"
-        ),
-        Lang::Python => kind == "identifier",
-        Lang::Unsupported => false,
-    }
-}
-
-fn collect_tree_references(
-    root: tree_sitter::Node<'_>,
-    src: &str,
-    lang: Lang,
-    names: &BTreeSet<String>,
-    out: &mut BTreeSet<usize>,
-    deadline: Instant,
-) -> io::Result<()> {
-    let mut cursor = root.walk();
-    let mut steps = 0usize;
-    loop {
-        steps += 1;
-        if steps.is_multiple_of(4096) {
-            check_deadline(deadline)?;
-        }
-        let node = cursor.node();
-        if is_ident_kind(lang, node.kind()) {
-            let text = node_slice(node, src).trim();
-            if names.contains(text) {
-                out.insert(node.start_position().row + 1);
-            }
-        }
-        if cursor.goto_first_child() {
-            continue;
-        }
-        while !cursor.goto_next_sibling() {
-            if !cursor.goto_parent() {
-                return Ok(());
-            }
-        }
-    }
-}
-
-fn collect_text_references(
-    src: &str,
-    names: &BTreeSet<String>,
-    out: &mut BTreeSet<usize>,
-    deadline: Instant,
-) -> io::Result<()> {
-    for (idx, line) in src.lines().enumerate() {
-        if idx.is_multiple_of(512) {
-            check_deadline(deadline)?;
-        }
-        for token in line.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
-            if !token.is_empty() && names.contains(token) {
-                out.insert(idx + 1);
-                break;
-            }
-        }
-    }
-    Ok(())
 }

@@ -646,8 +646,8 @@ fn budget_tokens_prioritizes_targets_and_emits_truncated_callers_footer() {
     let text = stdout(&out);
     assert!(text.contains("target_body_alive = 12345"));
     assert!(
-        text.contains("truncated_callers"),
-        "expected truncated_callers footer in:\n{text}"
+        text.contains("caller(s) omitted or truncated; budget_tokens=120"),
+        "expected truncated callers footer in:\n{text}"
     );
     let emitted_tokens = text.len().div_ceil(4);
     assert!(

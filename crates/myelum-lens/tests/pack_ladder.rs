@@ -861,8 +861,8 @@ fn oversized_symbol_target_is_cut_on_a_line_boundary_with_a_marker() {
             "signature lost at budget {budget}:\n{text}"
         );
         assert!(
-            text.contains("lines truncated"),
-            "missing truncation marker at budget {budget}:\n{text}"
+            text.contains("// [clipped") && !text.contains("lines truncated"),
+            "missing clip marker at budget {budget}:\n{text}"
         );
         // Every emitted source line is whole: a tagged line always carries its full tag.
         for line in text

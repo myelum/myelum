@@ -1,10 +1,16 @@
-//! Deterministic token budget enforcement and text/JSON rendering for `engram-lens pack`.
+//! Deterministic token budget enforcement for `engram-lens pack`.
+//!
+//! Invariant: the emitted text never exceeds `budget_tokens * 4` bytes, footer included.
 
+use super::clip::clip_block;
 use super::fold::{PackedBlock, clip_utf8};
-use super::sig::clip_block_on_line_boundary;
-use super::tokens::{TOKEN_ESTIMATOR, UNITS_PER_TOKEN, tokens_for, units};
-use crate::doctor::json_str;
-use std::fmt::Write as _;
+use super::hint::{Expand, pack_hint};
+use super::report::{PackReport, SectionCompleteness, SectionReport};
+use super::tokens::{UNITS_PER_TOKEN, tokens_for, units};
+
+/// Upper bound on top-level `expand_hints` entries.
+const MAX_EXPAND_HINTS: usize = 16;
+const EXPAND_SEP: &str = "; expand: ";
 
 pub(crate) struct PackedSection {
     pub display: String,
@@ -13,27 +19,62 @@ pub(crate) struct PackedSection {
     pub raw_bytes: usize,
     pub blocks: Vec<PackedBlock>,
     pub folded_items: usize,
+    /// A target requested only by symbol: its expand hint re-packs those symbols alone.
+    pub symbol_only: bool,
+    /// The degradation ladder folded or elided lines to fit the allocated budget.
+    pub budget_degraded: bool,
+    /// Caller lines kept visible (call sites and references), for caller expand hints.
+    pub keep_lines: Vec<usize>,
 }
 
-struct EmittedSection {
-    display: String,
-    language: &'static str,
-    symbols: Vec<String>,
-    raw_bytes: usize,
-    content: String,
-    truncated: bool,
+impl PackedSection {
+    /// The expand hint this section gets when budget assembly clips or omits it.
+    pub(crate) fn degraded_hint(&self, is_caller: bool) -> String {
+        if is_caller {
+            let needed = blocks_units(&self.blocks);
+            pack_hint(&self.display, Expand::Caller(&self.keep_lines), needed)
+        } else if self.symbol_only {
+            let needed = blocks_units(&self.blocks);
+            pack_hint(&self.display, Expand::Symbols(&self.symbols), needed)
+        } else {
+            self.whole_file_hint()
+        }
+    }
+
+    fn whole_file_hint(&self) -> String {
+        pack_hint(&self.display, Expand::WholeFile, self.raw_bytes)
+    }
 }
 
-pub(crate) struct PackOutcome {
-    pub budget_tokens: usize,
-    pub raw_tokens: usize,
-    pub emitted_tokens: usize,
-    pub truncated: bool,
-    pub truncated_callers: usize,
-    pub folded_items: usize,
-    targets: Vec<EmittedSection>,
-    callers: Vec<EmittedSection>,
-    pub text: String,
+/// What budget assembly did with one block.
+enum Slot {
+    Kept,
+    Clipped { text: String, lost_lines: usize },
+    Dropped,
+}
+
+/// Running size of the emitted content, with `\n\n` between consecutive blocks.
+struct Ledger {
+    used: usize,
+    blocks: usize,
+    cap: usize,
+}
+
+impl Ledger {
+    fn room(&self) -> usize {
+        let sep = if self.blocks > 0 { 2 } else { 0 };
+        self.cap.saturating_sub(self.used.saturating_add(sep))
+    }
+
+    fn take(&mut self, len: usize) -> bool {
+        if len > self.room() {
+            return false;
+        }
+        let sep = if self.blocks > 0 { 2 } else { 0 };
+        self.used = self.used.saturating_add(sep).saturating_add(len);
+        self.blocks += 1;
+        true
+    }
 }
 
 /// Budget units required by `blocks` joined with `\n\n`.
@@ -65,11 +106,35 @@ pub(crate) fn section_units(sections: &[PackedSection]) -> usize {
     total
 }
 
-/// Bytes needed for the caller truncation footer plus its separating blank line.
-pub(crate) fn caller_footer_reserve(callers_len: usize, budget_tokens: usize) -> usize {
-    format_footer(callers_len.max(1), budget_tokens, true)
-        .len()
-        .saturating_add(2)
+fn footer_base(degraded: usize, callers: usize, budget_tokens: usize) -> String {
+    format!(
+        "// [truncated: {degraded} target(s) degraded, {callers} caller(s) omitted or truncated; budget_tokens={budget_tokens}"
+    )
+}
+
+fn footer_short(budget_tokens: usize) -> String {
+    format!("// [truncated; budget_tokens={budget_tokens}]")
+}
+
+/// Bytes reserved for the truncation footer plus its separating blank line. The footer never
+/// claims more than a quarter (with an expand hint) or a third (counts only) of the budget.
+pub(crate) fn footer_reserve(
+    budget_tokens: usize,
+    targets: usize,
+    callers: usize,
+    max_hint_len: usize,
+) -> usize {
+    let budget_bytes = budget_tokens.saturating_mul(UNITS_PER_TOKEN);
+    let plain = footer_base(targets, callers, budget_tokens).len() + 1;
+    let hinted = plain + EXPAND_SEP.len() + max_hint_len;
+    let footer = if max_hint_len > 0 && (hinted + 2).saturating_mul(4) <= budget_bytes {
+        hinted
+    } else if (plain + 2).saturating_mul(3) <= budget_bytes {
+        plain
+    } else {
+        footer_short(budget_tokens).len()
+    };
+    footer + 2
 }
 
 /// Assemble target and caller blocks strictly within `budget_tokens` (`ceil(bytes / 4)`).
@@ -77,344 +142,285 @@ pub(crate) fn assemble_within_budget(
     targets: Vec<PackedSection>,
     callers: Vec<PackedSection>,
     budget_tokens: usize,
-) -> PackOutcome {
+) -> PackReport {
     let budget_bytes = budget_tokens.saturating_mul(UNITS_PER_TOKEN);
-    let raw_bytes: usize = targets
-        .iter()
-        .chain(callers.iter())
-        .map(|s| s.raw_bytes)
-        .sum();
-    let raw_tokens = tokens_for(raw_bytes);
-    let folded_items: usize = targets
-        .iter()
-        .chain(callers.iter())
-        .map(|s| s.folded_items)
-        .sum();
-
-    let full_text = join_all_sections(&targets, &callers);
-    if units(&full_text) <= budget_bytes {
-        let emitted_tokens = tokens_for(units(&full_text));
-        return PackOutcome {
-            budget_tokens,
-            raw_tokens,
-            emitted_tokens,
-            truncated: folded_items > 0,
-            truncated_callers: 0,
-            folded_items,
-            targets: targets.into_iter().map(into_full_emitted).collect(),
-            callers: callers.into_iter().map(into_full_emitted).collect(),
-            text: full_text,
-        };
+    let all_kept = |sections: &[PackedSection]| -> Vec<Vec<Slot>> {
+        sections
+            .iter()
+            .map(|s| s.blocks.iter().map(|_| Slot::Kept).collect())
+            .collect()
+    };
+    if joined_units(&targets, &callers) <= budget_bytes {
+        let (t_slots, c_slots) = (all_kept(&targets), all_kept(&callers));
+        return finish(targets, t_slots, callers, c_slots, budget_tokens, false);
     }
 
-    let target_footer = format_footer(0, budget_tokens, false);
-    let max_footer_len = if callers.is_empty() {
-        target_footer.len()
-    } else {
-        format_footer(callers.len().max(1), budget_tokens, true)
-            .len()
-            .max(target_footer.len())
+    let max_hint = targets
+        .iter()
+        .map(|s| s.degraded_hint(false).len())
+        .chain(callers.iter().map(|s| s.degraded_hint(true).len()))
+        .max()
+        .unwrap_or(0);
+    let reserve = footer_reserve(budget_tokens, targets.len(), callers.len(), max_hint);
+    let mut ledger = Ledger {
+        used: 0,
+        blocks: 0,
+        cap: budget_bytes.saturating_sub(reserve),
     };
-    let content_cap = budget_bytes.saturating_sub(max_footer_len.saturating_add(2));
+    let (t_slots, overflow) = place_targets(&targets, &mut ledger);
+    let c_slots = place_callers(&callers, &mut ledger, overflow);
+    finish(targets, t_slots, callers, c_slots, budget_tokens, true)
+}
 
-    let mut text = String::with_capacity(budget_bytes.min(full_text.len()));
-    let (emitted_targets, target_overflow) = pack_targets(targets, content_cap, &mut text);
-    let (emitted_callers, truncated_callers) =
-        pack_callers(callers, content_cap, target_overflow, &mut text);
+/// Places targeted symbol blocks (`is_target == true`) ahead of folded siblings so late targeted
+/// symbols are never evicted by earlier folded siblings under a tight budget. Only targeted
+/// blocks are clipped; anything after the first overflow is dropped.
+fn place_targets(targets: &[PackedSection], ledger: &mut Ledger) -> (Vec<Vec<Slot>>, bool) {
+    let mut slots: Vec<Vec<Slot>> = targets
+        .iter()
+        .map(|s| s.blocks.iter().map(|_| Slot::Dropped).collect())
+        .collect();
+    for want_target in [true, false] {
+        for (s_idx, section) in targets.iter().enumerate() {
+            for (b_idx, block) in section.blocks.iter().enumerate() {
+                if block.is_target != want_target {
+                    continue;
+                }
+                if ledger.take(units(&block.text)) {
+                    slots[s_idx][b_idx] = Slot::Kept;
+                    continue;
+                }
+                if want_target {
+                    let clipped =
+                        clip_block(block, ledger.room(), section.language, &section.display);
+                    if !clipped.text.is_empty() && ledger.take(units(&clipped.text)) {
+                        slots[s_idx][b_idx] = Slot::Clipped {
+                            text: clipped.text,
+                            lost_lines: clipped.lost_lines,
+                        };
+                    }
+                }
+                return (slots, true);
+            }
+        }
+    }
+    (slots, false)
+}
 
-    let footer = format_footer(truncated_callers, budget_tokens, truncated_callers > 0);
-    append_footer(&mut text, &footer, budget_bytes);
-    if units(&text) < budget_bytes && !text.ends_with('\n') {
+fn place_callers(
+    callers: &[PackedSection],
+    ledger: &mut Ledger,
+    mut overflow: bool,
+) -> Vec<Vec<Slot>> {
+    callers
+        .iter()
+        .map(|section| {
+            let mut row: Vec<Slot> = section.blocks.iter().map(|_| Slot::Dropped).collect();
+            for (slot, block) in row.iter_mut().zip(&section.blocks) {
+                if overflow || !ledger.take(units(&block.text)) {
+                    overflow = true;
+                    break;
+                }
+                *slot = Slot::Kept;
+            }
+            row
+        })
+        .collect()
+}
+
+fn finish(
+    targets: Vec<PackedSection>,
+    t_slots: Vec<Vec<Slot>>,
+    callers: Vec<PackedSection>,
+    c_slots: Vec<Vec<Slot>>,
+    budget_tokens: usize,
+    clipped_path: bool,
+) -> PackReport {
+    let raw_bytes = targets
+        .iter()
+        .chain(&callers)
+        .fold(0usize, |acc, s| acc.saturating_add(s.raw_bytes));
+    let folded_items = targets
+        .iter()
+        .chain(&callers)
+        .fold(0usize, |acc, s| acc.saturating_add(s.folded_items));
+    let mut hints: Vec<String> = Vec::new();
+    let mut push_hint = |hint: &Option<String>| {
+        if let Some(hint) = hint
+            && hints.len() < MAX_EXPAND_HINTS
+            && !hints.contains(hint)
+        {
+            hints.push(hint.clone());
+        }
+    };
+    let mut degraded_targets = 0usize;
+    let mut target_reports = Vec::with_capacity(targets.len());
+    for (section, slots) in targets.into_iter().zip(t_slots) {
+        let (report, budget_degraded) = section_report(section, &slots, false);
+        let lost = matches!(
+            report.completeness,
+            SectionCompleteness::Clipped | SectionCompleteness::Omitted
+        );
+        if lost || (budget_degraded && report.completeness != SectionCompleteness::Full) {
+            degraded_targets += 1;
+            push_hint(&report.expand_hint);
+        }
+        target_reports.push(report);
+    }
+    let mut truncated_callers = 0usize;
+    let mut caller_reports = Vec::with_capacity(callers.len());
+    for (section, slots) in callers.into_iter().zip(c_slots) {
+        let (report, _) = section_report(section, &slots, true);
+        if matches!(
+            report.completeness,
+            SectionCompleteness::Clipped | SectionCompleteness::Omitted
+        ) {
+            truncated_callers += 1;
+            push_hint(&report.expand_hint);
+        }
+        caller_reports.push(report);
+    }
+
+    let mut text = target_reports
+        .iter()
+        .chain(&caller_reports)
+        .map(|r| r.content.as_str())
+        .filter(|c| !c.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let budget_bytes = budget_tokens.saturating_mul(UNITS_PER_TOKEN);
+    if clipped_path {
+        let base = footer_base(degraded_targets, truncated_callers, budget_tokens);
+        let mut tiers: Vec<String> = hints
+            .iter()
+            .map(|hint| format!("{base}{EXPAND_SEP}{hint}]"))
+            .collect();
+        tiers.push(format!("{base}]"));
+        tiers.push(footer_short(budget_tokens));
+        tiers.push("// [truncated]".to_owned());
+        append_footer(&mut text, &tiers, budget_bytes);
+        if units(&text) < budget_bytes && !text.ends_with('\n') {
+            text.push('\n');
+        }
+    } else if !text.is_empty() {
         text.push('\n');
     }
-
-    let emitted_tokens = tokens_for(units(&text));
-    PackOutcome {
+    PackReport {
         budget_tokens,
-        raw_tokens,
-        emitted_tokens,
-        truncated: true,
+        raw_tokens: tokens_for(raw_bytes),
+        emitted_tokens: tokens_for(units(&text)),
+        truncated: clipped_path || folded_items > 0,
+        degraded_targets,
         truncated_callers,
         folded_items,
-        targets: emitted_targets,
-        callers: emitted_callers,
+        targets: target_reports,
+        callers: caller_reports,
+        expand_hints: hints,
         text,
     }
 }
 
-fn allocate_phase(
-    targets: &[PackedSection],
-    want_target: bool,
-    content_cap: usize,
-    used_bytes: &mut usize,
-    kept_slots: &mut [Vec<Option<String>>],
-    section_clipped: &mut [bool],
-) -> bool {
-    for (s_idx, section) in targets.iter().enumerate() {
-        for (b_idx, block) in section.blocks.iter().enumerate() {
-            if block.is_target != want_target {
-                continue;
+/// Builds the report of one section from its assembly slots; also returns `budget_degraded`.
+fn section_report(
+    section: PackedSection,
+    slots: &[Slot],
+    is_caller: bool,
+) -> (SectionReport, bool) {
+    let mut parts: Vec<&str> = Vec::with_capacity(slots.len());
+    let mut omitted_lines = 0usize;
+    let mut cut = false;
+    for (block, slot) in section.blocks.iter().zip(slots) {
+        let lost = match slot {
+            Slot::Kept => {
+                parts.push(&block.text);
+                block.hidden_lines
             }
-            let sep_len = if *used_bytes == 0 { 0 } else { 2 };
-            let next_len = used_bytes
-                .saturating_add(sep_len)
-                .saturating_add(units(&block.text));
-            if next_len <= content_cap {
-                kept_slots[s_idx][b_idx] = Some(block.text.clone());
-                *used_bytes = next_len;
-            } else {
-                if want_target {
-                    section_clipped[s_idx] = true;
-                    let avail = content_cap.saturating_sub(used_bytes.saturating_add(sep_len));
-                    let clipped = clip_block_on_line_boundary(&block.text, avail, section.language);
-                    if !clipped.is_empty() {
-                        *used_bytes = used_bytes
-                            .saturating_add(sep_len)
-                            .saturating_add(units(&clipped));
-                        kept_slots[s_idx][b_idx] = Some(clipped);
-                    }
-                }
-                return true;
+            Slot::Clipped { text, lost_lines } => {
+                parts.push(text);
+                cut = true;
+                *lost_lines
             }
-        }
+            Slot::Dropped => {
+                cut = true;
+                block.source_lines()
+            }
+        };
+        omitted_lines = omitted_lines.saturating_add(lost);
     }
-    false
-}
-
-/// Prioritize targeted symbol blocks (`is_target == true`) ahead of folded siblings so late
-/// targeted symbols are never evicted by earlier folded siblings under a tight budget.
-fn pack_targets(
-    targets: Vec<PackedSection>,
-    content_cap: usize,
-    text: &mut String,
-) -> (Vec<EmittedSection>, bool) {
-    let mut kept_slots: Vec<Vec<Option<String>>> =
-        targets.iter().map(|s| vec![None; s.blocks.len()]).collect();
-    let mut section_clipped = vec![false; targets.len()];
-    let mut used_bytes = 0usize;
-
-    let target_overflow = allocate_phase(
-        &targets,
-        true,
-        content_cap,
-        &mut used_bytes,
-        &mut kept_slots,
-        &mut section_clipped,
-    );
-    let sibling_overflow = !target_overflow
-        && allocate_phase(
-            &targets,
-            false,
-            content_cap,
-            &mut used_bytes,
-            &mut kept_slots,
-            &mut section_clipped,
-        );
-
-    let mut emitted = Vec::with_capacity(targets.len());
-    for ((section, slots), clipped) in targets.into_iter().zip(kept_slots).zip(section_clipped) {
-        let mut truncated = clipped || section.folded_items > 0;
-        let mut parts = Vec::new();
-        for slot in slots {
-            match slot {
-                Some(b) => parts.push(b),
-                None => truncated = true,
-            }
+    let content = parts.join("\n\n");
+    let completeness = if section.blocks.is_empty() {
+        SectionCompleteness::Full
+    } else if content.is_empty() {
+        SectionCompleteness::Omitted
+    } else if cut {
+        SectionCompleteness::Clipped
+    } else if omitted_lines > 0 || section.folded_items > 0 {
+        SectionCompleteness::Folded
+    } else {
+        SectionCompleteness::Full
+    };
+    let expand_hint = match completeness {
+        SectionCompleteness::Full => None,
+        SectionCompleteness::Folded => Some(section.whole_file_hint()),
+        SectionCompleteness::Clipped | SectionCompleteness::Omitted => {
+            Some(section.degraded_hint(is_caller))
         }
-        let content = parts.join("\n\n");
-        if !content.is_empty() {
-            if !text.is_empty() {
-                text.push_str("\n\n");
-            }
-            text.push_str(&content);
-        }
-        emitted.push(EmittedSection {
-            display: section.display,
-            language: section.language,
-            symbols: section.symbols,
-            raw_bytes: section.raw_bytes,
-            content,
-            truncated,
-        });
-    }
-    (emitted, target_overflow || sibling_overflow)
-}
-
-fn pack_callers(
-    callers: Vec<PackedSection>,
-    content_cap: usize,
-    initial_overflow: bool,
-    text: &mut String,
-) -> (Vec<EmittedSection>, usize) {
-    let mut emitted_callers = Vec::with_capacity(callers.len());
-    let mut truncated_callers = 0usize;
-    let mut caller_overflow = initial_overflow;
-
-    for section in callers {
-        if caller_overflow {
-            truncated_callers = truncated_callers.saturating_add(1);
-            emitted_callers.push(EmittedSection {
-                display: section.display,
-                language: section.language,
-                symbols: Vec::new(),
-                raw_bytes: section.raw_bytes,
-                content: String::new(),
-                truncated: true,
-            });
-            continue;
-        }
-        let outer_sep_len = if text.is_empty() { 0 } else { 2 };
-        let mut kept = String::new();
-        let mut section_truncated = false;
-        for block in &section.blocks {
-            let inner_sep = if kept.is_empty() { "" } else { "\n\n" };
-            let next_len = units(text)
-                .saturating_add(outer_sep_len)
-                .saturating_add(units(&kept))
-                .saturating_add(inner_sep.len())
-                .saturating_add(units(&block.text));
-            if next_len <= content_cap {
-                kept.push_str(inner_sep);
-                kept.push_str(&block.text);
-            } else {
-                section_truncated = true;
-                caller_overflow = true;
-                break;
-            }
-        }
-        if !kept.is_empty() {
-            if !text.is_empty() {
-                text.push_str("\n\n");
-            }
-            text.push_str(&kept);
-        }
-        if section_truncated {
-            truncated_callers = truncated_callers.saturating_add(1);
-        }
-        emitted_callers.push(EmittedSection {
-            display: section.display,
-            language: section.language,
-            symbols: Vec::new(),
-            raw_bytes: section.raw_bytes,
-            content: kept,
-            truncated: section_truncated,
-        });
-    }
-    (emitted_callers, truncated_callers)
-}
-
-fn join_blocks(blocks: &[PackedBlock]) -> String {
-    blocks
-        .iter()
-        .map(|b| b.text.as_str())
-        .collect::<Vec<_>>()
-        .join("\n\n")
-}
-
-fn join_all_sections(targets: &[PackedSection], callers: &[PackedSection]) -> String {
-    let mut joined = targets
-        .iter()
-        .chain(callers.iter())
-        .filter(|s| !s.blocks.is_empty())
-        .map(|s| join_blocks(&s.blocks))
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    if !joined.is_empty() {
-        joined.push('\n');
-    }
-    joined
-}
-
-fn into_full_emitted(section: PackedSection) -> EmittedSection {
-    let content = join_blocks(&section.blocks);
-    EmittedSection {
-        display: section.display,
+    };
+    let report = SectionReport {
+        raw_tokens: tokens_for(section.raw_bytes),
+        emitted_bytes: content.len(),
+        emitted_tokens: tokens_for(units(&content)),
+        truncated: cut || section.folded_items > 0,
+        completeness,
+        folded_items: section.folded_items,
+        omitted_lines,
+        expand_hint,
+        content,
+        path: section.display,
         language: section.language,
         symbols: section.symbols,
         raw_bytes: section.raw_bytes,
-        content,
-        truncated: section.folded_items > 0,
-    }
-}
-
-fn append_footer(text: &mut String, footer: &str, budget_bytes: usize) {
-    let cur = units(text);
-    if !text.is_empty() && cur.saturating_add(2).saturating_add(footer.len()) <= budget_bytes {
-        text.push_str("\n\n");
-        text.push_str(footer);
-    } else if text.is_empty() && footer.len() <= budget_bytes {
-        text.push_str(footer);
-    } else if !text.is_empty() && cur.saturating_add(1).saturating_add(footer.len()) <= budget_bytes
-    {
-        text.push('\n');
-        text.push_str(footer);
-    } else {
-        *text = clip_utf8(footer, budget_bytes).to_owned();
-    }
-}
-
-fn format_footer(truncated_callers: usize, budget_tokens: usize, has_callers: bool) -> String {
-    if has_callers {
-        format!(
-            "// [truncated_callers: {truncated_callers} caller(s) omitted or truncated; budget_tokens={budget_tokens}]"
-        )
-    } else {
-        format!("// [truncated: target output clipped; budget_tokens={budget_tokens}]")
-    }
-}
-
-pub(crate) fn render_json(outcome: &PackOutcome) -> String {
-    let reduction_pct = if outcome.raw_tokens == 0 {
-        0.0
-    } else {
-        ((1.0 - (outcome.emitted_tokens as f64 / outcome.raw_tokens as f64)) * 100.0)
-            .clamp(0.0, 100.0)
     };
-    let mut out = String::with_capacity(outcome.text.len().saturating_add(512));
-    let _ = write!(
-        out,
-        "{{\n  \"schema\": \"engram-lens.pack.v1\",\n  \"budget_tokens\": {},\n  \"token_estimator\": {},\n  \"raw_tokens\": {},\n  \"emitted_tokens\": {},\n  \"reduction_pct\": {:.1},\n  \"truncated\": {},\n  \"truncated_callers\": {},\n  \"folded_items\": {},\n  \"targets\": [\n",
-        outcome.budget_tokens,
-        json_str(TOKEN_ESTIMATOR),
-        outcome.raw_tokens,
-        outcome.emitted_tokens,
-        reduction_pct,
-        outcome.truncated,
-        outcome.truncated_callers,
-        outcome.folded_items,
-    );
-    write_sections_json(&mut out, &outcome.targets, true);
-    out.push_str("  ],\n  \"callers\": [\n");
-    write_sections_json(&mut out, &outcome.callers, false);
-    let _ = write!(out, "  ],\n  \"text\": {}\n}}\n", json_str(&outcome.text));
-    out
+    (report, section.budget_degraded)
 }
 
-fn write_sections_json(out: &mut String, sections: &[EmittedSection], include_symbols: bool) {
-    for (idx, s) in sections.iter().enumerate() {
-        let sep = if idx + 1 < sections.len() { "," } else { "" };
-        let _ = write!(
-            out,
-            "    {{\n      \"path\": {},\n      \"language\": {},\n",
-            json_str(&s.display),
-            json_str(s.language),
-        );
-        if include_symbols {
-            let syms = s
-                .symbols
-                .iter()
-                .map(|sym| json_str(sym))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let _ = writeln!(out, "      \"symbols\": [{syms}],");
+/// Units of every non-empty section joined with `\n\n`, plus the trailing newline.
+fn joined_units(targets: &[PackedSection], callers: &[PackedSection]) -> usize {
+    let mut total = 0usize;
+    let mut emitted = 0usize;
+    for section in targets.iter().chain(callers) {
+        if section.blocks.is_empty() {
+            continue;
         }
-        let _ = write!(
-            out,
-            "      \"raw_bytes\": {},\n      \"emitted_bytes\": {},\n      \"truncated\": {},\n      \"content\": {}\n    }}{sep}\n",
-            s.raw_bytes,
-            s.content.len(),
-            s.truncated,
-            json_str(&s.content),
-        );
+        if emitted > 0 {
+            total = total.saturating_add(2);
+        }
+        total = total.saturating_add(blocks_units(&section.blocks));
+        emitted += 1;
     }
+    total + usize::from(emitted > 0)
+}
+
+/// Appends the most informative footer tier that fits after `text`; when none fits, the text is
+/// replaced by the shortest tier cut to the budget so the invariant always holds.
+fn append_footer(text: &mut String, tiers: &[String], budget_bytes: usize) {
+    let cur = units(text);
+    for footer in tiers {
+        if text.is_empty() {
+            if footer.len() <= budget_bytes {
+                text.push_str(footer);
+                return;
+            }
+            continue;
+        }
+        for sep in ["\n\n", "\n"] {
+            if cur.saturating_add(sep.len()).saturating_add(footer.len()) <= budget_bytes {
+                text.push_str(sep);
+                text.push_str(footer);
+                return;
+            }
+        }
+    }
+    let shortest = tiers.last().map_or("", String::as_str);
+    *text = clip_utf8(shortest, budget_bytes).to_owned();
 }

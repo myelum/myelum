@@ -3,7 +3,7 @@
 use super::elide::{LeafSpan, emit_leaf};
 use super::fold::{
     FoldCtx, PackedBlock, SigStyle, Trivia, byte_slice, check_deadline, format_indented_full_block,
-    join_enclosing, match_target_symbol, node_slice, within_depth,
+    hidden_by, hidden_in, join_enclosing, match_target_symbol, node_slice, within_depth,
 };
 use super::omit::{OmitKind, OmitRun};
 use super::rust_items::{
@@ -124,12 +124,7 @@ fn render_item(
             .alt_enclosing
             .is_some_and(|alt| match_target_symbol(ctx.mode, sym, Some(alt), found));
         if m1 || m2 {
-            return Ok(Some(PackedBlock::target(emit_full_item(
-                node,
-                trivia,
-                ctx,
-                scope.indent,
-            ))));
+            return Ok(Some(emit_full_item(node, trivia, ctx, scope.indent)));
         }
     }
 
@@ -203,11 +198,11 @@ fn fold_impl(
     fold_container(node, trivia, ctx, next, found)
 }
 
-fn emit_full_item(node: Node<'_>, trivia: &Trivia, ctx: FoldCtx<'_>, indent: &str) -> String {
+fn emit_full_item(node: Node<'_>, trivia: &Trivia, ctx: FoldCtx<'_>, indent: &str) -> PackedBlock {
     let start_byte = trivia.start_byte.unwrap_or(node.start_byte());
     let start_line = trivia.start_line.unwrap_or(node.start_position().row + 1);
     let end_line = node.end_position().row + 1;
-    format_indented_full_block(
+    let text = format_indented_full_block(
         ctx.src,
         start_byte,
         node.end_byte(),
@@ -216,7 +211,8 @@ fn emit_full_item(node: Node<'_>, trivia: &Trivia, ctx: FoldCtx<'_>, indent: &st
         end_line,
         indent,
         "//",
-    )
+    );
+    PackedBlock::verbatim(text, start_line, end_line)
 }
 
 fn fold_container(
@@ -227,12 +223,17 @@ fn fold_container(
     found: &mut BTreeSet<String>,
 ) -> io::Result<Option<PackedBlock>> {
     let line = node.start_position().row + 1;
+    let (first, last) = (
+        trivia.start_line.unwrap_or(line),
+        node.end_position().row + 1,
+    );
     let indent = scope.indent;
     let mut out = String::new();
     trivia.write_header(&mut out, ctx.display_path, line, indent, &[], "//");
     let Some(body) = node.child_by_field_name("body") else {
         let _ = write!(out, "{indent}{}", collapse(node_slice(node, ctx.src)));
-        return Ok(Some(PackedBlock::folded(out)));
+        let hidden = hidden_by(&out, first, last);
+        return Ok(Some(PackedBlock::folded(out).covering(first, last, hidden)));
     };
     let header = collapse(byte_slice(ctx.src, node.start_byte(), body.start_byte()));
     let child_indent = format!("{indent}  ");
@@ -249,6 +250,7 @@ fn fold_container(
         let (targets, siblings): (Vec<_>, Vec<_>) = inner.into_iter().partition(|b| b.is_target);
         inner = targets.into_iter().chain(siblings).collect();
     }
+    let hidden = hidden_in(&inner);
     if inner.is_empty() {
         let _ = write!(out, "{indent}{header} {{}}");
     } else {
@@ -258,11 +260,12 @@ fn fold_container(
         }
         let _ = write!(out, "{indent}}}");
     }
-    Ok(Some(if has_target {
+    let block = if has_target {
         PackedBlock::target(out)
     } else {
         PackedBlock::folded(out)
-    }))
+    };
+    Ok(Some(block.covering(first, last, hidden)))
 }
 
 fn fold_mod_item(

@@ -12,7 +12,8 @@ mod pdf;
 mod read;
 
 pub use pack::{
-    CallSiteLines, DEFAULT_BUDGET_TOKENS, PackArgs, PackFormat, TargetSpec, estimate_tokens,
+    CallSiteLines, DEFAULT_BUDGET_TOKENS, PackArgs, PackFormat, PackReport, SectionCompleteness,
+    SectionReport, TargetSpec, estimate_tokens,
 };
 
 use capture::{Capture, End, Limits};
@@ -28,6 +29,13 @@ use std::{
 /// Run `engram-lens pack` directly in-process without spawning a child binary.
 pub fn pack_in_process(args: &PackArgs, deadline: Instant) -> io::Result<String> {
     pack::run(args, deadline)
+}
+
+/// Run `engram-lens pack` in-process and return the structured report: per-section completeness,
+/// omitted lines, expand hints and the packed text. `args.format` does not affect the report;
+/// `PackReport::text` is always the `--format text` output.
+pub fn pack_in_process_detailed(args: &PackArgs, deadline: Instant) -> io::Result<PackReport> {
+    pack::run_report(args, deadline)
 }
 
 /// Run the `engram-lens` CLI from an explicit argument iterator (including `argv[0]`).

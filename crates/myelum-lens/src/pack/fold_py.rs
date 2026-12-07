@@ -3,8 +3,8 @@
 use super::elide::{LeafSpan, emit_leaf};
 use super::fold::{
     FoldCtx, PackedBlock, SigStyle, Trivia, byte_slice, check_deadline, collapse_signature_for,
-    extract_body_safety_comments, format_indented_full_block, join_enclosing, line_count,
-    match_target_symbol, node_slice, within_depth,
+    extract_body_safety_comments, format_indented_full_block, hidden_by, hidden_in, join_enclosing,
+    line_count, match_target_symbol, node_slice, within_depth,
 };
 use super::omit::{OmitKind, OmitRun};
 use std::{collections::BTreeSet, fmt::Write as _, io};
@@ -92,12 +92,7 @@ fn walk_container(
             }
             if match_target_symbol(ctx.mode, sym, scope.enclosing, found) {
                 omitted.flush(blocks);
-                blocks.push(PackedBlock::target(emit_full(
-                    span_node,
-                    &item_trivia,
-                    ctx,
-                    scope.indent,
-                )));
+                blocks.push(emit_full(span_node, &item_trivia, ctx, scope.indent));
                 continue;
             }
         }
@@ -143,13 +138,13 @@ fn walk_container(
     Ok(())
 }
 
-fn emit_full(span_node: Node<'_>, trivia: &Trivia, ctx: FoldCtx<'_>, indent: &str) -> String {
+fn emit_full(span_node: Node<'_>, trivia: &Trivia, ctx: FoldCtx<'_>, indent: &str) -> PackedBlock {
     let start_byte = trivia.start_byte.unwrap_or(span_node.start_byte());
     let start_line = trivia
         .start_line
         .unwrap_or(span_node.start_position().row + 1);
     let end_line = span_node.end_position().row + 1;
-    format_indented_full_block(
+    let text = format_indented_full_block(
         ctx.src,
         start_byte,
         span_node.end_byte(),
@@ -158,7 +153,8 @@ fn emit_full(span_node: Node<'_>, trivia: &Trivia, ctx: FoldCtx<'_>, indent: &st
         end_line,
         indent,
         "#",
-    )
+    );
+    PackedBlock::verbatim(text, start_line, end_line)
 }
 
 fn fold_fn(
@@ -203,12 +199,15 @@ fn fold_class(
     found: &mut BTreeSet<String>,
 ) -> io::Result<PackedBlock> {
     let line = span_node.start_position().row + 1;
+    let first = trivia.start_line.unwrap_or(line);
+    let last = span_node.end_position().row + 1;
     let indent = scope.indent;
     let mut out = String::new();
     trivia.write_header(&mut out, ctx.display_path, line, indent, &[], "#");
     let Some(body) = def_node.child_by_field_name("body") else {
         let _ = write!(out, "{indent}{}", collapse(node_slice(def_node, ctx.src)));
-        return Ok(PackedBlock::folded(out));
+        let hidden = hidden_by(&out, first, last);
+        return Ok(PackedBlock::folded(out).covering(first, last, hidden));
     };
     let mut header = collapse(byte_slice(
         ctx.src,
@@ -232,6 +231,11 @@ fn fold_class(
         let (targets, siblings): (Vec<_>, Vec<_>) = inner.into_iter().partition(|b| b.is_target);
         inner = targets.into_iter().chain(siblings).collect();
     }
+    let hidden = if inner.is_empty() {
+        line_count(body)
+    } else {
+        hidden_in(&inner)
+    };
     if inner.is_empty() {
         let _ = write!(
             out,
@@ -248,9 +252,10 @@ fn fold_class(
             out.push_str(&block.text);
         }
     }
-    Ok(if has_target {
+    let block = if has_target {
         PackedBlock::target(out)
     } else {
         PackedBlock::folded(out)
-    })
+    };
+    Ok(block.covering(first, last, hidden))
 }

@@ -1,9 +1,9 @@
 //! Deterministic tree-sitter AST folding dispatcher and shared tree helpers.
 
-pub(crate) use super::elide::{FoldAux, LadderPlan};
+pub(crate) use super::elide::{FoldAux, LadderPlan, hidden_by, hidden_in};
 pub(crate) use super::sig::{
     SigStyle, byte_slice, clip_utf8, collapse_signature_for, format_full_block,
-    format_indented_full_block,
+    format_indented_full_block, line_range,
 };
 pub(crate) use super::trivia::{Trivia, extract_body_safety_comments};
 use super::{fold_js, fold_py, fold_rust};
@@ -22,30 +22,68 @@ pub(crate) struct PackedBlock {
     pub is_target: bool,
     /// An elision marker standing in for omitted declarations, not an item of its own.
     pub is_marker: bool,
+    /// First 1-based source line this block stands for (0 when the block has no source span).
+    pub first_line: usize,
+    /// Last 1-based source line this block stands for (inclusive).
+    pub last_line: usize,
+    /// Source lines inside `first_line..=last_line` not reproduced verbatim (folded or elided).
+    pub hidden_lines: usize,
+    /// Every line after the one-line location header is a verbatim source line, in order.
+    pub verbatim: bool,
 }
 
 impl PackedBlock {
-    pub(crate) fn target(text: String) -> Self {
+    fn new(text: String, is_target: bool, is_marker: bool) -> Self {
         Self {
             text,
-            is_target: true,
-            is_marker: false,
+            is_target,
+            is_marker,
+            first_line: 0,
+            last_line: 0,
+            hidden_lines: 0,
+            verbatim: false,
         }
+    }
+
+    pub(crate) fn target(text: String) -> Self {
+        Self::new(text, true, false)
     }
 
     pub(crate) fn folded(text: String) -> Self {
-        Self {
-            text,
-            is_target: false,
-            is_marker: false,
-        }
+        Self::new(text, false, false)
     }
 
     pub(crate) fn marker(text: String) -> Self {
-        Self {
-            text,
-            is_target: false,
-            is_marker: true,
+        Self::new(text, false, true)
+    }
+
+    /// A targeted item copied verbatim from `first_line..=last_line` under a location header.
+    pub(crate) fn verbatim(text: String, first_line: usize, last_line: usize) -> Self {
+        Self::target(text)
+            .covering(first_line, last_line, 0)
+            .exact()
+    }
+
+    /// Records the source lines this block stands for and how many of them it hides.
+    pub(crate) fn covering(mut self, first_line: usize, last_line: usize, hidden: usize) -> Self {
+        self.first_line = first_line;
+        self.last_line = last_line.max(first_line);
+        self.hidden_lines = hidden.min(self.source_lines());
+        self
+    }
+
+    /// Marks the block body as a verbatim copy of its source span.
+    pub(crate) fn exact(mut self) -> Self {
+        self.verbatim = true;
+        self
+    }
+
+    /// Number of source lines this block stands for (0 when unknown).
+    pub(crate) fn source_lines(&self) -> usize {
+        if self.first_line == 0 {
+            0
+        } else {
+            self.last_line - self.first_line + 1
         }
     }
 }
@@ -199,14 +237,16 @@ pub(crate) fn render_parsed(parsed: &Parsed, ctx: FoldCtx<'_>) -> io::Result<Fol
     let (language, source, display_path) = (parsed.language, ctx.src, ctx.display_path);
     if matches!(ctx.mode, FileMode::FullFile) {
         let block = if source.is_empty() {
-            format!("// {display_path} (empty)")
+            PackedBlock::target(format!("// {display_path} (empty)"))
         } else {
             let total_lines = source.lines().count().max(1);
-            format_full_block(display_path, 1, total_lines, source.trim_end_matches('\n'))
+            let text =
+                format_full_block(display_path, 1, total_lines, source.trim_end_matches('\n'));
+            PackedBlock::verbatim(text, 1, total_lines)
         };
         return Ok(FoldedFile {
             language,
-            blocks: vec![PackedBlock::target(block)],
+            blocks: vec![block],
             found_symbols: BTreeSet::new(),
             folded_items: 0,
         });
@@ -372,13 +412,23 @@ fn fallback_fold(display_path: &str, language: Lang, source: &str) -> FoldedFile
         .map(|line| clip_utf8(line, MAX_FALLBACK_LINE_BYTES))
         .collect();
     let shown = kept.len();
-    let mut block = format!("// {display_path}:1-{shown}\n{}", kept.join("\n"));
+    let mut block = format!(
+        "// {display_path}:{}\n{}",
+        line_range(1, shown),
+        kept.join("\n")
+    );
     if total > shown {
         let _ = write!(block, "\n// /* ... {} more lines */", total - shown);
     }
+    let cut_lines = all_lines
+        .iter()
+        .take(MAX_FALLBACK_LINES)
+        .filter(|line| line.len() > MAX_FALLBACK_LINE_BYTES)
+        .count();
+    let hidden = (total - shown).saturating_add(cut_lines);
     FoldedFile {
         language,
-        blocks: vec![PackedBlock::folded(block)],
+        blocks: vec![PackedBlock::folded(block).covering(1, total, hidden)],
         found_symbols: BTreeSet::new(),
         folded_items: 0,
     }

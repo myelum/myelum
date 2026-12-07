@@ -4,17 +4,13 @@
 use super::fold::{FileMode, FoldCtx, PackedBlock};
 use super::sig::{SigStyle, byte_slice, format_indented_full_block};
 use super::tokens::units;
+use super::window::{Window, window_text};
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
-    fmt::Write as _,
 };
 use tree_sitter::Node;
 
-/// Lines kept visible on each side of a call-site or changed line.
-pub(crate) const CONTEXT_LINES: usize = 2;
-/// A shorter run of hidden lines stays visible: its marker would save nothing.
-const MIN_ELIDED_RUN: usize = 3;
 /// A fold made to save tokens must save more than this many units to hide an item.
 const MIN_FOLD_GAIN: usize = 8;
 
@@ -187,6 +183,21 @@ impl<'a> LeafSpan<'a> {
     }
 }
 
+/// Source lines of `first_line..=last_line` that a rendering of `text` (after its one-line
+/// location header) does not reproduce line for line.
+pub(crate) fn hidden_by(text: &str, first_line: usize, last_line: usize) -> usize {
+    let span = last_line.saturating_sub(first_line).saturating_add(1);
+    let shown = text.lines().count().saturating_sub(1);
+    span.saturating_sub(shown)
+}
+
+/// Total hidden source lines across `blocks`.
+pub(crate) fn hidden_in(blocks: &[PackedBlock]) -> usize {
+    blocks
+        .iter()
+        .fold(0usize, |acc, b| acc.saturating_add(b.hidden_lines))
+}
+
 pub(crate) fn comment_prefix(style: SigStyle) -> &'static str {
     if style == SigStyle::Python { "#" } else { "//" }
 }
@@ -201,8 +212,10 @@ pub(crate) fn emit_leaf(
     fold: impl FnOnce() -> String,
 ) -> PackedBlock {
     let folded = fold();
+    let (first, last) = (span.start_line, span.end_line);
     let FileMode::Ladder(plan) = ctx.mode else {
-        return PackedBlock::folded(folded);
+        let hidden = hidden_by(&folded, first, last);
+        return PackedBlock::folded(folded).covering(first, last, hidden);
     };
     let has_keep = ctx
         .aux
@@ -231,23 +244,32 @@ pub(crate) fn emit_leaf(
             has_keep,
             full_units: units(&full),
             window_units: match &window {
-                Window::Text(text) => units(text),
+                Window::Text(text, _) => units(text),
                 Window::Full => units(&full),
                 Window::Fold => fold_units,
             },
             fold_units,
         });
     }
-    let (text, degraded) = match (plan.state(span.id, has_keep), window) {
-        (LeafState::Full, _) | (LeafState::Window, Window::Full) => (full, false),
-        (LeafState::Window, Window::Text(text)) => (text, true),
-        (LeafState::Fold, _) | (LeafState::Window, Window::Fold) if fold_pays => (folded, true),
-        (LeafState::Fold, _) | (LeafState::Window, Window::Fold) => (full, false),
+    let block = match (plan.state(span.id, has_keep), window) {
+        (LeafState::Full, _) | (LeafState::Window, Window::Full) => {
+            return PackedBlock::folded(full).covering(first, last, 0).exact();
+        }
+        (LeafState::Window, Window::Text(text, hidden)) => {
+            PackedBlock::folded(text).covering(first, last, hidden)
+        }
+        (LeafState::Fold, _) | (LeafState::Window, Window::Fold) if fold_pays => {
+            let hidden = hidden_by(&folded, first, last);
+            PackedBlock::folded(folded).covering(first, last, hidden)
+        }
+        (LeafState::Fold, _) | (LeafState::Window, Window::Fold) => {
+            return PackedBlock::folded(full).covering(first, last, 0).exact();
+        }
     };
-    if degraded && plan.note {
+    if plan.note {
         ctx.aux.folded.set(ctx.aux.folded.get() + 1);
     }
-    PackedBlock::folded(text)
+    block
 }
 
 fn full_text(ctx: FoldCtx<'_>, span: &LeafSpan<'_>, indent: &str, style: SigStyle) -> String {
@@ -271,182 +293,6 @@ fn is_public(src: &str, span: &LeafSpan<'_>, style: SigStyle) -> bool {
     head.starts_with("pub ") || head.starts_with("pub(") || head.starts_with("export ")
 }
 
-enum Window {
-    /// Head, kept lines with context, and markers for the hidden runs.
-    Text(String),
-    /// Nothing would be hidden: the item is short enough to show whole.
-    Full,
-    /// No kept line lies inside the body: the plain fold says as much in one line.
-    Fold,
-}
-
-fn window_text(
-    ctx: FoldCtx<'_>,
-    span: &LeafSpan<'_>,
-    indent: &str,
-    style: SigStyle,
-    has_keep: bool,
-) -> Window {
-    if !has_keep {
-        return Window::Fold;
-    }
-    let (first, last) = (span.start_line, span.end_line);
-    let closes = style != SigStyle::Python;
-    let body_last = if closes { last.saturating_sub(1) } else { last };
-    let inner: Vec<usize> = ctx
-        .aux
-        .keep_lines
-        .range(span.head_end_line + 1..=body_last.max(span.head_end_line + 1))
-        .copied()
-        .filter(|line| *line <= body_last)
-        .collect();
-    if inner.is_empty() {
-        return Window::Fold;
-    }
-    let mut kept: Vec<bool> = (first..=last)
-        .map(|line| line <= span.head_end_line || (closes && line == last))
-        .collect();
-    for line in inner {
-        let lo = line.saturating_sub(CONTEXT_LINES).max(first);
-        let hi = (line + CONTEXT_LINES).min(last);
-        for near in lo..=hi {
-            kept[near - first] = true;
-        }
-    }
-    bridge_short_gaps(&mut kept);
-    if kept.iter().all(|k| *k) {
-        return Window::Full;
-    }
-    Window::Text(render_window(ctx, span, indent, style, &kept))
-}
-
-/// Renders a raw line range (`first_line..=last_line`) windowed around any `ctx.aux.keep_lines`
-/// within +-`CONTEXT_LINES`, or in full when nothing would be hidden.
-pub(crate) fn window_range(
-    ctx: FoldCtx<'_>,
-    start_byte: usize,
-    end_byte: usize,
-    first_line: usize,
-    last_line: usize,
-    indent: &str,
-    style: SigStyle,
-) -> String {
-    let mut kept = vec![false; last_line.saturating_sub(first_line) + 1];
-    for &line in ctx.aux.keep_lines.range(first_line..=last_line) {
-        let lo = line.saturating_sub(CONTEXT_LINES).max(first_line);
-        let hi = line.saturating_add(CONTEXT_LINES).min(last_line);
-        for near in lo..=hi {
-            kept[near - first_line] = true;
-        }
-    }
-    bridge_short_gaps(&mut kept);
-    if kept.iter().all(|k| *k) {
-        return format_indented_full_block(
-            ctx.src,
-            start_byte,
-            end_byte,
-            ctx.display_path,
-            first_line,
-            last_line,
-            indent,
-            comment_prefix(style),
-        );
-    }
-    let span = LeafSpan {
-        id: start_byte,
-        start_byte,
-        start_line: first_line,
-        head_end_line: first_line,
-        end_byte,
-        end_line: last_line,
-        name: None,
-        is_test: false,
-    };
-    render_window(ctx, &span, indent, style, &kept)
-}
-
-fn bridge_short_gaps(kept: &mut [bool]) {
-    let mut idx = 0usize;
-    while idx < kept.len() {
-        if kept[idx] {
-            idx += 1;
-            continue;
-        }
-        let start = idx;
-        while idx < kept.len() && !kept[idx] {
-            idx += 1;
-        }
-        if idx - start < MIN_ELIDED_RUN {
-            kept[start..idx].fill(true);
-        }
-    }
-}
-
-fn render_window(
-    ctx: FoldCtx<'_>,
-    span: &LeafSpan<'_>,
-    indent: &str,
-    style: SigStyle,
-    kept: &[bool],
-) -> String {
-    let src = ctx.src;
-    let lines = ctx.aux.lines;
-    let (first, last) = (span.start_line, span.end_line);
-    let line_start = lines.start(src, first);
-    let prefix = byte_slice(src, line_start, span.start_byte);
-    let base_indent = if prefix.bytes().all(|b| b == b' ' || b == b'\t') {
-        prefix
-    } else {
-        ""
-    };
-    let cp = comment_prefix(style);
-    let mut out = format!("{indent}{cp} {}:{first}-{last}", ctx.display_path);
-    let line_text = |line: usize| {
-        let start = if line == first {
-            span.start_byte
-        } else {
-            lines.start(src, line)
-        };
-        let end = lines.end(src, line).min(span.end_byte.max(start));
-        byte_slice(src, start, end)
-    };
-    let rebase = |line: usize, raw: &str| -> String {
-        if raw.trim().is_empty() {
-            String::new()
-        } else if line == first {
-            format!("{indent}{raw}")
-        } else if let Some(rest) = raw.strip_prefix(base_indent) {
-            format!("{indent}{rest}")
-        } else {
-            raw.to_owned()
-        }
-    };
-    let mut line = first;
-    while line <= last {
-        out.push('\n');
-        if kept[line - first] {
-            out.push_str(&rebase(line, line_text(line)));
-            line += 1;
-            continue;
-        }
-        let run_start = line;
-        while line <= last && !kept[line - first] {
-            line += 1;
-        }
-        let shown = (run_start..line)
-            .map(|l| rebase(l, line_text(l)))
-            .find(|text| !text.is_empty())
-            .unwrap_or_default();
-        let pad = &shown[..shown.len() - shown.trim_start().len()];
-        let hidden = line - run_start;
-        let _ = match style {
-            SigStyle::Python => write!(out, "{pad}# ... {hidden} lines folded"),
-            SigStyle::Rust | SigStyle::Js => write!(out, "{pad}/* ... {hidden} lines folded */"),
-        };
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -461,16 +307,6 @@ mod tests {
         assert_eq!(text(3), "");
         assert_eq!(text(4), "gamma");
         assert_eq!(text(9), "");
-    }
-
-    #[test]
-    fn short_gaps_are_bridged_and_long_gaps_stay_hidden() {
-        let mut kept = vec![true, false, false, true, false, false, false, true];
-        bridge_short_gaps(&mut kept);
-        assert_eq!(
-            kept,
-            vec![true, true, true, true, false, false, false, true]
-        );
     }
 
     #[test]

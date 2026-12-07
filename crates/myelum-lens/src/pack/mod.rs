@@ -5,26 +5,33 @@
 
 mod args;
 mod budget;
+mod clip;
 mod elide;
 mod fold;
 mod fold_js;
 mod fold_py;
 mod fold_rust;
+mod hint;
 mod js_items;
 mod ladder;
 mod omit;
+mod refs;
+mod report;
 mod rust_items;
 mod sig;
 mod since;
 mod tokens;
 mod trivia;
+mod window;
 
 pub use args::{CallSiteLines, DEFAULT_BUDGET_TOKENS, PackArgs, PackFormat, TargetSpec};
+pub use report::{PackReport, SectionCompleteness, SectionReport};
 pub use tokens::estimate_tokens;
 
 use crate::read::open_regular;
-use budget::{assemble_within_budget, caller_footer_reserve, render_json};
+use budget::{assemble_within_budget, footer_reserve};
 use fold::check_deadline;
+use hint::{Expand, pack_hint_upper_len};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env,
@@ -47,8 +54,18 @@ struct CallerPlan {
     display: String,
 }
 
-/// Run `engram-lens pack` in-process with root confinement, AST folding, and strict token budget.
+/// Run `engram-lens pack` in-process and render the output in `args.format`.
 pub(crate) fn run(args: &PackArgs, deadline: Instant) -> io::Result<String> {
+    let report = run_report(args, deadline)?;
+    Ok(match args.format {
+        PackFormat::Text => report.text,
+        PackFormat::Json => report::render_json(&report),
+    })
+}
+
+/// Run `engram-lens pack` in-process with root confinement, AST folding, and strict token budget,
+/// returning the structured completeness report (its `text` is the `--format text` output).
+pub(crate) fn run_report(args: &PackArgs, deadline: Instant) -> io::Result<PackReport> {
     check_deadline(deadline)?;
     if args.targets.is_empty() && args.callers.is_empty() {
         return Err(io::Error::new(
@@ -128,7 +145,22 @@ pub(crate) fn run(args: &PackArgs, deadline: Instant) -> io::Result<String> {
         .saturating_add(1);
     let reserved_callers = caller_units.min(cap / 3);
     let footer_reserve = if caller_units > reserved_callers {
-        caller_footer_reserve(caller_sections.len(), budget)
+        let max_hint = target_files
+            .iter()
+            .map(|(plan, _, changes)| {
+                let symbol_only = !plan.whole_file && !args.skeleton && changes.is_none();
+                let syms: Vec<String> = plan.symbols.iter().cloned().collect();
+                let expand = if symbol_only && !syms.is_empty() {
+                    Expand::Symbols(&syms)
+                } else {
+                    Expand::WholeFile
+                };
+                pack_hint_upper_len(&plan.display, expand)
+            })
+            .chain(caller_sections.iter().map(|s| s.degraded_hint(true).len()))
+            .max()
+            .unwrap_or(0);
+        footer_reserve(budget, target_files.len(), caller_sections.len(), max_hint)
     } else {
         0
     };
@@ -146,11 +178,11 @@ pub(crate) fn run(args: &PackArgs, deadline: Instant) -> io::Result<String> {
         target_sections.push(section);
     }
     check_deadline(deadline)?;
-    let outcome = assemble_within_budget(target_sections, caller_sections, budget);
-    Ok(match args.format {
-        PackFormat::Text => outcome.text,
-        PackFormat::Json => render_json(&outcome),
-    })
+    Ok(assemble_within_budget(
+        target_sections,
+        caller_sections,
+        budget,
+    ))
 }
 
 fn build_plans(

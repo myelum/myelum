@@ -7,13 +7,23 @@ pub(crate) enum SigStyle {
     Python,
 }
 
+/// Formats an inclusive line range as `N` for a single line and `A-B` otherwise.
+pub(crate) fn line_range(start_line: usize, end_line: usize) -> String {
+    if start_line >= end_line {
+        start_line.to_string()
+    } else {
+        format!("{start_line}-{end_line}")
+    }
+}
+
 pub(crate) fn format_full_block(
     display_path: &str,
     start_line: usize,
     end_line: usize,
     text: &str,
 ) -> String {
-    format!("// {display_path}:{start_line}-{end_line}\n{text}")
+    let range = line_range(start_line, end_line);
+    format!("// {display_path}:{range}\n{text}")
 }
 
 /// Emit a targeted item preserving relative inner indentation and col-0 multiline literals.
@@ -41,7 +51,8 @@ pub(crate) fn format_indented_full_block(
     } else {
         ""
     };
-    let mut out = format!("{indent}{comment_prefix} {display_path}:{start_line}-{end_line}\n");
+    let range = line_range(start_line, end_line);
+    let mut out = format!("{indent}{comment_prefix} {display_path}:{range}\n");
     for (idx, line) in body.lines().enumerate() {
         if idx > 0 {
             out.push('\n');
@@ -287,52 +298,6 @@ pub(crate) fn clip_utf8(text: &str, max_bytes: usize) -> &str {
     &text[..end]
 }
 
-/// Cut an oversized target block on a line boundary and attach an explicit truncation marker.
-pub(crate) fn clip_block_on_line_boundary(text: &str, avail: usize, language: &str) -> String {
-    if avail == 0 {
-        return String::new();
-    }
-    if text.len() <= avail {
-        return text.to_owned();
-    }
-    let lines: Vec<&str> = text.lines().collect();
-    let total = lines.len();
-    if total <= 1 {
-        return clip_utf8(text, avail).trim_end().to_owned();
-    }
-    let marker_for = |hidden: usize| -> String {
-        if language == "python" {
-            format!("\n# ... {hidden} lines truncated")
-        } else {
-            format!("\n// /* ... {hidden} lines truncated */")
-        }
-    };
-    let mut prefix = String::new();
-    let mut best: Option<(usize, String)> = None;
-    for (idx, line) in lines.iter().enumerate() {
-        if idx > 0 {
-            prefix.push('\n');
-        }
-        prefix.push_str(line);
-        let hidden = total.saturating_sub(idx + 1);
-        if hidden == 0 {
-            break;
-        }
-        let marker = marker_for(hidden);
-        if prefix.len().saturating_add(marker.len()) <= avail {
-            best = Some((prefix.len(), marker));
-        } else {
-            break;
-        }
-    }
-    if let Some((prefix_len, marker)) = best {
-        prefix.truncate(prefix_len);
-        prefix.push_str(&marker);
-        return prefix;
-    }
-    clip_utf8(text, avail).trim_end().to_owned()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -363,5 +328,30 @@ mod tests {
             "function f(s = '\"//\"', t = 'it\\'s')"
         );
         assert_eq!(clip_utf8("ab🚀cd", 4), "ab");
+    }
+
+    #[test]
+    fn single_line_ranges_drop_the_redundant_end() {
+        assert_eq!(line_range(13, 13), "13");
+        assert_eq!(line_range(10, 25), "10-25");
+        assert_eq!(
+            format_full_block("src/a.rs", 13, 13, "x"),
+            "// src/a.rs:13\nx"
+        );
+        assert_eq!(
+            format_full_block("src/a.rs", 13, 20, "x"),
+            "// src/a.rs:13-20\nx"
+        );
+        let src = "mod m {\n    const A: u8 = 1;\n}\n";
+        let start = src.find("const").unwrap_or(0);
+        let end = src.find(";\n}").map_or(0, |i| i + 1);
+        assert_eq!(
+            format_indented_full_block(src, start, end, "src/m.rs", 2, 2, "  ", "//"),
+            "  // src/m.rs:2\n  const A: u8 = 1;"
+        );
+        assert_eq!(
+            format_indented_full_block(src, 0, src.len() - 1, "src/m.rs", 1, 3, "  ", "#"),
+            "  # src/m.rs:1-3\n  mod m {\n      const A: u8 = 1;\n  }"
+        );
     }
 }

@@ -1,9 +1,10 @@
 //! Explicit markers for declarations a folder does not render (imports, `use` lists, loose
 //! statements), so nothing disappears from a packed file silently.
 
-use super::elide::{KeepPolicy, comment_prefix, window_range};
+use super::elide::{KeepPolicy, comment_prefix};
 use super::fold::{FileMode, FoldCtx, PackedBlock};
-use super::sig::{SigStyle, format_indented_full_block};
+use super::sig::{SigStyle, format_indented_full_block, line_range};
+use super::window::window_range;
 use tree_sitter::Node;
 
 /// What kind of top-level syntax a run of omitted nodes holds.
@@ -64,30 +65,36 @@ impl<'a> OmitRun<'a> {
             return;
         };
         let (ctx, indent, style) = (self.ctx, self.indent, self.style);
+        let (first, last) = (self.first_line, self.last_line);
         if let Some(policy) = self.kept_policy() {
-            let text = match policy {
-                KeepPolicy::KeptFull => format_indented_full_block(
+            let block = match policy {
+                KeepPolicy::KeptFull => PackedBlock::folded(format_indented_full_block(
                     ctx.src,
                     self.first_byte,
                     self.last_byte,
                     ctx.display_path,
-                    self.first_line,
-                    self.last_line,
+                    first,
+                    last,
                     indent,
                     comment_prefix(style),
-                ),
-                KeepPolicy::KeptWindow => window_range(
-                    ctx,
-                    self.first_byte,
-                    self.last_byte,
-                    self.first_line,
-                    self.last_line,
-                    indent,
-                    style,
-                ),
+                ))
+                .covering(first, last, 0)
+                .exact(),
+                KeepPolicy::KeptWindow => {
+                    let (text, hidden) = window_range(
+                        ctx,
+                        self.first_byte,
+                        self.last_byte,
+                        first,
+                        last,
+                        indent,
+                        style,
+                    );
+                    PackedBlock::folded(text).covering(first, last, hidden)
+                }
                 KeepPolicy::AllFull => unreachable!("kept_policy only returns KeptFull/KeptWindow"),
             };
-            blocks.push(PackedBlock::folded(text));
+            blocks.push(block);
             return;
         }
         let plural = self.count != 1;
@@ -101,11 +108,7 @@ impl<'a> OmitRun<'a> {
             (OmitKind::Other, _, false) => "statement",
             (OmitKind::Other, _, true) => "statements",
         };
-        let range = if self.first_line == self.last_line {
-            self.first_line.to_string()
-        } else {
-            format!("{}-{}", self.first_line, self.last_line)
-        };
+        let range = line_range(first, last);
         let (path, count) = (ctx.display_path, self.count);
         let text = match style {
             SigStyle::Python => format!("{indent}# {path}:{range} ... {count} {label} omitted"),
@@ -113,7 +116,8 @@ impl<'a> OmitRun<'a> {
                 format!("{indent}// {path}:{range} /* ... {count} {label} omitted */")
             }
         };
-        blocks.push(PackedBlock::marker(text));
+        let hidden = last.saturating_sub(first).saturating_add(1);
+        blocks.push(PackedBlock::marker(text).covering(first, last, hidden));
     }
 
     /// Under `--since` (`KeptFull`) or caller windowing (`KeptWindow`), a run holding a kept line
