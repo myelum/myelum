@@ -10,7 +10,11 @@
 
 mod cli_args;
 mod context;
+mod context_build;
 mod context_format;
+mod context_hints;
+mod context_ledger;
+mod context_pack;
 mod dispatch;
 mod doctor;
 mod hook;

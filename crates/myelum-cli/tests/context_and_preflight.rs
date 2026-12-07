@@ -167,6 +167,137 @@ fn seed_repo_with_callers(repo: &Path, data_dir: &Path) {
     );
 }
 
+fn context_json(repo: &Path, data_dir: &Path, args: &[&str]) -> Value {
+    let mut argv = vec!["context", "--json"];
+    argv.extend_from_slice(args);
+    let out = run_myelum(repo, data_dir, &argv);
+    assert!(
+        out.status.success(),
+        "context {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    parse_json(&out)
+}
+
+fn str_at<'a>(body: &'a Value, key: &str) -> &'a str {
+    body[key]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing {key}: {body}"))
+}
+
+fn strings(body: &Value) -> Vec<&str> {
+    body.as_array()
+        .expect("array")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect()
+}
+
+/// Body of one `## <name>` section, up to the next section or marker.
+fn section_of<'a>(text: &'a str, name: &str) -> &'a str {
+    let heading = format!("## {name}\n");
+    let Some(start) = text.find(&heading) else {
+        return "";
+    };
+    let rest = &text[start + heading.len()..];
+    rest[..rest.find("\n\n## ").unwrap_or(rest.len())].trim_end()
+}
+
+fn write_companions(repo: &Path) {
+    for name in ["zeta", "alpha"] {
+        fs::write(
+            repo.join(format!("src/{name}.rs")),
+            format!(
+                "pub fn {name}_entry(v: u64) -> u64 {{\n    let {name}_body_marker = v + 1;\n    \
+                 {name}_body_marker\n}}\n"
+            ),
+        )
+        .expect("write companion");
+    }
+}
+
+fn write_big_target(repo: &Path) {
+    let mut big = String::new();
+    for i in 0..30 {
+        let _ = writeln!(
+            big,
+            "pub fn stage_{i}(input: u64) -> u64 {{\n    let doubled = input.saturating_mul(2);\n    \
+             let shifted = doubled.saturating_add({i});\n    let masked = shifted & 0xffff;\n    \
+             masked\n}}\n"
+        );
+    }
+    fs::write(repo.join("src/big.rs"), big).expect("write big.rs");
+}
+
+/// Every ledger figure must agree with the emitted text and with the other figures.
+fn assert_ledger_reconciles(body: &Value, budget: u64) {
+    let text = str_at(body, "text");
+    let emitted = (text.len() as u64).div_ceil(4);
+    let ledger = &body["budget_ledger"];
+    assert!(emitted <= budget, "over budget {budget}: {body}");
+    assert_eq!(body["emitted_tokens"], emitted, "{body}");
+    assert_eq!(ledger["requested_tokens"], budget, "{body}");
+    assert_eq!(ledger["emitted_tokens"], emitted, "{body}");
+    assert_eq!(ledger["headroom_tokens"], budget - emitted, "{body}");
+    assert_eq!(ledger["truncated"], body["truncated"], "{body}");
+
+    let (mut used_sum, mut allocated_sum, mut any_truncated) = (0, 0, false);
+    for name in [
+        "pinned_memories",
+        "code_skeletons",
+        "packed_code",
+        "hot_memories",
+        "blast_radius",
+    ] {
+        let section = &ledger["sections"][name];
+        let used = section["used"].as_u64().expect("used");
+        let allocated = section["allocated"].as_u64().expect("allocated");
+        assert!(used <= allocated, "{name} overran its allocation: {body}");
+        used_sum += used;
+        allocated_sum += allocated;
+        any_truncated |= section["truncated"].as_bool().expect("truncated");
+    }
+    let framing = ledger["sections"]["framing_overhead"]["used"]
+        .as_u64()
+        .expect("framing");
+    assert_eq!(
+        used_sum + framing,
+        emitted,
+        "ledger does not add up: {body}"
+    );
+    assert!(allocated_sum <= budget, "over-allocated: {body}");
+
+    let truncated = body["truncated"].as_bool().expect("truncated");
+    if any_truncated {
+        assert!(truncated, "section truncation not surfaced: {body}");
+    }
+    if !truncated {
+        assert!(strings(&body["expand_hints"]).is_empty(), "{body}");
+        assert!(strings(&body["degraded_targets"]).is_empty(), "{body}");
+        assert!(strings(&body["omitted_callers"]).is_empty(), "{body}");
+        for (heading, key) in [
+            ("Packed Code", "packed_code"),
+            ("Hot Memories", "hot_memories"),
+            ("Blast Radius", "blast_radius"),
+        ] {
+            let actual = (section_of(text, heading).len() as u64).div_ceil(4);
+            assert_eq!(ledger["sections"][key]["used"], actual, "{key}: {body}");
+        }
+    }
+    if text.contains("<!-- budget:") {
+        let line = text
+            .lines()
+            .find(|l| l.starts_with("<!-- budget:"))
+            .expect("ledger line");
+        assert!(
+            line.contains(&format!("used={emitted}/{budget} tok")),
+            "{line}"
+        );
+        assert!(line.contains(&format!("truncated={truncated}")), "{line}");
+        assert!(!str_at(body, "prelude").contains("<!-- budget:"), "{body}");
+    }
+}
+
 #[test]
 fn context_packs_target_discovered_callers_call_sites_within_unified_budget() {
     let tmp = TempDir::new().expect("tempdir");
@@ -237,25 +368,21 @@ fn context_prelude_stays_byte_identical_across_volatile_memories_and_body_edits(
     let data_dir = make_data_dir(&tmp);
     let repo = tmp.path().join("repo");
     seed_repo_with_callers(&repo, &data_dir);
-
-    let first_out = run_myelum(
-        &repo,
-        &data_dir,
-        &[
-            "context",
-            "--path",
-            "src/core.rs",
-            "--budget",
-            "1500",
-            "--json",
-        ],
+    write_companions(&repo);
+    let request = [
+        "--path",
+        "src/core.rs",
+        "--skeleton",
+        "src/alpha.rs",
+        "--budget",
+        "1500",
+    ];
+    let first = context_json(&repo, &data_dir, &request);
+    assert_eq!(
+        context_json(&repo, &data_dir, &request)["prelude"],
+        first["prelude"],
+        "prelude drifted across identical turns"
     );
-    assert!(
-        first_out.status.success(),
-        "first context failed: {}",
-        String::from_utf8_lossy(&first_out.stderr)
-    );
-    let first = parse_json(&first_out);
 
     // Mutate volatile hot memories and edit a function body (keeping signatures unchanged).
     let added = run_myelum(
@@ -288,24 +415,23 @@ fn context_prelude_stays_byte_identical_across_volatile_memories_and_body_edits(
         );
     fs::write(repo.join("src/core.rs"), updated_core).expect("write updated core.rs");
 
-    let second_out = run_myelum(
-        &repo,
-        &data_dir,
-        &[
-            "context",
-            "--path",
-            "src/core.rs",
-            "--budget",
-            "1500",
-            "--json",
-        ],
-    );
+    // A brand new caller changes the volatile caller set.
+    fs::write(
+        repo.join("src/refund.rs"),
+        "use crate::core::compute_price;\n\npub fn refund() -> u64 {\n    compute_price(1, 1)\n}\n",
+    )
+    .expect("write refund.rs");
+    git(&repo, &["add", "src/refund.rs"]);
+    git(&repo, &["commit", "-q", "-m", "refund"]);
+    let reindex = run_myelum(&repo, &data_dir, &["admin", "index", "--all"]);
+    assert!(reindex.status.success(), "reindex failed");
+
+    let second = context_json(&repo, &data_dir, &request);
     assert!(
-        second_out.status.success(),
-        "second context failed: {}",
-        String::from_utf8_lossy(&second_out.stderr)
+        strings(&second["callers"]).contains(&"src/refund.rs"),
+        "new caller not discovered: {second}"
     );
-    let second = parse_json(&second_out);
+    assert_ne!(first["dynamic"], second["dynamic"]);
 
     let p1 = first["prelude"].as_str().expect("first prelude");
     let p2 = second["prelude"].as_str().expect("second prelude");
@@ -402,4 +528,386 @@ fn preflight_pack_embeds_packed_context_and_respects_offline() {
             .contains("compute_price(units, near_before_1)"),
         "packed dynamic missing caller call site: {packed}"
     );
+    assert!(
+        !packed["prelude"]
+            .as_str()
+            .unwrap_or("")
+            .contains("compute_price"),
+        "target repeated in packed prelude: {packed}"
+    );
+    assert_ledger_reconciles(packed, 1200);
+
+    // `path:symbol` targets keep their blast radius, and truncation metadata is surfaced.
+    let out = run_myelum(
+        &repo,
+        &data_dir,
+        &[
+            "preflight",
+            "--offline",
+            "--path",
+            "src/core.rs:compute_price",
+            "--budget",
+            "200",
+            "--pack",
+        ],
+    );
+    assert!(out.status.success(), "symbol preflight failed");
+    let env = parse_json(&out);
+    assert_eq!(env["sockets_dialed"], 0);
+    assert_eq!(env["offline"], true);
+    assert_eq!(env["impact"]["ok"], true, "{env}");
+    let packed = &env["packed"];
+    assert!(
+        strings(&packed["callers"]).contains(&"src/caller.rs"),
+        "{packed}"
+    );
+    assert_eq!(packed["truncated"], true, "{packed}");
+    assert!(!strings(&packed["expand_hints"]).is_empty(), "{packed}");
+    assert_ledger_reconciles(packed, 200);
+}
+
+#[test]
+fn target_files_are_never_repeated_between_prelude_and_packed_code() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = make_data_dir(&tmp);
+    let repo = tmp.path().join("repo");
+    seed_repo_with_callers(&repo, &data_dir);
+    let absolute = repo.join("src/core.rs");
+    let absolute = absolute.to_str().expect("utf8 path");
+
+    for budget in ["200", "400", "1200", "4000"] {
+        // Asking for a target as a companion (any spelling) must not duplicate it.
+        let body = context_json(
+            &repo,
+            &data_dir,
+            &[
+                "--path",
+                "src/core.rs",
+                "--path",
+                "src/caller.rs",
+                "--skeleton",
+                "./src/core.rs",
+                "--skeleton",
+                absolute,
+                "--skeleton",
+                "src/caller.rs",
+                "--budget",
+                budget,
+            ],
+        );
+        let prelude = str_at(&body, "prelude");
+        assert!(
+            !prelude.contains("## Code Skeletons"),
+            "{budget}: {prelude}"
+        );
+        for code in [
+            "compute_price",
+            "untouched_helper",
+            "fn checkout",
+            "src/core.rs",
+        ] {
+            assert!(!prelude.contains(code), "{budget} leaked {code}: {prelude}");
+        }
+        assert_eq!(
+            body["budget_ledger"]["sections"]["code_skeletons"]["used"],
+            0
+        );
+        assert!(
+            str_at(&body, "dynamic").contains("## Packed Code"),
+            "{budget}: {body}"
+        );
+    }
+
+    let body = context_json(
+        &repo,
+        &data_dir,
+        &["--path", "src/core.rs", "--budget", "1200"],
+    );
+    let text = str_at(&body, "text");
+    assert_eq!(
+        text.matches("pub fn untouched_helper").count(),
+        1,
+        "target code must appear exactly once:\n{text}"
+    );
+}
+
+#[test]
+fn companion_skeletons_are_sorted_confined_deduped_and_replace_caller_sections() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = make_data_dir(&tmp);
+    let repo = tmp.path().join("repo");
+    seed_repo_with_callers(&repo, &data_dir);
+    write_companions(&repo);
+
+    let base = ["--path", "src/core.rs", "--budget", "1500"];
+    let forward = [
+        &base[..],
+        &["--skeleton", "src/zeta.rs", "--skeleton", "src/alpha.rs"],
+    ]
+    .concat();
+    let reversed = [
+        &base[..],
+        &[
+            "--skeleton",
+            "src/alpha.rs",
+            "--skeleton",
+            "src/zeta.rs",
+            "--skeleton",
+            "./src/alpha.rs",
+        ],
+    ]
+    .concat();
+    let body = context_json(&repo, &data_dir, &forward);
+    let prelude = str_at(&body, "prelude");
+    assert_eq!(
+        prelude,
+        str_at(&context_json(&repo, &data_dir, &reversed), "prelude")
+    );
+
+    let skeletons = section_of(prelude, "Code Skeletons");
+    let alpha = skeletons
+        .find("pub fn alpha_entry")
+        .expect("alpha skeleton");
+    let zeta = skeletons.find("pub fn zeta_entry").expect("zeta skeleton");
+    assert!(alpha < zeta, "companions must be path-sorted:\n{prelude}");
+    assert_eq!(skeletons.matches("alpha_entry").count(), 1, "{prelude}");
+    assert!(
+        !prelude.contains("body_marker"),
+        "bodies must fold:\n{prelude}"
+    );
+    assert!(!str_at(&body, "dynamic").contains("alpha_entry"), "{body}");
+    assert!(
+        body["budget_ledger"]["sections"]["code_skeletons"]["used"].as_u64() > Some(0),
+        "{body}"
+    );
+    assert_ledger_reconciles(&body, 1500);
+
+    // A companion that is also a blast caller keeps one skeleton; its call site stays located.
+    let caller = context_json(
+        &repo,
+        &data_dir,
+        &[&base[..], &["--skeleton", "src/caller.rs"]].concat(),
+    );
+    assert!(
+        str_at(&caller, "prelude").contains("pub fn checkout"),
+        "{caller}"
+    );
+    let dynamic = str_at(&caller, "dynamic");
+    assert!(
+        !section_of(dynamic, "Packed Code").contains("checkout"),
+        "{dynamic}"
+    );
+    assert!(
+        section_of(dynamic, "Blast Radius").contains("src/caller.rs:15(compute_price)"),
+        "{dynamic}"
+    );
+
+    // Root confinement: traversal, absolute escapes, and symlink escapes all fail.
+    let outside = tmp.path().join("outside.rs");
+    fs::write(&outside, "pub fn secret_outside() {}\n").expect("write outside");
+    let mut escapes = vec![
+        "../outside.rs".to_owned(),
+        outside.to_str().expect("utf8").to_owned(),
+    ];
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, repo.join("src/link.rs")).expect("symlink");
+        escapes.push("src/link.rs".to_owned());
+    }
+    for escape in &escapes {
+        let out = run_myelum(
+            &repo,
+            &data_dir,
+            &["context", "--path", "src/core.rs", "--skeleton", escape],
+        );
+        assert!(!out.status.success(), "{escape} was accepted");
+        assert!(
+            !String::from_utf8_lossy(&out.stdout).contains("secret_outside"),
+            "{escape} leaked"
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("does not exist inside root"),
+            "{escape}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn budget_ledger_reconciles_across_budgets() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = make_data_dir(&tmp);
+    let repo = tmp.path().join("repo");
+    seed_repo_with_callers(&repo, &data_dir);
+    write_companions(&repo);
+    write_big_target(&repo);
+
+    for budget in [
+        1_u64, 5, 20, 40, 60, 128, 200, 300, 500, 900, 1200, 4000, 20_000,
+    ] {
+        let raw = budget.to_string();
+        for target in ["src/core.rs", "src/big.rs"] {
+            let body = context_json(
+                &repo,
+                &data_dir,
+                &[
+                    "--path",
+                    target,
+                    "--skeleton",
+                    "src/alpha.rs",
+                    "--budget",
+                    &raw,
+                ],
+            );
+            assert_ledger_reconciles(&body, budget);
+        }
+    }
+
+    let roomy = context_json(
+        &repo,
+        &data_dir,
+        &["--path", "src/core.rs", "--budget", "4000"],
+    );
+    assert_eq!(roomy["truncated"], false, "{roomy}");
+    assert!(
+        str_at(&roomy, "text").contains("truncated=false"),
+        "{roomy}"
+    );
+
+    let tiny = context_json(
+        &repo,
+        &data_dir,
+        &["--path", "src/core.rs", "--budget", "60"],
+    );
+    assert_eq!(tiny["truncated"], true, "{tiny}");
+    assert!(
+        str_at(&tiny, "text").contains("// [context truncated to fit budget_tokens=60]"),
+        "missing explicit marker: {tiny}"
+    );
+    assert_eq!(
+        strings(&tiny["degraded_targets"]),
+        ["src/core.rs"],
+        "{tiny}"
+    );
+}
+
+#[test]
+fn truncation_is_surfaced_and_the_suggested_budget_actually_restores_the_target() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = make_data_dir(&tmp);
+    let repo = tmp.path().join("repo");
+    seed_repo_with_callers(&repo, &data_dir);
+    write_big_target(&repo);
+
+    let body = context_json(
+        &repo,
+        &data_dir,
+        &["--path", "src/big.rs", "--budget", "500"],
+    );
+    assert_ledger_reconciles(&body, 500);
+    assert_eq!(body["truncated"], true, "{body}");
+    assert_eq!(
+        body["budget_ledger"]["sections"]["packed_code"]["truncated"],
+        true
+    );
+    assert!(
+        body["budget_ledger"]["sections"]["packed_code"]["folded_items"].as_u64() > Some(0),
+        "{body}"
+    );
+    assert_eq!(strings(&body["degraded_targets"]), ["src/big.rs"], "{body}");
+    assert!(str_at(&body, "text").contains("clipped=code"), "{body}");
+    let hints = strings(&body["expand_hints"]);
+    assert!(hints.contains(&"myelum lens read src/big.rs"), "{hints:?}");
+    let rerun = hints
+        .iter()
+        .find(|h| h.starts_with("myelum context "))
+        .expect("rerun hint");
+
+    let args: Vec<&str> = rerun.split_whitespace().skip(2).collect();
+    let expanded = context_json(&repo, &data_dir, &args);
+    assert!(
+        strings(&expanded["degraded_targets"]).is_empty(),
+        "{expanded}"
+    );
+    assert_eq!(
+        expanded["budget_ledger"]["sections"]["packed_code"]["truncated"], false,
+        "{expanded}"
+    );
+
+    // A symbol target folds its siblings by design: that is not budget truncation.
+    let symbol = context_json(
+        &repo,
+        &data_dir,
+        &["--path", "src/big.rs:stage_3", "--budget", "4000"],
+    );
+    assert!(strings(&symbol["degraded_targets"]).is_empty(), "{symbol}");
+    assert_eq!(
+        symbol["budget_ledger"]["sections"]["packed_code"]["truncated"], false,
+        "{symbol}"
+    );
+
+    // Callers that do not fit are named, and the packed section says so itself.
+    let tight = context_json(
+        &repo,
+        &data_dir,
+        &["--path", "src/core.rs", "--budget", "200"],
+    );
+    assert_eq!(
+        strings(&tight["omitted_callers"]),
+        ["src/caller.rs"],
+        "{tight}"
+    );
+    assert!(
+        str_at(&tight, "dynamic").contains("// [truncated"),
+        "{tight}"
+    );
+}
+
+#[test]
+fn blast_radius_dedupes_gates_and_locates_direct_callers() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = make_data_dir(&tmp);
+    let repo = tmp.path().join("repo");
+    seed_repo_with_callers(&repo, &data_dir);
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .expect("write Cargo.toml");
+
+    let body = context_json(
+        &repo,
+        &data_dir,
+        &[
+            "--path",
+            "src/core.rs",
+            "--path",
+            "src/caller.rs",
+            "--budget",
+            "4000",
+        ],
+    );
+    let blast = section_of(str_at(&body, "dynamic"), "Blast Radius");
+    let gates: Vec<&str> = blast.lines().filter(|l| l.contains("gate(")).collect();
+    assert!(gates.len() > 1, "expected gates for both files:\n{blast}");
+    let unique: std::collections::BTreeSet<&str> = gates.iter().copied().collect();
+    assert_eq!(unique.len(), gates.len(), "repeated gate:\n{blast}");
+    assert_eq!(blast.matches("cargo fmt --all").count(), 1, "{blast}");
+    assert_eq!(blast.matches("cargo nextest run").count(), 1, "{blast}");
+
+    let core = blast
+        .lines()
+        .find(|l| l.starts_with("- src/core.rs:"))
+        .expect("core line");
+    assert!(core.contains("direct_callers=1"), "{blast}");
+    assert!(core.contains("git_co_changed=[src/caller.rs"), "{blast}");
+    assert!(
+        blast.contains("- src/caller.rs: direct_callers=0"),
+        "{blast}"
+    );
+    assert!(
+        blast.contains("callers: src/caller.rs:15(compute_price)"),
+        "{blast}"
+    );
+    assert!(!blast.contains(" co_changed="), "{blast}");
 }

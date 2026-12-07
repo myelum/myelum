@@ -16,9 +16,8 @@ use engram::contract::{BootArgs, ImpactArgs, OperationV1, RequestBudget};
 use myelum_core::{check_cwd_and_pwd_sentinel, check_no_egress_sentinel, scrub_home_paths};
 use serde_json::{Value, json};
 
-use crate::context::{
-    ContextBuildParams, build_context_from_memory, dispatch_on, open_gated_ro_dispatcher,
-};
+use crate::context::{ContextBuildParams, dispatch_on, impact_paths_for, open_gated_ro_dispatcher};
+use crate::context_build::build_context_from_memory;
 use crate::dispatch::{RuntimeContext, emit_cli_error};
 #[cfg(feature = "reflex")]
 use crate::reflex_bridge::build_reflex_client;
@@ -160,11 +159,17 @@ fn run_memory_and_reflex(
         .timeout_ms
         .or(ctx.loaded.config.reflex.timeout_ms)
         .unwrap_or(ctx.loaded.config.preflight_timeout_ms);
+    // `--pack` accepts `path:symbol` targets, which `impact` rejects unless stripped.
+    let impact_paths = if args.pack {
+        impact_paths_for(&args.paths)
+    } else {
+        args.paths.clone()
+    };
     let (impact_value, reflex_output) = std::thread::scope(|scope| {
-        let impact_handle = if args.paths.is_empty() {
+        let impact_handle = if impact_paths.is_empty() {
             None
         } else {
-            let paths_ref = &args.paths;
+            let paths_ref = &impact_paths;
             let disp_res = shared_dispatcher;
             Some(scope.spawn(move || match disp_res {
                 Ok(mut dispatcher) => dispatch_on(
@@ -201,6 +206,7 @@ fn attach_packed_section(
         let params = ContextBuildParams {
             root: target_root,
             paths: &args.paths,
+            skeletons: &[],
             budget_tokens,
             since: args.since.as_deref(),
             boot: &payload["boot"],

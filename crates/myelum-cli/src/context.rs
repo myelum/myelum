@@ -1,8 +1,7 @@
-//! Unified `myelum context` command and shared context builder for `preflight --pack`.
+//! Unified `myelum context` command and the read-only memory access shared with `preflight`.
 //!
 //! Reads `myelum-memory` (`boot` + `impact --blast`) over ONE shared strict read-only
-//! ledger open, then feeds discovered callers and call-site lines into `engram-lens pack`
-//! under a single unified token budget with a byte-stable session prelude.
+//! ledger open and hands both to `context_build` under a single unified token budget.
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -19,15 +18,11 @@ use engram::contract::{
     BootArgs, ImpactArgs, OperationV1, RequestBudget, RequestV1, WIRE_VERSION, validate_request,
 };
 use engram::transport::cli_ops::resolve_bound_paths;
-use engram_lens::{TargetSpec, estimate_tokens};
+use engram_lens::TargetSpec;
 use myelum_core::scrub_home_paths;
 use serde_json::{Value, json};
 
-use crate::context_format::{
-    BlastCallers, assemble_dynamic, build_stable_prelude, confine_existing_file,
-    extract_blast_callers, format_blast_summary, format_hot_memories, join_prelude_and_dynamic,
-    pack_code_section, trim_to_token_budget,
-};
+use crate::context_build::build_context_from_memory;
 use crate::dispatch::{RuntimeContext, emit_cli_error};
 
 #[derive(Debug, Parser)]
@@ -42,6 +37,9 @@ struct ContextArgs {
     /// Target file (`path`) or symbol (`path:symbol`); repeatable
     #[arg(long = "path", required = true)]
     paths: Vec<String>,
+    /// Non-target companion file shown signature-only in the stable prelude; repeatable
+    #[arg(long = "skeleton", value_name = "PATH")]
+    skeletons: Vec<String>,
     /// Unified token budget across prelude, packed code, memories, and blast radius
     #[arg(long)]
     budget: Option<usize>,
@@ -60,6 +58,8 @@ struct ContextArgs {
 pub struct ContextBuildParams<'a> {
     pub root: &'a Path,
     pub paths: &'a [String],
+    /// Opt-in non-target companion files for the prelude's `## Code Skeletons`.
+    pub skeletons: &'a [String],
     pub budget_tokens: usize,
     pub since: Option<&'a str>,
     pub boot: &'a Value,
@@ -89,15 +89,7 @@ pub fn run(subargs: &[OsString], ctx: &RuntimeContext) -> ExitCode {
         .budget
         .unwrap_or(ctx.loaded.config.default_budget_tokens)
         .max(1);
-    let impact_paths: Vec<String> = args
-        .paths
-        .iter()
-        .map(|raw| {
-            TargetSpec::from_str(raw)
-                .map(|spec| spec.path.to_string_lossy().replace('\\', "/"))
-                .unwrap_or_else(|_| raw.clone())
-        })
-        .collect();
+    let impact_paths = impact_paths_for(&args.paths);
 
     let (boot_value, impact_value) =
         run_boot_and_impact_single_open(args.root.as_deref(), &impact_paths, budget_tokens);
@@ -105,6 +97,7 @@ pub fn run(subargs: &[OsString], ctx: &RuntimeContext) -> ExitCode {
     let params = ContextBuildParams {
         root: &target_root,
         paths: &args.paths,
+        skeletons: &args.skeletons,
         budget_tokens,
         since: args.since.as_deref(),
         boot: &boot_value,
@@ -136,6 +129,20 @@ fn emit_context_output(payload: &Value, as_json: bool, compact: bool) -> ExitCod
         }
         Err(err) => emit_cli_error(&format!("failed to serialize context JSON: {err}")),
     }
+}
+
+/// File paths for `impact`: symbol suffixes stripped, duplicates removed, order preserved.
+pub fn impact_paths_for(raw_paths: &[String]) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    raw_paths
+        .iter()
+        .map(|raw| {
+            TargetSpec::from_str(raw)
+                .map(|spec| spec.path.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| raw.clone())
+        })
+        .filter(|path| seen.insert(path.clone()))
+        .collect()
 }
 
 /// Open ONE gated strict read-only `AppDispatcher` (skips `quick_check` when change stamp matches).
@@ -196,117 +203,6 @@ pub fn run_boot_and_impact_single_open(
         RequestBudget::default(),
     );
     (boot, impact)
-}
-
-/// Assemble a byte-stable prelude + dynamic context packet strictly within `budget_tokens`.
-pub fn build_context_from_memory(params: &ContextBuildParams<'_>) -> Result<Value, String> {
-    let canon_root = params
-        .root
-        .canonicalize()
-        .map_err(|e| format!("failed to canonicalize root {}: {e}", params.root.display()))?;
-    let total_budget = params.budget_tokens.max(1);
-    let target_specs = parse_target_specs(params.paths)?;
-    let target_files = resolve_confined_targets(&target_specs, &canon_root)?;
-    let blast = extract_blast_callers(params.impact, &canon_root, &target_files);
-
-    let (prelude, pinned_ids) =
-        build_stable_prelude(&canon_root, params.boot, &target_files, total_budget)?;
-    let prelude_tokens = estimate_tokens(&prelude);
-    let remaining = total_budget
-        .saturating_sub(prelude_tokens)
-        .saturating_sub(2);
-    let mut dynamic = build_dynamic_tail(
-        &canon_root,
-        &target_specs,
-        &blast,
-        &pinned_ids,
-        params,
-        remaining,
-    )?;
-    let mut full_text = join_prelude_and_dynamic(&prelude, &dynamic);
-    if estimate_tokens(&full_text) > total_budget {
-        dynamic = trim_to_token_budget(&dynamic, remaining);
-        full_text = join_prelude_and_dynamic(&prelude, &dynamic);
-    }
-
-    let call_sites_json: Vec<Value> = blast
-        .call_sites
-        .iter()
-        .map(|cs| {
-            json!({
-                "path": cs.path.to_string_lossy().replace('\\', "/"),
-                "lines": cs.lines,
-            })
-        })
-        .collect();
-    Ok(json!({
-        "ok": true,
-        "schema": "myelum.context.v1",
-        "budget_tokens": total_budget,
-        "emitted_tokens": estimate_tokens(&full_text),
-        "prelude_tokens": prelude_tokens,
-        "dynamic_tokens": estimate_tokens(&dynamic),
-        "targets": target_files.into_iter().collect::<Vec<_>>(),
-        "callers": blast.callers,
-        "call_sites": call_sites_json,
-        "prelude": prelude,
-        "dynamic": dynamic,
-        "text": full_text,
-        "boot_ok": params.boot.get("ok").and_then(Value::as_bool) == Some(true),
-        "impact_ok": params.impact.and_then(|v| v.get("ok")).and_then(Value::as_bool) == Some(true),
-        "elapsed_ms": params.elapsed_ms,
-    }))
-}
-
-fn build_dynamic_tail(
-    canon_root: &Path,
-    target_specs: &[TargetSpec],
-    blast: &BlastCallers,
-    pinned_ids: &BTreeSet<String>,
-    params: &ContextBuildParams<'_>,
-    remaining: usize,
-) -> Result<String, String> {
-    let tail_cap = remaining.saturating_mul(30) / 100;
-    let volatile_hot = format_hot_memories(params.boot, params.impact, pinned_ids, tail_cap / 2);
-    let blast_summary = format_blast_summary(
-        params.impact,
-        tail_cap.saturating_sub(estimate_tokens(&volatile_hot)),
-    );
-    let tail_overhead = estimate_tokens(&volatile_hot)
-        .saturating_add(estimate_tokens(&blast_summary))
-        .saturating_add(16);
-    let code_budget = remaining.saturating_sub(tail_overhead).max(16);
-    let packed_code =
-        pack_code_section(canon_root, target_specs, blast, params.since, code_budget)?;
-    Ok(assemble_dynamic(
-        &packed_code,
-        &volatile_hot,
-        &blast_summary,
-    ))
-}
-
-fn parse_target_specs(raw_paths: &[String]) -> Result<Vec<TargetSpec>, String> {
-    raw_paths
-        .iter()
-        .map(|raw| TargetSpec::from_str(raw))
-        .collect()
-}
-
-fn resolve_confined_targets(
-    specs: &[TargetSpec],
-    canon_root: &Path,
-) -> Result<BTreeSet<String>, String> {
-    let mut files = BTreeSet::new();
-    for spec in specs {
-        let rel = confine_existing_file(&spec.path, canon_root).ok_or_else(|| {
-            format!(
-                "target path '{}' does not exist inside root",
-                spec.raw.to_string_lossy()
-            )
-        })?;
-        files.insert(rel);
-    }
-    Ok(files)
 }
 
 fn resolve_root_dir(explicit: Option<&Path>) -> Result<PathBuf, String> {

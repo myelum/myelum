@@ -1,19 +1,19 @@
-//! Deterministic formatting and blast-caller extraction for `myelum context`.
+//! Deterministic memory, blast-radius, and caller formatting for `myelum context`.
 //!
-//! Keeps the session prelude (pinned memories + path-sorted skeletons) byte-stable across
-//! turns while placing volatile hot memories and blast radius at the tail.
+//! Pinned memories feed the byte-stable prelude; hot memories and blast radius are volatile and
+//! stay in the dynamic tail.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 
-use engram_lens::{
-    CallSiteLines, PackArgs, PackFormat, TargetSpec, estimate_tokens, pack_in_process,
-};
+use engram_lens::CallSiteLines;
 use serde_json::Value;
 
-const PACK_DEADLINE: Duration = Duration::from_secs(10);
+use crate::context_ledger::Section;
+
+const MAX_CO_CHANGED: usize = 5;
+const MAX_CALLER_REFS: usize = 5;
 
 pub(super) struct BlastCallers {
     pub callers: Vec<String>,
@@ -21,100 +21,13 @@ pub(super) struct BlastCallers {
     pub call_sites: Vec<CallSiteLines>,
 }
 
-pub(super) fn build_stable_prelude(
-    canon_root: &Path,
+pub(super) fn format_pinned_memories(
     boot: &Value,
-    target_files: &BTreeSet<String>,
-    total_budget: usize,
-) -> Result<(String, BTreeSet<String>), String> {
-    let prelude_budget = (total_budget / 2).max(1);
-    let (pinned_block, pinned_ids) =
-        format_pinned_memories(boot, (total_budget / 5).min(prelude_budget));
-    let skel_budget = prelude_budget
-        .saturating_sub(estimate_tokens(&pinned_block))
-        .saturating_sub(12);
-    let skel_block = if !target_files.is_empty() && skel_budget >= 32 {
-        pack_skeletons(canon_root, target_files, skel_budget)?
-    } else {
-        String::new()
-    };
-    if pinned_block.is_empty() && skel_block.is_empty() {
-        return Ok((String::new(), pinned_ids));
-    }
-    let mut out = String::from("=== STABLE CONTEXT PRELUDE ===\n");
-    if !pinned_block.is_empty() {
-        let _ = writeln!(out, "## Pinned Memories\n{pinned_block}");
-    }
-    if !skel_block.is_empty() {
-        if !pinned_block.is_empty() {
-            out.push('\n');
-        }
-        let _ = writeln!(out, "## Code Skeletons\n{}", skel_block.trim_end());
-    }
-    Ok((out.trim_end().to_owned(), pinned_ids))
-}
-
-fn pack_skeletons(
-    canon_root: &Path,
-    sorted_paths: &BTreeSet<String>,
     budget_tokens: usize,
-) -> Result<String, String> {
-    let targets = sorted_paths
-        .iter()
-        .map(|p| TargetSpec {
-            raw: std::ffi::OsString::from(p),
-            path: PathBuf::from(p),
-            symbol: None,
-        })
-        .collect();
-    let args = PackArgs {
-        targets,
-        callers: Vec::new(),
-        symbols: Vec::new(),
-        call_sites: Vec::new(),
-        since: None,
-        skeleton: true,
-        budget_tokens: u32::try_from(budget_tokens.clamp(1, 1_000_000)).unwrap_or(1_000_000),
-        format: PackFormat::Text,
-        root: Some(canon_root.to_path_buf()),
-    };
-    pack_in_process(&args, Instant::now() + PACK_DEADLINE)
-        .map_err(|e| format!("skeleton pack failed: {e}"))
-}
-
-pub(super) fn pack_code_section(
-    canon_root: &Path,
-    target_specs: &[TargetSpec],
-    blast: &BlastCallers,
-    since: Option<&str>,
-    budget_tokens: usize,
-) -> Result<String, String> {
-    let args = PackArgs {
-        targets: target_specs.to_vec(),
-        callers: blast.callers.iter().map(PathBuf::from).collect(),
-        symbols: blast.symbols.clone(),
-        call_sites: blast.call_sites.clone(),
-        since: since.map(str::to_owned),
-        skeleton: false,
-        budget_tokens: u32::try_from(budget_tokens.clamp(1, 1_000_000)).unwrap_or(1_000_000),
-        format: PackFormat::Text,
-        root: Some(canon_root.to_path_buf()),
-    };
-    pack_in_process(&args, Instant::now() + PACK_DEADLINE)
-        .map_err(|e| format!("code pack failed: {e}"))
-}
-
-fn format_pinned_memories(boot: &Value, budget_tokens: usize) -> (String, BTreeSet<String>) {
-    let Some(hot) = boot.pointer("/data/hot").and_then(Value::as_array) else {
-        return (String::new(), BTreeSet::new());
-    };
-    let mut rows: Vec<(String, String)> = hot
-        .iter()
+) -> (Section, BTreeSet<String>) {
+    let mut rows: Vec<(String, String)> = array_at(Some(boot), "/data/hot")
         .filter(|item| item.get("pinned").and_then(Value::as_bool) == Some(true))
-        .map(|item| {
-            let id = item.get("id").and_then(Value::as_str).unwrap_or("");
-            (id.to_owned(), format_memory_line(item))
-        })
+        .map(|item| (str_of(item, "id").to_owned(), format_memory_line(item)))
         .collect();
     rows.sort_by(|a, b| a.0.cmp(&b.0));
     let ids: BTreeSet<String> = rows
@@ -122,8 +35,11 @@ fn format_pinned_memories(boot: &Value, budget_tokens: usize) -> (String, BTreeS
         .filter(|(id, _)| !id.is_empty())
         .map(|(id, _)| id.clone())
         .collect();
-    let text = join_lines_within_budget(rows.into_iter().map(|(_, line)| line), budget_tokens);
-    (text, ids)
+    let mut section = lines_section(rows.into_iter().map(|(_, line)| line), budget_tokens);
+    if is_budget_error(Some(boot)) {
+        section.mark_budget_clipped();
+    }
+    (section, ids)
 }
 
 pub(super) fn format_hot_memories(
@@ -131,35 +47,31 @@ pub(super) fn format_hot_memories(
     impact: Option<&Value>,
     exclude_ids: &BTreeSet<String>,
     budget_tokens: usize,
-) -> String {
+) -> Section {
     let mut seen = exclude_ids.clone();
     let mut lines = Vec::new();
-    for item in boot
-        .pointer("/data/hot")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
+    for item in array_at(Some(boot), "/data/hot") {
         if item.get("pinned").and_then(Value::as_bool) == Some(true) {
             continue;
         }
         push_unique_memory(item, &mut seen, &mut lines);
     }
-    let impact_mems = impact
-        .and_then(|v| v.pointer("/data/items"))
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+    let impact_mems = array_at(impact, "/data/items")
         .filter_map(|entry| entry.get("memories").and_then(Value::as_array))
         .flatten();
     for mem in impact_mems {
         push_unique_memory(mem, &mut seen, &mut lines);
     }
-    join_lines_within_budget(lines.into_iter(), budget_tokens)
+    let mut section = lines_section(lines.into_iter(), budget_tokens);
+    // The boot packet itself drops unpinned memories first when it runs out of budget.
+    if is_truncated_packet(Some(boot)) || is_budget_error(Some(boot)) {
+        section.mark_budget_clipped();
+    }
+    section
 }
 
 fn push_unique_memory(item: &Value, seen: &mut BTreeSet<String>, lines: &mut Vec<String>) {
-    let id = item.get("id").and_then(Value::as_str).unwrap_or("");
+    let id = str_of(item, "id");
     if !id.is_empty() && seen.insert(id.to_owned()) {
         lines.push(format_memory_line(item));
     }
@@ -172,16 +84,8 @@ fn format_memory_line(item: &Value) -> String {
         .and_then(Value::as_str)
         .or_else(|| item.get("reason").and_then(Value::as_str))
         .unwrap_or("note");
-    let title = item
-        .get("title")
-        .and_then(Value::as_str)
-        .map(collapse_ws)
-        .unwrap_or_default();
-    let text = item
-        .get("text")
-        .and_then(Value::as_str)
-        .map(collapse_ws)
-        .unwrap_or_default();
+    let title = collapse_ws(str_of(item, "title"));
+    let text = collapse_ws(str_of(item, "text"));
     if !title.is_empty() && !text.is_empty() && !text.starts_with(&title) {
         format!("- [{id}] ({kind}) {title}: {text}")
     } else if !text.is_empty() {
@@ -191,51 +95,102 @@ fn format_memory_line(item: &Value) -> String {
     }
 }
 
-pub(super) fn format_blast_summary(impact: Option<&Value>, budget_tokens: usize) -> String {
+/// Per-file caller and co-change lines followed by one deduplicated gate list.
+pub(super) fn format_blast_summary(impact: Option<&Value>, budget_tokens: usize) -> Section {
     let mut lines = Vec::new();
-    for item in impact
-        .and_then(|v| v.pointer("/data/items"))
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        append_blast_item_lines(item, &mut lines);
+    let partial = is_truncated_packet(impact);
+    if partial {
+        lines
+            .push("- note: impact packet truncated; caller/co-change lists are partial".to_owned());
     }
-    join_lines_within_budget(lines.into_iter(), budget_tokens)
+    let mut capped = false;
+    for item in array_at(impact, "/data/items") {
+        capped |= append_blast_item_lines(item, &mut lines);
+    }
+    append_gate_lines(impact, &mut lines);
+    let mut section = lines_section(lines.into_iter(), budget_tokens);
+    section.truncated |= partial || capped;
+    if is_budget_error(impact) {
+        section.mark_budget_clipped();
+    }
+    section
 }
 
-fn append_blast_item_lines(item: &Value, lines: &mut Vec<String>) {
+/// Returns true when a display cap left out callers or co-changed files.
+fn append_blast_item_lines(item: &Value, lines: &mut Vec<String>) -> bool {
     let path = item.get("path").and_then(Value::as_str).unwrap_or("?");
-    let callers_n = item
-        .get("callers")
-        .and_then(Value::as_array)
-        .map_or(0, Vec::len);
-    let co_changed: Vec<&str> = item
-        .get("coChanged")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+    let callers: Vec<&Value> = array_at(Some(item), "/callers").collect();
+    let co_changed: Vec<String> = array_at(Some(item), "/coChanged")
         .filter_map(|c| c.get("path").and_then(Value::as_str))
-        .take(5)
+        .map(str::to_owned)
         .collect();
-    let mut line = format!("- {path}: callers={callers_n}");
+    let mut line = format!("- {path}: direct_callers={}", callers.len());
+    if let Some(status) = item.get("cacheStatus").and_then(Value::as_str)
+        && status != "fresh"
+    {
+        let _ = write!(line, " index={status}");
+    }
     if !co_changed.is_empty() {
-        let _ = write!(line, " co_changed=[{}]", co_changed.join(", "));
+        let _ = write!(
+            line,
+            " git_co_changed=[{}]",
+            capped_list(&co_changed, MAX_CO_CHANGED)
+        );
     }
     lines.push(line);
-    for gate in item
-        .get("gates")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .take(4)
+    if !callers.is_empty() {
+        let refs: Vec<String> = callers.iter().map(|c| caller_ref(c)).collect();
+        lines.push(format!(
+            "  callers: {}",
+            capped_list(&refs, MAX_CALLER_REFS)
+        ));
+    }
+    callers.len() > MAX_CALLER_REFS || co_changed.len() > MAX_CO_CHANGED
+}
+
+fn capped_list(items: &[String], cap: usize) -> String {
+    let mut out = items[..items.len().min(cap)].join(", ");
+    if items.len() > cap {
+        let _ = write!(out, " (+{} more)", items.len() - cap);
+    }
+    out
+}
+
+/// `path:line(symbol)`, dropping whichever parts the index did not record.
+fn caller_ref(caller: &Value) -> String {
+    let mut out = caller
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or("?")
+        .to_owned();
+    if let Some(line) = caller.get("line").and_then(Value::as_u64)
+        && line > 0
     {
-        if let Some(cmd) = gate.get("command").and_then(Value::as_str) {
-            let sev = gate
-                .get("severity")
-                .and_then(Value::as_str)
-                .unwrap_or("required");
-            lines.push(format!("  gate({sev}): {cmd}"));
+        let _ = write!(out, ":{line}");
+    }
+    let symbol = str_of(caller, "symbol");
+    if !symbol.is_empty() {
+        let _ = write!(out, "({symbol})");
+    }
+    out
+}
+
+/// Every distinct `(severity, command)` once, in order of first appearance.
+fn append_gate_lines(impact: Option<&Value>, lines: &mut Vec<String>) {
+    let mut seen = BTreeSet::new();
+    let gates = array_at(impact, "/data/items")
+        .filter_map(|item| item.get("gates").and_then(Value::as_array))
+        .flatten();
+    for gate in gates {
+        let Some(cmd) = gate.get("command").and_then(Value::as_str) else {
+            continue;
+        };
+        let severity = gate
+            .get("severity")
+            .and_then(Value::as_str)
+            .unwrap_or("required");
+        if seen.insert((severity, cmd)) {
+            lines.push(format!("- gate({severity}): {cmd}"));
         }
     }
 }
@@ -247,11 +202,7 @@ pub(super) fn extract_blast_callers(
 ) -> BlastCallers {
     let mut caller_lines: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
     let mut symbols = BTreeSet::new();
-    let callers_iter = impact
-        .and_then(|v| v.pointer("/data/items"))
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+    let callers_iter = array_at(impact, "/data/items")
         .filter_map(|item| item.get("callers").and_then(Value::as_array))
         .flatten();
     for caller in callers_iter {
@@ -264,10 +215,9 @@ pub(super) fn extract_blast_callers(
         if target_files.contains(&rel) {
             continue;
         }
-        if let Some(sym) = caller.get("symbol").and_then(Value::as_str)
-            && !sym.is_empty()
-        {
-            symbols.insert(sym.to_owned());
+        let symbol = str_of(caller, "symbol");
+        if !symbol.is_empty() {
+            symbols.insert(symbol.to_owned());
         }
         let entry = caller_lines.entry(rel).or_default();
         if let Some(line) = caller.get("line").and_then(Value::as_u64)
@@ -311,60 +261,128 @@ pub(super) fn confine_existing_file(raw: &Path, canon_root: &Path) -> Option<Str
     )
 }
 
-pub(super) fn assemble_dynamic(packed_code: &str, hot: &str, blast: &str) -> String {
-    let mut out = String::from("=== DYNAMIC CONTEXT ===\n");
-    if !packed_code.trim().is_empty() {
-        let _ = writeln!(out, "## Packed Code\n{}", packed_code.trim_end());
-    }
-    if !hot.trim().is_empty() {
-        let _ = writeln!(out, "\n## Hot Memories\n{}", hot.trim_end());
-    }
-    if !blast.trim().is_empty() {
-        let _ = writeln!(out, "\n## Blast Radius\n{}", blast.trim_end());
-    }
-    out.trim_end().to_owned()
-}
-
-pub(super) fn join_prelude_and_dynamic(prelude: &str, dynamic: &str) -> String {
-    let mut out = String::new();
-    if !prelude.is_empty() {
-        out.push_str(prelude);
-    }
-    if !dynamic.is_empty() {
-        if !out.is_empty() {
-            out.push_str("\n\n");
-        }
-        out.push_str(dynamic);
-    }
-    if !out.is_empty() {
-        out.push('\n');
-    }
-    out
-}
-
-pub(super) fn trim_to_token_budget(text: &str, budget_tokens: usize) -> String {
-    join_lines_within_budget(text.lines().map(str::to_owned), budget_tokens)
-}
-
-fn join_lines_within_budget(lines: impl Iterator<Item = String>, budget_tokens: usize) -> String {
-    if budget_tokens == 0 {
-        return String::new();
-    }
-    let mut out = String::new();
+/// Keep whole leading lines that fit `budget_tokens`; report any that did not.
+fn lines_section(lines: impl Iterator<Item = String>, budget_tokens: usize) -> Section {
+    let mut section = Section {
+        cap: budget_tokens,
+        ..Section::default()
+    };
     for line in lines {
-        let sep = usize::from(!out.is_empty());
-        let next = out.len().saturating_add(sep).saturating_add(line.len());
+        let sep = usize::from(!section.text.is_empty());
+        let next = section.text.len().saturating_add(sep + line.len());
         if next.div_ceil(4) > budget_tokens {
+            section.mark_budget_clipped();
             break;
         }
-        if !out.is_empty() {
-            out.push('\n');
+        if !section.text.is_empty() {
+            section.text.push('\n');
         }
-        out.push_str(&line);
+        section.text.push_str(&line);
     }
-    out
+    section
+}
+
+fn array_at<'a>(value: Option<&'a Value>, pointer: &str) -> impl Iterator<Item = &'a Value> {
+    value
+        .and_then(|v| v.pointer(pointer))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+}
+
+fn str_of<'a>(item: &'a Value, key: &str) -> &'a str {
+    item.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
+fn is_truncated_packet(packet: Option<&Value>) -> bool {
+    packet
+        .and_then(|v| v.get("truncated"))
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
+fn is_budget_error(packet: Option<&Value>) -> bool {
+    packet
+        .and_then(|v| v.pointer("/error/code"))
+        .and_then(Value::as_str)
+        == Some("budget_too_small")
 }
 
 fn collapse_ws(raw: &str) -> String {
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn gate(severity: &str, command: &str) -> Value {
+        json!({ "severity": severity, "command": command })
+    }
+
+    #[test]
+    fn gates_dedupe_by_severity_and_command_in_first_appearance_order() {
+        let impact = json!({ "ok": true, "data": { "items": [
+            { "path": "a.rs", "gates": [gate("required", "fmt"), gate("required", "test -p a")] },
+            { "path": "b.rs", "gates": [
+                gate("required", "fmt"), gate("warning", "fmt"), gate("required", "test -p b"),
+            ] },
+        ] } });
+        let section = format_blast_summary(Some(&impact), 1000);
+        assert_eq!(
+            section.text,
+            "- a.rs: direct_callers=0\n- b.rs: direct_callers=0\n\
+             - gate(required): fmt\n- gate(required): test -p a\n\
+             - gate(warning): fmt\n- gate(required): test -p b"
+        );
+        assert!(!section.truncated);
+    }
+
+    #[test]
+    fn caller_overflow_partial_packets_and_stale_indexes_are_explicit() {
+        let callers: Vec<Value> = (1..=7)
+            .map(|n| json!({ "path": format!("c{n}.rs"), "line": n, "symbol": "f" }))
+            .collect();
+        let impact = json!({ "ok": true, "truncated": true, "data": { "items": [
+            { "path": "a.rs", "cacheStatus": "stale", "callers": callers },
+        ] } });
+        let section = format_blast_summary(Some(&impact), 1000);
+        assert!(
+            section.text.contains("impact packet truncated"),
+            "{}",
+            section.text
+        );
+        assert!(
+            section.text.contains("direct_callers=7 index=stale"),
+            "{}",
+            section.text
+        );
+        assert!(
+            section.text.contains("c5.rs:5(f) (+2 more)"),
+            "{}",
+            section.text
+        );
+        assert!(!section.text.contains("c6.rs"), "{}", section.text);
+        assert!(section.truncated);
+        assert!(
+            !section.budget_clipped,
+            "a display cap is not a budget loss"
+        );
+    }
+
+    #[test]
+    fn budget_loss_is_recorded_on_memory_and_blast_sections() {
+        let boot = json!({ "ok": true, "truncated": true, "data": { "hot": [] } });
+        let hot = format_hot_memories(&boot, None, &BTreeSet::new(), 100);
+        assert!(hot.truncated && hot.budget_clipped);
+
+        let failed = json!({ "ok": false, "error": { "code": "budget_too_small" } });
+        let (pinned, _) = format_pinned_memories(&failed, 100);
+        assert!(pinned.truncated);
+
+        let impact = json!({ "data": { "items": [{ "path": "a.rs" }] } });
+        let blast = format_blast_summary(Some(&impact), 1);
+        assert!(blast.text.is_empty() && blast.budget_clipped);
+    }
 }

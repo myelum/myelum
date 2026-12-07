@@ -1,0 +1,323 @@
+//! Shared packet builder behind `myelum context` and `preflight --pack`.
+//!
+//! Target files appear only under `## Packed Code`. The prelude's `## Code Skeletons` holds just
+//! the opt-in `--skeleton` companions, and those are left out of the packed caller sections so no
+//! skeleton is ever emitted twice (their call sites stay listed under `## Blast Radius`).
+
+use std::collections::BTreeSet;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+use engram_lens::{CallSiteLines, TargetSpec, estimate_tokens};
+use serde_json::{Value, json};
+
+use crate::context::ContextBuildParams;
+use crate::context_format::{
+    BlastCallers, confine_existing_file, extract_blast_callers, format_blast_summary,
+    format_hot_memories, format_pinned_memories,
+};
+use crate::context_hints::{HintInput, expand_hints};
+use crate::context_ledger::{
+    Assembled, Section, Sections, assemble, dynamic_framing_tokens, render_prelude,
+};
+use crate::context_pack::{PackReport, PackRequest};
+
+/// Validated, root-confined request inputs.
+struct Inputs {
+    root: PathBuf,
+    budget: usize,
+    specs: Vec<TargetSpec>,
+    target_files: BTreeSet<String>,
+    companions: BTreeSet<String>,
+}
+
+struct Prelude {
+    text: String,
+    pinned: Section,
+    pinned_ids: BTreeSet<String>,
+    skeletons: Section,
+    skeleton_report: PackReport,
+}
+
+struct Tail {
+    code: Section,
+    code_report: PackReport,
+    hot: Section,
+    blast: Section,
+}
+
+/// Assemble a byte-stable prelude + dynamic context packet strictly within `budget_tokens`.
+pub fn build_context_from_memory(params: &ContextBuildParams<'_>) -> Result<Value, String> {
+    let inputs = resolve_inputs(params)?;
+    let blast = extract_blast_callers(params.impact, &inputs.root, &inputs.target_files);
+    let prelude = build_prelude(&inputs, params.boot)?;
+    let tail = build_tail(&inputs, params, &blast, &prelude)?;
+    let sections = Sections {
+        pinned: prelude.pinned,
+        skeletons: prelude.skeletons,
+        code: tail.code,
+        hot: tail.hot,
+        blast: tail.blast,
+    };
+    let packet = assemble(prelude.text, sections, inputs.budget);
+    let mut report = tail.code_report;
+    // The last-resort trim cuts below the packer, so it cannot be attributed to single files.
+    if packet.final_trimmed && packet.sections.code.text != report.text {
+        report.degraded_targets = inputs.target_files.iter().cloned().collect();
+    }
+    let hints = context_hints(
+        &packet,
+        &inputs,
+        params.since,
+        &report,
+        &prelude.skeleton_report,
+    );
+    let mut payload = context_payload(params, &blast, &packet, &report);
+    payload["targets"] = json!(inputs.target_files);
+    payload["expand_hints"] = json!(hints);
+    Ok(payload)
+}
+
+fn resolve_inputs(params: &ContextBuildParams<'_>) -> Result<Inputs, String> {
+    let root = params
+        .root
+        .canonicalize()
+        .map_err(|e| format!("failed to canonicalize root {}: {e}", params.root.display()))?;
+    let specs = parse_target_specs(params.paths)?;
+    let target_files = resolve_confined_targets(&specs, &root)?;
+    let companions = resolve_companions(params.skeletons, &root, &target_files)?;
+    Ok(Inputs {
+        budget: params.budget_tokens.max(1),
+        root,
+        specs,
+        target_files,
+        companions,
+    })
+}
+
+/// Pinned memories plus path-sorted companion skeletons; nothing volatile may reach this.
+fn build_prelude(inputs: &Inputs, boot: &Value) -> Result<Prelude, String> {
+    let (pinned, pinned_ids) = format_pinned_memories(boot, inputs.budget / 5);
+    let mut skeletons = Section::default();
+    let mut skeleton_report = PackReport::default();
+    if !inputs.companions.is_empty() {
+        let targets: Vec<TargetSpec> = inputs.companions.iter().map(|p| file_spec(p)).collect();
+        let request = PackRequest {
+            label: "code skeletons",
+            root: &inputs.root,
+            targets: &targets,
+            symbols: &[],
+            call_sites: &[],
+            since: None,
+            skeleton: true,
+        };
+        skeletons.cap = inputs.budget / 4;
+        skeleton_report = request.pack(skeletons.cap)?;
+        skeletons.text.clone_from(&skeleton_report.text);
+        if skeleton_report.budget_clipped() {
+            skeletons.mark_budget_clipped();
+        }
+    }
+    Ok(Prelude {
+        text: render_prelude(&pinned.text, &skeletons.text),
+        pinned,
+        pinned_ids,
+        skeletons,
+        skeleton_report,
+    })
+}
+
+/// Hot memories and blast radius reserve 30% of what is left and packed code gets all the rest;
+/// whatever code leaves unused flows back to a clipped blast radius, then clipped hot memories.
+fn build_tail(
+    inputs: &Inputs,
+    params: &ContextBuildParams<'_>,
+    blast: &BlastCallers,
+    prelude: &Prelude,
+) -> Result<Tail, String> {
+    let pool = inputs
+        .budget
+        .saturating_sub(estimate_tokens(&prelude.text))
+        .saturating_sub(dynamic_framing_tokens(inputs.budget))
+        .saturating_sub(1);
+    let tail_cap = pool.saturating_mul(30) / 100;
+    let hot_within =
+        |cap| format_hot_memories(params.boot, params.impact, &prelude.pinned_ids, cap);
+    let mut hot = hot_within(tail_cap / 2);
+    let mut summary = format_blast_summary(params.impact, tail_cap.saturating_sub(hot.used()));
+    let code_budget = pool
+        .saturating_sub(hot.used())
+        .saturating_sub(summary.used());
+    let call_sites: Vec<CallSiteLines> = blast
+        .call_sites
+        .iter()
+        .filter(|site| !inputs.companions.contains(&slashed(&site.path)))
+        .cloned()
+        .collect();
+    let request = PackRequest {
+        label: "packed code",
+        root: &inputs.root,
+        targets: &inputs.specs,
+        symbols: &blast.symbols,
+        call_sites: &call_sites,
+        since: params.since,
+        skeleton: false,
+    };
+    let code_report = request.pack(code_budget)?;
+    let mut spare = code_budget.saturating_sub(estimate_tokens(&code_report.text));
+    if summary.budget_clipped && spare > 0 {
+        let before = summary.used();
+        summary = format_blast_summary(params.impact, before.saturating_add(spare));
+        spare = spare.saturating_sub(summary.used().saturating_sub(before));
+    }
+    if hot.budget_clipped && spare > 0 {
+        hot = hot_within(hot.used().saturating_add(spare));
+    }
+    let mut code = Section {
+        text: code_report.text.clone(),
+        cap: pool
+            .saturating_sub(hot.used())
+            .saturating_sub(summary.used()),
+        ..Section::default()
+    };
+    if code_report.budget_clipped() {
+        code.mark_budget_clipped();
+    }
+    Ok(Tail {
+        code,
+        code_report,
+        hot,
+        blast: summary,
+    })
+}
+
+fn context_hints(
+    packet: &Assembled,
+    inputs: &Inputs,
+    since: Option<&str>,
+    code: &PackReport,
+    skeletons: &PackReport,
+) -> Vec<String> {
+    let specs: Vec<String> = inputs
+        .specs
+        .iter()
+        .filter_map(|spec| {
+            let file = confine_existing_file(&spec.path, &inputs.root)?;
+            Some(match &spec.symbol {
+                Some(symbol) => format!("{file}:{symbol}"),
+                None => file,
+            })
+        })
+        .collect();
+    let clipped_files: Vec<String> = [
+        &code.degraded_targets,
+        &skeletons.degraded_targets,
+        &code.omitted_callers,
+    ]
+    .into_iter()
+    .flatten()
+    .cloned()
+    .collect();
+    expand_hints(
+        packet,
+        &HintInput {
+            specs: &specs,
+            companions: &inputs.companions,
+            target_files: &inputs.target_files,
+            since,
+            clipped_files: &clipped_files,
+            code_full_tokens: code.full_tokens,
+            skeleton_full_tokens: skeletons.full_tokens,
+        },
+    )
+}
+
+fn context_payload(
+    params: &ContextBuildParams<'_>,
+    blast: &BlastCallers,
+    packet: &Assembled,
+    report: &PackReport,
+) -> Value {
+    let call_sites: Vec<Value> = blast
+        .call_sites
+        .iter()
+        .map(|cs| json!({ "path": slashed(&cs.path), "lines": cs.lines }))
+        .collect();
+    let mut ledger = packet.ledger_json();
+    ledger["sections"]["packed_code"]["folded_items"] = json!(report.folded_items);
+    ledger["sections"]["packed_code"]["raw_tokens"] = json!(report.raw_tokens);
+    json!({
+        "ok": true,
+        "schema": "myelum.context.v1",
+        "budget_tokens": packet.requested,
+        "emitted_tokens": estimate_tokens(&packet.text),
+        "prelude_tokens": estimate_tokens(&packet.prelude),
+        "dynamic_tokens": estimate_tokens(&packet.dynamic),
+        "truncated": packet.truncated(),
+        "degraded_targets": report.degraded_targets,
+        "omitted_callers": report.omitted_callers,
+        "budget_ledger": ledger,
+        "callers": blast.callers,
+        "call_sites": call_sites,
+        "prelude": packet.prelude,
+        "dynamic": packet.dynamic,
+        "text": packet.text,
+        "boot_ok": params.boot.get("ok").and_then(Value::as_bool) == Some(true),
+        "impact_ok": params.impact.and_then(|v| v.get("ok")).and_then(Value::as_bool) == Some(true),
+        "elapsed_ms": params.elapsed_ms,
+    })
+}
+
+fn file_spec(path: &str) -> TargetSpec {
+    TargetSpec {
+        raw: OsString::from(path),
+        path: PathBuf::from(path),
+        symbol: None,
+    }
+}
+
+fn slashed(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn parse_target_specs(raw_paths: &[String]) -> Result<Vec<TargetSpec>, String> {
+    raw_paths
+        .iter()
+        .map(|raw| TargetSpec::from_str(raw))
+        .collect()
+}
+
+fn resolve_confined_targets(
+    specs: &[TargetSpec],
+    canon_root: &Path,
+) -> Result<BTreeSet<String>, String> {
+    let mut files = BTreeSet::new();
+    for spec in specs {
+        let rel = confine_existing_file(&spec.path, canon_root).ok_or_else(|| {
+            format!(
+                "target path '{}' does not exist inside root",
+                spec.raw.to_string_lossy()
+            )
+        })?;
+        files.insert(rel);
+    }
+    Ok(files)
+}
+
+/// Root-confined, path-sorted companions that are not already targets.
+fn resolve_companions(
+    raw_paths: &[String],
+    canon_root: &Path,
+    target_files: &BTreeSet<String>,
+) -> Result<BTreeSet<String>, String> {
+    let mut files = BTreeSet::new();
+    for raw in raw_paths {
+        let rel = confine_existing_file(Path::new(raw), canon_root)
+            .ok_or_else(|| format!("skeleton path '{raw}' does not exist inside root"))?;
+        if !target_files.contains(&rel) {
+            files.insert(rel);
+        }
+    }
+    Ok(files)
+}

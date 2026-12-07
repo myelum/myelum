@@ -1,0 +1,134 @@
+//! Actionable `expand_hints` for a truncated `myelum.context.v1` packet.
+//!
+//! Commands use root-relative paths only (no absolute or home paths) and run from the root.
+
+use std::collections::BTreeSet;
+
+use engram_lens::estimate_tokens;
+
+use crate::context_ledger::{Assembled, dynamic_framing_tokens};
+
+const MAX_READ_HINTS: usize = 5;
+const MAX_BUDGET: usize = 1_000_000;
+/// Slack over the unbounded pack size for the packer's footer and caller reservations.
+const PACK_SLACK_TOKENS: usize = 48;
+
+/// What the caller asked for, plus what had to be left out.
+pub(super) struct HintInput<'a> {
+    /// Root-relative `path` or `path:symbol` specs, in request order.
+    pub specs: &'a [String],
+    pub companions: &'a BTreeSet<String>,
+    pub target_files: &'a BTreeSet<String>,
+    pub since: Option<&'a str>,
+    /// Files whose packed content was degraded or omitted.
+    pub clipped_files: &'a [String],
+    pub code_full_tokens: usize,
+    pub skeleton_full_tokens: usize,
+}
+
+pub(super) fn expand_hints(packet: &Assembled, input: &HintInput<'_>) -> Vec<String> {
+    if !packet.truncated() {
+        return Vec::new();
+    }
+    let sections = &packet.sections;
+    let budget = suggested_budget(packet, input);
+    let mut hints = Vec::new();
+    if sections.any_budget_clipped() && budget > packet.requested {
+        hints.push(rerun_command(input, budget));
+    }
+    let mut seen = BTreeSet::new();
+    hints.extend(
+        input
+            .clipped_files
+            .iter()
+            .filter(|path| seen.insert(path.as_str()))
+            .take(MAX_READ_HINTS)
+            .map(|path| format!("myelum lens read {}", quote(path))),
+    );
+    if sections.pinned.truncated || sections.hot.truncated {
+        hints.push(format!("myelum boot --budget {budget}"));
+    }
+    if sections.blast.truncated {
+        let paths: Vec<String> = input.target_files.iter().map(|p| quote(p)).collect();
+        hints.push(format!(
+            "myelum impact --blast --budget 8000 {}",
+            paths.join(" ")
+        ));
+    }
+    hints
+}
+
+/// Round up to the next 100 a budget large enough for whatever the budget clipped.
+fn suggested_budget(packet: &Assembled, input: &HintInput<'_>) -> usize {
+    let sections = &packet.sections;
+    let requested = packet.requested;
+    let mut need = requested.saturating_add(100);
+    if sections.code.budget_clipped {
+        // Packed code is guaranteed at least 70% of what the prelude and framing leave over.
+        let code = input
+            .code_full_tokens
+            .saturating_add(PACK_SLACK_TOKENS)
+            .saturating_mul(10)
+            .div_ceil(7);
+        let fixed = estimate_tokens(&packet.prelude)
+            .saturating_add(dynamic_framing_tokens(requested))
+            .saturating_add(1);
+        need = need.max(code.saturating_add(fixed));
+    }
+    if sections.skeletons.budget_clipped {
+        let skeletons = input.skeleton_full_tokens.saturating_add(PACK_SLACK_TOKENS);
+        need = need.max(skeletons.saturating_mul(4));
+    }
+    if sections.pinned.budget_clipped
+        || sections.hot.budget_clipped
+        || sections.blast.budget_clipped
+    {
+        need = need.max(requested.saturating_mul(2));
+    }
+    need.div_ceil(100).saturating_mul(100).min(MAX_BUDGET)
+}
+
+fn rerun_command(input: &HintInput<'_>, budget: usize) -> String {
+    let mut parts = vec!["myelum context".to_owned()];
+    parts.extend(input.specs.iter().map(|s| format!("--path {}", quote(s))));
+    if let Some(rev) = input.since {
+        parts.push(format!("--since {}", quote(rev)));
+    }
+    parts.extend(
+        input
+            .companions
+            .iter()
+            .map(|p| format!("--skeleton {}", quote(p))),
+    );
+    parts.push(format!("--budget {budget}"));
+    parts.join(" ")
+}
+
+/// POSIX single-quote anything outside a conservative safe set.
+fn quote(raw: &str) -> String {
+    let safe = !raw.is_empty()
+        && raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_./:@%+=,-".contains(c));
+    if safe {
+        raw.to_owned()
+    } else {
+        format!("'{}'", raw.replace('\'', "'\\''"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quote_leaves_safe_specs_and_escapes_the_rest() {
+        assert_eq!(
+            quote("src/lib.rs:Engine::start"),
+            "src/lib.rs:Engine::start"
+        );
+        assert_eq!(quote("my dir/a.rs"), "'my dir/a.rs'");
+        assert_eq!(quote("a'b;rm.rs"), "'a'\\''b;rm.rs'");
+        assert_eq!(quote(""), "''");
+    }
+}
