@@ -17,16 +17,38 @@ pub(crate) use crate::param_profiles::{
 use crate::types::{Answer, AnswerValue, DecisionResponse, Question};
 use crate::wire::WireInput;
 
+const MEMORY_SCORE_RUBRIC: [&str; 4] = [
+    "0: irrelevant to the task",
+    "1: tangential background",
+    "2: directly relevant context or constraint",
+    "3: critical invariant, bug, or requirement for the task",
+];
+
+const PLAYBOOK_SCORE_RUBRIC: [&str; 4] = [
+    "0: irrelevant to this task brief",
+    "1: tangential or unnecessary for this brief",
+    "2: directly helpful playbook for this brief",
+    "3: essential playbook directly matching this brief's core risk or workflow",
+];
+
+const DECISION_MAX_TOKENS_MIN: usize = 256;
+const DECISION_MAX_TOKENS_MAX: usize = 2048;
+const DECISION_TOKENS_PER_QUESTION: usize = 64;
+const DECISION_TOKENS_OVERHEAD: usize = 128;
+
 const DECISION_SYSTEM_PROMPT: &str = "\
 You are a deterministic structured decision evaluator. \
 Evaluate every listed question against the provided Input and return ONLY a single valid JSON object \
 with the exact shape {\"answers\":[...]}. Do not include commentary or markdown.\n\
 Rules per question kind:\n\
-- yes_no: {\"id\": <int>, \"yes\": true|false, \"prob\": <float 0.0..=1.0>}. \
+- yes_no: {\"id\": \"<exact string id>\", \"yes\": true|false, \"prob\": <float 0.0..=1.0>}. \
 If yes is true, prob must be >= 0.5.\n\
-- choice: {\"id\": <int>, \"choice\": \"<exact option label>\", \"prob\": <float 0.0..=1.0>}.\n\
-- score: {\"id\": <int>, \"score\": <float within [0, max_level]>}.\n\
-Include exactly one entry per question id.";
+- choice: {\"id\": \"<exact string id>\", \"choice\": \"<exact option label>\", \"prob\": <float 0.0..=1.0>}.\n\
+- score: {\"id\": \"<exact string id>\", \"score\": <float within [0, max_level]>}.\n\
+Standard score rubrics (referenced by \"rubric\" in questions):\n\
+- memory_relevance: [\"0: irrelevant to the task\", \"1: tangential background\", \"2: directly relevant context or constraint\", \"3: critical invariant, bug, or requirement for the task\"]\n\
+- playbook_relevance: [\"0: irrelevant to this task brief\", \"1: tangential or unnecessary for this brief\", \"2: directly helpful playbook for this brief\", \"3: essential playbook directly matching this brief's core risk or workflow\"]\n\
+Return the exact string \"id\" for every question; include exactly one entry per question id.";
 
 /// Derive `<base_url>/chat/completions` for an OpenAI-compatible server.
 pub fn derive_openai_compat_chat_url(base_url: &str) -> String {
@@ -62,6 +84,12 @@ pub(crate) fn build_decision_chat_payload(
         "response_format".to_owned(),
         json!({ "type": "json_object" }),
     );
+    let max_tokens = questions
+        .len()
+        .saturating_mul(DECISION_TOKENS_PER_QUESTION)
+        .saturating_add(DECISION_TOKENS_OVERHEAD)
+        .clamp(DECISION_MAX_TOKENS_MIN, DECISION_MAX_TOKENS_MAX);
+    body.insert("max_tokens".to_owned(), json!(max_tokens));
     apply_model_params(&mut body, model, is_openrouter_target(target_url));
     serde_json::to_vec(&Value::Object(body))
         .map_err(|err| format!("failed to serialize openai-compatible decision request: {err}"))
@@ -108,13 +136,12 @@ pub(crate) fn parse_decision_chat_response(
         .and_then(Value::as_array)
         .ok_or_else(|| "openai-compatible decision JSON missing 'answers' array".to_owned())?;
 
-    let ordered_keys: Vec<&String> = questions.keys().collect();
     let mut answers = BTreeMap::new();
     for entry in raw_answers {
         let obj = entry
             .as_object()
             .ok_or_else(|| "openai-compatible answer entry must be a JSON object".to_owned())?;
-        let qid = resolve_answer_qid(obj.get("id"), &ordered_keys, questions)?;
+        let qid = resolve_answer_qid(obj.get("id"), questions)?;
         if answers.contains_key(&qid) {
             return Err("duplicate answer id in model response".to_owned());
         }
@@ -196,16 +223,51 @@ fn extract_text_input(content: &WireInput) -> Result<String, String> {
     }
 }
 
+fn matches_static_rubric(criteria: &[String], expected: &[&str]) -> bool {
+    criteria.len() == expected.len()
+        && criteria
+            .iter()
+            .zip(expected.iter())
+            .all(|(actual, exp)| actual == exp)
+}
+
+fn static_rubric_name(criteria: &[String]) -> Option<&'static str> {
+    if matches_static_rubric(criteria, &MEMORY_SCORE_RUBRIC) {
+        Some("memory_relevance")
+    } else if matches_static_rubric(criteria, &PLAYBOOK_SCORE_RUBRIC) {
+        Some("playbook_relevance")
+    } else {
+        None
+    }
+}
+
 fn render_decision_user_prompt(input_text: &str, questions: &BTreeMap<String, Question>) -> String {
+    let mut custom_counts: BTreeMap<&[String], usize> = BTreeMap::new();
+    for spec in questions.values() {
+        if let Question::Score { criteria, .. } = spec
+            && static_rubric_name(criteria).is_none()
+        {
+            *custom_counts.entry(criteria.as_slice()).or_insert(0) += 1;
+        }
+    }
+    let mut hoisted_custom: BTreeMap<&[String], String> = BTreeMap::new();
+    let mut hoisted_defs = Map::new();
+    for (criteria, count) in custom_counts {
+        if count >= 2 {
+            let name = format!("custom_rubric_{}", hoisted_custom.len() + 1);
+            hoisted_defs.insert(name.clone(), json!(criteria));
+            hoisted_custom.insert(criteria, name);
+        }
+    }
+
     let specs: Vec<Value> = questions
         .iter()
-        .enumerate()
-        .map(|(idx, (qid, spec))| match spec {
+        .map(|(qid, spec)| match spec {
             Question::Noul {
                 instructions,
                 criteria,
             } => json!({
-                "id": idx, "key": qid, "kind": "yes_no",
+                "id": qid, "kind": "yes_no",
                 "prompt": instructions, "criteria": criteria,
             }),
             Question::Choice {
@@ -214,23 +276,42 @@ fn render_decision_user_prompt(input_text: &str, questions: &BTreeMap<String, Qu
             } => {
                 let options: Vec<&String> = criteria.keys().collect();
                 json!({
-                    "id": idx, "key": qid, "kind": "choice",
+                    "id": qid, "kind": "choice",
                     "prompt": instructions, "options": options, "criteria": criteria,
                 })
             }
             Question::Score {
                 instructions,
                 criteria,
-            } => json!({
-                "id": idx, "key": qid, "kind": "score",
-                "prompt": instructions,
-                "range": [0, criteria.len().saturating_sub(1)],
-                "levels": criteria,
-            }),
+            } => {
+                let range = [0, criteria.len().saturating_sub(1)];
+                if let Some(rubric) = static_rubric_name(criteria) {
+                    json!({
+                        "id": qid, "kind": "score",
+                        "prompt": instructions, "range": range, "rubric": rubric,
+                    })
+                } else if let Some(rubric) = hoisted_custom.get(criteria.as_slice()) {
+                    json!({
+                        "id": qid, "kind": "score",
+                        "prompt": instructions, "range": range, "rubric": rubric,
+                    })
+                } else {
+                    json!({
+                        "id": qid, "kind": "score",
+                        "prompt": instructions, "range": range, "levels": criteria,
+                    })
+                }
+            }
         })
         .collect();
     let questions_json = serde_json::to_string(&specs).unwrap_or_else(|_| "[]".to_owned());
-    format!("Input:\n{input_text}\n\nQuestions:\n{questions_json}")
+    if hoisted_defs.is_empty() {
+        format!("Input:\n{input_text}\n\nQuestions:\n{questions_json}")
+    } else {
+        let rubrics_json =
+            serde_json::to_string(&Value::Object(hoisted_defs)).unwrap_or_else(|_| "{}".to_owned());
+        format!("Input:\n{input_text}\n\nRubrics:\n{rubrics_json}\n\nQuestions:\n{questions_json}")
+    }
 }
 
 fn strip_markdown_json_fence(raw: &str) -> &str {
@@ -249,30 +330,16 @@ fn strip_markdown_json_fence(raw: &str) -> &str {
 
 fn resolve_answer_qid(
     raw_id: Option<&Value>,
-    ordered_keys: &[&String],
     questions: &BTreeMap<String, Question>,
 ) -> Result<String, String> {
     let id_val = raw_id.ok_or_else(|| "openai-compatible answer entry missing 'id'".to_owned())?;
-    if let Some(idx) = id_val.as_u64() {
-        let i =
-            usize::try_from(idx).map_err(|_| "unknown answer id in model response".to_owned())?;
-        return ordered_keys
-            .get(i)
-            .map(|k| (*k).clone())
-            .ok_or_else(|| "unknown answer id in model response".to_owned());
+    let Some(s) = id_val.as_str() else {
+        return Err("openai-compatible answer 'id' must be an exact question string id".to_owned());
+    };
+    if questions.contains_key(s) {
+        return Ok(s.to_owned());
     }
-    if let Some(s) = id_val.as_str() {
-        if questions.contains_key(s) {
-            return Ok(s.to_owned());
-        }
-        if let Ok(i) = s.parse::<usize>()
-            && let Some(key) = ordered_keys.get(i)
-        {
-            return Ok((*key).clone());
-        }
-        return Err("unknown answer id in model response".to_owned());
-    }
-    Err("openai-compatible answer 'id' must be an integer or string".to_owned())
+    Err("unknown answer id in model response".to_owned())
 }
 
 fn parse_typed_answer(spec: &Question, obj: &Map<String, Value>) -> Result<Answer, String> {

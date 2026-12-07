@@ -134,7 +134,10 @@ pub struct PreflightReport {
     pub findings: Vec<PreflightFinding>,
 }
 
-/// Returns the 4 canonical Terra R16/R18 blocking anti-patterns.
+/// Returns the 3 universal canonical blocking anti-patterns enabled by default.
+///
+/// Repo-specific rules such as `MISSING_CLOSE_LOCK` (`opt_in_sidecar_lock_rule`) are opt-in
+/// so arbitrary external repos do not receive false-positive blocking findings.
 #[must_use]
 pub fn builtin_antipattern_rules() -> Vec<AntipatternRule> {
     vec![
@@ -159,16 +162,6 @@ pub fn builtin_antipattern_rules() -> Vec<AntipatternRule> {
             source_round: "terra-r16".to_owned(),
         },
         AntipatternRule {
-            code: RULE_MISSING_CLOSE_LOCK.to_owned(),
-            path_glob: "src/store/**/*.rs".to_owned(),
-            tag: "wal-sidecars".to_owned(),
-            severity: AntipatternSeverity::Blocking,
-            pattern_kind: AntipatternKind::Regex,
-            pattern: BUILTIN_PAT_MISSING_CLOSE_LOCK.to_owned(),
-            message: "Raw Connection::open or SidecarKeeper::new outside sidecars.rs; use SidecarConnection with close.lock fencing (INV-3e66e624).".to_owned(),
-            source_round: "terra-r16".to_owned(),
-        },
-        AntipatternRule {
             code: RULE_UTF8_BYTE_SLICE.to_owned(),
             path_glob: "**/*.rs".to_owned(),
             tag: "utf8-safety".to_owned(),
@@ -179,6 +172,22 @@ pub fn builtin_antipattern_rules() -> Vec<AntipatternRule> {
             source_round: "terra-r18".to_owned(),
         },
     ]
+}
+
+/// Returns the opt-in `MISSING_CLOSE_LOCK` anti-pattern rule for repos enforcing `close.lock`
+/// sidecar fencing on SQLite opens.
+#[must_use]
+pub fn opt_in_sidecar_lock_rule() -> AntipatternRule {
+    AntipatternRule {
+        code: RULE_MISSING_CLOSE_LOCK.to_owned(),
+        path_glob: "src/store/**/*.rs".to_owned(),
+        tag: "wal-sidecars".to_owned(),
+        severity: AntipatternSeverity::Blocking,
+        pattern_kind: AntipatternKind::Regex,
+        pattern: BUILTIN_PAT_MISSING_CLOSE_LOCK.to_owned(),
+        message: "Raw Connection::open or SidecarKeeper::new outside sidecars.rs; use SidecarConnection with close.lock fencing (INV-3e66e624).".to_owned(),
+        source_round: "terra-r16".to_owned(),
+    }
 }
 
 /// Validates and secret-screens a user-defined anti-pattern rule before persistence.
@@ -464,11 +473,33 @@ mod tests {
             "+    let _p = \"/m",
             "nt/ExternalVol/data\";\n",
         );
-        let report = evaluate_preflight_diff(diff, &[]);
-        assert!(!report.passed);
-        assert_eq!(report.blocking_count, 4);
-        assert_eq!(report.checked_files, 3);
-        let codes: Vec<&str> = report.findings.iter().map(|f| f.code.as_str()).collect();
+        let default_report = evaluate_preflight_diff(diff, &[]);
+        assert!(!default_report.passed);
+        assert_eq!(default_report.blocking_count, 3);
+        assert_eq!(default_report.checked_files, 3);
+        let default_codes: Vec<&str> = default_report
+            .findings
+            .iter()
+            .map(|f| f.code.as_str())
+            .collect();
+        assert_eq!(
+            default_codes,
+            vec![
+                RULE_HARDCODED_LOCAL_PATH,
+                RULE_HTTP_BODY_LEAK,
+                RULE_UTF8_BYTE_SLICE,
+            ]
+        );
+
+        let opt_in_report = evaluate_preflight_diff(diff, &[opt_in_sidecar_lock_rule()]);
+        assert!(!opt_in_report.passed);
+        assert_eq!(opt_in_report.blocking_count, 4);
+        assert_eq!(opt_in_report.checked_files, 3);
+        let codes: Vec<&str> = opt_in_report
+            .findings
+            .iter()
+            .map(|f| f.code.as_str())
+            .collect();
         assert_eq!(
             codes,
             vec![
@@ -655,5 +686,21 @@ diff --git a/src/eof.rs b/src/eof.rs
         assert_eq!(report.added_lines, 2);
         assert_eq!(report.blocking_count, 1);
         assert_eq!(report.findings[0].code, RULE_UTF8_BYTE_SLICE);
+    }
+
+    #[test]
+    fn external_repo_connection_open_does_not_fire_missing_close_lock_by_default() {
+        let diff = "\
+diff --git a/src/store/db.rs b/src/store/db.rs
+--- a/src/store/db.rs
++++ b/src/store/db.rs
+@@ -1,0 +1,1 @@
++    let _c = Connection::open(p)?;
+";
+        let report = evaluate_preflight_diff(diff, &[]);
+        assert!(
+            report.passed && report.blocking_count == 0,
+            "MISSING_CLOSE_LOCK must be opt-in rather than blocking arbitrary external repos: {report:?}"
+        );
     }
 }

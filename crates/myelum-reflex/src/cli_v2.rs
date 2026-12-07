@@ -7,6 +7,7 @@ use std::str::FromStr as _;
 use clap::Args;
 use serde_json::Value;
 
+use crate::egress::check_cwd_and_pwd_sentinel;
 use crate::secret::{expand_tilde, expand_tilde_path};
 use crate::{
     Client, ExtractOptions, ExtractSchema, MAX_EXTRACT_RAW_BYTES, MAX_ROUTE_BRIEF_BYTES,
@@ -163,7 +164,7 @@ pub fn check_command_no_egress(command: &Commands) -> SentinelCheck {
         }
     }
     match std::env::current_dir() {
-        Ok(cwd) => check_no_egress_sentinel(&cwd),
+        Ok(cwd) => check_cwd_and_pwd_sentinel(&cwd),
         Err(err) => SentinelCheck::Indeterminate {
             path: PathBuf::from("."),
             reason: format!("failed to read current_dir: {err}"),

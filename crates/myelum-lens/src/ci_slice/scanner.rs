@@ -11,8 +11,8 @@ use super::{
     hints::HintExtractor,
     noise::is_noise_line,
     overflow::{HarvestedAnchor, OverflowFinish, OverflowTracker},
-    sha256::Sha256,
 };
+use myelum_core::Sha256;
 use std::{collections::VecDeque, io, time::Instant};
 
 const MAX_RAW_LINE_BYTES: usize = 16 * 1024;
@@ -423,7 +423,7 @@ impl Scanner {
             stripped_control: self.stripped_control,
             completed_clean: self.completed_clean,
             unexplained_lines: self.unexplained_lines,
-            input_sha256: self.sha.finish(),
+            input_sha256: self.sha.finish_hex(),
             cargo_final: self.cargo.finalize(
                 input_truncated,
                 self.malformed_escape,

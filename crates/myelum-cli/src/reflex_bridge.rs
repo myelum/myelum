@@ -1,10 +1,17 @@
 //! Bridge between `myelum.toml` `[reflex]` configuration and `myelum-reflex`,
-//! plus secret-safe status summaries for `myelum doctor` and `myelum config show`.
+//! plus secret-safe status and `--explain-egress` summaries for `myelum doctor` / `config show`.
 
-use myelum_core::scrub_home_paths;
+use std::collections::BTreeMap;
+use std::io::Write;
+
+use myelum_core::{SentinelTrace, is_truthy_flag, scrub_home_paths};
 use serde_json::{Value, json};
 
 use crate::dispatch::RuntimeContext;
+
+/// Explicit proxy policy enforced across both `myelum-reflex` (ureq) and `myelum-lens` (curl).
+pub const PROXY_POLICY_SUMMARY: &str =
+    "disabled (env HTTP_PROXY/HTTPS_PROXY/ALL_PROXY ignored; ureq proxy=None, curl --noproxy *)";
 
 #[cfg(feature = "reflex")]
 pub fn build_reflex_client(
@@ -86,7 +93,6 @@ pub fn reflex_status_json(ctx: &RuntimeContext) -> Value {
 /// Air-gapped (`--no-default-features`) fallback summary built purely from `myelum.toml`.
 #[cfg(not(feature = "reflex"))]
 pub fn reflex_status_json(ctx: &RuntimeContext) -> Value {
-    let _ = scrub_home_paths;
     let r = &ctx.loaded.config.reflex;
     let api_key_env = r
         .api_key_env
@@ -106,4 +112,171 @@ pub fn reflex_status_json(ctx: &RuntimeContext) -> Value {
         "api_key_env": api_key_env,
         "api_key_present": api_key_present,
     })
+}
+
+/// Build the full secret-safe `--explain-egress` provenance object for `myelum doctor`.
+pub fn build_egress_explain_json(
+    ctx: &RuntimeContext,
+    reflex: &Value,
+    sentinel_json: &Value,
+    sentinel_trace: &SentinelTrace,
+    env_offline: Option<&str>,
+) -> Value {
+    let field_sources = build_field_sources(ctx);
+    let trust = &ctx.loaded.project_trust;
+    let trust_path = trust
+        .path
+        .as_ref()
+        .map(|p| scrub_home_paths(&p.display().to_string()));
+    let user_cfg = ctx
+        .loaded
+        .user_config_path
+        .as_ref()
+        .map(|p| scrub_home_paths(&p.display().to_string()));
+    let project_cfg = ctx
+        .loaded
+        .project_config_path
+        .as_ref()
+        .map(|p| scrub_home_paths(&p.display().to_string()));
+
+    json!({
+        "effective_offline": ctx.effective_offline() || sentinel_trace.check.is_blocked(),
+        "offline_reasons": ctx.offline_reasons(),
+        "env_offline_reason": env_offline,
+        "resolved_provider": reflex["provider"],
+        "resolved_endpoint": reflex["base_url"],
+        "allow_custom_base_url": reflex["allow_custom_base_url"],
+        "api_key_env": reflex["api_key_env"],
+        "api_key_present": reflex["api_key_present"],
+        "user_config_path": user_cfg,
+        "project_config_path": project_cfg,
+        "field_sources": field_sources,
+        "project_config_trust": {
+            "state": trust.state,
+            "path": trust_path,
+            "sha256": trust.sha256,
+            "pinned_sha256": trust.pinned_sha256,
+            "sensitive_fields": trust.sensitive_fields,
+            "blocked": trust.blocked,
+            "error": trust.error.as_deref().map(scrub_home_paths),
+        },
+        "proxy_policy": PROXY_POLICY_SUMMARY,
+        "sentinel": sentinel_json,
+        "sentinel_walk_trace": sentinel_trace.steps,
+    })
+}
+
+/// Render human-readable `--explain-egress` section (never prints secret values).
+pub fn print_egress_explain_human<W: Write>(out: &mut W, explain: &Value) {
+    let _ = writeln!(out, "  egress_explain:");
+    let _ = writeln!(
+        out,
+        "    provider:     {} (source: {})",
+        explain["resolved_provider"].as_str().unwrap_or("none"),
+        explain["field_sources"]["reflex.provider"]
+            .as_str()
+            .unwrap_or("default")
+    );
+    let _ = writeln!(
+        out,
+        "    endpoint:     {} (source: {})",
+        explain["resolved_endpoint"].as_str().unwrap_or("none"),
+        explain["field_sources"]["reflex.base_url"]
+            .as_str()
+            .unwrap_or("default")
+    );
+    let _ = writeln!(
+        out,
+        "    api_key_env:  {} (present={}, source: {})",
+        explain["api_key_env"].as_str().unwrap_or("none"),
+        explain["api_key_present"].as_bool().unwrap_or(false),
+        explain["field_sources"]["reflex.api_key_env"]
+            .as_str()
+            .unwrap_or("default")
+    );
+    let trust = &explain["project_config_trust"];
+    let _ = writeln!(
+        out,
+        "    project_trust: state={} blocked={} path={}",
+        trust["state"].as_str().unwrap_or("not_present"),
+        trust["blocked"].as_bool().unwrap_or(false),
+        trust["path"].as_str().unwrap_or("none")
+    );
+    if let Some(err) = trust["error"].as_str() {
+        let _ = writeln!(out, "    trust_error:  {err}");
+    }
+    let _ = writeln!(
+        out,
+        "    proxy_policy: {}",
+        explain["proxy_policy"]
+            .as_str()
+            .unwrap_or(PROXY_POLICY_SUMMARY)
+    );
+    if let Some(steps) = explain["sentinel_walk_trace"].as_array() {
+        let _ = writeln!(out, "    sentinel_walk_trace ({} steps):", steps.len());
+        for step in steps {
+            let event = step["event"].as_str().unwrap_or("unknown");
+            let path = step["path"].as_str().unwrap_or("");
+            if let Some(detail) = step["detail"].as_str() {
+                let _ = writeln!(out, "      - {event}: {path} ({detail})");
+            } else {
+                let _ = writeln!(out, "      - {event}: {path}");
+            }
+        }
+    }
+}
+
+fn build_field_sources(ctx: &RuntimeContext) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for key in [
+        "offline",
+        "reflex.enabled",
+        "reflex.provider",
+        "reflex.base_url",
+        "reflex.allow_custom_base_url",
+        "reflex.decision_model",
+        "reflex.extract_model",
+        "reflex.api_key_env",
+        "reflex.timeout_ms",
+        "visual.enabled",
+    ] {
+        let src = ctx
+            .loaded
+            .field_sources
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| "default".to_owned());
+        out.insert(key.to_owned(), src);
+    }
+    if ctx.cli_offline {
+        out.insert("offline".to_owned(), "cli:--offline".to_owned());
+    }
+    if ctx.cli_no_reflex {
+        out.insert("reflex.enabled".to_owned(), "cli:--no-reflex".to_owned());
+    }
+    if ctx.cli_enable_visual {
+        out.insert(
+            "visual.enabled".to_owned(),
+            "cli:--enable-visual".to_owned(),
+        );
+    }
+    if std::env::var("DECIDE_BASE_URL")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        out.insert(
+            "reflex.base_url".to_owned(),
+            "env:DECIDE_BASE_URL".to_owned(),
+        );
+    }
+    if std::env::var("DECIDE_ALLOW_CUSTOM_BASE_URL")
+        .ok()
+        .is_some_and(|v| is_truthy_flag(&v))
+    {
+        out.insert(
+            "reflex.allow_custom_base_url".to_owned(),
+            "env:DECIDE_ALLOW_CUSTOM_BASE_URL".to_owned(),
+        );
+    }
+    out
 }

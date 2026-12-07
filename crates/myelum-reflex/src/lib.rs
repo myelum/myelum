@@ -39,7 +39,6 @@ mod rust_foreign_block;
 mod rust_foreign_items;
 mod rust_foreign_macro;
 pub mod secret;
-mod sha256;
 mod toml_scan;
 pub mod types;
 mod unicode_xid;
@@ -135,6 +134,19 @@ where
     I: IntoIterator<Item = T>,
     T: Into<std::ffi::OsString> + Clone,
 {
+    run_cli_from_args_with_policy(args, reflex_overrides, false)
+}
+
+/// Run the `decide` CLI in-process with full `MyelumConfig` `[reflex]` + `[visual]` policy.
+pub fn run_cli_from_args_with_policy<I, T>(
+    args: I,
+    reflex_overrides: Option<&myelum_core::ReflexConfig>,
+    visual_enabled: bool,
+) -> std::process::ExitCode
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
     use clap::Parser as _;
     use serde_json::json;
     use std::process::ExitCode;
@@ -150,7 +162,7 @@ where
         parsed.command,
         cli::Commands::RerankEngram { .. } | cli::Commands::Extract(_)
     );
-    match cli::execute_cli_with_overrides(&parsed, None, reflex_overrides) {
+    match cli::execute_cli_with_policy(&parsed, None, reflex_overrides, visual_enabled) {
         Ok((payload, code)) => {
             println!("{}", cli_io::format_json(&payload, parsed.compact));
             if code == 0 {

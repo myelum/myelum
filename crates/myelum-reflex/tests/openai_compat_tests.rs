@@ -210,11 +210,10 @@ fn spawn_workflow_mock_server(max_requests: usize) -> MockServer {
         let answers: Vec<Value> = specs
             .iter()
             .map(|q| {
-                let id = q["id"].as_u64().unwrap_or(0);
-                let key = q["key"].as_str().unwrap_or("");
+                let id = q["id"].as_str().unwrap_or("");
                 match q["kind"].as_str().unwrap_or("") {
                     "yes_no" => {
-                        let yes = key == "elevated_safety_risk" || key == "is_safe";
+                        let yes = id == "elevated_safety_risk" || id == "is_safe";
                         json!({ "id": id, "yes": yes, "prob": 0.94 })
                     }
                     "choice" => {
@@ -222,7 +221,7 @@ fn spawn_workflow_mock_server(max_requests: usize) -> MockServer {
                         json!({ "id": id, "choice": first_opt, "prob": 0.88 })
                     }
                     "score" => {
-                        let score = if key == "m_1" { 0.2 } else { 2.6 };
+                        let score = if id == "m_1" { 0.2 } else { 2.6 };
                         json!({ "id": id, "score": score })
                     }
                     _ => json!({ "id": id }),
@@ -350,38 +349,65 @@ fn openai_compat_keyless_loopback_handles_all_question_types_and_workflows() {
 
 #[test]
 fn openai_compat_sends_byok_bearer_header_and_omits_temperature_for_gpt_6_luna() {
-    let tmp = TempDir::new().expect("tempdir");
-    let secrets_path = tmp.path().join("custom-keys.env");
-    fs::write(&secrets_path, "WORK_AI_KEY=test-work-bearer-token-42\n").expect("write secrets");
+    use std::process::{Command, Stdio};
 
+    let tmp = TempDir::new().expect("tempdir");
     let server = spawn_mock_server(1, |_req| {
         let content = json!({
-            "answers": [{ "id": 0, "yes": false, "prob": 0.92 }]
+            "answers": [{ "id": "q", "yes": false, "prob": 0.92 }]
         })
         .to_string();
         (200, chat_completion_envelope("openai/gpt-6-luna", &content))
     });
 
-    let cfg = Config {
-        default_text_provider: Provider::OpenAiCompatible,
-        default_text_model: "openai/gpt-6-luna".to_owned(),
-        base_url: Some(server.base_url.clone()),
-        api_key_env: Some("WORK_AI_KEY".to_owned()),
-        secrets_file: secrets_path.to_string_lossy().into_owned(),
-        timeout_ms: 4000,
-        ..Config::default()
-    };
-    let client = Client::new(cfg).expect("client");
-    let mut questions = BTreeMap::new();
-    questions.insert("q".to_owned(), Question::noul("Is risky?"));
-    let resp = client.decide(&DecisionRequest {
-        text: "Update README typo".to_owned(),
-        questions,
-        ..DecisionRequest::default()
-    });
-    assert!(resp.ok, "expected ok: {:?}", resp.error);
-    assert_eq!(resp.answers["q"].as_bool(), Some(false));
-    assert!((resp.answers["q"].probabilities["true"] - 0.08).abs() < 1e-6);
+    let cfg_path = tmp.path().join("decide.json");
+    fs::write(
+        &cfg_path,
+        json!({
+            "default_text_provider": "openai-compatible",
+            "default_text_model": "openai/gpt-6-luna",
+            "base_url": server.base_url,
+            "api_key_env": "WORK_AI_KEY",
+            "timeout_ms": 4000
+        })
+        .to_string(),
+    )
+    .expect("write cfg");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_decide"))
+        .current_dir(tmp.path())
+        .args([
+            "--config",
+            cfg_path.to_str().expect("utf8"),
+            "ask",
+            "--input",
+            "Update README typo",
+            "--noul",
+            "q=Is risky?",
+        ])
+        .env("HOME", tmp.path())
+        .env("WORK_AI_KEY", "test-work-bearer-token-42")
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .env_remove("DECIDE_OFFLINE")
+        .env_remove("MYELUM_OFFLINE")
+        .env_remove("ENGRAM_RERANK_OFFLINE")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run decide");
+    assert!(
+        out.status.success(),
+        "decide failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let resp: Value = serde_json::from_slice(&out.stdout).expect("parse response");
+    assert_eq!(resp["ok"], true);
+    assert_eq!(resp["answers"]["q"]["value"], false);
+    let p_true = resp["answers"]["q"]["probabilities"]["true"]
+        .as_f64()
+        .expect("p_true");
+    assert!((p_true - 0.08).abs() < 1e-6);
 
     let captured = server.requests.lock().expect("lock");
     assert_eq!(captured.len(), 1);
@@ -406,14 +432,17 @@ fn openai_compat_malformed_out_of_range_invalid_choice_and_http_500_fail_closed(
         (
             "out_of_range_score",
             200,
-            chat_completion_envelope("m", &json!({"answers":[{"id":0,"score":9.5}]}).to_string()),
+            chat_completion_envelope(
+                "m",
+                &json!({"answers":[{"id":"m_0","score":9.5}]}).to_string(),
+            ),
         ),
         (
             "invalid_choice",
             200,
             chat_completion_envelope(
                 "m",
-                &json!({"answers":[{"id":0,"choice":"bogus_label","prob":0.9}]}).to_string(),
+                &json!({"answers":[{"id":"c","choice":"bogus_label","prob":0.9}]}).to_string(),
             ),
         ),
         ("http_500", 500, r#"{"error":"upstream crash"}"#.to_owned()),
@@ -439,6 +468,7 @@ fn openai_compat_malformed_out_of_range_invalid_choice_and_http_500_fail_closed(
                 ..DecisionRequest::default()
             });
             assert!(!resp.ok, "invalid choice must fail closed");
+            assert_eq!(client.sockets_dialed(), 1);
             continue;
         }
 
@@ -449,6 +479,7 @@ fn openai_compat_malformed_out_of_range_invalid_choice_and_http_500_fail_closed(
             &BatchPreflightOptions::default(),
         )
         .expect("batch_preflight fallback");
+        assert_eq!(client.sockets_dialed(), 1, "dial count for {label}");
         assert_eq!(
             bp.backend,
             RouteBackend::OfflineRust,
@@ -620,9 +651,9 @@ fn p1_1_error_diagnostics_never_echo_untrusted_upstream_values() {
         let content = if user.contains("case_bad_id") {
             json!({ "answers": [{ "id": secret_id, "yes": true, "prob": 0.9 }] }).to_string()
         } else if user.contains("case_bad_choice") {
-            json!({ "answers": [{ "id": 0, "choice": secret_choice, "prob": 0.9 }] }).to_string()
+            json!({ "answers": [{ "id": "c", "choice": secret_choice, "prob": 0.9 }] }).to_string()
         } else {
-            json!({ "answers": [{ "id": 0, "score": 987654.321 }] }).to_string()
+            json!({ "answers": [{ "id": "s", "score": 987654.321 }] }).to_string()
         };
         (200, chat_completion_envelope("local-m", &content))
     });
@@ -679,12 +710,12 @@ fn p1_1_error_diagnostics_never_echo_untrusted_upstream_values() {
 #[test]
 fn p1_2_duplicate_json_keys_in_outer_or_inner_response_fail_closed() {
     let cases = [
-        chat_completion_envelope("m", r#"{"answers":[{"id":0,"yes":true,"yes":false,"prob":0.95}]}"#),
+        chat_completion_envelope("m", r#"{"answers":[{"id":"q","yes":true,"yes":false,"prob":0.95}]}"#),
         chat_completion_envelope(
             "m",
-            r#"{"answers":[{"id":0,"yes":true,"prob":0.95}],"answers":[{"id":0,"yes":false,"prob":0.95}]}"#,
+            r#"{"answers":[{"id":"q","yes":true,"prob":0.95}],"answers":[{"id":"q","yes":false,"prob":0.95}]}"#,
         ),
-        r#"{"id":"x","model":"m","choices":[{"message":{"content":"{\"answers\":[{\"id\":0,\"yes\":true,\"prob\":0.95}]}"}}],"choices":[]}"#.to_owned(),
+        r#"{"id":"x","model":"m","choices":[{"message":{"content":"{\"answers\":[{\"id\":\"q\",\"yes\":true,\"prob\":0.95}]}"}}],"choices":[]}"#.to_owned(),
     ];
 
     for raw_resp in cases {
@@ -709,16 +740,95 @@ fn p1_2_duplicate_json_keys_in_outer_or_inner_response_fail_closed() {
     }
 }
 
+fn assert_env_file_allowlist_and_custom_env_override(
+    secrets_str: &str,
+) -> engram_reflex::secret::SecretString {
+    assert_eq!(
+        engram_reflex::secret::load_named_api_key_with_env(
+            "OPENROUTER_API_KEY",
+            secrets_str,
+            |_| { None }
+        )
+        .expect("allowlisted openrouter file key")
+        .expose(),
+        "or-file-token-123"
+    );
+    assert_eq!(
+        engram_reflex::secret::load_named_api_key_with_env("GEMINI_API_KEY", secrets_str, |_| None)
+            .expect("allowlisted gemini file key")
+            .expose(),
+        "gem-file-token-456"
+    );
+    assert!(
+        engram_reflex::secret::load_named_api_key_with_env("CUSTOM_OR_KEY", secrets_str, |_| None)
+            .is_err(),
+        "non-allowlisted keys must never be loaded from .env fallback"
+    );
+    let gem_env_key =
+        engram_reflex::secret::load_named_api_key_with_env("CUSTOM_GEM_KEY", secrets_str, |name| {
+            (name == "CUSTOM_GEM_KEY").then(|| "gem-custom-token-456".to_owned())
+        })
+        .expect("custom gemini key from process env");
+    assert_eq!(gem_env_key.expose(), "gem-custom-token-456");
+    gem_env_key
+}
+
+fn run_openrouter_custom_key_cli(tmp_dir: &std::path::Path, endpoint: &str, secrets_str: &str) {
+    use std::process::{Command, Stdio};
+
+    let or_cfg = tmp_dir.join("or.json");
+    fs::write(
+        &or_cfg,
+        json!({
+            "default_text_provider": "openrouter",
+            "base_url": endpoint,
+            "allow_custom_base_url": true,
+            "api_key_env": "CUSTOM_OR_KEY",
+            "secrets_file": secrets_str,
+            "timeout_ms": 4000
+        })
+        .to_string(),
+    )
+    .expect("write or cfg");
+    let or_out = Command::new(env!("CARGO_BIN_EXE_decide"))
+        .current_dir(tmp_dir)
+        .args([
+            "--config",
+            or_cfg.to_str().expect("utf8"),
+            "ask",
+            "--input",
+            "hi",
+            "--noul",
+            "q=Check?",
+        ])
+        .env("HOME", tmp_dir)
+        .env("CUSTOM_OR_KEY", "or-custom-token-123")
+        .env_remove("OPENROUTER_API_KEY")
+        .env_remove("DECIDE_OFFLINE")
+        .env_remove("MYELUM_OFFLINE")
+        .env_remove("ENGRAM_RERANK_OFFLINE")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run openrouter decide");
+    assert!(
+        or_out.status.success(),
+        "or failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&or_out.stdout),
+        String::from_utf8_lossy(&or_out.stderr)
+    );
+}
+
 #[test]
 fn p1_3_and_p1_4_api_key_env_honored_all_providers_and_loopback_errors_fail_closed() {
     let tmp = TempDir::new().expect("tempdir");
     let secrets = tmp.path().join("keys.env");
     fs::write(
         &secrets,
-        "CUSTOM_OR_KEY=or-custom-token-123\nCUSTOM_GEM_KEY=gem-custom-token-456\n",
+        "OPENROUTER_API_KEY=or-file-token-123\nGEMINI_API_KEY=gem-file-token-456\nCUSTOM_OR_KEY=must-not-read-from-file\n",
     )
     .expect("write keys");
     let secrets_str = secrets.to_string_lossy().into_owned();
+    let gem_env_key = assert_env_file_allowlist_and_custom_env_override(&secrets_str);
 
     let server = spawn_mock_server(2, |_| {
         let ok_body = json!({
@@ -730,37 +840,47 @@ fn p1_3_and_p1_4_api_key_env_honored_all_providers_and_loopback_errors_fail_clos
     });
     let endpoint = server.base_url.clone();
 
-    // 1. OpenRouter honors custom `api_key_env`.
-    let or_client = Client::new(Config {
-        default_text_provider: Provider::OpenRouter,
-        api_key_env: Some("CUSTOM_OR_KEY".to_owned()),
+    // 1. OpenRouter honors custom `api_key_env` from process env cleanly (immune to host OPENROUTER_API_KEY).
+    run_openrouter_custom_key_cli(tmp.path(), &endpoint, &secrets_str);
+
+    // 2. Gemini honors `api_key_env` (fails closed on missing custom var instead of reading host GEMINI_API_KEY)
+    // and transmits the resolved key in `x-goog-api-key`.
+    let mut qs = BTreeMap::new();
+    qs.insert("q".to_owned(), Question::noul("Check?"));
+    let gem_missing = Client::new(Config {
+        default_text_provider: Provider::Gemini,
+        api_key_env: Some("MISSING_CUSTOM_GEM_KEY_999".to_owned()),
         secrets_file: secrets_str.clone(),
         ..Config::default()
     })
-    .expect("or client")
+    .expect("gem missing client")
     .with_endpoints(endpoint.clone(), endpoint.clone());
-    let mut qs = BTreeMap::new();
-    qs.insert("q".to_owned(), Question::noul("Check?"));
-    let or_resp = or_client.decide(&DecisionRequest {
+    let gem_missing_resp = gem_missing.decide(&DecisionRequest {
         text: "hi".to_owned(),
         questions: qs.clone(),
-        provider: Some(Provider::OpenRouter),
+        provider: Some(Provider::Gemini),
         ..DecisionRequest::default()
     });
-    assert!(or_resp.ok, "or failed: {:?}", or_resp.error);
+    assert!(!gem_missing_resp.ok);
+    assert!(
+        gem_missing_resp
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("MISSING_CUSTOM_GEM_KEY_999")
+    );
 
-    // 2. Gemini honors custom `api_key_env`.
     let gem_client = Client::new(Config {
         default_text_provider: Provider::Gemini,
-        api_key_env: Some("CUSTOM_GEM_KEY".to_owned()),
-        secrets_file: secrets_str.clone(),
+        secrets_file: secrets_str,
         ..Config::default()
     })
     .expect("gem client")
-    .with_endpoints(endpoint.clone(), endpoint.clone());
+    .with_endpoints(endpoint.clone(), endpoint)
+    .with_api_key(Provider::Gemini, gem_env_key);
     let gem_resp = gem_client.decide(&DecisionRequest {
         text: "hi".to_owned(),
-        questions: qs.clone(),
+        questions: qs,
         provider: Some(Provider::Gemini),
         ..DecisionRequest::default()
     });
@@ -978,4 +1098,238 @@ fn p2_3_explicit_openrouter_decision_model_and_timeout_honored() {
         ext_err,
         "chat completion response missing choices[0].message.content string"
     );
+}
+
+#[test]
+fn openai_compat_uses_exact_string_keys_caps_max_tokens_and_hoists_rubric() {
+    // 1. Positional integer IDs must be REJECTED fail-closed so m_10 vs m_2 can never mis-score.
+    let int_server = spawn_mock_server(1, |_req| {
+        let content = json!({
+            "answers": [
+                { "id": 0, "score": 3.0 },
+                { "id": 1, "score": 2.0 },
+                { "id": 2, "score": 1.0 }
+            ]
+        })
+        .to_string();
+        (200, chat_completion_envelope("local-qwen", &content))
+    });
+    let int_client = Client::new(Config {
+        default_text_provider: Provider::OpenAiCompatible,
+        default_text_model: "local-qwen".to_owned(),
+        base_url: Some(int_server.base_url.clone()),
+        timeout_ms: 3000,
+        ..Config::default()
+    })
+    .expect("client");
+
+    let rubric = [
+        "0: irrelevant to the task",
+        "1: tangential background",
+        "2: directly relevant context or constraint",
+        "3: critical invariant, bug, or requirement for the task",
+    ];
+    let mut qs = BTreeMap::new();
+    for key in ["m_0", "m_2", "m_10"] {
+        qs.insert(
+            key.to_owned(),
+            Question::score(format!("Rate {key}"), rubric),
+        );
+    }
+    let rejected = int_client.decide(&DecisionRequest {
+        text: "Check ordering".to_owned(),
+        questions: qs.clone(),
+        ..DecisionRequest::default()
+    });
+    assert!(
+        !rejected.ok,
+        "positional integer IDs must be rejected fail-closed"
+    );
+
+    // 2. Verify request shape: exact string id, max_tokens cap, hoisted 4-line rubric in system prompt!
+    let req_server = spawn_mock_server(2, |req| {
+        if req.body["response_format"]["type"] == "json_schema" {
+            let content = json!({
+                "error_code": "E0308",
+                "primary_file": "src/lib.rs",
+                "line_number": 1,
+                "failing_test": null
+            })
+            .to_string();
+            return (200, chat_completion_envelope("local-qwen", &content));
+        }
+        let content = json!({
+            "answers": [
+                { "id": "m_10", "score": 2.5 },
+                { "id": "m_2", "score": 0.5 },
+                { "id": "m_0", "score": 1.5 }
+            ]
+        })
+        .to_string();
+        (200, chat_completion_envelope("local-qwen", &content))
+    });
+    let client = Client::new(Config {
+        default_text_provider: Provider::OpenAiCompatible,
+        default_text_model: "local-qwen".to_owned(),
+        base_url: Some(req_server.base_url.clone()),
+        timeout_ms: 3000,
+        ..Config::default()
+    })
+    .expect("client");
+
+    let resp = client.decide(&DecisionRequest {
+        text: "Check exact keys".to_owned(),
+        questions: qs,
+        ..DecisionRequest::default()
+    });
+    assert!(resp.ok, "exact string keys must succeed: {:?}", resp.error);
+    assert_eq!(resp.answers["m_10"].as_score(), Some(2.5));
+    assert_eq!(resp.answers["m_2"].as_score(), Some(0.5));
+    assert_eq!(resp.answers["m_0"].as_score(), Some(1.5));
+
+    let ext = extract(
+        &client,
+        ExtractSchema::FailureV1,
+        "error[E0308]: mismatch in src/lib.rs:1",
+        &ExtractOptions::default(),
+    )
+    .expect("extract");
+    assert_eq!(ext.backend, ExtractBackend::OpenaiCompatible);
+
+    let captured = req_server.requests.lock().expect("lock");
+    assert_eq!(captured.len(), 2);
+    assert_exact_keys_max_tokens_and_hoisted_rubric(&captured[0].body, &captured[1].body);
+}
+
+fn assert_exact_keys_max_tokens_and_hoisted_rubric(dec_body: &Value, ext_body: &Value) {
+    let dec_max = dec_body["max_tokens"]
+        .as_u64()
+        .expect("decision request must set explicit max_tokens cap");
+    assert!((128..=2048).contains(&dec_max), "got max_tokens={dec_max}");
+
+    let sys_msg = dec_body["messages"][0]["content"].as_str().unwrap_or("");
+    let usr_msg = dec_body["messages"][1]["content"].as_str().unwrap_or("");
+    assert!(
+        sys_msg.contains("irrelevant to the task")
+            && sys_msg.contains("critical invariant, bug, or requirement"),
+        "4-line rubric must be hoisted into static system prefix: {sys_msg}"
+    );
+    assert!(
+        !usr_msg.contains("irrelevant to the task"),
+        "hoisted 4-line rubric must not be repeated per question in user prompt: {usr_msg}"
+    );
+    let q_json = usr_msg.split("Questions:\n").nth(1).unwrap_or("[]");
+    let specs: Vec<Value> = serde_json::from_str(q_json).expect("questions array");
+    for q in &specs {
+        assert!(
+            q["id"].is_string(),
+            "question id must be exact string key, got: {q}"
+        );
+        assert!(
+            q.get("key").is_none(),
+            "must not emit duplicate positional id + key: {q}"
+        );
+    }
+
+    let ext_max = ext_body["max_tokens"]
+        .as_u64()
+        .expect("extract request must set explicit max_tokens cap");
+    assert!((256..=2048).contains(&ext_max), "got max_tokens={ext_max}");
+}
+
+#[test]
+fn loopback_client_ignores_http_proxy_and_all_proxy_env_vars() {
+    use std::process::{Command, Stdio};
+
+    let trap_listener = TcpListener::bind("127.0.0.1:0").expect("bind trap proxy");
+    let trap_port = trap_listener.local_addr().expect("trap addr").port();
+    trap_listener.set_nonblocking(true).expect("nonblocking");
+    let trap_hits = Arc::new(AtomicUsize::new(0));
+    let trap_stop = Arc::new(AtomicUsize::new(0));
+    let th_bg = Arc::clone(&trap_hits);
+    let ts_bg = Arc::clone(&trap_stop);
+    let trap_handle = thread::spawn(move || {
+        while ts_bg.load(Ordering::SeqCst) == 0 {
+            if let Ok((mut s, _)) = trap_listener.accept() {
+                th_bg.fetch_add(1, Ordering::SeqCst);
+                let _ = s.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n");
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+    });
+
+    let real_server = spawn_mock_server(1, |req| {
+        let user_msg = req.body["messages"][1]["content"].as_str().unwrap_or("");
+        let q_json = user_msg.split("Questions:\n").nth(1).unwrap_or("[]");
+        let specs: Vec<Value> = serde_json::from_str(q_json).unwrap_or_default();
+        let answers: Vec<Value> = specs
+            .iter()
+            .map(|q| {
+                let id = q["id"].as_str().unwrap_or("");
+                match q["kind"].as_str().unwrap_or("") {
+                    "yes_no" => json!({ "id": id, "yes": false, "prob": 0.95 }),
+                    "score" => json!({ "id": id, "score": 1.0 }),
+                    _ => json!({ "id": id }),
+                }
+            })
+            .collect();
+        (
+            200,
+            chat_completion_envelope("local-qwen", &json!({ "answers": answers }).to_string()),
+        )
+    });
+
+    let tmp = TempDir::new().expect("tmp");
+    let cfg_path = tmp.path().join("decide.json");
+    fs::write(
+        &cfg_path,
+        json!({
+            "default_text_provider": "openai-compatible",
+            "default_text_model": "local-qwen",
+            "base_url": real_server.base_url,
+            "timeout_ms": 4000
+        })
+        .to_string(),
+    )
+    .expect("write cfg");
+
+    let proxy_url = format!("http://127.0.0.1:{trap_port}");
+    let out = Command::new(env!("CARGO_BIN_EXE_decide"))
+        .current_dir(tmp.path())
+        .args([
+            "--config",
+            cfg_path.to_str().expect("utf8"),
+            "route",
+            "--brief",
+            "test proxy immunity",
+        ])
+        .env("HOME", tmp.path())
+        .env("HTTP_PROXY", &proxy_url)
+        .env("http_proxy", &proxy_url)
+        .env("ALL_PROXY", &proxy_url)
+        .env("all_proxy", &proxy_url)
+        .env_remove("DECIDE_OFFLINE")
+        .env_remove("MYELUM_OFFLINE")
+        .env_remove("ENGRAM_RERANK_OFFLINE")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run decide");
+
+    trap_stop.store(1, Ordering::SeqCst);
+    let _ = trap_handle.join();
+
+    assert_eq!(
+        trap_hits.load(Ordering::SeqCst),
+        0,
+        "HTTP_PROXY/ALL_PROXY must NEVER hijack loopback traffic"
+    );
+    assert_eq!(
+        real_server.hits.load(Ordering::SeqCst),
+        1,
+        "real loopback server must receive the request directly; stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(parsed["backend"], "openai_compatible");
 }

@@ -217,7 +217,7 @@ fn v21_telemetry_v1_to_v2_migration_preserves_rows_and_enforces_close_lock() {
     let seeded: i64 = ro
         .query_row("SELECT count(*) FROM review_antipatterns", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(seeded, 4);
+    assert_eq!(seeded, 3);
 
     let (v2_sum, v2_code) = run_cli(&root, &data, &["--read-only", "telemetry", "summary"]);
     assert_eq!(v2_code, 0, "{v2_sum}");
@@ -421,7 +421,8 @@ fn v21_preflight_diff_catches_all_four_r16_r18_antipatterns_and_honors_allow() {
     let diff_file = tmp.path().join("bad.diff");
     fs::write(&diff_file, BAD_R16_R18_DIFF).unwrap();
 
-    let (res, code) = run_cli(
+    // Default rules catch the 3 universal anti-patterns without firing repo-specific MISSING_CLOSE_LOCK.
+    let (default_res, default_code) = run_cli(
         &root,
         &data,
         &[
@@ -431,10 +432,52 @@ fn v21_preflight_diff_catches_all_four_r16_r18_antipatterns_and_honors_allow() {
             diff_file.to_str().unwrap(),
         ],
     );
-    assert_eq!(code, 2, "{res}");
-    assert_eq!(res["data"]["passed"], false);
-    assert_eq!(res["data"]["blockingCount"], 4);
-    let codes: Vec<&str> = res["data"]["findings"]
+    assert_eq!(default_code, 2, "{default_res}");
+    assert_eq!(default_res["data"]["passed"], false);
+    assert_eq!(default_res["data"]["blockingCount"], 3);
+    let default_codes: Vec<&str> = default_res["data"]["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["code"].as_str().unwrap())
+        .collect();
+    for expected in ["HTTP_BODY_LEAK", "UTF8_BYTE_SLICE", "HARDCODED_LOCAL_PATH"] {
+        assert!(
+            default_codes.contains(&expected),
+            "missing {expected} in {default_codes:?}"
+        );
+    }
+    assert!(
+        !default_codes.contains(&"MISSING_CLOSE_LOCK"),
+        "MISSING_CLOSE_LOCK must be opt-in: {default_codes:?}"
+    );
+
+    // Opt in to MISSING_CLOSE_LOCK for repos using SidecarConnection close.lock fencing.
+    let (opt_in_res, opt_in_code) = run_cli(
+        &root,
+        &data,
+        &[
+            "preflight-diff",
+            "--rule-add-code",
+            "MISSING_CLOSE_LOCK",
+            "--rule-add-glob",
+            "src/store/**/*.rs",
+            "--rule-add-tag",
+            "wal-sidecars",
+            "--rule-add-kind",
+            "regex",
+            "--rule-add-pattern",
+            "Connection::open|SidecarKeeper::new",
+            "--rule-add-message",
+            "Raw Connection::open outside sidecars.rs",
+            "--diff-file",
+            diff_file.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(opt_in_code, 2, "{opt_in_res}");
+    assert_eq!(opt_in_res["data"]["passed"], false);
+    assert_eq!(opt_in_res["data"]["blockingCount"], 4);
+    let codes: Vec<&str> = opt_in_res["data"]["findings"]
         .as_array()
         .unwrap()
         .iter()

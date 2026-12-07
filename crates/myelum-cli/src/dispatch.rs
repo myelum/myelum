@@ -1,14 +1,20 @@
-//! Unified `myelum` top-level flag parsing and subcommand dispatch.
+//! Unified `myelum` top-level flag parsing, compat symlink policy routing, and subcommand dispatch.
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::Path;
 use std::process::ExitCode;
 
 use myelum_core::{LoadedConfig, MyelumConfig, scrub_home_paths};
 use serde_json::json;
 
-use crate::{doctor, preflight};
+#[cfg(feature = "reflex")]
+use crate::cli_args::has_offline_flag;
+use crate::cli_args::{
+    extract_anchor_root, has_enable_visual_flag, is_help_or_version_only, parse_top_flags,
+    requests_visual_command, resolve_lens_subcommand,
+};
+use crate::{doctor, preflight, trust};
 
 /// Effective runtime options after merging `myelum.toml`, environment, sentinel, and CLI flags.
 #[derive(Debug, Clone)]
@@ -32,7 +38,7 @@ impl RuntimeContext {
         cfg!(feature = "reflex") && self.loaded.config.reflex_enabled && !self.cli_no_reflex
     }
 
-    /// True when closed-world multimodal `visual-check` is explicitly enabled.
+    /// True when closed-world multimodal `visual-check` / `--media` is explicitly enabled.
     #[must_use]
     pub fn effective_visual_enabled(&self) -> bool {
         self.loaded.config.visual_enabled || self.cli_enable_visual
@@ -57,16 +63,6 @@ impl RuntimeContext {
     }
 }
 
-#[derive(Debug, Default)]
-struct TopFlags {
-    config: Option<PathBuf>,
-    offline: bool,
-    no_reflex: bool,
-    enable_visual: bool,
-    help: bool,
-    version: bool,
-}
-
 /// Entrypoint for unified `myelum` invocation (after `argv[0]` multi-call check).
 pub fn run(args: Vec<OsString>) -> ExitCode {
     let (flags, rest) = match parse_top_flags(args.get(1..).unwrap_or(&[])) {
@@ -83,13 +79,35 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    let Some(subcmd) = rest[0].to_str() else {
+        return emit_cli_error("subcommand must be valid UTF-8");
+    };
+    let subargs = &rest[1..];
+
+    // `myelum trust` must operate even when the target project myelum.toml is untrusted.
+    if subcmd == "trust" {
+        return trust::run(subargs);
+    }
+
     let cwd = match std::env::current_dir() {
         Ok(dir) => dir,
         Err(err) => {
             return emit_cli_error(&format!("failed to read current working directory: {err}"));
         }
     };
-    let loaded = match MyelumConfig::load(flags.config.as_deref(), &cwd) {
+    let allow_repo = matches!(subcmd, "decide" | "review-risk");
+    let anchor_root = extract_anchor_root(subargs, allow_repo);
+
+    let loaded = if subcmd == "doctor" {
+        MyelumConfig::load_diagnostic_for_root(
+            flags.config.as_deref(),
+            &cwd,
+            anchor_root.as_deref(),
+        )
+    } else {
+        MyelumConfig::load_for_root(flags.config.as_deref(), &cwd, anchor_root.as_deref())
+    };
+    let loaded = match loaded {
         Ok(cfg) => cfg,
         Err(err) => return emit_cli_error(&err),
     };
@@ -100,30 +118,87 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
         cli_enable_visual: flags.enable_visual,
     };
 
-    let Some(subcmd) = rest[0].to_str() else {
-        return emit_cli_error("subcommand must be valid UTF-8");
+    dispatch_subcommand(subcmd, subargs, &ctx)
+}
+
+/// Compat entrypoint for `argv[0] = engram` routed through `MyelumConfig` validation.
+pub fn run_engram_compat(args: Vec<OsString>) -> ExitCode {
+    let subargs = args.get(1..).unwrap_or(&[]);
+    if is_help_or_version_only(subargs) {
+        return engram::transport::cli::run_cli_from_args(args);
+    }
+    let anchor = extract_anchor_root(subargs, false);
+    if let Err(err) = load_compat_context(anchor.as_deref()) {
+        return emit_cli_error(&err);
+    }
+    engram::transport::cli::run_cli_from_args(args)
+}
+
+/// Compat entrypoint for `argv[0] = engram-lens` enforcing `MyelumConfig` offline + trust policy.
+pub fn run_lens_compat(args: Vec<OsString>) -> ExitCode {
+    let subargs = args.get(1..).unwrap_or(&[]);
+    if is_help_or_version_only(subargs) {
+        return engram_lens::run_cli_from_args(args);
+    }
+    let ctx = match load_compat_context(None) {
+        Ok(c) => c,
+        Err(err) => return emit_cli_error(&err),
     };
-    dispatch_subcommand(subcmd, &rest[1..], &ctx)
+    let resolved = resolve_lens_subcommand(subargs);
+    if ctx.effective_offline()
+        && matches!(resolved.map(|(_, cmd)| cmd), Some("http" | "http-probe"))
+    {
+        return emit_lens_offline_error(&ctx);
+    }
+    engram_lens::run_cli_from_args(args)
+}
+
+/// Compat entrypoint for `argv[0] = decide` enforcing identical `MyelumConfig` policy.
+pub fn run_decide_compat(args: Vec<OsString>) -> ExitCode {
+    let subargs = args.get(1..).unwrap_or(&[]);
+    if !cfg!(feature = "reflex") {
+        return emit_cli_error(
+            "reflex feature is disabled in this air-gapped myelum build; rebuild with --features reflex",
+        );
+    }
+    if is_help_or_version_only(subargs) {
+        #[cfg(feature = "reflex")]
+        return engram_reflex::run_cli_from_args(args);
+    }
+    let anchor = extract_anchor_root(subargs, true);
+    let ctx = match load_compat_context(anchor.as_deref()) {
+        Ok(c) => c,
+        Err(err) => return emit_cli_error(&err),
+    };
+    run_reflex_subcommand(subargs, &ctx)
+}
+
+fn load_compat_context(anchor_root: Option<&Path>) -> Result<RuntimeContext, String> {
+    let cwd = std::env::current_dir()
+        .map_err(|err| format!("failed to read current working directory: {err}"))?;
+    let loaded = MyelumConfig::load_for_root(None, &cwd, anchor_root)?;
+    Ok(RuntimeContext {
+        loaded,
+        cli_offline: false,
+        cli_no_reflex: false,
+        cli_enable_visual: false,
+    })
 }
 
 fn dispatch_subcommand(subcmd: &str, subargs: &[OsString], ctx: &RuntimeContext) -> ExitCode {
     match subcmd {
-        // Unified commands
         "preflight" => preflight::run(subargs, ctx),
         "config" => doctor::run_config(subargs, ctx),
         "doctor" => doctor::run_doctor(subargs, ctx),
 
-        // Direct memory commands -> myelum-memory (`engram`)
         "memory" => run_memory_subcommand(subargs),
         "boot" | "brief" | "remember" | "recall" | "outline" | "impact" | "handoff"
         | "handoff-save" | "ticket" | "activity" | "preflight-diff" | "telemetry" | "admin"
         | "mcp" => run_memory_direct(subcmd, subargs),
 
-        // Direct lens commands -> myelum-lens (`engram-lens`)
         "lens" => run_lens_subcommand(subargs, ctx),
         "pack" | "ci-slice" => run_lens_direct(subcmd, subargs),
 
-        // Direct reflex commands -> myelum-reflex (`decide`)
         "decide" => run_reflex_subcommand(subargs, ctx),
         "route" | "rerank" | "rerank-engram" | "extract" | "batch-preflight" | "visual-check" => {
             run_reflex_direct(subcmd, subargs, ctx)
@@ -150,20 +225,24 @@ fn run_memory_direct(subcmd: &str, subargs: &[OsString]) -> ExitCode {
     engram::transport::cli::run_cli_from_args(argv)
 }
 
+fn emit_lens_offline_error(ctx: &RuntimeContext) -> ExitCode {
+    let reasons = ctx.offline_reasons();
+    let detail = if reasons.is_empty() {
+        "offline mode active".to_owned()
+    } else {
+        reasons.join("; ")
+    };
+    emit_cli_error(&format!(
+        "lens http-probe blocked by zero-egress offline mode ({detail})"
+    ))
+}
+
 fn run_lens_subcommand(subargs: &[OsString], ctx: &RuntimeContext) -> ExitCode {
     let resolved = resolve_lens_subcommand(subargs);
     if ctx.effective_offline()
         && matches!(resolved.map(|(_, cmd)| cmd), Some("http" | "http-probe"))
     {
-        let reasons = ctx.offline_reasons();
-        let detail = if reasons.is_empty() {
-            "offline mode active".to_owned()
-        } else {
-            reasons.join("; ")
-        };
-        return emit_cli_error(&format!(
-            "lens http-probe blocked by zero-egress offline mode ({detail})"
-        ));
+        return emit_lens_offline_error(ctx);
     }
 
     let mut argv = Vec::with_capacity(subargs.len() + 1);
@@ -180,46 +259,16 @@ fn run_lens_subcommand(subargs: &[OsString], ctx: &RuntimeContext) -> ExitCode {
                 "fs" => "files",
                 _ => "",
             };
-            if mapped.is_empty() {
-                argv.push(arg.clone());
+            argv.push(if mapped.is_empty() {
+                arg.clone()
             } else {
-                argv.push(OsString::from(mapped));
-            }
+                OsString::from(mapped)
+            });
         } else {
             argv.push(arg.clone());
         }
     }
     engram_lens::run_cli_from_args(argv)
-}
-
-fn resolve_lens_subcommand(subargs: &[OsString]) -> Option<(usize, &str)> {
-    let mut i = 0usize;
-    while i < subargs.len() {
-        let Some(s) = subargs[i].to_str() else {
-            if subargs[i].as_encoded_bytes().starts_with(b"-") {
-                i += 1;
-                continue;
-            }
-            return None;
-        };
-        if s == "--" {
-            return None;
-        }
-        if matches!(s, "--max-bytes" | "--max-lines" | "--timeout-ms") {
-            i += 2;
-            continue;
-        }
-        if s.starts_with("--max-bytes=")
-            || s.starts_with("--max-lines=")
-            || s.starts_with("--timeout-ms=")
-            || s.starts_with('-')
-        {
-            i += 1;
-            continue;
-        }
-        return Some((i, s));
-    }
-    None
 }
 
 fn run_lens_direct(subcmd: &str, subargs: &[OsString]) -> ExitCode {
@@ -253,9 +302,10 @@ fn run_reflex_subcommand(subargs: &[OsString], ctx: &RuntimeContext) -> ExitCode
             "reflex is disabled (--no-reflex, MYELUM_NO_REFLEX, or reflex.enabled = false in myelum.toml)",
         );
     }
-    if requests_visual_command(subargs) && !ctx.effective_visual_enabled() {
+    let effective_visual = ctx.effective_visual_enabled() || has_enable_visual_flag(subargs);
+    if requests_visual_command(subargs) && !effective_visual {
         return emit_cli_error(
-            "visual-check is strictly opt-in; pass --enable-visual or set visual.enabled = true in myelum.toml",
+            "visual-check / multimodal media is strictly opt-in; pass --enable-visual or set [visual] enabled = true in myelum.toml",
         );
     }
 
@@ -267,142 +317,18 @@ fn run_reflex_subcommand(subargs: &[OsString], ctx: &RuntimeContext) -> ExitCode
             argv.push(OsString::from("--offline"));
         }
         argv.extend(subargs.iter().cloned());
-        engram_reflex::run_cli_from_args_with_overrides(argv, Some(&ctx.loaded.config.reflex))
+        engram_reflex::run_cli_from_args_with_policy(
+            argv,
+            Some(&ctx.loaded.config.reflex),
+            effective_visual,
+        )
     }
 
     #[cfg(not(feature = "reflex"))]
     {
-        let _ = subargs;
+        let _ = (subargs, effective_visual);
         emit_cli_error("reflex feature is disabled in this air-gapped myelum build")
     }
-}
-
-#[cfg(any(feature = "reflex", test))]
-fn has_offline_flag(subargs: &[OsString]) -> bool {
-    let mut i = 0usize;
-    while i < subargs.len() {
-        let Some(s) = subargs[i].to_str() else {
-            i += 1;
-            continue;
-        };
-        if s == "--" {
-            break;
-        }
-        if s == "--config" {
-            i += 2;
-            continue;
-        }
-        if s == "--offline" {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
-fn requests_visual_command(subargs: &[OsString]) -> bool {
-    let mut i = 0usize;
-    while i < subargs.len() {
-        let Some(s) = subargs[i].to_str() else {
-            if subargs[i].as_encoded_bytes().starts_with(b"-") {
-                i += 1;
-                continue;
-            }
-            return false;
-        };
-        if s == "--" {
-            return false;
-        }
-        if s == "--config" {
-            i += 2;
-            continue;
-        }
-        if s.starts_with("--config=") || s.starts_with('-') {
-            i += 1;
-            continue;
-        }
-        return matches!(s, "visual-check" | "check-ui");
-    }
-    false
-}
-
-fn strip_config_eq_path(arg: &OsStr) -> Option<Result<PathBuf, String>> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        if let Some(rest) = arg.as_bytes().strip_prefix(b"--config=") {
-            return Some(if rest.is_empty() {
-                Err("--config requires a non-empty path".to_owned())
-            } else {
-                Ok(PathBuf::from(OsStr::from_bytes(rest)))
-            });
-        }
-        None
-    }
-    #[cfg(not(unix))]
-    {
-        arg.to_str()
-            .and_then(|s| s.strip_prefix("--config="))
-            .map(|rest| {
-                if rest.is_empty() {
-                    Err("--config requires a non-empty path".to_owned())
-                } else {
-                    Ok(PathBuf::from(rest))
-                }
-            })
-    }
-}
-
-fn parse_top_flags(raw: &[OsString]) -> Result<(TopFlags, Vec<OsString>), String> {
-    let mut flags = TopFlags::default();
-    let mut i = 0usize;
-    while i < raw.len() {
-        if let Some(res) = strip_config_eq_path(&raw[i]) {
-            flags.config = Some(res?);
-            i += 1;
-            continue;
-        }
-        let Some(token) = raw[i].to_str() else {
-            return Ok((flags, raw[i..].to_vec()));
-        };
-        match token {
-            "--" => return Ok((flags, raw[i + 1..].to_vec())),
-            "-h" | "--help" => {
-                flags.help = true;
-                i += 1;
-            }
-            "-V" | "--version" => {
-                flags.version = true;
-                i += 1;
-            }
-            "--offline" => {
-                flags.offline = true;
-                i += 1;
-            }
-            "--no-reflex" => {
-                flags.no_reflex = true;
-                i += 1;
-            }
-            "--enable-visual" => {
-                flags.enable_visual = true;
-                i += 1;
-            }
-            "--config" => {
-                let Some(val) = raw.get(i + 1) else {
-                    return Err("--config requires a path argument".to_owned());
-                };
-                flags.config = Some(PathBuf::from(val));
-                i += 2;
-            }
-            other if other.starts_with('-') => {
-                return Err(format!(
-                    "unknown top-level flag '{other}'; pass flags after the subcommand or run `myelum --help`"
-                ));
-            }
-            _ => return Ok((flags, raw[i..].to_vec())),
-        }
-    }
-    Ok((flags, Vec::new()))
 }
 
 /// Emit a scrubbed structured JSON error on stderr and return exit code 2.
@@ -423,14 +349,15 @@ TOP-LEVEL FLAGS:
   --config <PATH>     Load configuration from explicit myelum.toml path
   --offline           Enforce zero-egress offline mode (no outbound HTTP)
   --no-reflex         Disable System-1 reflex commands (fail closed)
-  --enable-visual     Explicitly opt into closed-world visual-check
+  --enable-visual     Explicitly opt into closed-world visual-check / --media
   -V, --version       Print version
   -h, --help          Print this help message
 
 UNIFIED COMMANDS:
   preflight           Concurrent in-process boot + impact --blast + batch-preflight
   config <show|init>  Inspect effective config or write starter myelum.toml
-  doctor              Verify compiled features, config, .engram/no-egress, and SQLite
+  trust               Pin, inspect (--status), or revoke (--revoke) project myelum.toml trust
+  doctor              Verify features, config, .engram/no-egress (--explain-egress), and SQLite
 
 MEMORY COMMANDS (myelum-memory / engram):
   boot, brief, remember, recall, outline, impact, handoff, handoff-save,
@@ -443,103 +370,15 @@ REFLEX COMMANDS (myelum-reflex / decide; optional 'reflex' feature):
   route, rerank, extract, batch-preflight, visual-check, decide <...>
 
 MULTI-CALL COMPATIBILITY:
-  Symlinking `engram`, `engram-lens`, or `decide` to `myelum` dispatches directly.
+  Symlinking `engram`, `engram-lens`, or `decide` to `myelum` enforces identical myelum.toml policy.
 ";
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn os(items: &[&str]) -> Vec<OsString> {
-        items.iter().map(OsString::from).collect()
-    }
-
-    #[test]
-    fn resolves_lens_subcommand_past_global_flags() {
-        assert_eq!(
-            resolve_lens_subcommand(&os(&["http", "--loopback", "http://127.0.0.1:1/"])),
-            Some((0, "http"))
-        );
-        assert_eq!(
-            resolve_lens_subcommand(&os(&[
-                "--timeout-ms",
-                "1000",
-                "--max-bytes=4096",
-                "http-probe",
-                "--loopback"
-            ])),
-            Some((3, "http-probe"))
-        );
-        assert_eq!(resolve_lens_subcommand(&os(&["--", "http-probe"])), None);
-    }
-
-    #[test]
-    fn detects_visual_command_past_value_flags() {
-        assert!(requests_visual_command(&os(&[
-            "--config",
-            "/nonexistent.json",
-            "visual-check",
-            "--image",
-            "/tmp/x.png"
-        ])));
-        assert!(requests_visual_command(&os(&[
-            "--compact",
-            "--config=/nonexistent.json",
-            "check-ui",
-            "--image",
-            "/tmp/x.png"
-        ])));
-        assert!(!requests_visual_command(&os(&[
-            "--config",
-            "visual-check",
-            "route",
-            "--brief",
-            "hi"
-        ])));
-        assert!(!requests_visual_command(&os(&["--", "visual-check"])));
-    }
-
-    #[test]
-    fn has_offline_flag_ignores_config_values_and_post_double_dash() {
-        assert!(has_offline_flag(&os(&["--offline", "route"])));
-        assert!(has_offline_flag(&os(&[
-            "route",
-            "--offline",
-            "--brief",
-            "x"
-        ])));
-        assert!(!has_offline_flag(&os(&[
-            "--config",
-            "--offline",
-            "route",
-            "--brief",
-            "x"
-        ])));
-        assert!(!has_offline_flag(&os(&["route", "--", "--offline"])));
-    }
-
     #[test]
     fn empty_argv_does_not_panic() {
         assert_eq!(run(Vec::new()), ExitCode::SUCCESS);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn non_utf8_config_eq_flag_does_not_bypass_visual_or_top_flags() {
-        use std::os::unix::ffi::OsStrExt;
-        let non_utf8_cfg = OsStr::from_bytes(b"--config=/tmp/\xff.json").to_os_string();
-        assert!(requests_visual_command(&[
-            non_utf8_cfg.clone(),
-            OsString::from("visual-check"),
-            OsString::from("--image"),
-            OsString::from("/tmp/x.png"),
-        ]));
-        let (flags, rest) =
-            parse_top_flags(&[non_utf8_cfg, OsString::from("doctor")]).expect("parse top flags");
-        assert_eq!(
-            flags.config,
-            Some(PathBuf::from(OsStr::from_bytes(b"/tmp/\xff.json")))
-        );
-        assert_eq!(rest, os(&["doctor"]));
     }
 }

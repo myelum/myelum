@@ -1,9 +1,6 @@
 //! Opt-in HTTP inspection with pinned public destinations or explicit literal loopback.
 
-use crate::{
-    capture::{self, End, Limits},
-    egress,
-};
+use crate::capture::{self, End, Limits};
 use clap::Args;
 use std::{
     collections::BTreeSet,
@@ -73,7 +70,7 @@ impl Request {
             args,
             deadline,
             PrepareHooks {
-                egress: egress::check_egress_allowed,
+                egress: myelum_core::check_egress_allowed,
                 lookup: lookup_native,
                 verify_curl: verify_curl_version,
             },

@@ -2,6 +2,7 @@
 //! assembly, and error/offline response builders shared by `Client`.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::config::{Config, Provider, effective_api_key_env_for_url};
@@ -54,7 +55,7 @@ pub(crate) fn offline_attempt(
     reason: String,
 ) -> AttemptOutcome {
     AttemptOutcome {
-        response: offline_response(provider, model, elapsed_millis(started), reason),
+        response: build_failed_response(provider, model, elapsed_millis(started), reason, true),
         http_status: None,
         transport_retryable: false,
         dialed: false,
@@ -81,7 +82,13 @@ pub(crate) fn error_attempt(
         ExecuteErr::Other { dialed, message } => (None, false, dialed, message),
     };
     AttemptOutcome {
-        response: error_response(provider, model, elapsed_ms, redact_secrets(&raw_msg, &refs)),
+        response: build_failed_response(
+            provider,
+            model,
+            elapsed_ms,
+            redact_secrets(&raw_msg, &refs),
+            false,
+        ),
         http_status,
         transport_retryable,
         dialed,
@@ -111,6 +118,15 @@ pub(crate) struct DecisionCallMeta<'a> {
     pub(crate) deadline: Option<Instant>,
     pub(crate) timeout_ms: u64,
     pub(crate) started: Instant,
+    pub(crate) sockets_dialed: &'a AtomicU64,
+}
+
+pub(crate) struct ChatCall<'a> {
+    pub(crate) url: &'a str,
+    pub(crate) api_key: Option<&'a SecretString>,
+    pub(crate) body: &'a [u8],
+    pub(crate) deadline: Instant,
+    pub(crate) sockets_dialed: &'a AtomicU64,
 }
 
 pub(crate) fn resolve_validated_target_url(
@@ -260,6 +276,7 @@ pub(crate) fn post_json(
         .timeout_global(Some(timeout))
         .http_status_as_error(false)
         .max_redirects(0)
+        .proxy(None)
         .build()
         .header("Content-Type", "application/json")
         .header("User-Agent", USER_AGENT);
@@ -294,6 +311,7 @@ pub(crate) fn send_decision_call(
         .auth_header
         .as_ref()
         .map(|(name, val)| (*name, val.as_str()));
+    meta.sockets_dialed.fetch_add(1, Ordering::Relaxed);
     let (status, raw_bytes) = post_json(agent, call.url, auth_ref, &call.body, timeout).map_err(
         |(retryable, message)| ExecuteErr::Transport {
             retryable,
@@ -344,23 +362,21 @@ pub(crate) fn remaining_before_deadline(
 /// transport and decoding+redacting ALL error messages while `api_key` is still in scope.
 pub(crate) fn send_chat_parsed<T, F>(
     agent: &ureq::Agent,
-    url: &str,
-    api_key: Option<&SecretString>,
-    body: &[u8],
-    deadline: Instant,
+    call: &ChatCall<'_>,
     parser: F,
 ) -> Result<ChatHttpOutcome<T>, (bool, String)>
 where
     F: FnOnce(&[u8]) -> Result<T, String>,
 {
-    let remaining = deadline.saturating_duration_since(Instant::now());
+    let remaining = call.deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         return Err((true, "request timed out: deadline exhausted".to_owned()));
     }
-    let auth_val = api_key.map(|k| format!("Bearer {}", k.expose()));
+    let auth_val = call.api_key.map(|k| format!("Bearer {}", k.expose()));
     let auth_ref = auth_val.as_deref().map(|v| ("Authorization", v));
-    let secrets: Vec<&SecretString> = api_key.into_iter().collect();
-    let (status, raw_bytes) = post_json(agent, url, auth_ref, body, remaining)
+    let secrets: Vec<&SecretString> = call.api_key.into_iter().collect();
+    call.sockets_dialed.fetch_add(1, Ordering::Relaxed);
+    let (status, raw_bytes) = post_json(agent, call.url, auth_ref, call.body, remaining)
         .map_err(|(retryable, err)| (retryable, redact_secrets(&err, &secrets)))?;
 
     if (200..300).contains(&status) {
@@ -403,11 +419,12 @@ pub(crate) fn elapsed_millis(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-pub(crate) fn error_response(
+fn build_failed_response(
     provider: Provider,
     model: String,
     latency_ms: u64,
     error: String,
+    offline: bool,
 ) -> DecisionResponse {
     DecisionResponse {
         ok: false,
@@ -418,25 +435,6 @@ pub(crate) fn error_response(
         input_tokens: None,
         answers: BTreeMap::new(),
         error: Some(error),
-        offline: false,
-    }
-}
-
-pub(crate) fn offline_response(
-    provider: Provider,
-    model: String,
-    latency_ms: u64,
-    error: String,
-) -> DecisionResponse {
-    DecisionResponse {
-        ok: false,
-        provider,
-        model,
-        latency_ms,
-        cost_usd: None,
-        input_tokens: None,
-        answers: BTreeMap::new(),
-        error: Some(error),
-        offline: true,
+        offline,
     }
 }

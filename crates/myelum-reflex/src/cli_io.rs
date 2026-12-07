@@ -133,12 +133,26 @@ pub fn load_diff_input(
     let Some(repo_spec) = repo else {
         return Err("review-risk requires --input or --repo".to_owned());
     };
+    let trimmed_base = base.trim();
+    if trimmed_base.is_empty()
+        || base.starts_with('-')
+        || trimmed_base.starts_with('-')
+        || trimmed_base.chars().any(char::is_control)
+    {
+        return Err(
+            "invalid --base ref: must be a non-empty git revision not starting with '-'".to_owned(),
+        );
+    }
     let repo_path = expand_tilde(repo_spec);
     let repo_str = repo_path.to_string_lossy().into_owned();
-    let diff = run_subprocess("git", &["-C", &repo_str, "diff", base], "git diff")?;
+    let diff = run_subprocess(
+        "git",
+        &["-C", &repo_str, "diff", trimmed_base, "--"],
+        "git diff",
+    )?;
     if diff.trim().is_empty() {
         return Err(format!(
-            "no diff found in {} against {base}",
+            "no diff found in {} against {trimmed_base}",
             repo_path.display()
         ));
     }

@@ -1,26 +1,26 @@
 //! Blocking HTTP Decisions API & OpenRouter ZDR Chat client.
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::client_http::{
-    AttemptOutcome, DecisionCallMeta, ExecuteErr, build_provider_call, error_attempt,
+    AttemptOutcome, ChatCall, DecisionCallMeta, ExecuteErr, build_provider_call, error_attempt,
     offline_attempt, resolve_optional_api_key_for_url, resolve_validated_target_url,
     send_chat_parsed, send_decision_call,
 };
 pub(crate) use crate::client_http::{ChatHttpOutcome, is_retryable_status};
 use crate::config::{Config, OPENAI_COMPAT_DEFAULT_BASE_URL, Provider};
-use crate::egress::check_no_egress_sentinel;
+use crate::egress::{check_cwd_and_pwd_sentinel_with, check_no_egress_sentinel};
 use crate::openai_compat::derive_openai_compat_chat_url;
 use crate::param_profiles::derive_chat_completions_url;
 use crate::secret::{SecretString, expand_tilde_path};
 use crate::types::{DecisionRequest, DecisionResponse, normalize_questions};
 use crate::wire::{WireInput, build_input_content};
 
-/// OpenRouter Decisions API endpoint.
+/// OpenRouter & Gemini Direct Decisions API endpoints.
 pub const OPENROUTER_URL: &str = "https://openrouter.ai/api/alpha/decisions";
-
-/// Gemini Direct Decisions API endpoint.
 pub const GEMINI_URL: &str = "https://generativelanguage.googleapis.com/v1beta/decisions";
 
 /// Result of a failover-aware Decisions API call, preserving whether fallback succeeded
@@ -52,24 +52,27 @@ pub struct Client {
     api_key_overrides: HashMap<Provider, SecretString>,
     offline: bool,
     offline_reason: Option<String>,
+    sockets_dialed: Arc<AtomicU64>,
 }
 
 impl Client {
-    /// Create a validated client from configuration (automatic redirects disabled).
+    /// Create a validated client from configuration (redirects and env proxies disabled).
     pub fn new(config: Config) -> Result<Self, String> {
         config.validate()?;
-        let base_trimmed = config
+        let openrouter_url = config
             .base_url
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let openrouter_url = base_trimmed.unwrap_or(OPENROUTER_URL).to_owned();
+            .filter(|s| !s.is_empty())
+            .unwrap_or(OPENROUTER_URL)
+            .to_owned();
         let allow_custom_endpoints = config.allow_custom_base_url;
         let offline = config.offline;
         let offline_reason = offline.then(|| "offline mode enabled (zero-egress)".to_owned());
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .max_redirects(0)
+            .proxy(None)
             .build()
             .into();
         Ok(Self {
@@ -81,6 +84,7 @@ impl Client {
             api_key_overrides: HashMap::new(),
             offline,
             offline_reason,
+            sockets_dialed: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -107,17 +111,14 @@ impl Client {
         self
     }
 
-    /// Enable or disable explicit offline mode on this client.
-    ///
-    /// Note: `with_offline(false)` never overrides an active `DECIDE_OFFLINE` /
-    /// `ENGRAM_RERANK_OFFLINE` environment flag or `.engram/no-egress` sentinel (P1-1).
+    /// Enable or disable explicit offline mode (never overrides env flags or `.engram/no-egress`).
     pub fn with_offline(mut self, offline: bool) -> Self {
         self.offline = offline;
-        if offline && self.offline_reason.is_none() {
-            self.offline_reason = Some("offline mode enabled (zero-egress)".to_owned());
-        } else if !offline {
-            self.offline_reason = None;
-        }
+        self.offline_reason = offline.then(|| {
+            self.offline_reason
+                .take()
+                .unwrap_or_else(|| "offline mode enabled (zero-egress)".to_owned())
+        });
         self
     }
 
@@ -128,10 +129,8 @@ impl Client {
         self
     }
 
-    /// Compute the effective zero-egress offline reason at dispatch time, enforcing
-    /// explicit client offline state, `MYELUM_OFFLINE`/`DECIDE_OFFLINE`/`ENGRAM_RERANK_OFFLINE`
-    /// env vars (failing closed on non-UTF-8), and the CWD `.engram/no-egress` sentinel
-    /// (cannot be cleared by `with_offline(false)`).
+    /// Compute the effective zero-egress offline reason at dispatch time (cannot be cleared by
+    /// `with_offline(false)` when env flags or `.engram/no-egress` are active).
     pub fn effective_offline_reason(&self) -> Option<String> {
         let cwd = std::env::current_dir();
         self.effective_offline_reason_with_os(|name| std::env::var_os(name), cwd.as_deref().ok())
@@ -171,51 +170,49 @@ impl Client {
             return Some(reason);
         }
         match cwd {
-            Some(dir) => check_no_egress_sentinel(dir).offline_reason(),
+            Some(dir) => check_cwd_and_pwd_sentinel_with(dir, &env_lookup).offline_reason(),
             None => Some("offline mode (fail-closed): failed to read current_dir".to_owned()),
         }
     }
 
-    /// Return `true` when zero-egress offline mode is active (client flag, env var, or sentinel).
     pub fn is_offline(&self) -> bool {
         self.effective_offline_reason().is_some()
     }
 
-    /// Return the explicit offline reason configured on this client, if any.
     pub fn offline_reason(&self) -> Option<&str> {
         self.offline_reason.as_deref()
     }
 
-    /// Return the configured OpenRouter / OpenAI-compatible Decisions endpoint URL.
     pub fn openrouter_url(&self) -> &str {
         &self.openrouter_url
     }
 
-    /// Return the derived OpenRouter `/api/v1/chat/completions` URL for ZDR extraction.
     pub fn chat_completions_url(&self) -> String {
         derive_chat_completions_url(&self.openrouter_url)
     }
 
-    /// Return the derived OpenAI-compatible `/chat/completions` endpoint URL.
     pub fn openai_compat_chat_url(&self) -> String {
-        derive_openai_compat_chat_url(
-            self.config
-                .base_url
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(OPENAI_COMPAT_DEFAULT_BASE_URL),
-        )
+        let base = self
+            .config
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(OPENAI_COMPAT_DEFAULT_BASE_URL);
+        derive_openai_compat_chat_url(base)
     }
 
-    /// Return the configured Gemini Decisions endpoint URL.
     pub fn gemini_url(&self) -> &str {
         &self.gemini_url
     }
 
-    /// Borrow the validated runtime configuration.
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    /// Return the cumulative count of HTTP sockets dialed by this client (including error paths).
+    pub fn sockets_dialed(&self) -> u64 {
+        self.sockets_dialed.load(Ordering::Relaxed)
     }
 
     /// Select `(provider, model)` using multimodal auto-routing and explicit overrides.
@@ -237,9 +234,9 @@ impl Client {
 
     /// Evaluate a `DecisionRequest` and return a normalized `DecisionResponse` (never panics).
     pub fn decide(&self, req: &DecisionRequest) -> DecisionResponse {
-        let timeout_ms = req.timeout_ms.unwrap_or(self.config.timeout_ms);
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-        self.decide_attempt_with_content(req, None, Some(deadline))
+        let dl = Instant::now()
+            + Duration::from_millis(req.timeout_ms.unwrap_or(self.config.timeout_ms));
+        self.decide_attempt_with_content(req, None, Some(dl))
             .response
     }
 
@@ -250,9 +247,9 @@ impl Client {
         req: &DecisionRequest,
         content: WireInput,
     ) -> AttemptOutcome {
-        let timeout_ms = req.timeout_ms.unwrap_or(self.config.timeout_ms);
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-        self.decide_attempt_with_content(req, Some(content), Some(deadline))
+        let dl = Instant::now()
+            + Duration::from_millis(req.timeout_ms.unwrap_or(self.config.timeout_ms));
+        self.decide_attempt_with_content(req, Some(content), Some(dl))
     }
 
     /// Evaluate a `DecisionRequest` with automatic failover bounded by a single shared deadline.
@@ -312,27 +309,25 @@ impl Client {
         primary_model: &str,
         fallback_model: &str,
     ) -> DecisionResponse {
-        let timeout_ms = req.timeout_ms.unwrap_or(self.config.timeout_ms);
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-        self.decide_with_failover_deadline(req, primary_model, fallback_model, deadline)
+        let dl = Instant::now()
+            + Duration::from_millis(req.timeout_ms.unwrap_or(self.config.timeout_ms));
+        self.decide_with_failover_deadline(req, primary_model, fallback_model, dl)
             .response
     }
 
     fn validated_target_url(&self, provider: Provider, chat_mode: bool) -> Result<String, String> {
-        let compat_url = self.openai_compat_chat_url();
         resolve_validated_target_url(
             provider,
             &self.openrouter_url,
             &self.gemini_url,
-            &compat_url,
+            &self.openai_compat_chat_url(),
             self.allow_custom_endpoints,
             chat_mode,
         )
     }
 
-    /// Send a raw JSON body to a `/chat/completions` endpoint bounded by `deadline`,
-    /// running `parser` while any loaded credential is still in scope so even HTTP-200
-    /// schema/parse errors are scrubbed before returning to the caller.
+    /// Send a raw JSON body to `/chat/completions`, running `parser` while any loaded credential
+    /// stays in scope so HTTP-200 parse errors are scrubbed before returning.
     pub(crate) fn post_chat_parsed<T, F>(
         &self,
         provider: Provider,
@@ -355,7 +350,14 @@ impl Client {
         let api_key =
             resolve_optional_api_key_for_url(&self.api_key_overrides, &self.config, provider, &url)
                 .map_err(|e| (false, e))?;
-        send_chat_parsed(&self.agent, &url, api_key.as_ref(), body, deadline, parser)
+        let call = ChatCall {
+            url: &url,
+            api_key: api_key.as_ref(),
+            body,
+            deadline,
+            sockets_dialed: &self.sockets_dialed,
+        };
+        send_chat_parsed(&self.agent, &call, parser)
     }
 
     fn decide_attempt_with_content(
@@ -441,6 +443,7 @@ impl Client {
             deadline: spec.deadline,
             timeout_ms,
             started: spec.started,
+            sockets_dialed: &self.sockets_dialed,
         };
         send_decision_call(&self.agent, &call, &meta)
     }

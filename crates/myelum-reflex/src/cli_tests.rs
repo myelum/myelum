@@ -173,3 +173,28 @@ fn detects_no_egress_sentinel_from_root_and_repo_flags() {
         detect_command_no_egress_sentinel(&vc.command).expect("sentinel via visual-check");
     assert!(found_vc.ends_with(".engram/no-egress"));
 }
+
+#[test]
+fn review_risk_base_rejects_option_injection_starting_with_dash() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let init = std::process::Command::new("git")
+        .current_dir(tmp.path())
+        .args(["init", "-q"])
+        .status()
+        .expect("git init");
+    assert!(init.success());
+
+    let evil_out = tmp.path().join("pwned-by-git-diff");
+    let evil_base = format!("--output={}", evil_out.display());
+    let repo_str = tmp.path().to_str().expect("utf8");
+    let err = load_diff_input(None, Some(repo_str), &evil_base)
+        .expect_err("--base starting with '-' must be rejected");
+    assert!(
+        err.contains("--base") && err.contains("'-'"),
+        "expected option-injection rejection, got: {err}"
+    );
+    assert!(
+        !evil_out.exists(),
+        "git diff must never execute --output option injection"
+    );
+}

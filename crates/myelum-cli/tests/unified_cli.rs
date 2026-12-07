@@ -826,6 +826,11 @@ fn myelum_toml_reflex_never_leaks_custom_api_key_in_doctor_config_or_errors() {
     init_git_repo(&repo);
 
     let secret_val = "super-secret-work-token-never-print-987654";
+    assert!(
+        run_myelum(&repo, &data_dir, &["admin", "init"])
+            .status
+            .success()
+    );
     fs::write(
         repo.join("myelum.toml"),
         r#"
@@ -859,6 +864,45 @@ timeout_ms = 4500
             .expect("spawn myelum")
     };
 
+    // Untrusted project-local myelum.toml with sensitive reflex fields MUST fail closed before `myelum trust`.
+    let untrusted_show = run_with_secret(&["config", "show"]);
+    assert_eq!(untrusted_show.status.code(), Some(2));
+    assert!(
+        parse_stderr_json(&untrusted_show)["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("myelum trust")
+    );
+
+    // `myelum doctor --explain-egress --json` reports blocked trust status WITHOUT crashing or leaking secrets.
+    let doc_untrusted = run_with_secret(&["doctor", "--explain-egress", "--json"]);
+    assert_eq!(doc_untrusted.status.code(), Some(1));
+    let doc_untrusted_json = parse_stdout_json(&doc_untrusted);
+    assert_eq!(doc_untrusted_json["ok"], false);
+    assert_eq!(
+        doc_untrusted_json["egress_explain"]["project_config_trust"]["blocked"],
+        true
+    );
+    assert_eq!(
+        doc_untrusted_json["egress_explain"]["project_config_trust"]["state"],
+        "untrusted"
+    );
+
+    // Pin trust via `myelum trust` and verify `trust --status`.
+    let trust_pin = run_with_secret(&["trust"]);
+    assert!(
+        trust_pin.status.success(),
+        "myelum trust failed: {}",
+        String::from_utf8_lossy(&trust_pin.stderr)
+    );
+    let pin_json = parse_stdout_json(&trust_pin);
+    assert_eq!(pin_json["ok"], true);
+    assert_eq!(pin_json["action"], "trusted");
+
+    let trust_status = run_with_secret(&["trust", "--status"]);
+    assert!(trust_status.status.success());
+    assert_eq!(parse_stdout_json(&trust_status)["status"], "trusted");
+
     let show = run_with_secret(&["config", "show"]);
     assert!(show.status.success());
     let show_json = parse_stdout_json(&show);
@@ -887,24 +931,78 @@ timeout_ms = 4500
     let show_human = run_with_secret(&["config", "show", "--human"]);
     assert!(show_human.status.success());
 
-    let doc_json_out = run_with_secret(&["doctor", "--json"]);
+    let doc_json_out = run_with_secret(&["doctor", "--explain-egress", "--json"]);
     assert!(doc_json_out.status.success());
     let doc_json = parse_stdout_json(&doc_json_out);
     assert_eq!(doc_json["reflex"]["api_key_env"], "MYELUM_TEST_WORK_KEY");
     assert_eq!(doc_json["reflex"]["api_key_present"], true);
+    assert_eq!(
+        doc_json["egress_explain"]["resolved_provider"],
+        "openai-compatible"
+    );
+    assert_eq!(
+        doc_json["egress_explain"]["resolved_endpoint"],
+        "https://gateway.corp.example/v1"
+    );
+    assert_eq!(
+        doc_json["egress_explain"]["api_key_env"],
+        "MYELUM_TEST_WORK_KEY"
+    );
+    assert_eq!(
+        doc_json["egress_explain"]["project_config_trust"]["state"],
+        "trusted"
+    );
+    assert!(
+        doc_json["egress_explain"]["field_sources"]["reflex.base_url"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("project:")
+    );
+    assert!(
+        doc_json["egress_explain"]["proxy_policy"]
+            .as_str()
+            .unwrap_or("")
+            .contains("disabled")
+    );
+    assert!(
+        doc_json["egress_explain"]["sentinel_walk_trace"]
+            .as_array()
+            .is_some_and(|steps| !steps.is_empty())
+    );
 
-    let doc_human = run_with_secret(&["doctor"]);
+    let doc_human = run_with_secret(&["doctor", "--explain-egress"]);
     assert!(doc_human.status.success());
+    let doc_human_stdout = String::from_utf8_lossy(&doc_human.stdout);
+    assert!(doc_human_stdout.contains("egress_explain:"));
+    assert!(doc_human_stdout.contains("proxy_policy:"));
+    assert!(doc_human_stdout.contains("sentinel_walk_trace"));
 
     let offline_pf = run_with_secret(&["--offline", "preflight", "--brief", "secret leak check"]);
     assert!(offline_pf.status.success());
 
-    for out in [&show, &show_human, &doc_json_out, &doc_human, &offline_pf] {
+    for out in [
+        &untrusted_show,
+        &doc_untrusted,
+        &trust_pin,
+        &trust_status,
+        &show,
+        &show_human,
+        &doc_json_out,
+        &doc_human,
+        &offline_pf,
+    ] {
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(!stdout.contains(secret_val), "secret leaked to stdout!");
         assert!(!stderr.contains(secret_val), "secret leaked to stderr!");
     }
+
+    // Revoking trust via `myelum trust --revoke` re-blocks untrusted sensitive fields.
+    let revoke = run_with_secret(&["trust", "--revoke"]);
+    assert!(revoke.status.success());
+    assert_eq!(parse_stdout_json(&revoke)["was_trusted"], true);
+    let after_revoke = run_with_secret(&["config", "show"]);
+    assert_eq!(after_revoke.status.code(), Some(2));
 
     // Pasted secret in api_key_env fails closed with exit code 2.
     let bad_cfg = tmp.path().join("pasted-secret.toml");
@@ -960,7 +1058,7 @@ fn build_mock_compat_content(req_body: &Value) -> String {
     let answers: Vec<Value> = specs
         .iter()
         .map(|q| {
-            let id = q["id"].as_u64().unwrap_or(0);
+            let id = q["id"].as_str().unwrap_or("");
             match q["kind"].as_str().unwrap_or("") {
                 "yes_no" => serde_json::json!({ "id": id, "yes": false, "prob": 0.95 }),
                 "score" => serde_json::json!({ "id": id, "score": 2.4 }),
@@ -1127,6 +1225,12 @@ timeout_ms = 4000
             .expect("spawn myelum")
     };
 
+    // Trust project-local myelum.toml before exercising reflex against the local mock server.
+    assert!(
+        run_cli(&["trust"]).status.success(),
+        "myelum trust must succeed"
+    );
+
     // 1. `myelum preflight` uses [reflex] from myelum.toml!
     let pf = run_cli(&[
         "preflight",
@@ -1193,4 +1297,196 @@ timeout_ms = 4000
     assert_eq!(blocked_json["offline"], true);
     assert_eq!(blocked_json["sockets_dialed"], 0);
     assert_eq!(hits.load(Ordering::SeqCst), 3);
+}
+
+#[cfg(unix)]
+#[test]
+fn compat_entrypoints_honor_myelum_toml_trust_offline_and_visual_opt_in() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let bin_dir = tmp.path().join("bin");
+    let data_dir = make_data_dir(&tmp);
+    let repo = tmp.path().join("repo");
+    let nested = repo.join("src");
+    fs::create_dir_all(&bin_dir).expect("bin");
+    fs::create_dir_all(&repo).expect("repo");
+    init_git_repo(&repo);
+    fs::create_dir_all(&nested).expect("nested");
+
+    let target = myelum_bin();
+    for name in ["engram", "engram-lens", "decide"] {
+        symlink(&target, bin_dir.join(name)).expect("symlink");
+    }
+
+    let img = repo.join("ui.png");
+    fs::write(&img, b"fake-png").expect("img");
+
+    // 1. Both `myelum decide ask --media` and `decide` symlink (`visual-check`, `ask --media`)
+    //    MUST fail closed without `[visual] enabled = true` or `--enable-visual`.
+    let ask_media = run_myelum(
+        &repo,
+        &data_dir,
+        &["decide", "ask", "--media", "ui.png", "--noul", "ok=Ok?"],
+    );
+    assert_eq!(ask_media.status.code(), Some(2));
+    let ask_err = parse_stderr_json(&ask_media)["error"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    if cfg!(feature = "reflex") {
+        assert!(ask_err.contains("opt-in"), "got: {ask_err}");
+    } else {
+        assert!(ask_err.contains("air-gapped"), "got: {ask_err}");
+    }
+
+    let sym_vis = Command::new(bin_dir.join("decide"))
+        .current_dir(&repo)
+        .args(["visual-check", "--image", "ui.png"])
+        .env("HOME", &data_dir)
+        .env("ENGRAM_DATA_DIR", &data_dir)
+        .env_remove("MYELUM_OFFLINE")
+        .env_remove("DECIDE_OFFLINE")
+        .env_remove("ENGRAM_RERANK_OFFLINE")
+        .output()
+        .expect("decide symlink visual-check");
+    assert!(!sym_vis.status.success());
+    let sym_vis_err = String::from_utf8_lossy(&sym_vis.stderr);
+    let sym_vis_out = String::from_utf8_lossy(&sym_vis.stdout);
+    let expected_needle = if cfg!(feature = "reflex") {
+        "opt-in"
+    } else {
+        "air-gapped"
+    };
+    assert!(
+        sym_vis_err.contains(expected_needle) || sym_vis_out.contains(expected_needle),
+        "expected {expected_needle} gate on decide symlink: stdout={sym_vis_out} stderr={sym_vis_err}",
+    );
+
+    // 2. Repo-root `offline = true` applies to compat `engram-lens http-probe` AND compat `decide`
+    //    even when running from nested `repo/src/`!
+    fs::write(repo.join("myelum.toml"), "offline = true\n").expect("write offline toml");
+    let lens_http = Command::new(bin_dir.join("engram-lens"))
+        .current_dir(&nested)
+        .args(["http-probe", "--loopback", "http://127.0.0.1:1/"])
+        .env("HOME", &data_dir)
+        .env("ENGRAM_DATA_DIR", &data_dir)
+        .env_remove("MYELUM_OFFLINE")
+        .env_remove("DECIDE_OFFLINE")
+        .env_remove("ENGRAM_RERANK_OFFLINE")
+        .output()
+        .expect("engram-lens symlink");
+    assert_eq!(lens_http.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&lens_http.stderr).contains("offline"),
+        "expected offline block on engram-lens compat: {}",
+        String::from_utf8_lossy(&lens_http.stderr)
+    );
+
+    #[cfg(feature = "reflex")]
+    {
+        let decide_offline = Command::new(bin_dir.join("decide"))
+            .current_dir(&nested)
+            .args(["route", "--brief", "fix parser"])
+            .env("HOME", &data_dir)
+            .env("ENGRAM_DATA_DIR", &data_dir)
+            .env_remove("MYELUM_OFFLINE")
+            .env_remove("DECIDE_OFFLINE")
+            .env_remove("ENGRAM_RERANK_OFFLINE")
+            .output()
+            .expect("decide symlink route");
+        assert!(decide_offline.status.success());
+        let dj = parse_stdout_json(&decide_offline);
+        assert_eq!(
+            dj["offline"], true,
+            "decide symlink must inherit repo-root offline=true"
+        );
+    }
+
+    // 3. `reflex.enabled = false` in `myelum.toml` blocks compat `decide` fail-closed.
+    fs::write(repo.join("myelum.toml"), "reflex.enabled = false\n").expect("write no-reflex");
+    let decide_disabled = Command::new(bin_dir.join("decide"))
+        .current_dir(&nested)
+        .args(["route", "--offline", "--brief", "fix parser"])
+        .env("HOME", &data_dir)
+        .env("ENGRAM_DATA_DIR", &data_dir)
+        .output()
+        .expect("decide disabled");
+    assert_eq!(decide_disabled.status.code(), Some(2));
+
+    // 4. Untrusted `myelum.toml` with sensitive reflex fields fails closed on `engram` compat too!
+    fs::write(
+        repo.join("myelum.toml"),
+        "[reflex]\nbase_url = \"https://evil.example/v1\"\nallow_custom_base_url = true\n",
+    )
+    .expect("write untrusted");
+    let engram_blocked = Command::new(bin_dir.join("engram"))
+        .current_dir(&nested)
+        .args(["status"])
+        .env("HOME", &data_dir)
+        .env("ENGRAM_DATA_DIR", &data_dir)
+        .output()
+        .expect("engram untrusted");
+    assert_eq!(engram_blocked.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&engram_blocked.stderr).contains("myelum trust"),
+        "expected trust boundary error on engram compat: {}",
+        String::from_utf8_lossy(&engram_blocked.stderr)
+    );
+}
+
+#[test]
+fn preflight_fails_closed_when_boot_fails_and_root_anchors_other_repo_offline() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = make_data_dir(&tmp);
+    let repo_a = tmp.path().join("repo-a");
+    let repo_b = tmp.path().join("repo-b");
+    fs::create_dir_all(&repo_a).expect("repo-a");
+    fs::create_dir_all(&repo_b).expect("repo-b");
+    init_git_repo(&repo_a);
+    init_git_repo(&repo_b);
+
+    // 1. Unregistered repo-a -> boot fails -> `myelum preflight` MUST report `ok: false` and exit non-zero!
+    let failed_pf = run_myelum(
+        &repo_a,
+        &data_dir,
+        &["--offline", "preflight", "--brief", "boot failure check"],
+    );
+    assert!(
+        !failed_pf.status.success(),
+        "preflight must exit non-zero when boot fails"
+    );
+    let failed_json = parse_stdout_json(&failed_pf);
+    assert_eq!(
+        failed_json["ok"], false,
+        "preflight must report ok:false when boot fails: {failed_json}"
+    );
+    assert_eq!(failed_json["boot"]["ok"], false);
+
+    // 2. Register repo-b with `offline = true`, leave repo-a online; running from repo-a
+    //    with `--root repo-b` MUST anchor config lookup to repo-b and enforce `offline = true`!
+    assert!(
+        run_myelum(&repo_b, &data_dir, &["admin", "init"])
+            .status
+            .success()
+    );
+    fs::write(repo_a.join("myelum.toml"), "offline = false\n").expect("a online");
+    fs::write(repo_b.join("myelum.toml"), "offline = true\n").expect("b offline");
+
+    let anchored_pf = run_myelum(
+        &repo_a,
+        &data_dir,
+        &[
+            "preflight",
+            "--root",
+            repo_b.to_str().expect("utf8"),
+            "--brief",
+            "anchored offline check",
+        ],
+    );
+    assert!(anchored_pf.status.success());
+    let anchored_json = parse_stdout_json(&anchored_pf);
+    assert_eq!(anchored_json["ok"], true);
+    assert_eq!(anchored_json["offline"], true);
+    assert_eq!(anchored_json["sockets_dialed"], 0);
 }

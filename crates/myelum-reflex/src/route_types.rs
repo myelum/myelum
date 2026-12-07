@@ -7,7 +7,7 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::sha256::Sha256;
+use myelum_core::Sha256;
 
 /// Ordered effort / capability tier (strictly monotonic for upward-only clamping).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

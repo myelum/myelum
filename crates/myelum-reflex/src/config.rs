@@ -118,6 +118,8 @@ pub struct Config {
     pub extract_model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
+    #[serde(default)]
+    pub visual_enabled: bool,
     pub offline: bool,
     #[serde(skip)]
     pub explicit_decision_model: bool,
@@ -140,6 +142,7 @@ impl Default for Config {
             allow_custom_base_url: false,
             extract_model: None,
             api_key_env: None,
+            visual_enabled: false,
             offline: false,
             explicit_decision_model: false,
             explicit_timeout_ms: false,

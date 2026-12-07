@@ -1,16 +1,19 @@
 #![forbid(unsafe_code)]
 //! Thin multi-call binary entrypoint for `myelum`.
 //!
-//! Inspects `argv[0]` to support transparent compatibility symlinks:
+//! Inspects `argv[0]` to support transparent compatibility symlinks, routing all
+//! entrypoints through unified `MyelumConfig` loading and trust enforcement:
 //! - `engram` -> `myelum-memory`
 //! - `engram-lens` -> `myelum-lens`
 //! - `decide` -> `myelum-reflex` (fails closed in air-gapped `--no-default-features` builds)
 //! - anything else -> unified `myelum` CLI router
 
+mod cli_args;
 mod dispatch;
 mod doctor;
 mod preflight;
 mod reflex_bridge;
+mod trust;
 
 use std::ffi::OsString;
 use std::path::Path;
@@ -30,9 +33,9 @@ fn run_multicall(args: Vec<OsString>) -> ExitCode {
         .unwrap_or("myelum");
 
     match invoked_as {
-        "engram" => engram::transport::cli::run_cli_from_args(args),
-        "engram-lens" => engram_lens::run_cli_from_args(args),
-        "decide" => run_decide_compat(args),
+        "engram" => dispatch::run_engram_compat(args),
+        "engram-lens" => dispatch::run_lens_compat(args),
+        "decide" => dispatch::run_decide_compat(args),
         _ => dispatch::run(args),
     }
 }
@@ -41,16 +44,4 @@ fn strip_exe_suffix(name: &str) -> &str {
     name.strip_suffix(".exe")
         .or_else(|| name.strip_suffix(".EXE"))
         .unwrap_or(name)
-}
-
-#[cfg(feature = "reflex")]
-fn run_decide_compat(args: Vec<OsString>) -> ExitCode {
-    engram_reflex::run_cli_from_args(args)
-}
-
-#[cfg(not(feature = "reflex"))]
-fn run_decide_compat(_args: Vec<OsString>) -> ExitCode {
-    dispatch::emit_cli_error(
-        "reflex feature is disabled in this air-gapped myelum build; rebuild with --features reflex",
-    )
 }

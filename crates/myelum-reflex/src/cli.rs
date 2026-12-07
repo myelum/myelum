@@ -43,6 +43,10 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub allow_custom_base_url: bool,
 
+    /// Explicitly opt into multimodal visual-check, check-ui, and ask --media
+    #[arg(long, global = true)]
+    pub enable_visual: bool,
+
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -241,6 +245,16 @@ pub fn execute_cli_with_overrides(
     injected_client: Option<&Client>,
     reflex_overrides: Option<&myelum_core::ReflexConfig>,
 ) -> Result<(Value, i32), String> {
+    execute_cli_with_policy(cli, injected_client, reflex_overrides, false)
+}
+
+/// Run the parsed CLI with optional `myelum.toml` `[reflex]` overrides and `[visual]` opt-in state.
+pub fn execute_cli_with_policy(
+    cli: &Cli,
+    injected_client: Option<&Client>,
+    reflex_overrides: Option<&myelum_core::ReflexConfig>,
+    visual_enabled_override: bool,
+) -> Result<(Value, i32), String> {
     let owned_client;
     let client = match injected_client {
         Some(c) => {
@@ -273,9 +287,45 @@ pub fn execute_cli_with_overrides(
         }
     };
 
+    let visual_allowed =
+        cli.enable_visual || visual_enabled_override || client.config().visual_enabled;
+    enforce_visual_opt_in_gate(&cli.command, client, visual_allowed)?;
+
     let value = dispatch(&cli.command, client)?;
     let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(true);
     Ok((value, if ok { 0 } else { 1 }))
+}
+
+fn enforce_visual_opt_in_gate(
+    command: &Commands,
+    client: &Client,
+    visual_allowed: bool,
+) -> Result<(), String> {
+    if visual_allowed {
+        return Ok(());
+    }
+    match command {
+        Commands::VisualCheck(args) => {
+            // Preserve zero-egress offline_blocked response as the outermost boundary.
+            let img = crate::secret::expand_tilde_path(&args.image);
+            if client.is_offline() || crate::check_no_egress_sentinel(&img).is_blocked() {
+                return Ok(());
+            }
+            Err(
+                "visual-check is strictly opt-in; pass --enable-visual or set [visual] enabled = true in myelum.toml"
+                    .to_owned(),
+            )
+        }
+        Commands::CheckUi { .. } => Err(
+            "check-ui is strictly opt-in; pass --enable-visual or set [visual] enabled = true in myelum.toml"
+                .to_owned(),
+        ),
+        Commands::Ask { media, .. } if !media.is_empty() => Err(
+            "multimodal --media is strictly opt-in; pass --enable-visual or set [visual] enabled = true in myelum.toml"
+                .to_owned(),
+        ),
+        _ => Ok(()),
+    }
 }
 
 fn resolve_offline_reason(cli: &Cli, config_offline: bool) -> Option<String> {

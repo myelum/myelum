@@ -17,7 +17,6 @@ mod noise;
 mod overflow;
 mod overflow_stream;
 mod scanner;
-mod sha256;
 mod two_part;
 
 use crate::{capture::Limits, read::open_regular};

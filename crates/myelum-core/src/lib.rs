@@ -4,22 +4,35 @@
 //! Zero SQL, zero HTTP, zero `unsafe`.
 
 pub mod config;
+mod config_load;
 mod config_toml;
 pub mod egress;
+mod egress_fs;
 pub mod redact;
+pub mod sha256;
+pub mod trust;
+mod trust_json;
 
 pub use config::{
-    DEFAULT_BUDGET_TOKENS, DEFAULT_PREFLIGHT_TIMEOUT_MS, LoadedConfig, MyelumConfig, ReflexConfig,
+    DEFAULT_BUDGET_TOKENS, DEFAULT_PREFLIGHT_TIMEOUT_MS, DENIED_API_KEY_ENVS, LoadedConfig,
+    MyelumConfig, ProjectTrustReport, ReflexConfig, find_project_config_for_anchor,
     is_loopback_http_url, normalize_provider_name, parse_config_toml, render_default_config_toml,
     validate_api_key_env_name, validate_model_slug, validate_reflex_base_url,
 };
 pub use egress::{
     DECIDE_OFFLINE_ENV, ENGRAM_RERANK_OFFLINE_ENV, MYELUM_OFFLINE_ENV, NO_EGRESS_SENTINEL,
-    SentinelCheck, check_cwd_and_pwd_sentinel, check_cwd_and_pwd_sentinel_with,
-    check_egress_allowed, check_egress_allowed_with, check_no_egress_sentinel, is_offline_env,
-    is_truthy_flag, offline_env_reason_with_env,
+    SentinelCheck, SentinelTrace, SentinelTraceStep, check_cwd_and_pwd_sentinel,
+    check_cwd_and_pwd_sentinel_with, check_egress_allowed, check_egress_allowed_with,
+    check_no_egress_sentinel, is_offline_env, is_truthy_flag, offline_env_reason_with_env,
+    trace_cwd_and_pwd_sentinel_with, trace_no_egress_sentinel,
 };
 pub use redact::{
     expand_tilde, expand_tilde_path, expand_tilde_with_env, scrub_home_paths,
     scrub_home_paths_with_env,
+};
+pub use sha256::{Sha256, sha256_bytes, sha256_hex};
+pub use trust::{
+    DEFAULT_TRUST_STORE_PATH, SENSITIVE_PROJECT_KEYS, TrustCheckResult, TrustPinResult, TrustState,
+    inspect_trusted_config, pin_trusted_config, resolve_trust_store_path,
+    resolve_trust_store_path_with_env, revoke_trusted_config, verify_config_bytes,
 };

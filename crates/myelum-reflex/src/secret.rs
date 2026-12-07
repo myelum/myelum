@@ -3,7 +3,12 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+
+pub use myelum_core::redact::{
+    expand_tilde, expand_tilde_path, expand_tilde_with_env, scrub_home_paths,
+    scrub_home_paths_with_env,
+};
 
 use crate::config::Provider;
 
@@ -44,56 +49,6 @@ impl fmt::Display for SecretString {
     }
 }
 
-fn resolve_home_dir<F>(env_lookup: F) -> Option<String>
-where
-    F: Fn(&str) -> Option<String>,
-{
-    for var in ["HOME", "USERPROFILE"] {
-        if let Some(val) = env_lookup(var) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_owned());
-            }
-        }
-    }
-    None
-}
-
-/// Expand a leading `~`, `~/`, or `~\` using an injectable environment lookup
-/// (`HOME` first, falling back to Windows `USERPROFILE`).
-pub fn expand_tilde_with_env<F>(raw: &str, env_lookup: F) -> PathBuf
-where
-    F: Fn(&str) -> Option<String>,
-{
-    if raw == "~"
-        && let Some(home) = resolve_home_dir(&env_lookup)
-    {
-        return PathBuf::from(home);
-    }
-    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\"))
-        && let Some(home) = resolve_home_dir(&env_lookup)
-    {
-        return PathBuf::from(home).join(rest);
-    }
-    PathBuf::from(raw)
-}
-
-/// Expand a leading `~`, `~/`, or `~\` using `HOME` (falling back to Windows `USERPROFILE`).
-pub fn expand_tilde(raw: &str) -> PathBuf {
-    expand_tilde_with_env(raw, |name| std::env::var(name).ok())
-}
-
-/// Losslessly expand a leading `~`, `~/`, or `~\` on a `&Path`, preserving non-UTF-8
-/// `OsStr` paths untouched without `.to_string_lossy()` mangling (P1-1).
-pub fn expand_tilde_path(path: &Path) -> PathBuf {
-    if let Some(s) = path.to_str()
-        && (s == "~" || s.starts_with("~/") || s.starts_with("~\\"))
-    {
-        return expand_tilde(s);
-    }
-    path.to_path_buf()
-}
-
 /// Returns true if the given path points at a forbidden `anthropic.env` file.
 pub fn is_forbidden_secrets_path(path: &Path) -> bool {
     path.file_name()
@@ -111,104 +66,6 @@ pub fn redact_secrets(text: &str, secrets: &[&SecretString]) -> String {
         }
     }
     cleaned
-}
-
-/// Replace occurrences of the current user's `$HOME` / `USERPROFILE` directory prefix
-/// (and its canonicalized path, if distinct) with `~` so local user paths never leak
-/// in error messages or JSON diagnostics.
-pub fn scrub_home_paths(text: &str) -> String {
-    let mut prefixes = collect_home_prefixes(|name| std::env::var(name).ok());
-    let mut canonical = Vec::new();
-    for prefix in &prefixes {
-        if let Ok(resolved) = fs::canonicalize(prefix)
-            && let Some(s) = resolved.to_str()
-        {
-            let trimmed = s.trim_end_matches(['/', '\\']);
-            if trimmed.len() > 1
-                && !prefixes.iter().any(|p| p == trimmed)
-                && !canonical.iter().any(|p| p == trimmed)
-            {
-                canonical.push(trimmed.to_owned());
-            }
-        }
-    }
-    prefixes.extend(canonical);
-    scrub_prefixes(text, &mut prefixes)
-}
-
-/// Injectable variant of `scrub_home_paths` for deterministic unit testing.
-pub fn scrub_home_paths_with_env<F>(text: &str, env_lookup: F) -> String
-where
-    F: Fn(&str) -> Option<String>,
-{
-    let mut prefixes = collect_home_prefixes(env_lookup);
-    scrub_prefixes(text, &mut prefixes)
-}
-
-fn collect_home_prefixes<F>(env_lookup: F) -> Vec<String>
-where
-    F: Fn(&str) -> Option<String>,
-{
-    let mut prefixes = Vec::new();
-    for var in ["HOME", "USERPROFILE"] {
-        if let Some(raw) = env_lookup(var) {
-            let trimmed = raw.trim().trim_end_matches(['/', '\\']);
-            if trimmed.len() > 1 && !prefixes.iter().any(|p| p == trimmed) {
-                prefixes.push(trimmed.to_owned());
-            }
-        }
-    }
-    prefixes
-}
-
-fn scrub_prefixes(text: &str, prefixes: &mut [String]) -> String {
-    if prefixes.is_empty() {
-        return text.to_owned();
-    }
-    prefixes.sort_by_key(|a| std::cmp::Reverse(a.len()));
-    let mut cleaned = text.to_owned();
-    for prefix in prefixes.iter() {
-        cleaned = replace_path_prefix(&cleaned, prefix);
-    }
-    cleaned
-}
-
-fn replace_path_prefix(text: &str, prefix: &str) -> String {
-    if prefix.is_empty() || !text.contains(prefix) {
-        return text.to_owned();
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(idx) = rest.find(prefix) {
-        out.push_str(&rest[..idx]);
-        let after = &rest[idx + prefix.len()..];
-        let at_boundary = after.chars().next().is_none_or(|c| {
-            matches!(
-                c,
-                '/' | '\\'
-                    | ':'
-                    | ' '
-                    | '\t'
-                    | '\n'
-                    | '\r'
-                    | '"'
-                    | '\''
-                    | ','
-                    | ';'
-                    | ')'
-                    | ']'
-                    | '}'
-            )
-        });
-        if at_boundary {
-            out.push('~');
-        } else {
-            out.push_str(prefix);
-        }
-        rest = after;
-    }
-    out.push_str(rest);
-    out
 }
 
 /// Read ONLY allowed API key entries (`OPENROUTER_API_KEY`, `GEMINI_API_KEY`)
@@ -317,6 +174,9 @@ fn read_named_key_from_env_file(
                 .to_owned(),
         );
     }
+    if !ALLOWED_SECRET_KEYS.contains(&target_key) {
+        return Ok(None);
+    }
     if !path.is_file() {
         return Ok(None);
     }
@@ -405,5 +265,59 @@ mod tests {
             scrub_home_paths_with_env("root path /tmp/x", |_| Some("/".to_owned())),
             "root path /tmp/x"
         );
+    }
+
+    #[test]
+    fn env_file_fallback_enforces_allowed_secret_keys_only() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let env_file = tmp.path().join("keys.env");
+        fs::write(
+            &env_file,
+            "OPENROUTER_API_KEY=or-allowed-1\n\
+             OPENAI_API_KEY=oa-allowed-2\n\
+             GEMINI_API_KEY=gm-allowed-3\n\
+             WORK_AI_KEY=must-not-read-from-env-file\n\
+             GITHUB_TOKEN=ghp_must_never_read\n\
+             AWS_SECRET_ACCESS_KEY=aws_must_never_read\n",
+        )
+        .expect("write keys.env");
+        let path_str = env_file.to_string_lossy().into_owned();
+
+        // Allowlisted keys can be read from secrets file fallback.
+        for (k, expected) in [
+            ("OPENROUTER_API_KEY", "or-allowed-1"),
+            ("OPENAI_API_KEY", "oa-allowed-2"),
+            ("GEMINI_API_KEY", "gm-allowed-3"),
+        ] {
+            let loaded = load_named_api_key_with_env(k, &path_str, |_| None)
+                .expect("allowlisted key must load from secrets file");
+            assert_eq!(loaded.expose(), expected);
+        }
+
+        // Arbitrary non-allowlisted keys MUST NOT be read from `.env` files!
+        assert!(
+            load_named_api_key_with_env("WORK_AI_KEY", &path_str, |_| None).is_err(),
+            "non-allowlisted WORK_AI_KEY must not be read from .env file"
+        );
+        // Denied keys are rejected even if present in process env or .env file.
+        assert!(
+            load_named_api_key_with_env("GITHUB_TOKEN", &path_str, |name| {
+                (name == "GITHUB_TOKEN").then(|| "tok".to_owned())
+            })
+            .is_err()
+        );
+        assert!(
+            load_named_api_key_with_env("AWS_SECRET_ACCESS_KEY", &path_str, |name| {
+                (name == "AWS_SECRET_ACCESS_KEY").then(|| "aws".to_owned())
+            })
+            .is_err()
+        );
+
+        // Custom non-denied BYOK env vars STILL work when supplied via process environment.
+        let from_env = load_named_api_key_with_env("WORK_AI_KEY", &path_str, |name| {
+            (name == "WORK_AI_KEY").then(|| "from-process-env".to_owned())
+        })
+        .expect("WORK_AI_KEY from process env must work");
+        assert_eq!(from_env.expose(), "from-process-env");
     }
 }

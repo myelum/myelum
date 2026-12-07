@@ -636,6 +636,7 @@ fn rejects_invalid_threshold_timeout_duplicate_and_builtin_check_ids_zero_socket
     // CLI: malformed --check, duplicate --check, built-in collision -> typed visual_check.v1 JSON error
     for bad_args in [
         vec![
+            "--enable-visual",
             "visual-check",
             "--image",
             png_path.to_str().expect("utf8"),
@@ -643,6 +644,7 @@ fn rejects_invalid_threshold_timeout_duplicate_and_builtin_check_ids_zero_socket
             "missing_equals",
         ],
         vec![
+            "--enable-visual",
             "visual-check",
             "--image",
             png_path.to_str().expect("utf8"),
@@ -652,6 +654,7 @@ fn rejects_invalid_threshold_timeout_duplicate_and_builtin_check_ids_zero_socket
             "dup=Second?",
         ],
         vec![
+            "--enable-visual",
             "visual-check",
             "--image",
             png_path.to_str().expect("utf8"),
@@ -684,6 +687,7 @@ fn scrubs_home_path_and_tracks_zero_sockets_on_pre_dial_errors() {
         clean_cwd.path(),
         fake_home.path(),
         &[
+            "--enable-visual",
             "visual-check",
             "--image",
             missing_img.to_str().expect("utf8"),
@@ -709,6 +713,7 @@ fn scrubs_home_path_and_tracks_zero_sockets_on_pre_dial_errors() {
         clean_cwd.path(),
         fake_home.path(),
         &[
+            "--enable-visual",
             "visual-check",
             "--image",
             pdf_in_home.to_str().expect("utf8"),
@@ -769,6 +774,7 @@ fn tracks_zero_sockets_and_scrubs_home_on_pre_dial_secrets_error() {
         clean_cwd.path(),
         fake_home.path(),
         &[
+            "--enable-visual",
             "--config",
             cfg_path.to_str().expect("utf8"),
             "visual-check",
@@ -833,4 +839,37 @@ fn rejects_out_of_range_confidence_in_visual_check() {
         assert_eq!(val["error"]["code"], "invalid_response");
         assert_eq!(val["sockets_dialed"], 1);
     }
+}
+
+#[test]
+fn visual_check_check_ui_and_ask_media_require_explicit_enable_visual_opt_in() {
+    let guard = ZeroConnectionGuard::start();
+    let home = TempDir::new().expect("home");
+    let tmp = TempDir::new().expect("tmp");
+    let png_path = tmp.path().join("shot.png");
+    std::fs::write(&png_path, TINY_PNG).expect("png");
+    let png_str = png_path.to_str().expect("utf8");
+
+    for args in [
+        vec!["visual-check", "--image", png_str],
+        vec!["check-ui", "--image", png_str],
+        vec!["ask", "--media", png_str, "--noul", "ok=Looks ok?"],
+    ] {
+        let out = run_decide(tmp.path(), home.path(), &args, &[]);
+        assert!(
+            !out.status.success(),
+            "args={args:?} must fail closed without --enable-visual"
+        );
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            combined.contains("opt-in") || combined.contains("enable-visual"),
+            "args={args:?} expected opt-in error, got: {combined}"
+        );
+    }
+
+    guard.assert_zero_connections();
 }

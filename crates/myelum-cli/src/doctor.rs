@@ -13,13 +13,15 @@ use clap::{Parser, Subcommand};
 use engram::app::{AppDispatcher, SystemClock};
 use engram::transport::cli_ops::resolve_bound_paths;
 use myelum_core::{
-    SentinelCheck, check_cwd_and_pwd_sentinel, check_no_egress_sentinel, expand_tilde_path,
-    offline_env_reason_with_env, render_default_config_toml, scrub_home_paths,
+    SentinelCheck, expand_tilde_path, offline_env_reason_with_env, render_default_config_toml,
+    scrub_home_paths, trace_cwd_and_pwd_sentinel_with, trace_no_egress_sentinel,
 };
 use serde_json::{Value, json};
 
 use crate::dispatch::{RuntimeContext, emit_cli_error};
-use crate::reflex_bridge::reflex_status_json;
+use crate::reflex_bridge::{
+    build_egress_explain_json, print_egress_explain_human, reflex_status_json,
+};
 
 #[derive(Debug, Parser)]
 #[command(name = "myelum config", about = "Inspect or initialize myelum.toml")]
@@ -60,6 +62,10 @@ struct DoctorCli {
     /// Emit machine-readable JSON output
     #[arg(long)]
     json: bool,
+
+    /// Explain resolved provider, endpoint, api_key_env, config sources, trust, proxy, and sentinel walk
+    #[arg(long)]
+    explain_egress: bool,
 }
 
 /// Dispatch `myelum config <show|init>`.
@@ -205,48 +211,24 @@ pub fn run_doctor(subargs: &[OsString], ctx: &RuntimeContext) -> ExitCode {
         },
     };
 
-    let sentinel = if parsed.root.is_none() {
-        check_cwd_and_pwd_sentinel(&target_dir)
+    let sentinel_trace = if parsed.root.is_none() {
+        trace_cwd_and_pwd_sentinel_with(&target_dir, |name| std::env::var_os(name))
     } else {
-        check_no_egress_sentinel(&target_dir)
+        trace_no_egress_sentinel(&target_dir)
     };
-    let sentinel_json = format_sentinel_status(&sentinel);
+    let sentinel_json = format_sentinel_status(&sentinel_trace.check);
     let env_offline = offline_env_reason_with_env(|name| std::env::var_os(name));
     let sqlite_check = check_sqlite_readonly(parsed.root.as_deref());
-    let sqlite_ok = sqlite_check["ok"].as_bool().unwrap_or(false);
-    let source = ctx
-        .loaded
-        .source_path
-        .as_ref()
-        .map(|p| scrub_home_paths(&p.display().to_string()));
+    let (overall_ok, report, explain) = build_doctor_report(
+        ctx,
+        &sentinel_trace,
+        &sentinel_json,
+        env_offline.as_deref(),
+        &sqlite_check,
+        parsed.explain_egress,
+    );
 
-    let reflex = reflex_status_json(ctx);
-
-    let report = json!({
-        "ok": sqlite_ok,
-        "version": env!("CARGO_PKG_VERSION"),
-        "features": {
-            "memory": true,
-            "lens": true,
-            "reflex": cfg!(feature = "reflex"),
-        },
-        "config": {
-            "source_path": source,
-            "offline": ctx.effective_offline() || sentinel.is_blocked(),
-            "reflex_enabled": ctx.effective_reflex_enabled(),
-            "visual_enabled": ctx.effective_visual_enabled(),
-            "default_budget_tokens": ctx.loaded.config.default_budget_tokens,
-            "preflight_timeout_ms": ctx.loaded.config.preflight_timeout_ms,
-        },
-        "reflex": reflex,
-        "egress": {
-            "sentinel": sentinel_json,
-            "env_offline_reason": env_offline,
-        },
-        "sqlite": sqlite_check,
-    });
-
-    let exit_code = if sqlite_ok {
+    let exit_code = if overall_ok {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(1)
@@ -267,8 +249,59 @@ pub fn run_doctor(subargs: &[OsString], ctx: &RuntimeContext) -> ExitCode {
         &sentinel_json,
         env_offline.as_deref(),
         &sqlite_check,
+        explain.as_ref(),
     );
     exit_code
+}
+
+fn build_doctor_report(
+    ctx: &RuntimeContext,
+    sentinel_trace: &myelum_core::SentinelTrace,
+    sentinel_json: &Value,
+    env_offline: Option<&str>,
+    sqlite_check: &Value,
+    explain_egress: bool,
+) -> (bool, Value, Option<Value>) {
+    let sqlite_ok = sqlite_check["ok"].as_bool().unwrap_or(false);
+    let overall_ok = sqlite_ok && !ctx.loaded.project_trust.blocked;
+    let source = ctx
+        .loaded
+        .source_path
+        .as_ref()
+        .map(|p| scrub_home_paths(&p.display().to_string()));
+    let reflex = reflex_status_json(ctx);
+    let explain = explain_egress.then(|| {
+        build_egress_explain_json(ctx, &reflex, sentinel_json, sentinel_trace, env_offline)
+    });
+    let mut report = json!({
+        "ok": overall_ok,
+        "version": env!("CARGO_PKG_VERSION"),
+        "features": {
+            "memory": true,
+            "lens": true,
+            "reflex": cfg!(feature = "reflex"),
+        },
+        "config": {
+            "source_path": source,
+            "offline": ctx.effective_offline() || sentinel_trace.check.is_blocked(),
+            "reflex_enabled": ctx.effective_reflex_enabled(),
+            "visual_enabled": ctx.effective_visual_enabled(),
+            "default_budget_tokens": ctx.loaded.config.default_budget_tokens,
+            "preflight_timeout_ms": ctx.loaded.config.preflight_timeout_ms,
+        },
+        "reflex": reflex,
+        "egress": {
+            "sentinel": sentinel_json,
+            "env_offline_reason": env_offline,
+        },
+        "sqlite": sqlite_check,
+    });
+    if let Some(ref explain_val) = explain
+        && let Some(obj) = report.as_object_mut()
+    {
+        obj.insert("egress_explain".to_owned(), explain_val.clone());
+    }
+    (overall_ok, report, explain)
 }
 
 fn print_doctor_human(
@@ -276,6 +309,7 @@ fn print_doctor_human(
     sentinel_json: &Value,
     env_offline: Option<&str>,
     sqlite_check: &Value,
+    explain: Option<&Value>,
 ) {
     let mut out = io::stdout().lock();
     let _ = writeln!(out, "myelum doctor v{}", env!("CARGO_PKG_VERSION"));
@@ -327,6 +361,9 @@ fn print_doctor_human(
         "  sqlite:   status={}",
         sqlite_check["status"].as_str().unwrap_or("unknown")
     );
+    if let Some(explain_val) = explain {
+        print_egress_explain_human(&mut out, explain_val);
+    }
 }
 
 fn format_sentinel_status(check: &SentinelCheck) -> Value {

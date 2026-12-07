@@ -365,6 +365,7 @@ pub(crate) fn build_extract_chat_payload(
             "json_schema": { "name": schema_name, "strict": true, "schema": json_schema }
         }),
     );
+    body.insert("max_tokens".to_owned(), json!(1024));
     if !is_no_temperature_model(model) {
         body.insert("temperature".to_owned(), json!(0));
     }

@@ -133,6 +133,7 @@ pub fn run(subargs: &[OsString], ctx: &RuntimeContext) -> ExitCode {
         elapsed_ms,
     );
 
+    let ok = payload.get("ok").and_then(Value::as_bool) == Some(true);
     let rendered = if args.compact {
         serde_json::to_string(&payload)
     } else {
@@ -141,7 +142,11 @@ pub fn run(subargs: &[OsString], ctx: &RuntimeContext) -> ExitCode {
     match rendered {
         Ok(text) => {
             let _ = writeln!(io::stdout(), "{text}");
-            ExitCode::SUCCESS
+            if ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
         }
         Err(err) => emit_cli_error(&format!("failed to serialize preflight output: {err}")),
     }
@@ -262,11 +267,11 @@ fn run_reflex_stage(
 
     let opts = match build_batch_opts(args, effective_offline, timeout_ms) {
         Ok(o) => o,
-        Err(err) => return reflex_error_output(effective_offline, &err),
+        Err(err) => return reflex_error_output(effective_offline, &err, 0),
     };
     let client = match build_reflex_client(&ctx.loaded.config.reflex, effective_offline) {
         Ok(c) => c,
-        Err(err) => return reflex_error_output(effective_offline, &err),
+        Err(err) => return reflex_error_output(effective_offline, &err, 0),
     };
 
     let brief_text = if args.brief.trim().is_empty() {
@@ -274,9 +279,11 @@ fn run_reflex_stage(
     } else {
         args.brief.as_str()
     };
-    match engram_reflex::batch_preflight(&client, boot_value, brief_text, &opts) {
-        Ok(res) => reflex_stage_from_batch(res, effective_offline),
-        Err(err) => reflex_error_output(effective_offline, &err),
+    let result = engram_reflex::batch_preflight(&client, boot_value, brief_text, &opts);
+    let dialed = client.sockets_dialed();
+    match result {
+        Ok(res) => reflex_stage_from_batch(res, effective_offline, dialed),
+        Err(err) => reflex_error_output(effective_offline, &err, dialed),
     }
 }
 
@@ -284,9 +291,10 @@ fn run_reflex_stage(
 fn reflex_stage_from_batch(
     res: engram_reflex::BatchPreflightResult,
     effective_offline: bool,
+    client_sockets_dialed: u64,
 ) -> ReflexStageOutput {
     let filtered_boot = res.rerank.boot.is_object().then(|| res.rerank.boot.clone());
-    let sockets_dialed = u64::from(res.http_requests);
+    let sockets_dialed = u64::from(res.http_requests).max(client_sockets_dialed);
     let offline = effective_offline || res.offline;
     let val = serde_json::to_value(&res).unwrap_or_else(|_| json!({ "ok": false }));
     ReflexStageOutput {
@@ -328,15 +336,20 @@ fn build_batch_opts(
 }
 
 #[cfg(feature = "reflex")]
-fn reflex_error_output(effective_offline: bool, err: &str) -> ReflexStageOutput {
+fn reflex_error_output(
+    effective_offline: bool,
+    err: &str,
+    sockets_dialed: u64,
+) -> ReflexStageOutput {
     ReflexStageOutput {
         route: json!({
             "ok": false,
             "offline": effective_offline,
+            "sockets_dialed": sockets_dialed,
             "error": scrub_home_paths(err),
         }),
         filtered_boot: None,
-        sockets_dialed: 0,
+        sockets_dialed,
         offline: effective_offline,
     }
 }
@@ -380,8 +393,9 @@ fn build_preflight_envelope(
 ) -> Value {
     let effective_offline = offline || reflex.offline;
     let boot = reflex.filtered_boot.unwrap_or(raw_boot);
+    let boot_ok = boot.get("ok").and_then(Value::as_bool) == Some(true);
     json!({
-        "ok": true,
+        "ok": boot_ok,
         "schema": "myelum.preflight.v1",
         "offline": effective_offline,
         "reflex_enabled": reflex_enabled,
@@ -454,8 +468,9 @@ mod tests {
 
         // Case 1: `!res.offline` with `http_requests == 0` must report `sockets_dialed == 0`,
         // and top-level `boot` must be `res.rerank.boot` (filtered).
-        let stage0 = reflex_stage_from_batch(sample.clone(), false);
+        let stage0 = reflex_stage_from_batch(sample.clone(), false, 0);
         let env0 = build_preflight_envelope(raw_boot.clone(), None, stage0, false, true, 10);
+        assert_eq!(env0["ok"], true);
         assert_eq!(env0["boot"], filtered);
         assert_eq!(env0["sockets_dialed"], 0);
         assert_eq!(env0["offline"], false);
@@ -465,9 +480,31 @@ mod tests {
         let mut sample1 = sample;
         sample1.http_requests = 1;
         sample1.offline = true;
-        let stage1 = reflex_stage_from_batch(sample1, false);
-        let env1 = build_preflight_envelope(raw_boot, None, stage1, false, true, 10);
+        let stage1 = reflex_stage_from_batch(sample1, false, 1);
+        let env1 = build_preflight_envelope(raw_boot.clone(), None, stage1, false, true, 10);
         assert_eq!(env1["sockets_dialed"], 1);
         assert_eq!(env1["offline"], true);
+
+        // Case 3: reflex error path preserves actual sockets dialed on both top-level and route.
+        let err_stage = reflex_error_output(false, "provider returned HTTP 500", 2);
+        let env_err = build_preflight_envelope(raw_boot, None, err_stage, false, true, 15);
+        assert_eq!(env_err["sockets_dialed"], 2);
+        assert_eq!(env_err["route"]["sockets_dialed"], 2);
+        assert_eq!(env_err["route"]["ok"], false);
+    }
+
+    #[test]
+    fn envelope_marks_ok_false_when_boot_failed() {
+        let failed_boot = json!({
+            "v": 1,
+            "ok": false,
+            "error": { "code": "unregistered_root", "message": "not registered" }
+        });
+        let stage = local_fallback_route(true, "boot unavailable");
+        let env = build_preflight_envelope(failed_boot, None, stage, true, true, 5);
+        assert_eq!(
+            env["ok"], false,
+            "top-level ok must be false when boot fails"
+        );
     }
 }

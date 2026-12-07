@@ -1,9 +1,12 @@
-//! Zero-egress sentinel enforcement (OS-accurate symlink-before-`..` + lexical ancestry,
-//! fail-closed on FS errors) and structural `DECIDE_BASE_URL` host/scheme validation.
+//! Zero-egress sentinel re-exports from `myelum-core` and structural `DECIDE_BASE_URL`
+//! host/scheme validation for System-1 reflex endpoints.
 
-use std::fs;
-use std::io::ErrorKind;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
+
+pub use myelum_core::egress::{
+    SentinelCheck, check_cwd_and_pwd_sentinel, check_cwd_and_pwd_sentinel_with,
+    check_no_egress_sentinel,
+};
 
 /// Environment variable opting into a custom Decisions/Chat gateway URL (`DECIDE_BASE_URL`).
 pub const DECIDE_ALLOW_CUSTOM_BASE_URL_ENV: &str = "DECIDE_ALLOW_CUSTOM_BASE_URL";
@@ -18,195 +21,10 @@ const TRUSTED_OPENROUTER_HOSTS: [&str; 2] = ["openrouter.ai", "api.openrouter.ai
 const TRUSTED_OPENAI_COMPAT_HOSTS: [&str; 3] =
     ["api.openai.com", "openrouter.ai", "api.openrouter.ai"];
 
-/// Maximum symlink hops followed during filesystem-aware path resolution (matches Linux SYMLOOP_MAX).
-const MAX_SYMLINK_HOPS: usize = 40;
-
-/// Result of checking a path's OS-resolved and lexical ancestry for `.engram/no-egress`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SentinelCheck {
-    /// A `.engram/no-egress` sentinel was found at the given path.
-    Found(PathBuf),
-    /// Filesystem metadata, symlink resolution, or CWD lookup failed (fail closed!).
-    Indeterminate { path: PathBuf, reason: String },
-    /// Both OS-resolved and lexical ancestry up to `.git` root were verified clear.
-    Clear,
-}
-
-impl SentinelCheck {
-    /// Return a human-readable offline reason if this check enforces zero-egress.
-    pub fn offline_reason(&self) -> Option<String> {
-        match self {
-            Self::Found(path) => Some(format!(
-                "offline mode: zero-egress sentinel found at {}",
-                path.display()
-            )),
-            Self::Indeterminate { path, reason } => Some(format!(
-                "offline mode (fail-closed): cannot verify zero-egress boundary at {}: {reason}",
-                path.display()
-            )),
-            Self::Clear => None,
-        }
-    }
-
-    /// Return the sentinel/error path if zero-egress is triggered.
-    pub fn triggered_path(&self) -> Option<PathBuf> {
-        match self {
-            Self::Found(path) | Self::Indeterminate { path, .. } => Some(path.clone()),
-            Self::Clear => None,
-        }
-    }
-}
-
-/// Check BOTH OS-accurate component-by-component resolved ancestry (following symlinks
-/// *before* collapsing `..`) AND lexical ancestry of `start_path` (including nonexistent
-/// target paths via existing ancestors) for `.engram/no-egress`, stopping at `.git` root
-/// and failing closed on indeterminate filesystem errors.
-pub fn check_no_egress_sentinel(start_path: &Path) -> SentinelCheck {
-    let raw_abs = if start_path.is_absolute() {
-        start_path.to_path_buf()
-    } else {
-        match std::env::current_dir() {
-            Ok(cwd) => cwd.join(start_path),
-            Err(err) => {
-                return SentinelCheck::Indeterminate {
-                    path: start_path.to_path_buf(),
-                    reason: format!("failed to read current_dir: {err}"),
-                };
-            }
-        }
-    };
-
-    // 1. Check lexical normalized ancestry (protects symlinks located inside a protected repo
-    //    pointing outward to an unprotected directory).
-    let lexical = normalize_lexical(&raw_abs);
-    match walk_ancestors_for_sentinel(&lexical) {
-        SentinelCheck::Clear => {}
-        triggered => return triggered,
-    }
-
-    // 2. Perform OS-accurate component-by-component resolution following symlinks BEFORE `..`
-    //    (protects `/outside/link/../secret` where `link -> /protected/subdir`), checking every
-    //    intermediate symlink target and final resolved path.
-    let mut hops = 0usize;
-    let mut visited_points = Vec::new();
-    let fs_resolved = match resolve_fs_aware(&raw_abs, &mut hops, &mut visited_points) {
-        Ok(resolved) => resolved,
-        Err((path, reason)) => return SentinelCheck::Indeterminate { path, reason },
-    };
-
-    for candidate in visited_points
-        .into_iter()
-        .chain(std::iter::once(fs_resolved))
-    {
-        match walk_ancestors_for_sentinel(&candidate) {
-            SentinelCheck::Clear => {}
-            triggered => return triggered,
-        }
-    }
-
-    SentinelCheck::Clear
-}
-
 /// Backward-compatible wrapper returning `Some(path)` when a sentinel is found OR
 /// when an indeterminate filesystem error forces fail-closed zero-egress.
 pub fn find_no_egress_sentinel(start_dir: &Path) -> Option<PathBuf> {
     check_no_egress_sentinel(start_dir).triggered_path()
-}
-
-fn resolve_fs_aware(
-    path: &Path,
-    hops: &mut usize,
-    visited: &mut Vec<PathBuf>,
-) -> Result<PathBuf, (PathBuf, String)> {
-    let mut cur = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::Prefix(p) => cur.push(p.as_os_str()),
-            Component::RootDir => cur.push(comp.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !cur.as_os_str().is_empty() {
-                    visited.push(cur.clone());
-                }
-                let _ = cur.pop();
-            }
-            Component::Normal(seg) => {
-                cur.push(seg);
-                match fs::symlink_metadata(&cur) {
-                    Ok(meta) if meta.file_type().is_symlink() => {
-                        *hops += 1;
-                        if *hops > MAX_SYMLINK_HOPS {
-                            return Err((cur, "symlink loop detected (too many hops)".to_owned()));
-                        }
-                        visited.push(cur.clone());
-                        let target = fs::read_link(&cur)
-                            .map_err(|err| (cur.clone(), format!("read_link failed: {err}")))?;
-                        let next_path = if target.is_absolute() {
-                            target
-                        } else {
-                            cur.parent().unwrap_or_else(|| Path::new("")).join(target)
-                        };
-                        cur = resolve_fs_aware(&next_path, hops, visited)?;
-                        visited.push(cur.clone());
-                    }
-                    Ok(_) => {}
-                    Err(err) if is_absent_error(&err) => {}
-                    Err(err) => return Err((cur, err.to_string())),
-                }
-            }
-        }
-    }
-    Ok(cur)
-}
-
-fn walk_ancestors_for_sentinel(start: &Path) -> SentinelCheck {
-    for dir in start.ancestors() {
-        if dir.as_os_str().is_empty() {
-            continue;
-        }
-        let sentinel = dir.join(".engram").join("no-egress");
-        match fs::symlink_metadata(&sentinel) {
-            Ok(_) => return SentinelCheck::Found(sentinel),
-            Err(err) if is_absent_error(&err) => {}
-            Err(err) => {
-                return SentinelCheck::Indeterminate {
-                    path: sentinel,
-                    reason: err.to_string(),
-                };
-            }
-        }
-
-        let git_marker = dir.join(".git");
-        match fs::symlink_metadata(&git_marker) {
-            Ok(_) => break,
-            Err(err) if is_absent_error(&err) => {}
-            Err(err) => {
-                return SentinelCheck::Indeterminate {
-                    path: git_marker,
-                    reason: err.to_string(),
-                };
-            }
-        }
-    }
-    SentinelCheck::Clear
-}
-
-fn is_absent_error(err: &std::io::Error) -> bool {
-    matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
-}
-
-fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                let _ = out.pop();
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
 }
 
 /// Parsed structural components of an HTTP(S) URL.

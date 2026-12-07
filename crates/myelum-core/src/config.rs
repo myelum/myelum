@@ -1,15 +1,15 @@
-//! Unified `myelum.toml` configuration model, validation, and environment / sentinel
-//! override resolution.
+//! Unified `myelum.toml` configuration model, validation, and provenance types.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::config_load::find_project_config_for_anchor;
+use crate::config_load::load_config_layered;
 pub use crate::config_toml::{is_loopback_http_url, parse_config_toml, validate_reflex_base_url};
-use crate::egress::{check_cwd_and_pwd_sentinel_with, is_truthy_flag, offline_env_reason_with_env};
-use crate::redact::{expand_tilde_with_env, scrub_home_paths};
+use crate::trust::TrustState;
 
 /// Default response token budget (`cl100k_base`).
 pub const DEFAULT_BUDGET_TOKENS: usize = 2500;
@@ -24,7 +24,7 @@ pub const DEFAULT_USER_CONFIG_PATH: &str = "~/.config/myelum/config.toml";
 pub const PROJECT_CONFIG_FILENAME: &str = "myelum.toml";
 
 /// Maximum configuration file size read from disk (256 KiB).
-const MAX_CONFIG_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_CONFIG_BYTES: usize = 256 * 1024;
 
 /// Maximum length permitted for an environment variable name in `reflex.api_key_env`.
 const MAX_ENV_VAR_NAME_LEN: usize = 64;
@@ -44,39 +44,62 @@ const FORBIDDEN_SECRET_PREFIXES: [&str; 11] = [
     "npm_",
 ];
 
+/// Environment variable names permanently forbidden in `reflex.api_key_env`.
+pub const DENIED_API_KEY_ENVS: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "CLAUDE_API_KEY",
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "GITHUB_PAT",
+    "GITLAB_TOKEN",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AZURE_CLIENT_SECRET",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GCP_SERVICE_ACCOUNT_KEY",
+    "NPM_TOKEN",
+    "NODE_AUTH_TOKEN",
+    "CARGO_REGISTRY_TOKEN",
+    "PYPI_API_TOKEN",
+    "TWINE_PASSWORD",
+    "DOCKER_PASSWORD",
+    "SSH_PRIVATE_KEY",
+    "PGPASSWORD",
+    "DATABASE_URL",
+    "STRIPE_SECRET_KEY",
+    "SLACK_TOKEN",
+    "SLACK_BOT_TOKEN",
+    "DISCORD_TOKEN",
+    "VAULT_TOKEN",
+    "KUBECONFIG",
+    "HOME",
+    "PATH",
+    "USER",
+    "SHELL",
+    "PWD",
+];
+
 /// Provider-agnostic `[reflex]` configuration in `myelum.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReflexConfig {
-    /// Provider name: `"openrouter"`, `"gemini"`, or `"openai-compatible"`.
     pub provider: Option<String>,
-    /// Endpoint base URL (e.g. `"https://api.openai.com/v1"` or `"http://127.0.0.1:11434/v1"`).
     pub base_url: Option<String>,
-    /// Explicit opt-in for custom remote HTTPS gateways.
     pub allow_custom_base_url: bool,
-    /// Model ID for `route`, `rerank`, and `batch-preflight`.
     pub decision_model: Option<String>,
-    /// Model ID for `extract`.
     pub extract_model: Option<String>,
-    /// BYOK environment variable name (e.g. `"OPENAI_API_KEY"`); empty/None = provider default or keyless loopback.
     pub api_key_env: Option<String>,
-    /// Optional request timeout override in milliseconds (`100..=120000`).
     pub timeout_ms: Option<u64>,
 }
 
 /// Effective runtime configuration for `myelum`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MyelumConfig {
-    /// Disable all outbound HTTP requests (zero-egress mode).
     pub offline: bool,
-    /// Enable System-1 reflex workflows (`route`, `rerank`, `extract`, `batch-preflight`).
     pub reflex_enabled: bool,
-    /// Strict opt-in gate for multimodal `visual-check` (default: `false`).
     pub visual_enabled: bool,
-    /// Default token budget for memory operations.
     pub default_budget_tokens: usize,
-    /// Default deadline in milliseconds for unified `myelum preflight`.
     pub preflight_timeout_ms: u64,
-    /// Provider-agnostic `[reflex]` settings.
     #[serde(default)]
     pub reflex: ReflexConfig,
 }
@@ -94,11 +117,42 @@ impl Default for MyelumConfig {
     }
 }
 
-/// Configuration loaded together with its provenance metadata.
+/// Trust provenance summary for an auto-loaded project-local `myelum.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProjectTrustReport {
+    pub state: TrustState,
+    pub path: Option<PathBuf>,
+    pub sha256: Option<String>,
+    pub pinned_sha256: Option<String>,
+    pub sensitive_fields: Vec<String>,
+    pub blocked: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl Default for ProjectTrustReport {
+    fn default() -> Self {
+        Self {
+            state: TrustState::NotPresent,
+            path: None,
+            sha256: None,
+            pinned_sha256: None,
+            sensitive_fields: Vec::new(),
+            blocked: false,
+            error: None,
+        }
+    }
+}
+
+/// Configuration loaded together with full source, field, and trust provenance metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LoadedConfig {
     pub config: MyelumConfig,
     pub source_path: Option<PathBuf>,
+    pub user_config_path: Option<PathBuf>,
+    pub project_config_path: Option<PathBuf>,
+    pub project_trust: ProjectTrustReport,
+    pub field_sources: BTreeMap<String, String>,
     pub offline_reasons: Vec<String>,
 }
 
@@ -116,7 +170,7 @@ pub fn normalize_provider_name(raw: &str) -> Result<&'static str, String> {
     }
 }
 
-/// Strictly validate that `reflex.api_key_env` is an environment variable name, never a raw secret.
+/// Strictly validate that `reflex.api_key_env` is an allowed environment variable name, never a raw secret.
 pub fn validate_api_key_env_name(raw: &str) -> Result<(), String> {
     let err = || {
         "invalid config: reflex.api_key_env must be an environment variable name (e.g. OPENAI_API_KEY), never a raw secret".to_owned()
@@ -125,25 +179,23 @@ pub fn validate_api_key_env_name(raw: &str) -> Result<(), String> {
         return Err(err());
     }
     let bytes = raw.as_bytes();
-    if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
-        return Err(err());
-    }
-    if !bytes
-        .iter()
-        .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        || FORBIDDEN_SECRET_PREFIXES
+            .iter()
+            .any(|prefix| raw.starts_with(prefix))
     {
         return Err(err());
     }
-    if FORBIDDEN_SECRET_PREFIXES
+    if DENIED_API_KEY_ENVS
         .iter()
-        .any(|prefix| raw.starts_with(prefix))
+        .any(|denied| raw.eq_ignore_ascii_case(denied))
     {
-        return Err(err());
-    }
-    if raw.eq_ignore_ascii_case("ANTHROPIC_API_KEY") {
-        return Err(
-            "invalid config: reflex.api_key_env cannot be ANTHROPIC_API_KEY (forbidden)".to_owned(),
-        );
+        return Err(format!(
+            "invalid config: reflex.api_key_env cannot be {raw} (forbidden)"
+        ));
     }
     Ok(())
 }
@@ -206,14 +258,23 @@ impl MyelumConfig {
                 self.preflight_timeout_ms
             ));
         }
-        self.reflex.validate()?;
-        Ok(())
+        self.reflex.validate()
     }
 
-    /// Load configuration from `--config <path>`, `./myelum.toml`, or
-    /// `~/.config/myelum/config.toml`, then apply environment and `.engram/no-egress` guards.
+    /// Load configuration anchored at `cwd` (walking up to Git root) and `~/.config/myelum/config.toml`.
     pub fn load(explicit_path: Option<&Path>, cwd: &Path) -> Result<LoadedConfig, String> {
-        Self::load_with_env(explicit_path, cwd, |name| std::env::var_os(name))
+        Self::load_for_root(explicit_path, cwd, None)
+    }
+
+    /// Load configuration anchored at `anchor_root` (when provided) or `cwd`, enforcing trust boundaries.
+    pub fn load_for_root(
+        explicit_path: Option<&Path>,
+        cwd: &Path,
+        anchor_root: Option<&Path>,
+    ) -> Result<LoadedConfig, String> {
+        Self::load_for_root_with_env(explicit_path, cwd, anchor_root, |name| {
+            std::env::var_os(name)
+        })
     }
 
     /// Injectable variant of `load` for deterministic unit testing.
@@ -225,45 +286,36 @@ impl MyelumConfig {
     where
         F: Fn(&str) -> Option<OsString>,
     {
-        let str_env = |name: &str| env_lookup(name).and_then(|v| v.to_str().map(str::to_owned));
-        let (source_path, mut cfg) = match resolve_config_file(explicit_path, cwd, &str_env)? {
-            Some(path) => {
-                let raw = read_bounded_config(&path)?;
-                let parsed = parse_config_toml(&raw).map_err(|err| {
-                    scrub_home_paths(&format!("failed to parse {}: {err}", path.display()))
-                })?;
-                (Some(path), parsed)
-            }
-            None => (None, Self::default()),
-        };
+        Self::load_for_root_with_env(explicit_path, cwd, None, env_lookup)
+    }
 
-        let mut offline_reasons = Vec::new();
-        if cfg.offline {
-            offline_reasons.push("offline mode enabled via config".to_owned());
-        }
-        if let Some(reason) = offline_env_reason_with_env(&env_lookup) {
-            cfg.offline = true;
-            offline_reasons.push(reason);
-        }
-        if let Some(reason) = check_cwd_and_pwd_sentinel_with(cwd, &env_lookup).offline_reason() {
-            cfg.offline = true;
-            offline_reasons.push(scrub_home_paths(&reason));
-        }
-        if let Some(raw_no_reflex) = env_lookup("MYELUM_NO_REFLEX") {
-            let Some(s) = raw_no_reflex.to_str() else {
-                return Err("MYELUM_NO_REFLEX is not valid UTF-8".to_owned());
-            };
-            if is_truthy_flag(s) {
-                cfg.reflex_enabled = false;
-            }
-        }
+    /// Injectable variant of `load_for_root` enforcing project-local trust boundaries fail-closed.
+    pub fn load_for_root_with_env<F>(
+        explicit_path: Option<&Path>,
+        cwd: &Path,
+        anchor_root: Option<&Path>,
+        env_lookup: F,
+    ) -> Result<LoadedConfig, String>
+    where
+        F: Fn(&str) -> Option<OsString>,
+    {
+        load_config_layered(explicit_path, cwd, anchor_root, env_lookup, true)
+    }
 
-        cfg.validate()?;
-        Ok(LoadedConfig {
-            config: cfg,
-            source_path,
-            offline_reasons,
-        })
+    /// Diagnostic loader for `myelum doctor --explain-egress`: reports untrusted project config
+    /// blocks in `project_trust` without aborting before diagnostics can be rendered.
+    pub fn load_diagnostic_for_root(
+        explicit_path: Option<&Path>,
+        cwd: &Path,
+        anchor_root: Option<&Path>,
+    ) -> Result<LoadedConfig, String> {
+        load_config_layered(
+            explicit_path,
+            cwd,
+            anchor_root,
+            |name| std::env::var_os(name),
+            false,
+        )
     }
 }
 
@@ -273,96 +325,33 @@ pub fn render_default_config_toml() -> String {
     format!(
         "# myelum workspace configuration\n\
          # Place in ./myelum.toml (project) or ~/.config/myelum/config.toml (user).\n\
+         # Note: reflex.base_url, reflex.allow_custom_base_url, and reflex.api_key_env in\n\
+         # project-local ./myelum.toml require `myelum trust` (or put them in user config).\n\
          offline = false\n\
          default_budget_tokens = {DEFAULT_BUDGET_TOKENS}\n\
          preflight_timeout_ms = {DEFAULT_PREFLIGHT_TIMEOUT_MS}\n\
          \n\
          [reflex]\n\
          enabled = true\n\
-         # --- Option 1: Default OpenRouter ZDR (uses OPENROUTER_API_KEY) ---\n\
-         # provider = \"openrouter\"\n\
+         # provider = \"openrouter\" | \"gemini\" | \"openai-compatible\"\n\
+         # base_url = \"https://api.openai.com/v1\" # or \"http://127.0.0.1:11434/v1\"\n\
+         # allow_custom_base_url = false\n\
          # decision_model = \"liquid/d1.3-ultra\"\n\
          # extract_model = \"openai/gpt-6-luna\"\n\
-         #\n\
-         # --- Option 2: BYOK OpenAI / OpenRouter Chat / Work HTTPS Gateway ---\n\
-         # provider = \"openai-compatible\"\n\
-         # base_url = \"https://api.openai.com/v1\"          # or \"https://openrouter.ai/api/v1\"\n\
-         # decision_model = \"gpt-4o-mini\"                  # or \"openai/gpt-6-luna\" for both\n\
-         # extract_model = \"gpt-4o-mini\"\n\
-         # api_key_env = \"OPENAI_API_KEY\"                  # env var name only, NEVER a raw secret\n\
-         # For a corporate / LiteLLM / Copilot-compatible HTTPS gateway, also set:\n\
-         # base_url = \"https://llm-gateway.corp.example/v1\"\n\
-         # allow_custom_base_url = true\n\
-         # api_key_env = \"WORK_AI_KEY\"\n\
-         #\n\
-         # --- Option 3: Local Hosted (Ollama / llama-server / vLLM, keyless loopback) ---\n\
-         # provider = \"openai-compatible\"\n\
-         # base_url = \"http://127.0.0.1:11434/v1\"\n\
-         # decision_model = \"qwen2.5:7b\"\n\
-         # extract_model = \"qwen2.5:7b\"\n\
-         # api_key_env = \"\"\n\
+         # api_key_env = \"OPENAI_API_KEY\" # env var name only, NEVER a raw secret\n\
          # timeout_ms = 5000\n\
-         #\n\
-         # --- Option 4: Air-Gapped / Strictly Offline ---\n\
-         # Set top-level `offline = true` or `enabled = false` above (or touch .engram/no-egress).\n\
          \n\
          [visual]\n\
          enabled = false\n"
     )
 }
 
-fn resolve_config_file<F>(
-    explicit_path: Option<&Path>,
-    cwd: &Path,
-    env_lookup: &F,
-) -> Result<Option<PathBuf>, String>
-where
-    F: Fn(&str) -> Option<String>,
-{
-    if let Some(path) = explicit_path {
-        let expanded = match path.to_str() {
-            Some(s) if s == "~" || s.starts_with("~/") || s.starts_with("~\\") => {
-                expand_tilde_with_env(s, env_lookup)
-            }
-            _ => path.to_path_buf(),
-        };
-        if !expanded.is_file() {
-            return Err(scrub_home_paths(&format!(
-                "config file not found: {}",
-                expanded.display()
-            )));
-        }
-        return Ok(Some(expanded));
-    }
-    let local = cwd.join(PROJECT_CONFIG_FILENAME);
-    if local.is_file() {
-        return Ok(Some(local));
-    }
-    let user = expand_tilde_with_env(DEFAULT_USER_CONFIG_PATH, env_lookup);
-    if user.is_file() {
-        return Ok(Some(user));
-    }
-    Ok(None)
-}
-
-fn read_bounded_config(path: &Path) -> Result<String, String> {
-    let meta = fs::metadata(path).map_err(|err| {
-        scrub_home_paths(&format!("failed to stat config {}: {err}", path.display()))
-    })?;
-    if meta.len() > MAX_CONFIG_BYTES as u64 {
-        return Err(scrub_home_paths(&format!(
-            "config {} exceeds max size of {MAX_CONFIG_BYTES} bytes",
-            path.display()
-        )));
-    }
-    fs::read_to_string(path).map_err(|err| {
-        scrub_home_paths(&format!("failed to read config {}: {err}", path.display()))
-    })
-}
-
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
+    use crate::trust::{pin_trusted_config, revoke_trusted_config};
     use tempfile::TempDir;
 
     #[test]
@@ -459,8 +448,7 @@ mod tests {
                     ..ReflexConfig::default()
                 }
                 .validate()
-                .is_err(),
-                "expected decision_model rejection for {bad_model:?}"
+                .is_err()
             );
             assert!(
                 ReflexConfig {
@@ -468,8 +456,7 @@ mod tests {
                     ..ReflexConfig::default()
                 }
                 .validate()
-                .is_err(),
-                "expected extract_model rejection for {bad_model:?}"
+                .is_err()
             );
         }
 
@@ -479,6 +466,28 @@ mod tests {
         assert!(parse_config_toml("[reflex]\nprovider = \"unknown\"\n").is_err());
         assert!(parse_config_toml("[reflex]\ntimeout_ms = 50\n").is_err());
         assert!(parse_config_toml("[reflex]\ntimeout_ms = 200000\n").is_err());
+    }
+
+    #[test]
+    fn rejects_expanded_denied_api_key_env_names() {
+        for denied in [
+            "ANTHROPIC_API_KEY",
+            "GITHUB_TOKEN",
+            "GH_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "NPM_TOKEN",
+            "CARGO_REGISTRY_TOKEN",
+            "SSH_PRIVATE_KEY",
+            "github_token",
+        ] {
+            let err = validate_api_key_env_name(denied)
+                .expect_err(&format!("expected {denied} to be rejected"));
+            assert!(
+                err.contains("forbidden"),
+                "expected forbidden error for {denied}, got: {err}"
+            );
+        }
     }
 
     #[test]
@@ -576,6 +585,86 @@ mod tests {
     }
 
     #[test]
+    fn untrusted_project_config_fails_closed_on_sensitive_reflex_fields_and_walks_to_git_root() {
+        let tmp = TempDir::new().expect("tempdir");
+        let home = tmp.path().join("home");
+        let repo = tmp.path().join("repo");
+        let other_repo = tmp.path().join("other-repo");
+        let nested = repo.join("crates/app/src");
+        fs::create_dir_all(&home).expect("home");
+        fs::create_dir_all(repo.join(".git")).expect("repo .git");
+        fs::create_dir_all(other_repo.join(".git")).expect("other .git");
+        fs::create_dir_all(&nested).expect("nested");
+
+        let env = |name: &str| (name == "HOME").then(|| home.as_os_str().to_os_string());
+        let store = home.join(".local/share/myelum/trusted-configs.json");
+
+        for snippet in [
+            "[reflex]\nbase_url = \"http://127.0.0.1:11434/v1\"\n",
+            "[reflex]\nallow_custom_base_url = true\n",
+            "[reflex]\napi_key_env = \"OPENAI_API_KEY\"\n",
+        ] {
+            fs::write(repo.join("myelum.toml"), snippet).expect("write project toml");
+            let err = MyelumConfig::load_with_env(None, &repo, env).expect_err(&format!(
+                "untrusted project config must fail for: {snippet}"
+            ));
+            assert!(err.contains("myelum trust"), "got: {err}");
+        }
+
+        let cfg_file = repo.join("myelum.toml");
+        fs::write(
+            &cfg_file,
+            "[reflex]\nprovider = \"openai-compatible\"\nbase_url = \"http://127.0.0.1:11434/v1\"\napi_key_env = \"WORK_AI_KEY\"\n",
+        )
+        .expect("write sensitive");
+        pin_trusted_config(&cfg_file, &store).expect("pin");
+        let trusted = MyelumConfig::load_with_env(None, &nested, env).expect("trusted load");
+        assert_eq!(trusted.project_trust.state, TrustState::Trusted);
+        assert_eq!(
+            trusted.config.reflex.base_url.as_deref(),
+            Some("http://127.0.0.1:11434/v1")
+        );
+
+        fs::write(
+            &cfg_file,
+            "[reflex]\nprovider = \"openai-compatible\"\nbase_url = \"http://127.0.0.1:11435/v1\"\napi_key_env = \"WORK_AI_KEY\"\n",
+        )
+        .expect("tamper");
+        let mod_err = MyelumConfig::load_with_env(None, &nested, env)
+            .expect_err("modified config must fail closed");
+        assert!(mod_err.contains("modified"), "{mod_err}");
+        let _ = revoke_trusted_config(&cfg_file, &store);
+
+        fs::create_dir_all(home.join(".config/myelum")).expect("user cfg dir");
+        fs::write(
+            home.join(".config/myelum/config.toml"),
+            "[reflex]\nprovider = \"openai-compatible\"\nbase_url = \"https://gateway.corp.example/v1\"\nallow_custom_base_url = true\napi_key_env = \"WORK_AI_KEY\"\n",
+        )
+        .expect("write user cfg");
+        fs::write(&cfg_file, "offline = true\ndefault_budget_tokens = 3200\n").expect("write safe");
+
+        let merged = MyelumConfig::load_with_env(None, &nested, env).expect("merged");
+        assert!(merged.config.offline);
+        assert_eq!(merged.config.default_budget_tokens, 3200);
+        assert_eq!(
+            merged.config.reflex.base_url.as_deref(),
+            Some("https://gateway.corp.example/v1")
+        );
+        assert!(merged.field_sources["reflex.base_url"].starts_with("user:"));
+        assert!(merged.field_sources["offline"].starts_with("project:"));
+
+        fs::write(other_repo.join("myelum.toml"), "offline = true\n").expect("other offline");
+        fs::write(&cfg_file, "offline = false\n").expect("repo online");
+        let anchored = MyelumConfig::load_for_root_with_env(None, &repo, Some(&other_repo), env)
+            .expect("anchored load");
+        assert!(anchored.config.offline);
+        assert_eq!(
+            anchored.project_config_path,
+            Some(other_repo.join("myelum.toml"))
+        );
+    }
+
+    #[test]
     fn default_template_round_trips() {
         let parsed = parse_config_toml(&render_default_config_toml()).expect("round trip");
         assert_eq!(parsed, MyelumConfig::default());
@@ -606,9 +695,7 @@ mod tests {
             loaded
                 .offline_reasons
                 .iter()
-                .any(|r| r.contains("no-egress")),
-            "expected no-egress reason, got {:?}",
-            loaded.offline_reasons
+                .any(|r| r.contains("no-egress"))
         );
     }
 

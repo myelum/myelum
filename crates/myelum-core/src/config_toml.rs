@@ -4,9 +4,20 @@ use std::collections::BTreeSet;
 
 use crate::config::{MyelumConfig, normalize_provider_name};
 
+/// Parsed `myelum.toml` paired with the exact canonical keys explicitly specified in the file.
+pub(crate) struct ParsedConfig {
+    pub(crate) config: MyelumConfig,
+    pub(crate) present_keys: BTreeSet<&'static str>,
+}
+
 /// Strictly parse `myelum.toml`, rejecting duplicate keys, duplicate sections,
 /// unknown keys/sections, and invalid types.
 pub fn parse_config_toml(input: &str) -> Result<MyelumConfig, String> {
+    parse_config_toml_with_keys(input).map(|p| p.config)
+}
+
+/// Strictly parse `myelum.toml` and return both the validated config and the set of present keys.
+pub(crate) fn parse_config_toml_with_keys(input: &str) -> Result<ParsedConfig, String> {
     let mut cfg = MyelumConfig::default();
     let mut section: Option<String> = None;
     let mut seen_sections = BTreeSet::new();
@@ -49,7 +60,54 @@ pub fn parse_config_toml(input: &str) -> Result<MyelumConfig, String> {
     }
 
     cfg.validate()?;
-    Ok(cfg)
+    Ok(ParsedConfig {
+        config: cfg,
+        present_keys: seen_keys,
+    })
+}
+
+/// Overlay only keys present in `present_keys` from `src` onto `dst`.
+///
+/// When `monotonic_offline` is `true`, an existing `dst.offline = true` cannot be downgraded to `false`.
+pub(crate) fn overlay_config(
+    dst: &mut MyelumConfig,
+    src: &MyelumConfig,
+    present_keys: &BTreeSet<&'static str>,
+    monotonic_offline: bool,
+) {
+    for &key in present_keys {
+        match key {
+            "offline" => {
+                dst.offline = if monotonic_offline {
+                    dst.offline || src.offline
+                } else {
+                    src.offline
+                };
+            }
+            "reflex.enabled" => dst.reflex_enabled = src.reflex_enabled,
+            "reflex.provider" => dst.reflex.provider.clone_from(&src.reflex.provider),
+            "reflex.base_url" => dst.reflex.base_url.clone_from(&src.reflex.base_url),
+            "reflex.allow_custom_base_url" => {
+                dst.reflex.allow_custom_base_url = src.reflex.allow_custom_base_url;
+            }
+            "reflex.decision_model" => {
+                dst.reflex
+                    .decision_model
+                    .clone_from(&src.reflex.decision_model);
+            }
+            "reflex.extract_model" => {
+                dst.reflex
+                    .extract_model
+                    .clone_from(&src.reflex.extract_model);
+            }
+            "reflex.api_key_env" => dst.reflex.api_key_env.clone_from(&src.reflex.api_key_env),
+            "reflex.timeout_ms" => dst.reflex.timeout_ms = src.reflex.timeout_ms,
+            "visual.enabled" => dst.visual_enabled = src.visual_enabled,
+            "default_budget_tokens" => dst.default_budget_tokens = src.default_budget_tokens,
+            "preflight_timeout_ms" => dst.preflight_timeout_ms = src.preflight_timeout_ms,
+            _ => {}
+        }
+    }
 }
 
 fn parse_section_header(line: &str, line_no: usize) -> Result<Option<String>, String> {
