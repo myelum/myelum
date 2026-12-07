@@ -35,7 +35,7 @@ impl Revision {
                 io::ErrorKind::InvalidInput,
                 format!(
                     "--since requires a Git repository (failed for '{}')",
-                    base_dir.display()
+                    myelum_core::safe_path_label(base_dir)
                 ),
             ));
         }
@@ -51,14 +51,20 @@ impl Revision {
         if !rev_out.status.success() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("--since revision '{rev}' could not be resolved to a commit"),
+                format!(
+                    "--since revision '{}' could not be resolved to a commit",
+                    myelum_core::safe_text_label(rev)
+                ),
             ));
         }
         let commit = String::from_utf8_lossy(&rev_out.stdout).trim().to_owned();
         if commit.is_empty() || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("--since revision '{rev}' resolved to an unexpected commit id"),
+                format!(
+                    "--since revision '{}' resolved to an unexpected commit id",
+                    myelum_core::safe_text_label(rev)
+                ),
             ));
         }
         Ok(Self { repo_root, commit })
@@ -108,8 +114,8 @@ impl Revision {
             let detail = String::from_utf8_lossy(&diff.stderr);
             return Err(io::Error::other(format!(
                 "--since git diff failed for {}: {}",
-                rel.display(),
-                detail.trim()
+                myelum_core::safe_path_label(rel),
+                myelum_core::safe_text_label(detail.trim())
             )));
         }
         let text = String::from_utf8_lossy(&diff.stdout);
@@ -127,7 +133,10 @@ fn validate_rev(rev: &str) -> io::Result<()> {
     if rev.starts_with('-') {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("--since revision cannot start with '-': '{rev}'"),
+            format!(
+                "--since revision cannot start with '-': '{}'",
+                myelum_core::safe_text_label(rev)
+            ),
         ));
     }
     if rev.bytes().any(|b| b <= 0x20 || b == 0x7f) {

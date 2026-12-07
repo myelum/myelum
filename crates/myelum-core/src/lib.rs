@@ -33,7 +33,8 @@ pub use redact::{
     sanitize_urls_in_text, scrub_home_paths, scrub_home_paths_with_env,
 };
 pub use secrets::{
-    REDACTED_SECRET_LABEL, SecretMatch, detect_secret, safe_hint_root, safe_path_label,
+    HintRoot, REDACTED_SECRET_LABEL, SecretMatch, detect_secret, resolve_hint_root,
+    safe_path_label, safe_text_label,
 };
 pub use sha256::{Sha256, sha256_bytes, sha256_hex};
 pub use trust::{

@@ -100,9 +100,10 @@ pub(crate) fn run_report(args: &PackArgs, deadline: Instant) -> io::Result<PackR
     };
     let cwd = env::current_dir()?.canonicalize()?;
     let root = explicit_root.as_deref();
-    let hint_root: Option<std::sync::Arc<str>> = root
-        .and_then(|canon| myelum_core::safe_hint_root(args.root.as_deref(), canon, Some(&cwd)))
-        .map(std::sync::Arc::from);
+    let hint_root = match root {
+        Some(canon) => myelum_core::resolve_hint_root(args.root.as_deref(), canon, Some(&cwd)),
+        None => myelum_core::HintRoot::Local,
+    };
     let (targets, callers) = build_plans(args, root, &cwd, deadline)?;
     let revision = args
         .since
@@ -169,7 +170,7 @@ pub(crate) fn run_report(args: &PackArgs, deadline: Instant) -> io::Result<PackR
                 } else {
                     Expand::WholeFile
                 };
-                pack_hint_upper_len(&plan.display, expand, hint_root.as_deref())
+                pack_hint_upper_len(&plan.display, expand, &hint_root)
             })
             .chain(
                 caller_sections
@@ -283,9 +284,12 @@ fn resolve_path(
     } else {
         root.join(raw)
     };
-    let canon = candidate
-        .canonicalize()
-        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", raw.display())))?;
+    let canon = candidate.canonicalize().map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("{}: {e}", myelum_core::safe_path_label(raw)),
+        )
+    })?;
     if !canon.starts_with(root) {
         let scope = if explicit_root.is_some() {
             "--root"
@@ -294,7 +298,10 @@ fn resolve_path(
         };
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            format!("{}: path resolves outside {scope}", raw.display()),
+            format!(
+                "{}: path resolves outside {scope}",
+                myelum_core::safe_path_label(raw)
+            ),
         ));
     }
     let display = canon.strip_prefix(root).map_or_else(
@@ -315,7 +322,7 @@ fn read_source(canon: &Path, deadline: Instant) -> io::Result<String> {
             io::ErrorKind::InvalidData,
             format!(
                 "{}: file exceeds {} MiB pack limit",
-                canon.display(),
+                myelum_core::safe_path_label(canon),
                 MAX_SOURCE_BYTES / (1024 * 1024)
             ),
         ));
@@ -323,7 +330,10 @@ fn read_source(canon: &Path, deadline: Instant) -> io::Result<String> {
     String::from_utf8(buf).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("{}: input must be valid UTF-8", canon.display()),
+            format!(
+                "{}: input must be valid UTF-8",
+                myelum_core::safe_path_label(canon)
+            ),
         )
     })
 }

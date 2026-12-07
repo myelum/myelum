@@ -289,7 +289,8 @@ fn context_hints(
     let mut read_pages = skeletons.read_pages.clone();
     read_pages.extend(code.read_pages.clone());
     let cwd = std::env::current_dir().and_then(|d| d.canonicalize()).ok();
-    let hint_root = myelum_core::safe_hint_root(params.explicit_root, &inputs.root, cwd.as_deref());
+    let hint_root =
+        myelum_core::resolve_hint_root(params.explicit_root, &inputs.root, cwd.as_deref());
     let boot_error_code = packet_error(Some(params.boot)).map(|(code, _)| code);
     let impact_error_code = packet_error(params.impact).map(|(code, _)| code);
     let impact_failed_codes: Vec<String> = impact_failed_paths(params.impact)
@@ -302,7 +303,7 @@ fn context_hints(
             specs: &specs,
             companions: &inputs.companions,
             impact_paths: &impact_paths,
-            hint_root: hint_root.as_deref(),
+            hint_root: &hint_root,
             blast_recoverable,
             boot_error_code,
             impact_error_code,

@@ -9,6 +9,7 @@ use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::str::FromStr as _;
 use std::time::Instant;
 
 use clap::Parser;
@@ -246,7 +247,10 @@ fn attach_packed_section(
         };
         match build_context_from_memory(&params) {
             Ok(val) => val,
-            Err(err) => json!({ "ok": false, "error": scrub_home_paths(&err) }),
+            Err(err) => json!({
+                "ok": false,
+                "error": scrub_home_paths(&myelum_core::safe_text_label(&err))
+            }),
         }
     };
     let has_omitted = packed
@@ -303,10 +307,25 @@ fn compute_effective_offline(
     if root_sentinel.is_blocked() {
         return true;
     }
+    let canon_root = target_root.canonicalize().ok();
     for raw_path in &args.paths {
         let candidate = target_root.join(raw_path);
         if check_no_egress_sentinel(&candidate).is_blocked() {
             return true;
+        }
+        if let Ok(spec) = engram_lens::TargetSpec::from_str(raw_path) {
+            let spec = match canon_root.as_deref() {
+                Some(root) => spec.with_literal_precedence(root),
+                None => spec,
+            };
+            let resolved = if spec.path.is_absolute() {
+                spec.path
+            } else {
+                target_root.join(&spec.path)
+            };
+            if check_no_egress_sentinel(&resolved).is_blocked() {
+                return true;
+            }
         }
     }
     false

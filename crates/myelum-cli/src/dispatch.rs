@@ -338,7 +338,9 @@ fn run_reflex_subcommand(subargs: &[OsString], ctx: &RuntimeContext) -> ExitCode
 
 /// Emit a scrubbed structured JSON error on stderr and return exit code 2.
 pub fn emit_cli_error(message: &str) -> ExitCode {
-    let scrubbed = scrub_home_paths(&sanitize_urls_in_text(message));
+    let scrubbed = scrub_home_paths(&sanitize_urls_in_text(&myelum_core::safe_text_label(
+        message,
+    )));
     let payload = json!({ "ok": false, "error": scrubbed });
     let _ = writeln!(io::stderr(), "{payload}");
     ExitCode::from(2)

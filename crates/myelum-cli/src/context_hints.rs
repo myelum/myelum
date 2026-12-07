@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use engram::contract::fields::validate_relative_path;
 use engram::contract::{MAX_BUDGET_BYTES, MAX_BUDGET_TOKENS};
 use engram_lens::{ReadPage, estimate_tokens};
+use myelum_core::HintRoot;
 
 use crate::context_diag::is_budget_error_code;
 use crate::context_ledger::{Assembled, dynamic_framing_tokens};
@@ -25,8 +26,8 @@ pub(super) struct HintInput<'a> {
     pub companions: &'a BTreeSet<String>,
     /// Validated root-relative paths sent to `impact --blast` (order-preserving).
     pub impact_paths: &'a [String],
-    /// Explicit `--root` to preserve on recovery commands when invoked outside the target root.
-    pub hint_root: Option<&'a str>,
+    /// Root qualification policy for recovery commands (local, explicit, or suppressed).
+    pub hint_root: &'a HintRoot,
     /// True when valid impact results were truncated/capped/budget-clipped and can be recovered
     /// by running `myelum impact --blast`.
     pub blast_recoverable: bool,
@@ -48,15 +49,16 @@ pub(super) struct HintInput<'a> {
 }
 
 pub(super) fn expand_hints(packet: &Assembled, input: &HintInput<'_>) -> Vec<String> {
-    if !packet.truncated() {
+    if !packet.truncated() || input.hint_root.is_suppressed() {
         return Vec::new();
     }
+    let hint_root = input.hint_root.as_explicit();
     let sections = &packet.sections;
     let need = suggested_budget(packet, input);
     let mut hints = Vec::new();
     // Past the ceiling no rerun can restore what was clipped, so the read pages below stand in.
     if sections.any_budget_clipped() && need > packet.requested && need <= MAX_BUDGET {
-        hints.push(rerun_command(input, need));
+        hints.push(rerun_command(input, hint_root, need));
     }
     let budget = need.min(MAX_BUDGET);
     let mut seen = BTreeSet::new();
@@ -70,7 +72,7 @@ pub(super) fn expand_hints(packet: &Assembled, input: &HintInput<'_>) -> Vec<Str
                     input
                         .read_pages
                         .get(path)?
-                        .command_in("myelum lens", path, input.hint_root),
+                        .command_in("myelum lens", path, hint_root),
                 )
             })
             .take(MAX_READ_HINTS),
@@ -80,7 +82,7 @@ pub(super) fn expand_hints(packet: &Assembled, input: &HintInput<'_>) -> Vec<Str
             push_unique(&mut hints, hint.clone());
         }
     }
-    let root_flag = root_flag_suffix(input.hint_root);
+    let root_flag = root_flag_suffix(hint_root);
     if (sections.pinned.budget_clipped || sections.hot.budget_clipped)
         && input.boot_error_code.is_none_or(is_budget_error_code)
     {
@@ -89,7 +91,7 @@ pub(super) fn expand_hints(packet: &Assembled, input: &HintInput<'_>) -> Vec<Str
             format!("myelum boot{root_flag} --budget {budget}"),
         );
     }
-    append_memory_error_hints(input, &mut hints);
+    append_memory_error_hints(input, hint_root, &mut hints);
     if (sections.blast.budget_clipped || input.blast_recoverable)
         && input.impact_error_code.is_none_or(is_budget_error_code)
     {
@@ -112,14 +114,18 @@ pub(super) fn expand_hints(packet: &Assembled, input: &HintInput<'_>) -> Vec<Str
     hints
 }
 
-fn append_memory_error_hints(input: &HintInput<'_>, hints: &mut Vec<String>) {
+fn append_memory_error_hints(
+    input: &HintInput<'_>,
+    hint_root: Option<&str>,
+    hints: &mut Vec<String>,
+) {
     let codes = input
         .boot_error_code
         .into_iter()
         .chain(input.impact_error_code)
         .chain(input.impact_failed_codes.iter().map(String::as_str));
     for code in codes {
-        if let Some(cmd) = memory_error_recovery_hint(code, input.hint_root) {
+        if let Some(cmd) = memory_error_recovery_hint(code, hint_root) {
             push_unique(hints, cmd);
         }
     }
@@ -199,9 +205,9 @@ fn suggested_budget(packet: &Assembled, input: &HintInput<'_>) -> usize {
     need.div_ceil(100).saturating_mul(100)
 }
 
-fn rerun_command(input: &HintInput<'_>, budget: usize) -> String {
+fn rerun_command(input: &HintInput<'_>, hint_root: Option<&str>, budget: usize) -> String {
     let mut parts = vec!["myelum context".to_owned()];
-    if let Some(root) = input.hint_root {
+    if let Some(root) = hint_root {
         parts.push(format!("--root {}", quote_path(root)));
     }
     parts.extend(
@@ -291,7 +297,7 @@ mod tests {
                 specs: &invalid_only,
                 companions: &empty_set,
                 impact_paths: &invalid_only,
-                hint_root: None,
+                hint_root: &HintRoot::Local,
                 blast_recoverable: true,
                 boot_error_code: None,
                 impact_error_code: None,
@@ -320,7 +326,7 @@ mod tests {
                 specs: &mixed,
                 companions: &empty_set,
                 impact_paths: &mixed,
-                hint_root: None,
+                hint_root: &HintRoot::Local,
                 blast_recoverable: true,
                 boot_error_code: None,
                 impact_error_code: None,
@@ -383,7 +389,7 @@ mod tests {
                 specs: &specs,
                 companions: &empty_set,
                 impact_paths: &specs,
-                hint_root: None,
+                hint_root: &HintRoot::Local,
                 blast_recoverable: false,
                 boot_error_code: Some("unregistered_root"),
                 impact_error_code: Some("unregistered_root"),

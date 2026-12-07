@@ -214,12 +214,12 @@ fn emit_matching_chunk(
 
 /// Open a regular file and recheck the descriptor before passing it to a reader or backend.
 pub(crate) fn open_regular(path: &Path) -> io::Result<fs::File> {
-    let with_path =
-        |error: io::Error| io::Error::new(error.kind(), format!("{}: {error}", path.display()));
+    let label = myelum_core::safe_path_label(path);
+    let with_path = |error: io::Error| io::Error::new(error.kind(), format!("{label}: {error}"));
     let not_regular = || {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("{}: input must be a regular file", path.display()),
+            format!("{label}: input must be a regular file"),
         )
     };
     if !path.metadata().map_err(with_path)?.is_file() {

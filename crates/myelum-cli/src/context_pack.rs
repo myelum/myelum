@@ -112,8 +112,13 @@ impl PackRequest<'_> {
             format: PackFormat::Text,
             root: Some(self.explicit_root.unwrap_or(self.root).to_path_buf()),
         };
-        pack_in_process_detailed(&args, Instant::now() + PACK_DEADLINE)
-            .map_err(|e| format!("{} pack failed: {e}", self.label))
+        pack_in_process_detailed(&args, Instant::now() + PACK_DEADLINE).map_err(|e| {
+            format!(
+                "{} pack failed: {}",
+                self.label,
+                myelum_core::safe_text_label(&e.to_string())
+            )
+        })
     }
 }
 

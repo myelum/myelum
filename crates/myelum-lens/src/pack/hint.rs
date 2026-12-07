@@ -10,6 +10,7 @@ use super::elide::LineIndex;
 use super::fold::PackedBlock;
 use super::tokens::tokens_for;
 use super::window::CONTEXT_LINES;
+use myelum_core::HintRoot;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -99,21 +100,21 @@ impl ReadPage {
 #[derive(Clone)]
 pub(crate) struct ReadPages {
     index: Arc<LineIndex>,
-    hint_root: Option<Arc<str>>,
+    hint_root: HintRoot,
 }
 
 impl ReadPages {
     #[cfg(test)]
     pub(crate) fn new(index: Arc<LineIndex>) -> Self {
-        Self::with_root(index, None)
+        Self::with_root(index, HintRoot::Local)
     }
 
-    pub(crate) fn with_root(index: Arc<LineIndex>, hint_root: Option<Arc<str>>) -> Self {
+    pub(crate) fn with_root(index: Arc<LineIndex>, hint_root: HintRoot) -> Self {
         Self { index, hint_root }
     }
 
-    pub(crate) fn hint_root(&self) -> Option<&str> {
-        self.hint_root.as_deref()
+    pub(crate) fn hint_root(&self) -> &HintRoot {
+        &self.hint_root
     }
 
     /// The first page of `from..=to` (at least line `from`, clamped to the file); `None` past
@@ -152,8 +153,11 @@ impl ReadPages {
 
     /// `engram-lens read ...` for [`Self::page`].
     pub(crate) fn hint(&self, path: &str, from: usize, to: usize) -> Option<String> {
+        if self.hint_root.is_suppressed() {
+            return None;
+        }
         self.page(from, to)
-            .map(|page| page.command_in(PROGRAM, path, self.hint_root()))
+            .map(|page| page.command_in(PROGRAM, path, self.hint_root.as_explicit()))
     }
 
     /// Bytes `read` prints for `line`: its `N: ` prefix plus the raw line and terminator.
@@ -181,8 +185,11 @@ pub(crate) fn pack_hint(
     needed_units: usize,
     pages: &ReadPages,
 ) -> Option<String> {
+    if pages.hint_root().is_suppressed() {
+        return None;
+    }
     required_budget(needed_units)
-        .and_then(|budget| pack_command(path, expand, budget, pages.hint_root()))
+        .and_then(|budget| pack_command(path, expand, budget, pages.hint_root().as_explicit()))
         .or_else(|| {
             let (from, to) = expand.read_span();
             pages.hint(path, from, to)
@@ -229,14 +236,18 @@ fn pack_command(
 }
 
 /// Byte length of the longest hint `pack_hint` can produce for `path` and `expand`.
-pub(crate) fn pack_hint_upper_len(path: &str, expand: Expand<'_>, root: Option<&str>) -> usize {
-    let pack = pack_command(path, expand, MAX_BUDGET_TOKENS, root).map_or(0, |h| h.len());
+pub(crate) fn pack_hint_upper_len(path: &str, expand: Expand<'_>, root: &HintRoot) -> usize {
+    if root.is_suppressed() {
+        return 0;
+    }
+    let explicit = root.as_explicit();
+    let pack = pack_command(path, expand, MAX_BUDGET_TOKENS, explicit).map_or(0, |h| h.len());
     let read = ReadPage {
         from: MAX_READ_LINE,
         to: MAX_READ_LINE,
         max_bytes: Some(MAX_READ_BYTES),
     };
-    pack.max(read.command_in(PROGRAM, path, root).len())
+    pack.max(read.command_in(PROGRAM, path, explicit).len())
 }
 
 fn join_root(root: Option<&str>, path: &str) -> String {
@@ -379,7 +390,7 @@ mod tests {
             pack_hint("big.txt", symbols, 5_000_000, &pages).as_deref(),
             Some("engram-lens read big.txt --from 40 --to 90")
         );
-        let upper = pack_hint_upper_len("big.txt", Expand::WholeFile, None);
+        let upper = pack_hint_upper_len("big.txt", Expand::WholeFile, &HintRoot::Local);
         assert!(upper >= whole.map_or(0, |h| h.len()));
         assert!(
             upper
@@ -387,9 +398,10 @@ mod tests {
                     .unwrap()
                     .len()
         );
+        let explicit = HintRoot::Explicit("/tmp/my repo".to_owned());
         let rooted = ReadPages::with_root(
             Arc::new(LineIndex::new(&"x\n".repeat(1200))),
-            Some(Arc::from("/tmp/my repo")),
+            explicit.clone(),
         );
         assert_eq!(
             pack_hint("src/foo.rs", Expand::WholeFile, 4000, &rooted).as_deref(),
@@ -400,10 +412,23 @@ mod tests {
             Some("engram-lens read '/tmp/my repo/src/foo.rs' --from 1 --to 100")
         );
         assert!(
-            pack_hint_upper_len("src/foo.rs", Expand::WholeFile, Some("/tmp/my repo"))
+            pack_hint_upper_len("src/foo.rs", Expand::WholeFile, &explicit)
                 >= pack_hint("src/foo.rs", Expand::WholeFile, 4000, &rooted)
                     .unwrap()
                     .len()
+        );
+        let suppressed = ReadPages::with_root(
+            Arc::new(LineIndex::new(&"x\n".repeat(1200))),
+            HintRoot::Suppressed,
+        );
+        assert_eq!(
+            pack_hint("src/foo.rs", Expand::WholeFile, 4000, &suppressed),
+            None
+        );
+        assert_eq!(suppressed.hint("src/foo.rs", 1, 10), None);
+        assert_eq!(
+            pack_hint_upper_len("src/foo.rs", Expand::WholeFile, &HintRoot::Suppressed),
+            0
         );
     }
 }

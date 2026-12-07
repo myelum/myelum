@@ -122,40 +122,75 @@ pub fn detect_secret(input: &str) -> Option<SecretMatch> {
     None
 }
 
-/// Returns a display label for `path`, redacting it if it triggers secret screening.
-#[must_use]
-pub fn safe_path_label(path: &Path) -> String {
-    let raw = path.to_string_lossy();
-    if detect_secret(&raw).is_some() {
-        REDACTED_SECRET_LABEL.to_owned()
-    } else {
-        raw.into_owned()
+/// How recovery and expand commands should qualify `--root` (or whether they must be suppressed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HintRoot {
+    /// Target root matches the current working directory (or no explicit `--root` was passed):
+    /// unqualified root-relative commands execute against the intended project.
+    Local,
+    /// Caller passed an explicit `--root` outside cwd and a secret-free root path is available.
+    Explicit(String),
+    /// Caller passed an explicit `--root` outside cwd and both raw and canonical root paths
+    /// trigger secret screening; root-dependent commands must be suppressed so they neither leak
+    /// secrets nor target the wrong directory.
+    Suppressed,
+}
+
+impl HintRoot {
+    /// Returns the explicit root string when `Self::Explicit`, or `None` otherwise.
+    #[must_use]
+    pub fn as_explicit(&self) -> Option<&str> {
+        match self {
+            Self::Explicit(dir) => Some(dir.as_str()),
+            Self::Local | Self::Suppressed => None,
+        }
+    }
+
+    /// Returns `true` when root-dependent commands must be suppressed.
+    #[must_use]
+    pub const fn is_suppressed(&self) -> bool {
+        matches!(self, Self::Suppressed)
     }
 }
 
-/// Resolves a secret-safe `--root` argument to embed in recovery/expand hints when `canon_root`
-/// differs from `cwd`. Prefers the caller's raw `--root` when clean, falls back to the clean
-/// canonical root if raw was a secret-bearing symlink, and returns `None` if both trigger secret
-/// screening.
+/// Returns a display label for `path`, redacting it if it triggers secret screening.
 #[must_use]
-pub fn safe_hint_root(
+pub fn safe_path_label(path: &Path) -> String {
+    safe_text_label(&path.to_string_lossy())
+}
+
+/// Returns `raw` unchanged if clean, or [`REDACTED_SECRET_LABEL`] if it triggers secret screening.
+#[must_use]
+pub fn safe_text_label(raw: &str) -> String {
+    if detect_secret(raw).is_some() {
+        REDACTED_SECRET_LABEL.to_owned()
+    } else {
+        raw.to_owned()
+    }
+}
+
+/// Resolves a secret-safe [`HintRoot`] for recovery and expand commands.
+#[must_use]
+pub fn resolve_hint_root(
     explicit_root: Option<&Path>,
     canon_root: &Path,
     cwd: Option<&Path>,
-) -> Option<String> {
-    let raw = explicit_root?;
+) -> HintRoot {
+    let Some(raw) = explicit_root else {
+        return HintRoot::Local;
+    };
     if cwd == Some(canon_root) {
-        return None;
+        return HintRoot::Local;
     }
     let raw_str = raw.to_string_lossy();
     if detect_secret(&raw_str).is_none() {
-        return Some(raw_str.into_owned());
+        return HintRoot::Explicit(raw_str.into_owned());
     }
     let canon_str = canon_root.to_string_lossy();
     if detect_secret(&canon_str).is_none() {
-        return Some(canon_str.into_owned());
+        return HintRoot::Explicit(canon_str.into_owned());
     }
-    None
+    HintRoot::Suppressed
 }
 
 fn has_known_prefix(input: &str) -> bool {
@@ -407,7 +442,7 @@ mod tests {
     }
 
     #[test]
-    fn safe_hint_root_screens_raw_and_canonical_roots() {
+    fn resolve_hint_root_screens_raw_and_canonical_roots() {
         let secret = "ghp_0123456789abcdef0123456789abcdef0123";
         let secret_link = Path::new("/tmp").join(format!("{secret}_link"));
         let clean_repo = Path::new("/tmp/clean_repo");
@@ -415,20 +450,24 @@ mod tests {
         let other_cwd = Path::new("/tmp/other");
 
         assert_eq!(
-            safe_hint_root(Some(clean_repo), clean_repo, Some(other_cwd)).as_deref(),
-            Some("/tmp/clean_repo")
+            resolve_hint_root(Some(clean_repo), clean_repo, Some(other_cwd)),
+            HintRoot::Explicit("/tmp/clean_repo".to_owned())
         );
         assert_eq!(
-            safe_hint_root(Some(&secret_link), clean_repo, Some(other_cwd)).as_deref(),
-            Some("/tmp/clean_repo")
+            resolve_hint_root(Some(&secret_link), clean_repo, Some(other_cwd)),
+            HintRoot::Explicit("/tmp/clean_repo".to_owned())
         );
         assert_eq!(
-            safe_hint_root(Some(&secret_link), &secret_repo, Some(other_cwd)),
-            None
+            resolve_hint_root(Some(&secret_link), &secret_repo, Some(other_cwd)),
+            HintRoot::Suppressed
         );
         assert_eq!(
-            safe_hint_root(Some(clean_repo), clean_repo, Some(clean_repo)),
-            None
+            resolve_hint_root(Some(clean_repo), clean_repo, Some(clean_repo)),
+            HintRoot::Local
+        );
+        assert_eq!(
+            resolve_hint_root(None, clean_repo, Some(other_cwd)),
+            HintRoot::Local
         );
     }
 }

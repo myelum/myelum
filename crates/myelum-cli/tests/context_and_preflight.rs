@@ -1748,13 +1748,21 @@ fn context_rejects_secret_target_paths_and_preserves_explicit_root_in_all_hints(
         ],
     );
     assert!(sec_dir_ctx.status.success(), "{sec_dir_ctx:?}");
+    let sec_dir_ctx_stdout = String::from_utf8_lossy(&sec_dir_ctx.stdout);
     assert!(
-        !String::from_utf8_lossy(&sec_dir_ctx.stdout).contains(secret),
+        !sec_dir_ctx_stdout.contains(secret),
         "secret leaked in context output"
     );
     assert!(
         !String::from_utf8_lossy(&sec_dir_ctx.stderr).contains(secret),
         "secret leaked in context stderr"
+    );
+    // Both raw and canonical root contain a secret outside cwd -> recovery hints MUST be
+    // suppressed rather than emitting unqualified commands for `other_cwd`.
+    let sec_dir_ctx_json = parse_json(&sec_dir_ctx);
+    assert!(
+        strings(&sec_dir_ctx_json["expand_hints"]).is_empty(),
+        "must suppress wrong-directory hints for secret root: {sec_dir_ctx_json}"
     );
     for fmt in ["text", "json"] {
         let sec_dir_pack = run_myelum(
@@ -1773,9 +1781,71 @@ fn context_rejects_secret_target_paths_and_preserves_explicit_root_in_all_hints(
             ],
         );
         assert!(sec_dir_pack.status.success(), "{sec_dir_pack:?}");
+        let out_str = String::from_utf8_lossy(&sec_dir_pack.stdout);
         assert!(
-            !String::from_utf8_lossy(&sec_dir_pack.stdout).contains(secret),
+            !out_str.contains(secret),
             "secret leaked in lens {fmt} output"
+        );
+        if fmt == "json" {
+            let parsed = parse_json(&sec_dir_pack);
+            assert!(
+                strings(&parsed["expand_hints"]).is_empty(),
+                "must suppress wrong-directory lens hints for secret root: {parsed}"
+            );
+        } else {
+            assert!(
+                !out_str.contains("engram-lens pack") && !out_str.contains("engram-lens read"),
+                "must suppress wrong-directory lens text hints for secret root: {out_str}"
+            );
+        }
+    }
+
+    // 4b. `--since` outside Git and non-UTF-8 source errors inside a secret root must not
+    // disclose the canonical secret root in context or `preflight --pack` output.
+    fs::write(secret_dir.join("src/bin.rs"), [0xff, 0xfe, 0x00, 0x80]).expect("write non-utf8");
+    for args in [
+        vec![
+            "context",
+            "--root",
+            secret_dir_str,
+            "--path",
+            "src/big.rs",
+            "--since",
+            "HEAD",
+        ],
+        vec![
+            "preflight",
+            "--pack",
+            "--offline",
+            "--root",
+            secret_dir_str,
+            "--path",
+            "src/big.rs",
+            "--since",
+            "HEAD",
+        ],
+        vec!["context", "--root", secret_dir_str, "--path", "src/bin.rs"],
+        vec![
+            "preflight",
+            "--pack",
+            "--offline",
+            "--root",
+            secret_dir_str,
+            "--path",
+            "src/bin.rs",
+        ],
+    ] {
+        let out = run_myelum(&other_cwd, &data_dir, &args);
+        assert!(!out.status.success(), "expected failure for {args:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stdout.contains(secret),
+            "secret root leaked to stdout for {args:?}: {stdout}"
+        );
+        assert!(
+            !stderr.contains(secret),
+            "secret root leaked to stderr for {args:?}: {stderr}"
         );
     }
 
@@ -1987,7 +2057,34 @@ timeout_ms = 2000
     assert_eq!(bad_since_json["ok"], false, "{bad_since_json}");
     assert_eq!(bad_since_json["packed"]["ok"], false, "{bad_since_json}");
 
-    // 3. Online `preflight` (without `--pack`) strips secret paths before sending routing request.
+    // 3. Symbol-qualified symlink pointing into a `.engram/no-egress` protected subdirectory
+    // must trigger strict offline mode BEFORE any outbound reflex request.
+    #[cfg(unix)]
+    {
+        let protected = repo.join("protected");
+        fs::create_dir_all(protected.join(".engram")).expect("mkdir protected/.engram");
+        fs::write(protected.join(".engram/no-egress"), "").expect("write no-egress");
+        fs::write(
+            protected.join("target.rs"),
+            "pub fn guarded_fn() -> u32 { 42 }\n",
+        )
+        .expect("write guarded target");
+        std::os::unix::fs::symlink(protected.join("target.rs"), repo.join("alias.rs"))
+            .expect("symlink alias.rs");
+        let hits_before = hits.load(Ordering::SeqCst);
+        let sym_egress = run_online(&["preflight", "--pack", "--path", "alias.rs:guarded_fn"]);
+        assert!(sym_egress.status.success(), "{sym_egress:?}");
+        let sym_json = parse_json(&sym_egress);
+        assert_eq!(sym_json["offline"], true, "{sym_json}");
+        assert_eq!(sym_json["sockets_dialed"], 0, "{sym_json}");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            hits_before,
+            "symbol-qualified symlink bypassed .engram/no-egress"
+        );
+    }
+
+    // 4. Online `preflight` (without `--pack`) strips secret paths before sending routing request.
     let no_pack = run_online(&["preflight", "--path", &secret_rel, "--path", "src/ok.rs"]);
     let no_pack_out = String::from_utf8_lossy(&no_pack.stdout);
     assert!(!no_pack_out.contains(secret), "{no_pack_out}");

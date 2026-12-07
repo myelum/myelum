@@ -10,6 +10,7 @@ use super::fold::{
 use super::hint::ReadPages;
 use super::read_source;
 use super::refs::{collect_text_references, collect_tree_references, is_ident_kind};
+use myelum_core::HintRoot;
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
@@ -25,7 +26,7 @@ pub(crate) struct SourceFile {
     pub source: String,
     parsed: Parsed,
     lines: Arc<LineIndex>,
-    hint_root: Option<Arc<str>>,
+    hint_root: HintRoot,
     deadline: Instant,
 }
 
@@ -33,7 +34,7 @@ impl SourceFile {
     pub(crate) fn load(
         display: &str,
         canon: &Path,
-        hint_root: Option<Arc<str>>,
+        hint_root: HintRoot,
         deadline: Instant,
     ) -> io::Result<Self> {
         let source = read_source(canon, deadline)?;
