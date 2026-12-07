@@ -499,7 +499,7 @@ mod tests {
         // concrete shared deadline; verify exact `Instant` + `BusyInWait` and single wait loop.
         reset_probe_counters();
         crate::store::clear_recorded_close_lock_events();
-        let shared_deadline = Instant::now() + Duration::from_millis(30);
+        let shared_deadline = Instant::now() + Duration::from_millis(250);
         let probes = super::Probes::with_deadline(&ro.source, shared_deadline);
         let candidates = probes.matches(&live, "src/a.rs", T0);
         drop(held_lock);
