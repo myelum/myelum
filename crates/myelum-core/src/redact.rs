@@ -274,74 +274,44 @@ fn find_url_token_end(after_start: &str) -> usize {
     } else {
         7
     };
-    let mut in_authority = true;
-    let mut at_host_start = true;
-    let mut in_ipv6_host = false;
     let mut raw_end = after_start.len();
     for (rel_idx, ch) in after_start.get(scheme_len..).unwrap_or("").char_indices() {
-        let abs_idx = scheme_len + rel_idx;
-        if ch.is_whitespace() || matches!(ch, '"' | '\'') {
-            raw_end = abs_idx;
+        if ch.is_whitespace() || matches!(ch, '"' | '\'' | '`') {
+            raw_end = scheme_len + rel_idx;
             break;
         }
-        if ch == ']' && in_ipv6_host {
-            in_ipv6_host = false;
+    }
+    trim_trailing_delimiters(after_start, scheme_len, raw_end)
+}
+
+fn trim_trailing_delimiters(text: &str, min_end: usize, mut end: usize) -> usize {
+    let bytes = text.as_bytes();
+    while end > min_end {
+        let last = bytes[end - 1];
+        if matches!(last, b';' | b',' | b'.' | b':' | b')' | b'}') {
+            end -= 1;
             continue;
         }
-        if matches!(ch, ';' | ',' | ']' | ')' | '}') {
-            let next_tail = after_start.get(abs_idx + 1..).unwrap_or("");
-            if has_url_continuation(next_tail) {
-                at_host_start = false;
-                continue;
+        if last == b']' {
+            // Keep a closing IPv6 authority bracket like `https://[::1]`, but trim outer wrappers.
+            let authority = &text[min_end..end];
+            if !authority.contains('/')
+                && !authority.contains('?')
+                && !authority.contains('#')
+                && authority
+                    .rsplit_once('@')
+                    .map_or(authority, |(_, host)| host)
+                    .starts_with('[')
+                && authority.matches('[').count() == authority.matches(']').count()
+            {
+                break;
             }
-            raw_end = abs_idx;
-            break;
+            end -= 1;
+            continue;
         }
-        if in_authority {
-            if matches!(ch, '/' | '?' | '#') {
-                in_authority = false;
-                at_host_start = false;
-                in_ipv6_host = false;
-            } else if ch == '[' && at_host_start {
-                in_ipv6_host = true;
-                at_host_start = false;
-            } else {
-                at_host_start = ch == '@' && !in_ipv6_host;
-            }
-        }
-    }
-    trim_trailing_sentence_punct(after_start, scheme_len, raw_end)
-}
-
-fn trim_trailing_sentence_punct(text: &str, min_end: usize, mut end: usize) -> usize {
-    let bytes = text.as_bytes();
-    while end > min_end && matches!(bytes[end - 1], b';' | b',' | b'.' | b':') {
-        end -= 1;
+        break;
     }
     end
-}
-
-fn is_url_continuation_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric()
-        || matches!(
-            ch,
-            '/' | '?' | '#' | '&' | '=' | '@' | '_' | '-' | '~' | '%' | '+' | '!' | '$' | '*'
-        )
-}
-
-fn has_url_continuation(tail: &str) -> bool {
-    let after_delims = tail.trim_start_matches([';', ',', ']', ')', '}']);
-    let mut chars = after_delims.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    if is_url_continuation_char(first) {
-        return true;
-    }
-    if matches!(first, '.' | ':') {
-        return chars.next().is_some_and(is_url_continuation_char);
-    }
-    false
 }
 
 fn find_next_http_scheme(text: &str) -> Option<usize> {
@@ -545,6 +515,14 @@ mod tests {
             (
                 "see https://a.example/s/v1, https://b.example/t/v1: done",
                 "see https://a.example/<redacted>/v1, https://b.example/<redacted>/v1: done",
+            ),
+            (
+                "bad provider https://gw.example/foo;(marker_secret/v1?key=query_secret here",
+                "bad provider https://gw.example/<redacted>/v1 here",
+            ),
+            (
+                "wrapped [https://[::1]] and https://[::1]",
+                "wrapped [https://[::1]] and https://[::1]",
             ),
         ];
         for (input, expected) in cases {

@@ -164,10 +164,9 @@ pub fn normalize_provider_name(raw: &str) -> Result<&'static str, String> {
         "openai-compatible" | "openai_compatible" | "openai-compat" | "openai" => {
             Ok("openai-compatible")
         }
-        other => Err(format!(
-            "invalid config: unsupported reflex.provider {:?}; expected 'openrouter', 'gemini', or 'openai-compatible'",
-            crate::redact::sanitize_urls_in_text(other)
-        )),
+        _ => Err(
+            "invalid config: unsupported reflex.provider; expected 'openrouter', 'gemini', or 'openai-compatible'".to_owned()
+        ),
     }
 }
 
