@@ -25,11 +25,17 @@ pub(crate) struct SourceFile {
     pub source: String,
     parsed: Parsed,
     lines: Arc<LineIndex>,
+    hint_root: Option<Arc<str>>,
     deadline: Instant,
 }
 
 impl SourceFile {
-    pub(crate) fn load(display: &str, canon: &Path, deadline: Instant) -> io::Result<Self> {
+    pub(crate) fn load(
+        display: &str,
+        canon: &Path,
+        hint_root: Option<Arc<str>>,
+        deadline: Instant,
+    ) -> io::Result<Self> {
         let source = read_source(canon, deadline)?;
         let parsed = parse_source(display, canon, &source, FileMode::FoldAll, deadline)?;
         let lines = Arc::new(LineIndex::new(&source));
@@ -38,6 +44,7 @@ impl SourceFile {
             source,
             parsed,
             lines,
+            hint_root,
             deadline,
         })
     }
@@ -248,7 +255,7 @@ impl SourceFile {
             symbol_only: false,
             budget_degraded: false,
             keep_lines: Vec::new(),
-            pages: ReadPages::new(Arc::clone(&self.lines)),
+            pages: ReadPages::with_root(Arc::clone(&self.lines), self.hint_root.clone()),
         }
     }
 

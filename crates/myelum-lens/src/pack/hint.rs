@@ -76,9 +76,15 @@ pub struct ReadPage {
 impl ReadPage {
     /// The exact command, with `program` naming the binary (`engram-lens` or `myelum lens`).
     pub fn command(&self, program: &str, path: &str) -> String {
+        self.command_in(program, path, None)
+    }
+
+    /// The exact command, qualifying `path` under `root` when invoked outside the pack root.
+    pub fn command_in(&self, program: &str, path: &str, root: Option<&str>) -> String {
+        let target = join_root(root, path);
         let mut out = format!(
             "{program} read {} --from {} --to {}",
-            quote_path(path),
+            quote_path(&target),
             self.from,
             self.to
         );
@@ -91,11 +97,23 @@ impl ReadPage {
 
 /// Line layout of one source file, so a `read` hint never promises lines its page cuts off.
 #[derive(Clone)]
-pub(crate) struct ReadPages(Arc<LineIndex>);
+pub(crate) struct ReadPages {
+    index: Arc<LineIndex>,
+    hint_root: Option<Arc<str>>,
+}
 
 impl ReadPages {
+    #[cfg(test)]
     pub(crate) fn new(index: Arc<LineIndex>) -> Self {
-        Self(index)
+        Self::with_root(index, None)
+    }
+
+    pub(crate) fn with_root(index: Arc<LineIndex>, hint_root: Option<Arc<str>>) -> Self {
+        Self { index, hint_root }
+    }
+
+    pub(crate) fn hint_root(&self) -> Option<&str> {
+        self.hint_root.as_deref()
     }
 
     /// The first page of `from..=to` (at least line `from`, clamped to the file); `None` past
@@ -104,7 +122,7 @@ impl ReadPages {
         let from = from.max(1);
         let last = to
             .max(from)
-            .min(self.0.line_count())
+            .min(self.index.line_count())
             .min(from.saturating_add(READ_PAGE_LINES - 1));
         if from > last {
             return None;
@@ -134,13 +152,14 @@ impl ReadPages {
 
     /// `engram-lens read ...` for [`Self::page`].
     pub(crate) fn hint(&self, path: &str, from: usize, to: usize) -> Option<String> {
-        self.page(from, to).map(|page| page.command(PROGRAM, path))
+        self.page(from, to)
+            .map(|page| page.command_in(PROGRAM, path, self.hint_root()))
     }
 
     /// Bytes `read` prints for `line`: its `N: ` prefix plus the raw line and terminator.
     fn output_bytes(&self, line: usize) -> usize {
         let digits = line.checked_ilog10().map_or(1, |d| d as usize + 1);
-        digits + 2 + self.0.span(line)
+        digits + 2 + self.index.span(line)
     }
 }
 
@@ -163,15 +182,23 @@ pub(crate) fn pack_hint(
     pages: &ReadPages,
 ) -> Option<String> {
     required_budget(needed_units)
-        .and_then(|budget| pack_command(path, expand, budget))
+        .and_then(|budget| pack_command(path, expand, budget, pages.hint_root()))
         .or_else(|| {
             let (from, to) = expand.read_span();
             pages.hint(path, from, to)
         })
 }
 
-fn pack_command(path: &str, expand: Expand<'_>, budget: usize) -> Option<String> {
+fn pack_command(
+    path: &str,
+    expand: Expand<'_>,
+    budget: usize,
+    root: Option<&str>,
+) -> Option<String> {
     let mut out = format!("{PROGRAM} pack");
+    if let Some(dir) = root {
+        let _ = write!(out, " --root {}", quote_path(dir));
+    }
     match expand {
         Expand::WholeFile => {
             let _ = write!(out, " --target {}", quote_path(path));
@@ -202,14 +229,28 @@ fn pack_command(path: &str, expand: Expand<'_>, budget: usize) -> Option<String>
 }
 
 /// Byte length of the longest hint `pack_hint` can produce for `path` and `expand`.
-pub(crate) fn pack_hint_upper_len(path: &str, expand: Expand<'_>) -> usize {
-    let pack = pack_command(path, expand, MAX_BUDGET_TOKENS).map_or(0, |h| h.len());
+pub(crate) fn pack_hint_upper_len(path: &str, expand: Expand<'_>, root: Option<&str>) -> usize {
+    let pack = pack_command(path, expand, MAX_BUDGET_TOKENS, root).map_or(0, |h| h.len());
     let read = ReadPage {
         from: MAX_READ_LINE,
         to: MAX_READ_LINE,
         max_bytes: Some(MAX_READ_BYTES),
     };
-    pack.max(read.command(PROGRAM, path).len())
+    pack.max(read.command_in(PROGRAM, path, root).len())
+}
+
+fn join_root(root: Option<&str>, path: &str) -> String {
+    match root {
+        Some(dir) => {
+            let trimmed = dir.trim_end_matches(['/', '\\']);
+            if trimmed.is_empty() {
+                format!("/{path}")
+            } else {
+                format!("{trimmed}/{path}")
+            }
+        }
+        None => path.to_owned(),
+    }
 }
 
 /// Quotes `arg` for a POSIX shell when it holds anything outside a conservative safe set, and
@@ -338,11 +379,29 @@ mod tests {
             pack_hint("big.txt", symbols, 5_000_000, &pages).as_deref(),
             Some("engram-lens read big.txt --from 40 --to 90")
         );
-        let upper = pack_hint_upper_len("big.txt", Expand::WholeFile);
+        let upper = pack_hint_upper_len("big.txt", Expand::WholeFile, None);
         assert!(upper >= whole.map_or(0, |h| h.len()));
         assert!(
             upper
                 >= pack_hint("big.txt", Expand::WholeFile, 10, &pages)
+                    .unwrap()
+                    .len()
+        );
+        let rooted = ReadPages::with_root(
+            Arc::new(LineIndex::new(&"x\n".repeat(1200))),
+            Some(Arc::from("/tmp/my repo")),
+        );
+        assert_eq!(
+            pack_hint("src/foo.rs", Expand::WholeFile, 4000, &rooted).as_deref(),
+            Some("engram-lens pack --root '/tmp/my repo' --target src/foo.rs --budget-tokens 1200")
+        );
+        assert_eq!(
+            pack_hint("src/foo.rs", Expand::WholeFile, 5_000_000, &rooted).as_deref(),
+            Some("engram-lens read '/tmp/my repo/src/foo.rs' --from 1 --to 100")
+        );
+        assert!(
+            pack_hint_upper_len("src/foo.rs", Expand::WholeFile, Some("/tmp/my repo"))
+                >= pack_hint("src/foo.rs", Expand::WholeFile, 4000, &rooted)
                     .unwrap()
                     .len()
         );

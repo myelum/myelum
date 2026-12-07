@@ -94,6 +94,12 @@ pub(crate) fn run_report(args: &PackArgs, deadline: Instant) -> io::Result<PackR
     };
     let cwd = env::current_dir()?.canonicalize()?;
     let root = explicit_root.as_deref();
+    let hint_root: Option<std::sync::Arc<str>> = match (&args.root, root) {
+        (Some(raw), Some(canon)) if canon != cwd => {
+            Some(std::sync::Arc::from(raw.to_string_lossy().into_owned()))
+        }
+        _ => None,
+    };
     let (targets, callers) = build_plans(args, root, &cwd, deadline)?;
     let revision = args
         .since
@@ -114,7 +120,8 @@ pub(crate) fn run_report(args: &PackArgs, deadline: Instant) -> io::Result<PackR
     let infer_names = names.is_empty() && !callers.is_empty();
     let mut target_files = Vec::new();
     for plan in targets {
-        let file = ladder::SourceFile::load(&plan.display, &plan.canon, deadline)?;
+        let file =
+            ladder::SourceFile::load(&plan.display, &plan.canon, hint_root.clone(), deadline)?;
         if infer_names {
             names.extend(file.names());
         }
@@ -127,7 +134,8 @@ pub(crate) fn run_report(args: &PackArgs, deadline: Instant) -> io::Result<PackR
     let caller_sections = callers
         .iter()
         .map(|plan| {
-            let file = ladder::SourceFile::load(&plan.display, &plan.canon, deadline)?;
+            let file =
+                ladder::SourceFile::load(&plan.display, &plan.canon, hint_root.clone(), deadline)?;
             let mut lines = sites.remove(&plan.canon).unwrap_or_default();
             file.add_reference_lines(&names, &mut lines)?;
             file.caller(&lines)
@@ -158,7 +166,7 @@ pub(crate) fn run_report(args: &PackArgs, deadline: Instant) -> io::Result<PackR
                 } else {
                     Expand::WholeFile
                 };
-                pack_hint_upper_len(&plan.display, expand)
+                pack_hint_upper_len(&plan.display, expand, hint_root.as_deref())
             })
             .chain(
                 caller_sections

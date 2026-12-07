@@ -46,14 +46,13 @@ fn detailed(args: &PackArgs) -> PackReport {
     pack_in_process_detailed(args, deadline()).unwrap()
 }
 
-/// Runs an expand hint (`engram-lens <sub> ...`) from `root`, splitting on whitespace (the
-/// fixture paths never need shell quoting).
-fn run_hint(root: &Path, hint: &str) -> String {
+/// Runs an expand hint (`engram-lens <sub> ...`) from the caller's cwd (outside `root`).
+fn run_hint(_root: &Path, hint: &str) -> String {
     let mut words = hint.split_whitespace();
     assert_eq!(words.next(), Some("engram-lens"), "{hint}");
+    let args: Vec<&str> = words.map(|w| w.trim_matches('\'')).collect();
     let out = Command::new(env!("CARGO_BIN_EXE_engram-lens"))
-        .current_dir(root)
-        .args(words)
+        .args(&args)
         .output()
         .unwrap();
     assert!(
@@ -144,7 +143,8 @@ fn full_folded_clipped_and_omitted_states_are_reported_honestly() {
     assert_eq!(folded.degraded_targets, 1);
     let hint = section.expand_hint.clone().unwrap();
     assert!(
-        hint.starts_with("engram-lens pack --target src/big.rs --budget-tokens "),
+        hint.starts_with("engram-lens pack --root ")
+            && hint.contains(" --target src/big.rs --budget-tokens "),
         "{hint}"
     );
     assert_eq!(folded.expand_hints, vec![hint]);
@@ -162,9 +162,13 @@ fn full_folded_clipped_and_omitted_states_are_reported_honestly() {
     assert!(small.content.is_empty() && small.emitted_bytes == 0);
     assert_eq!(clipped.degraded_targets, 2);
     assert_eq!(huge.omitted_lines + huge.content.lines().count(), 204 + 2);
-    assert_eq!(
-        small.expand_hint.as_deref(),
-        Some("engram-lens pack --target src/small.rs:one --budget-tokens 100")
+    assert!(
+        small.expand_hint.as_deref().is_some_and(|h| {
+            h.starts_with("engram-lens pack --root ")
+                && h.ends_with(" --target src/small.rs:one --budget-tokens 100")
+        }),
+        "{:?}",
+        small.expand_hint
     );
     assert!(
         clipped
@@ -192,12 +196,9 @@ fn skeleton_and_symbol_targets_are_folded_but_not_degraded_unless_cut() {
     assert!(section.omitted_lines >= 40 * 4, "{}", section.omitted_lines);
     assert_eq!(report.degraded_targets, 0);
     assert!(report.expand_hints.is_empty());
-    assert!(
-        section
-            .expand_hint
-            .as_deref()
-            .is_some_and(|h| h.starts_with("engram-lens pack --target src/big.rs "))
-    );
+    assert!(section.expand_hint.as_deref().is_some_and(|h| {
+        h.starts_with("engram-lens pack --root ") && h.contains(" --target src/big.rs ")
+    }));
 
     skeleton.budget_tokens = 50;
     let tiny = detailed(&skeleton);
@@ -230,7 +231,12 @@ fn omitted_callers_get_hints_in_json_and_the_text_footer() {
         report.truncated_callers, report.expand_hints[0]
     );
     assert_eq!(footer, expected);
-    assert!(report.expand_hints[0].starts_with("engram-lens pack --caller src/caller_"));
+    assert!(
+        report.expand_hints[0].starts_with("engram-lens pack --root ")
+            && report.expand_hints[0].contains(" --caller src/caller_"),
+        "{}",
+        report.expand_hints[0]
+    );
     let omitted: Vec<&SectionReport> = report
         .callers
         .iter()
@@ -371,9 +377,10 @@ fn clipped_symbol_hints_are_runnable_and_restore_the_missing_lines() {
     let marker = section.content.lines().last().unwrap();
     assert!(
         marker.starts_with("// [clipped: kept ")
-            && marker.contains(
-                "/204 lines of src/huge.rs:1-204; expand: engram-lens read src/huge.rs --from "
-            ),
+            && marker.contains("/204 lines of src/huge.rs:1-204; expand: engram-lens read ")
+            && marker.contains(&root.display().to_string())
+            && marker.contains("src/huge.rs")
+            && marker.contains(" --from "),
         "{marker}"
     );
     let read = marker

@@ -62,6 +62,8 @@ struct ContextArgs {
 /// Inputs for building a unified context packet from already-fetched memory JSON.
 pub struct ContextBuildParams<'a> {
     pub root: &'a Path,
+    /// Caller-supplied `--root` path when explicitly provided on the CLI.
+    pub explicit_root: Option<&'a Path>,
     pub paths: &'a [String],
     /// Opt-in non-target companion files for the prelude's `## Code Skeletons`.
     pub skeletons: &'a [String],
@@ -103,6 +105,7 @@ pub fn run(subargs: &[OsString], ctx: &RuntimeContext) -> ExitCode {
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let params = ContextBuildParams {
         root: &target_root,
+        explicit_root: args.root.as_deref(),
         paths: &args.paths,
         skeletons: &args.skeletons,
         budget_tokens,

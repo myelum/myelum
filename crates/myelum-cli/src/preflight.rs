@@ -202,6 +202,7 @@ fn attach_packed_section(
     } else {
         let params = ContextBuildParams {
             root: target_root,
+            explicit_root: args.root.as_deref(),
             paths: &args.paths,
             skeletons: &[],
             budget_tokens,

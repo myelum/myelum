@@ -21,6 +21,7 @@ const MIN_PACK_TOKENS: usize = 32;
 pub(super) struct PackRequest<'a> {
     pub label: &'static str,
     pub root: &'a Path,
+    pub explicit_root: Option<&'a Path>,
     pub targets: &'a [TargetSpec],
     pub symbols: &'a [String],
     pub call_sites: &'a [CallSiteLines],
@@ -109,7 +110,7 @@ impl PackRequest<'_> {
             skeleton: self.skeleton,
             budget_tokens: u32::try_from(capped).unwrap_or(u32::MAX),
             format: PackFormat::Text,
-            root: Some(self.root.to_path_buf()),
+            root: Some(self.explicit_root.unwrap_or(self.root).to_path_buf()),
         };
         pack_in_process_detailed(&args, Instant::now() + PACK_DEADLINE)
             .map_err(|e| format!("{} pack failed: {e}", self.label))

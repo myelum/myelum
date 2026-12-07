@@ -231,7 +231,7 @@ pub(super) fn extract_blast_callers(
         let Some(rel) = confine_existing_file(Path::new(raw_path), canon_root) else {
             continue;
         };
-        if target_files.contains(&rel) {
+        if target_files.contains(&rel) || engram::contract::secrets::detect_secret(&rel).is_some() {
             continue;
         }
         let symbol = str_of(caller, "symbol");
@@ -467,6 +467,27 @@ mod tests {
             med.text.contains("- gate(required): cargo test"),
             "{}",
             med.text
+        );
+
+        // Budget (65 tokens) where full 252B diagnostic fits alone (63 tok) and would hide
+        // callers/gates, while compact diagnostic lets all three valid blast lines fit together.
+        let (mid, _) = format_blast_summary(Some(&impact), &[], 65);
+        assert!(mid.truncated && mid.budget_clipped, "{}", mid.text);
+        assert!(
+            mid.text.contains("- note: impact unknown paths (40)"),
+            "{}",
+            mid.text
+        );
+        assert!(
+            mid.text.contains("- src/a.rs: direct_callers=1"),
+            "{}",
+            mid.text
+        );
+        assert!(mid.text.contains("callers: src/c.rs:7(f)"), "{}", mid.text);
+        assert!(
+            mid.text.contains("- gate(required): cargo test"),
+            "{}",
+            mid.text
         );
 
         // Very tight budget where full diagnostic line overflows: compact fallback + valid item

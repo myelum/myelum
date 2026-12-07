@@ -44,13 +44,14 @@ fn flag(hint: &str, name: &str) -> usize {
         .expect("flag value")
 }
 
-/// Runs `hint` and checks it printed every line it names, verbatim and untruncated.
+/// Runs `hint` from the caller's cwd (outside `root`) and checks it printed every line it names,
+/// verbatim and untruncated.
 fn assert_hint_returns_its_whole_range(root: &Path, file: &str, hint: &str) {
     let mut words = hint.split_whitespace();
     assert_eq!(words.next(), Some("engram-lens"), "{hint}");
+    let args: Vec<&str> = words.map(|w| w.trim_matches('\'')).collect();
     let out = Command::new(env!("CARGO_BIN_EXE_engram-lens"))
-        .current_dir(root)
-        .args(words)
+        .args(&args)
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -89,9 +90,12 @@ fn clip_read_hints_fit_both_read_line_and_byte_defaults() {
     fs::write(root.join("long.md"), long).unwrap();
     let report = pack(root, "long.md", 80);
     let hint = marker_read_hint(&report.text);
-    assert_eq!(
-        hint,
-        "engram-lens read long.md --from 2 --to 2 --max-bytes 20004"
+    assert!(
+        hint.starts_with("engram-lens read ")
+            && hint.contains(&root.display().to_string())
+            && hint.contains("long.md")
+            && hint.ends_with(" --from 2 --to 2 --max-bytes 20004"),
+        "{hint}"
     );
     assert_hint_returns_its_whole_range(root, "long.md", &hint);
 }
@@ -107,7 +111,13 @@ fn targets_past_the_budget_ceiling_recover_through_read_pages() {
     assert_eq!(report.degraded_targets, 1);
     let section = &report.targets[0];
     let hint = section.expand_hint.clone().expect("recovery hint");
-    assert_eq!(hint, "engram-lens read big.txt --from 1 --to 100");
+    assert!(
+        hint.starts_with("engram-lens read ")
+            && hint.contains(&root.display().to_string())
+            && hint.contains("big.txt")
+            && hint.ends_with(" --from 1 --to 100"),
+        "{hint}"
+    );
     assert!(
         report
             .expand_hints
@@ -116,7 +126,11 @@ fn targets_past_the_budget_ceiling_recover_through_read_pages() {
         "{:?}",
         report.expand_hints
     );
-    assert!(report.text.contains("expand: engram-lens read big.txt"));
+    assert!(
+        report.text.contains(&format!("expand: {hint}")),
+        "{}",
+        report.text
+    );
     assert_hint_returns_its_whole_range(root, "big.txt", &hint);
     assert_hint_returns_its_whole_range(root, "big.txt", &marker_read_hint(&report.text));
 }

@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use engram::contract::fields::validate_relative_path;
+use engram::contract::secrets::detect_secret;
 use engram_lens::{CallSiteLines, TargetSpec, estimate_tokens};
 use serde_json::{Value, json};
 
@@ -57,7 +58,7 @@ struct Tail {
 pub fn build_context_from_memory(params: &ContextBuildParams<'_>) -> Result<Value, String> {
     let inputs = resolve_inputs(params)?;
     let blast = extract_blast_callers(params.impact, &inputs.root, &inputs.target_files);
-    let prelude = build_prelude(&inputs, params.boot)?;
+    let prelude = build_prelude(&inputs, params.boot, params.explicit_root)?;
     let tail = build_tail(&inputs, params, &blast, &prelude)?;
     let sections = Sections {
         pinned: prelude.pinned,
@@ -107,7 +108,11 @@ fn resolve_inputs(params: &ContextBuildParams<'_>) -> Result<Inputs, String> {
 }
 
 /// Pinned memories plus path-sorted companion skeletons; nothing volatile may reach this.
-fn build_prelude(inputs: &Inputs, boot: &Value) -> Result<Prelude, String> {
+fn build_prelude(
+    inputs: &Inputs,
+    boot: &Value,
+    explicit_root: Option<&Path>,
+) -> Result<Prelude, String> {
     let (pinned, pinned_ids) = format_pinned_memories(boot, inputs.budget / 5);
     let mut skeletons = Section::default();
     let mut skeleton_report = PackReport::default();
@@ -116,6 +121,7 @@ fn build_prelude(inputs: &Inputs, boot: &Value) -> Result<Prelude, String> {
         let request = PackRequest {
             label: "code skeletons",
             root: &inputs.root,
+            explicit_root,
             targets: &targets,
             symbols: &[],
             call_sites: &[],
@@ -178,6 +184,7 @@ fn build_tail(
     let request = PackRequest {
         label: "packed code",
         root: &inputs.root,
+        explicit_root: params.explicit_root,
         targets: &inputs.specs,
         symbols: &blast.symbols,
         call_sites: &call_sites,
@@ -255,6 +262,7 @@ fn context_hints(
     .collect();
     let mut read_pages = skeletons.read_pages.clone();
     read_pages.extend(code.read_pages.clone());
+    let hint_root = resolve_hint_root(params.explicit_root, &inputs.root);
     let boot_error_code = packet_error(Some(params.boot)).map(|(code, _)| code);
     let impact_error_code = packet_error(params.impact).map(|(code, _)| code);
     let impact_failed_codes: Vec<String> = impact_failed_paths(params.impact)
@@ -267,6 +275,7 @@ fn context_hints(
             specs: &specs,
             companions: &inputs.companions,
             impact_paths: &impact_paths,
+            hint_root: hint_root.as_deref(),
             blast_recoverable,
             boot_error_code,
             impact_error_code,
@@ -348,16 +357,33 @@ fn parse_target_specs(raw_paths: &[String], canon_root: &Path) -> Result<Vec<Tar
         .collect()
 }
 
+fn resolve_hint_root(explicit_root: Option<&Path>, canon_root: &Path) -> Option<String> {
+    let raw = explicit_root?;
+    let same_as_cwd = std::env::current_dir()
+        .and_then(|d| d.canonicalize())
+        .ok()
+        .as_deref()
+        == Some(canon_root);
+    if same_as_cwd {
+        None
+    } else {
+        Some(raw.to_string_lossy().into_owned())
+    }
+}
+
 fn resolve_target_spec(
     spec: &TargetSpec,
     canon_root: &Path,
 ) -> Result<(String, Option<String>), String> {
-    let rel = confine_existing_file(&spec.path, canon_root).ok_or_else(|| {
-        format!(
-            "target path '{}' does not exist inside root",
-            spec.raw.to_string_lossy()
-        )
-    })?;
+    let raw_str = spec.raw.to_string_lossy();
+    if detect_secret(&raw_str).is_some() {
+        return Err("target path rejected by secret screening".to_owned());
+    }
+    let rel = confine_existing_file(&spec.path, canon_root)
+        .ok_or_else(|| format!("target path '{raw_str}' does not exist inside root"))?;
+    if detect_secret(&rel).is_some() {
+        return Err("target path rejected by secret screening".to_owned());
+    }
     Ok((rel, spec.symbol.clone()))
 }
 
@@ -381,8 +407,14 @@ fn resolve_companions(
 ) -> Result<BTreeSet<String>, String> {
     let mut files = BTreeSet::new();
     for raw in raw_paths {
+        if detect_secret(raw).is_some() {
+            return Err("skeleton path rejected by secret screening".to_owned());
+        }
         let rel = confine_existing_file(Path::new(raw), canon_root)
             .ok_or_else(|| format!("skeleton path '{raw}' does not exist inside root"))?;
+        if detect_secret(&rel).is_some() {
+            return Err("skeleton path rejected by secret screening".to_owned());
+        }
         if !target_files.contains(&rel) {
             files.insert(rel);
         }
@@ -419,6 +451,7 @@ mod tests {
         let paths = vec!["src/a.rs".to_owned()];
         let params = ContextBuildParams {
             root,
+            explicit_root: None,
             paths: &paths,
             skeletons: &[],
             budget_tokens: 4000,

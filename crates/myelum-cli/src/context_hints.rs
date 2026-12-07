@@ -25,6 +25,8 @@ pub(super) struct HintInput<'a> {
     pub companions: &'a BTreeSet<String>,
     /// Validated root-relative paths sent to `impact --blast` (order-preserving).
     pub impact_paths: &'a [String],
+    /// Explicit `--root` to preserve on recovery commands when invoked outside the target root.
+    pub hint_root: Option<&'a str>,
     /// True when valid impact results were truncated/capped/budget-clipped and can be recovered
     /// by running `myelum impact --blast`.
     pub blast_recoverable: bool,
@@ -63,7 +65,14 @@ pub(super) fn expand_hints(packet: &Assembled, input: &HintInput<'_>) -> Vec<Str
             .clipped_files
             .iter()
             .filter(|path| seen.insert(path.as_str()))
-            .filter_map(|path| Some(input.read_pages.get(path)?.command("myelum lens", path)))
+            .filter_map(|path| {
+                Some(
+                    input
+                        .read_pages
+                        .get(path)?
+                        .command_in("myelum lens", path, input.hint_root),
+                )
+            })
             .take(MAX_READ_HINTS),
     );
     if !sections.code.budget_clipped && sections.code.truncated {
@@ -71,10 +80,14 @@ pub(super) fn expand_hints(packet: &Assembled, input: &HintInput<'_>) -> Vec<Str
             push_unique(&mut hints, hint.clone());
         }
     }
+    let root_flag = root_flag_suffix(input.hint_root);
     if (sections.pinned.budget_clipped || sections.hot.budget_clipped)
         && input.boot_error_code.is_none_or(is_budget_error_code)
     {
-        push_unique(&mut hints, format!("myelum boot --budget {budget}"));
+        push_unique(
+            &mut hints,
+            format!("myelum boot{root_flag} --budget {budget}"),
+        );
     }
     append_memory_error_hints(input, &mut hints);
     if (sections.blast.budget_clipped || input.blast_recoverable)
@@ -90,7 +103,7 @@ pub(super) fn expand_hints(packet: &Assembled, input: &HintInput<'_>) -> Vec<Str
             push_unique(
                 &mut hints,
                 format!(
-                    "myelum impact --blast --budget {MAX_BUDGET_TOKENS} --budget-bytes {MAX_BUDGET_BYTES} {sep}{}",
+                    "myelum impact{root_flag} --blast --budget {MAX_BUDGET_TOKENS} --budget-bytes {MAX_BUDGET_BYTES} {sep}{}",
                     quote(path)
                 ),
             );
@@ -106,18 +119,46 @@ fn append_memory_error_hints(input: &HintInput<'_>, hints: &mut Vec<String>) {
         .chain(input.impact_error_code)
         .chain(input.impact_failed_codes.iter().map(String::as_str));
     for code in codes {
-        if let Some(cmd) = memory_error_recovery_hint(code) {
-            push_unique(hints, cmd.to_owned());
+        if let Some(cmd) = memory_error_recovery_hint(code, input.hint_root) {
+            push_unique(hints, cmd);
         }
     }
 }
 
-fn memory_error_recovery_hint(code: &str) -> Option<&'static str> {
+fn memory_error_recovery_hint(code: &str, hint_root: Option<&str>) -> Option<String> {
+    let root_flag = root_flag_suffix(hint_root);
     match code {
         "budget_too_small" | "pins_over_budget" | "invalid_input" | "secret_blocked" => None,
-        "unregistered_root" => Some("myelum memory init"),
-        "migration_required" => Some("myelum memory migrate --backup-dir .engram/backups"),
-        _ => Some("myelum doctor"),
+        "unregistered_root" => Some(format!("myelum memory init{root_flag}")),
+        "migration_required" => {
+            let backup_dir = join_root(hint_root, ".engram/backups");
+            Some(format!(
+                "myelum memory migrate{root_flag} --backup-dir {}",
+                quote_path(&backup_dir)
+            ))
+        }
+        _ => Some(format!("myelum doctor{root_flag}")),
+    }
+}
+
+fn root_flag_suffix(hint_root: Option<&str>) -> String {
+    match hint_root {
+        Some(dir) => format!(" --root {}", quote_path(dir)),
+        None => String::new(),
+    }
+}
+
+fn join_root(root: Option<&str>, rel: &str) -> String {
+    match root {
+        Some(dir) => {
+            let trimmed = dir.trim_end_matches(['/', '\\']);
+            if trimmed.is_empty() {
+                format!("/{rel}")
+            } else {
+                format!("{trimmed}/{rel}")
+            }
+        }
+        None => rel.to_owned(),
     }
 }
 
@@ -160,6 +201,9 @@ fn suggested_budget(packet: &Assembled, input: &HintInput<'_>) -> usize {
 
 fn rerun_command(input: &HintInput<'_>, budget: usize) -> String {
     let mut parts = vec!["myelum context".to_owned()];
+    if let Some(root) = input.hint_root {
+        parts.push(format!("--root {}", quote_path(root)));
+    }
     parts.extend(
         input
             .specs
@@ -247,6 +291,7 @@ mod tests {
                 specs: &invalid_only,
                 companions: &empty_set,
                 impact_paths: &invalid_only,
+                hint_root: None,
                 blast_recoverable: true,
                 boot_error_code: None,
                 impact_error_code: None,
@@ -275,6 +320,7 @@ mod tests {
                 specs: &mixed,
                 companions: &empty_set,
                 impact_paths: &mixed,
+                hint_root: None,
                 blast_recoverable: true,
                 boot_error_code: None,
                 impact_error_code: None,
@@ -337,6 +383,7 @@ mod tests {
                 specs: &specs,
                 companions: &empty_set,
                 impact_paths: &specs,
+                hint_root: None,
                 blast_recoverable: false,
                 boot_error_code: Some("unregistered_root"),
                 impact_error_code: Some("unregistered_root"),
@@ -351,9 +398,19 @@ mod tests {
         );
         assert_eq!(hints, ["myelum memory init"]);
         assert_eq!(
-            memory_error_recovery_hint("migration_required"),
+            memory_error_recovery_hint("migration_required", None).as_deref(),
             Some("myelum memory migrate --backup-dir .engram/backups")
         );
-        assert_eq!(memory_error_recovery_hint("secret_blocked"), None);
+        assert_eq!(
+            memory_error_recovery_hint("migration_required", Some("/tmp/my repo")).as_deref(),
+            Some(
+                "myelum memory migrate --root '/tmp/my repo' --backup-dir '/tmp/my repo/.engram/backups'"
+            )
+        );
+        assert_eq!(
+            memory_error_recovery_hint("unregistered_root", Some("/tmp/other")).as_deref(),
+            Some("myelum memory init --root /tmp/other")
+        );
+        assert_eq!(memory_error_recovery_hint("secret_blocked", None), None);
     }
 }

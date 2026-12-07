@@ -107,30 +107,67 @@ fn push_diag_list(
     *incomplete = true;
 }
 
-/// Fit diagnostic notes first (degrading individual notes to their compact form when tight so
-/// they neither disappear nor starve valid caller/gate summaries), then fit blast item lines.
+/// Fit diagnostic notes and blast items into `budget_tokens`.
+///
+/// Prefers full diagnostic notes, but degrades them to their compact form whenever doing so
+/// allows more valid caller/gate lines to fit, and skips oversized individual item lines so
+/// shorter following entries (such as gates) are not hidden.
 pub(super) fn fit_blast_lines(
     diag_lines: &[(String, String)],
     item_lines: Vec<String>,
     budget_tokens: usize,
 ) -> Section {
+    let (full_sec, full_items) = render_blast_layout(diag_lines, &item_lines, budget_tokens, false);
+    if diag_lines.is_empty() || full_items == item_lines.len() {
+        return full_sec;
+    }
+    let (compact_sec, compact_items) =
+        render_blast_layout(diag_lines, &item_lines, budget_tokens, true);
+    if compact_items > full_items {
+        compact_sec
+    } else {
+        full_sec
+    }
+}
+
+fn render_blast_layout(
+    diag_lines: &[(String, String)],
+    item_lines: &[String],
+    budget_tokens: usize,
+    force_compact: bool,
+) -> (Section, usize) {
     let mut section = Section {
         cap: budget_tokens,
         ..Section::default()
     };
     for (full, compact) in diag_lines {
-        if !try_push_line(&mut section, full, budget_tokens) {
-            section.mark_budget_clipped();
-            let _ = try_push_line(&mut section, compact, budget_tokens);
+        if !force_compact && try_push_line(&mut section, full, budget_tokens) {
+            continue;
         }
+        section.mark_budget_clipped();
+        let _ = try_push_line(&mut section, compact, budget_tokens);
     }
+    let mut kept_items = 0usize;
+    let mut last_target_kept = true;
     for line in item_lines {
-        if !try_push_line(&mut section, &line, budget_tokens) {
+        let is_callers = line.starts_with("  callers: ");
+        if is_callers && !last_target_kept {
             section.mark_budget_clipped();
-            break;
+            continue;
+        }
+        if try_push_line(&mut section, line, budget_tokens) {
+            kept_items += 1;
+            if !is_callers {
+                last_target_kept = true;
+            }
+        } else {
+            section.mark_budget_clipped();
+            if !is_callers {
+                last_target_kept = false;
+            }
         }
     }
-    section
+    (section, kept_items)
 }
 
 pub(super) fn try_push_line(section: &mut Section, line: &str, budget_tokens: usize) -> bool {

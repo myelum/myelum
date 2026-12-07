@@ -1563,3 +1563,162 @@ fn context_surfaces_unregistered_root_and_per_path_impact_hints_recover_capped_c
         );
     }
 }
+
+#[test]
+fn context_rejects_secret_target_paths_and_preserves_explicit_root_in_all_hints() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = make_data_dir(&tmp);
+    let repo = tmp.path().join("repo");
+    let other_cwd = tmp.path().join("other_cwd");
+    fs::create_dir_all(repo.join("src")).expect("mkdir src");
+    fs::create_dir_all(&other_cwd).expect("mkdir other_cwd");
+
+    // 1. Existing file with secret-bearing filename is rejected fail-closed without echoing it.
+    let secret = "ghp_0123456789abcdef0123456789abcdef0123";
+    let secret_rel = format!("src/{secret}.rs");
+    fs::write(repo.join(&secret_rel), "pub fn s() -> u32 { 1 }\n").expect("write secret file");
+    let secret_ctx = run_myelum(&repo, &data_dir, &["context", "--path", &secret_rel]);
+    assert!(!secret_ctx.status.success(), "secret target was accepted");
+    let sec_stdout = String::from_utf8_lossy(&secret_ctx.stdout);
+    let sec_stderr = String::from_utf8_lossy(&secret_ctx.stderr);
+    assert!(!sec_stdout.contains(secret), "{sec_stdout}");
+    assert!(!sec_stderr.contains(secret), "{sec_stderr}");
+    assert!(sec_stderr.contains("secret screening"), "{sec_stderr}");
+
+    let secret_pre = run_myelum(
+        &repo,
+        &data_dir,
+        &["preflight", "--pack", "--offline", "--path", &secret_rel],
+    );
+    let pre_stdout = String::from_utf8_lossy(&secret_pre.stdout);
+    let pre_stderr = String::from_utf8_lossy(&secret_pre.stderr);
+    assert!(!pre_stdout.contains(secret), "{pre_stdout}");
+    assert!(!pre_stderr.contains(secret), "{pre_stderr}");
+    let pre_json = parse_json(&secret_pre);
+    assert_eq!(pre_json["packed"]["ok"], false, "{pre_json}");
+
+    // 2. Running `context --root <repo>` from a DIFFERENT cwd emits `--root`-qualified hints
+    // that execute cleanly from `other_cwd`.
+    let big = (0..120)
+        .map(|i| format!("pub fn fn_{i}(x: usize) -> usize {{ x + {i} }}\n"))
+        .collect::<String>();
+    fs::write(repo.join("src/big.rs"), &big).expect("write big.rs");
+    let repo_str = repo.to_str().expect("utf8 repo");
+
+    let unreg_out = run_myelum(
+        &other_cwd,
+        &data_dir,
+        &[
+            "context",
+            "--root",
+            repo_str,
+            "--path",
+            "src/big.rs",
+            "--budget",
+            "4000",
+            "--json",
+        ],
+    );
+    assert!(unreg_out.status.success(), "{unreg_out:?}");
+    let unreg = parse_json(&unreg_out);
+    let init_hint = strings(&unreg["expand_hints"])[0].to_owned();
+    assert!(
+        init_hint.starts_with("myelum memory init --root "),
+        "{init_hint}"
+    );
+    let init_args: Vec<&str> = init_hint
+        .split_whitespace()
+        .skip(1)
+        .map(|w| w.trim_matches('\''))
+        .collect();
+    let init_res = run_myelum(&other_cwd, &data_dir, &init_args);
+    assert!(
+        init_res.status.success(),
+        "rooted init hint failed from other_cwd: {}\nstderr={}",
+        init_hint,
+        String::from_utf8_lossy(&init_res.stderr)
+    );
+
+    // 3. Tight `context --root <repo>` from `other_cwd` emits runnable context, read, and impact
+    // hints, and `myelum pack --root <repo>` emits runnable pack/read expand hints from `other_cwd`.
+    let tight_out = run_myelum(
+        &other_cwd,
+        &data_dir,
+        &[
+            "context",
+            "--root",
+            repo_str,
+            "--path",
+            "src/big.rs",
+            "--budget",
+            "60",
+            "--json",
+        ],
+    );
+    assert!(tight_out.status.success(), "{tight_out:?}");
+    let tight = parse_json(&tight_out);
+    let hints = strings(&tight["expand_hints"]);
+    assert!(
+        hints
+            .iter()
+            .any(|h| h.starts_with("myelum context --root ")),
+        "{hints:?}"
+    );
+    assert!(
+        hints.iter().any(|h| h.starts_with("myelum lens read ")),
+        "{hints:?}"
+    );
+    assert!(
+        hints.iter().any(|h| h.starts_with("myelum impact --root ")),
+        "{hints:?}"
+    );
+    for hint in &hints {
+        let args: Vec<&str> = hint
+            .split_whitespace()
+            .skip(1)
+            .map(|w| w.trim_matches('\''))
+            .collect();
+        let res = run_myelum(&other_cwd, &data_dir, &args);
+        assert!(
+            res.status.success(),
+            "rooted hint failed from other_cwd: {hint}\nstderr={}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
+
+    let pack_out = run_myelum(
+        &other_cwd,
+        &data_dir,
+        &[
+            "pack",
+            "--root",
+            repo_str,
+            "--target",
+            "src/big.rs",
+            "--budget-tokens",
+            "60",
+            "--format",
+            "json",
+        ],
+    );
+    assert!(pack_out.status.success(), "{pack_out:?}");
+    let pack_json = parse_json(&pack_out);
+    let pack_hints = strings(&pack_json["expand_hints"]);
+    assert!(!pack_hints.is_empty(), "{pack_json}");
+    for hint in &pack_hints {
+        assert!(hint.contains(repo_str), "hint lost --root: {hint}");
+        let args: Vec<&str> = std::iter::once("lens")
+            .chain(
+                hint.split_whitespace()
+                    .skip(1)
+                    .map(|w| w.trim_matches('\'')),
+            )
+            .collect();
+        let res = run_myelum(&other_cwd, &data_dir, &args);
+        assert!(
+            res.status.success(),
+            "rooted lens pack hint failed from other_cwd: {hint}\nstderr={}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
+}
