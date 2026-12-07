@@ -141,7 +141,7 @@ fn emit_context_output(payload: &Value, as_json: bool, compact: bool) -> ExitCod
 /// precedence packing uses, so `./src/lib.rs` and absolute in-root paths normalize to
 /// `src/lib.rs` and an existing `a:foo` is never misattributed to `a`. Paths outside the root
 /// or unrepresentable by memory's contract (such as colon filenames) are left out; duplicates
-/// are removed, order is preserved, and the result is capped at `MAX_IMPACT_PATHS`.
+/// are removed and request order is preserved.
 pub fn impact_paths_for(root: &Path, raw_paths: &[String]) -> Vec<String> {
     let Ok(canon_root) = root.canonicalize() else {
         return Vec::new();
@@ -157,7 +157,6 @@ pub fn impact_paths_for(root: &Path, raw_paths: &[String]) -> Vec<String> {
         })
         .filter(|path| validate_relative_path(path, "paths").is_ok())
         .filter(|path| seen.insert(path.clone()))
-        .take(MAX_IMPACT_PATHS)
         .collect()
 }
 
@@ -192,6 +191,72 @@ pub fn dispatch_on(
     })
 }
 
+/// Dispatch `impact --blast` in batches of `MAX_IMPACT_PATHS` on one already-open dispatcher so
+/// requests with more than 32 valid targets get full blast coverage while each wire request obeys
+/// memory's 32-path limit.
+pub fn dispatch_impact_batched(dispatcher: &mut AppDispatcher, impact_paths: &[String]) -> Value {
+    if impact_paths.len() <= MAX_IMPACT_PATHS {
+        return dispatch_on(
+            dispatcher,
+            OperationV1::Impact(ImpactArgs {
+                paths: impact_paths.to_vec(),
+                blast: true,
+            }),
+            RequestBudget::default(),
+        );
+    }
+    let mut chunks = impact_paths.chunks(MAX_IMPACT_PATHS);
+    let first = chunks.next().unwrap_or(&[]);
+    let mut merged = dispatch_on(
+        dispatcher,
+        OperationV1::Impact(ImpactArgs {
+            paths: first.to_vec(),
+            blast: true,
+        }),
+        RequestBudget::default(),
+    );
+    if merged.get("ok").and_then(Value::as_bool) != Some(true) {
+        return merged;
+    }
+    let mut truncated = merged
+        .get("truncated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut all_items = merged
+        .pointer_mut("/data/items")
+        .and_then(Value::as_array_mut)
+        .map(std::mem::take)
+        .unwrap_or_default();
+    for chunk in chunks {
+        let next = dispatch_on(
+            dispatcher,
+            OperationV1::Impact(ImpactArgs {
+                paths: chunk.to_vec(),
+                blast: true,
+            }),
+            RequestBudget::default(),
+        );
+        if next.get("ok").and_then(Value::as_bool) != Some(true) {
+            truncated = true;
+            continue;
+        }
+        truncated |= next
+            .get("truncated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if let Some(items) = next.pointer("/data/items").and_then(Value::as_array) {
+            all_items.extend(items.iter().cloned());
+        }
+    }
+    if let Some(data) = merged.get_mut("data").and_then(Value::as_object_mut) {
+        data.insert("items".to_owned(), Value::Array(all_items));
+    }
+    if let Some(obj) = merged.as_object_mut() {
+        obj.insert("truncated".to_owned(), Value::Bool(truncated));
+    }
+    merged
+}
+
 /// Run `boot` and `impact --blast` over ONE shared strict read-only ledger open.
 pub fn run_boot_and_impact_single_open(
     root: Option<&Path>,
@@ -210,14 +275,7 @@ pub fn run_boot_and_impact_single_open(
             bytes: None,
         },
     );
-    let impact = dispatch_on(
-        &mut dispatcher,
-        OperationV1::Impact(ImpactArgs {
-            paths: impact_paths.to_vec(),
-            blast: true,
-        }),
-        RequestBudget::default(),
-    );
+    let impact = dispatch_impact_batched(&mut dispatcher, impact_paths);
     (boot, impact)
 }
 
@@ -283,7 +341,7 @@ mod tests {
     }
 
     #[test]
-    fn impact_paths_cap_at_max_impact_paths() {
+    fn impact_paths_preserve_all_valid_targets_beyond_32_for_batching() {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path();
         let mut specs = Vec::new();
@@ -293,8 +351,8 @@ mod tests {
             specs.push(name);
         }
         let resolved = impact_paths_for(root, &specs);
-        assert_eq!(resolved.len(), MAX_IMPACT_PATHS);
+        assert_eq!(resolved.len(), MAX_IMPACT_PATHS + 5);
         assert_eq!(resolved.first().map(String::as_str), Some("f00.rs"));
-        assert_eq!(resolved.last().map(String::as_str), Some("f31.rs"));
+        assert_eq!(resolved.last().map(String::as_str), Some("f36.rs"));
     }
 }

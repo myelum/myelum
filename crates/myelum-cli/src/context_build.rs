@@ -9,6 +9,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
+use engram::contract::fields::validate_relative_path;
 use engram_lens::{CallSiteLines, TargetSpec, estimate_tokens};
 use serde_json::{Value, json};
 
@@ -45,6 +46,8 @@ struct Tail {
     code_report: PackReport,
     hot: Section,
     blast: Section,
+    blast_recoverable: bool,
+    impact_omitted_paths: Vec<String>,
 }
 
 /// Assemble a byte-stable prelude + dynamic context packet strictly within `budget_tokens`.
@@ -60,6 +63,8 @@ pub fn build_context_from_memory(params: &ContextBuildParams<'_>) -> Result<Valu
         hot: tail.hot,
         blast: tail.blast,
     };
+    let blast_recoverable = tail.blast_recoverable;
+    let impact_omitted_paths = tail.impact_omitted_paths;
     let packet = assemble(prelude.text, sections, inputs.budget);
     let mut report = tail.code_report;
     // The last-resort trim cuts below the packer, so it cannot be attributed to single files.
@@ -69,12 +74,12 @@ pub fn build_context_from_memory(params: &ContextBuildParams<'_>) -> Result<Valu
     let hints = context_hints(
         &packet,
         &inputs,
-        params.paths,
-        params.since,
+        params,
+        blast_recoverable,
         &report,
         &prelude.skeleton_report,
     );
-    let mut payload = context_payload(params, &blast, &packet, &report);
+    let mut payload = context_payload(params, &blast, &packet, &report, &impact_omitted_paths);
     payload["targets"] = json!(inputs.target_files);
     payload["expand_hints"] = json!(hints);
     Ok(payload)
@@ -144,10 +149,20 @@ fn build_tail(
         .saturating_sub(dynamic_framing_tokens(inputs.budget))
         .saturating_sub(1);
     let tail_cap = pool.saturating_mul(30) / 100;
+    let impact_omitted_paths: Vec<String> = inputs
+        .target_files
+        .iter()
+        .filter(|path| validate_relative_path(path, "paths").is_err())
+        .cloned()
+        .collect();
     let hot_within =
         |cap| format_hot_memories(params.boot, params.impact, &prelude.pinned_ids, cap);
     let mut hot = hot_within(tail_cap / 2);
-    let mut summary = format_blast_summary(params.impact, tail_cap.saturating_sub(hot.used()));
+    let (mut summary, mut blast_recoverable) = format_blast_summary(
+        params.impact,
+        &impact_omitted_paths,
+        tail_cap.saturating_sub(hot.used()),
+    );
     let code_budget = pool
         .saturating_sub(hot.used())
         .saturating_sub(summary.used());
@@ -170,7 +185,13 @@ fn build_tail(
     let mut spare = code_budget.saturating_sub(estimate_tokens(&code_report.text));
     if summary.budget_clipped && spare > 0 {
         let before = summary.used();
-        summary = format_blast_summary(params.impact, before.saturating_add(spare));
+        let (expanded, recoverable) = format_blast_summary(
+            params.impact,
+            &impact_omitted_paths,
+            before.saturating_add(spare),
+        );
+        summary = expanded;
+        blast_recoverable = recoverable;
         spare = spare.saturating_sub(summary.used().saturating_sub(before));
     }
     if hot.budget_clipped && spare > 0 {
@@ -195,14 +216,16 @@ fn build_tail(
         code_report,
         hot,
         blast: summary,
+        blast_recoverable,
+        impact_omitted_paths,
     })
 }
 
 fn context_hints(
     packet: &Assembled,
     inputs: &Inputs,
-    raw_paths: &[String],
-    since: Option<&str>,
+    params: &ContextBuildParams<'_>,
+    blast_recoverable: bool,
     code: &PackReport,
     skeletons: &PackReport,
 ) -> Vec<String> {
@@ -217,7 +240,7 @@ fn context_hints(
             })
         })
         .collect();
-    let impact_paths = impact_paths_for(&inputs.root, raw_paths);
+    let impact_paths = impact_paths_for(&inputs.root, params.paths);
     let clipped_files: Vec<String> = [
         &code.degraded_targets,
         &skeletons.degraded_targets,
@@ -235,7 +258,8 @@ fn context_hints(
             specs: &specs,
             companions: &inputs.companions,
             impact_paths: &impact_paths,
-            since,
+            blast_recoverable,
+            since: params.since,
             clipped_files: &clipped_files,
             lens_target_hints: &code.target_hints,
             read_pages: &read_pages,
@@ -250,6 +274,7 @@ fn context_payload(
     blast: &BlastCallers,
     packet: &Assembled,
     report: &PackReport,
+    impact_omitted_paths: &[String],
 ) -> Value {
     let call_sites: Vec<Value> = blast
         .call_sites
@@ -269,6 +294,7 @@ fn context_payload(
         "truncated": packet.truncated(),
         "degraded_targets": report.degraded_targets,
         "omitted_callers": report.omitted_callers,
+        "impact_omitted_paths": impact_omitted_paths,
         "budget_ledger": ledger,
         "callers": blast.callers,
         "call_sites": call_sites,

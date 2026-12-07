@@ -96,12 +96,25 @@ fn format_memory_line(item: &Value) -> String {
 }
 
 /// Per-file caller and co-change lines followed by one deduplicated gate list.
-pub(super) fn format_blast_summary(impact: Option<&Value>, budget_tokens: usize) -> Section {
+/// Returns `(section, blast_recoverable)` where `blast_recoverable` is true when valid impact
+/// entries were truncated, capped, or budget-clipped (so rerunning `myelum impact` can recover
+/// them, as opposed to paths unrepresentable by memory's contract).
+pub(super) fn format_blast_summary(
+    impact: Option<&Value>,
+    omitted_paths: &[String],
+    budget_tokens: usize,
+) -> (Section, bool) {
     let mut lines = Vec::new();
     let partial = is_truncated_packet(impact);
     if partial {
         lines
             .push("- note: impact packet truncated; caller/co-change lists are partial".to_owned());
+    }
+    if !omitted_paths.is_empty() {
+        lines.push(format!(
+            "- note: impact omitted unrepresentable path(s): {}; blast coverage is partial",
+            omitted_paths.join(", ")
+        ));
     }
     let mut capped = false;
     for item in array_at(impact, "/data/items") {
@@ -109,11 +122,13 @@ pub(super) fn format_blast_summary(impact: Option<&Value>, budget_tokens: usize)
     }
     append_gate_lines(impact, &mut lines);
     let mut section = lines_section(lines.into_iter(), budget_tokens);
-    section.truncated |= partial || capped;
-    if is_budget_error(impact) {
+    let budget_err = is_budget_error(impact);
+    if budget_err {
         section.mark_budget_clipped();
     }
-    section
+    let recoverable = partial || capped || section.budget_clipped;
+    section.truncated |= partial || capped || !omitted_paths.is_empty();
+    (section, recoverable)
 }
 
 /// Returns true when a display cap left out callers or co-changed files.
@@ -329,14 +344,14 @@ mod tests {
                 gate("required", "fmt"), gate("warning", "fmt"), gate("required", "test -p b"),
             ] },
         ] } });
-        let section = format_blast_summary(Some(&impact), 1000);
+        let (section, recoverable) = format_blast_summary(Some(&impact), &[], 1000);
         assert_eq!(
             section.text,
             "- a.rs: direct_callers=0\n- b.rs: direct_callers=0\n\
              - gate(required): fmt\n- gate(required): test -p a\n\
              - gate(warning): fmt\n- gate(required): test -p b"
         );
-        assert!(!section.truncated);
+        assert!(!section.truncated && !recoverable);
     }
 
     #[test]
@@ -347,7 +362,7 @@ mod tests {
         let impact = json!({ "ok": true, "truncated": true, "data": { "items": [
             { "path": "a.rs", "cacheStatus": "stale", "callers": callers },
         ] } });
-        let section = format_blast_summary(Some(&impact), 1000);
+        let (section, recoverable) = format_blast_summary(Some(&impact), &[], 1000);
         assert!(
             section.text.contains("impact packet truncated"),
             "{}",
@@ -364,7 +379,7 @@ mod tests {
             section.text
         );
         assert!(!section.text.contains("c6.rs"), "{}", section.text);
-        assert!(section.truncated);
+        assert!(section.truncated && recoverable);
         assert!(
             !section.budget_clipped,
             "a display cap is not a budget loss"
@@ -382,7 +397,7 @@ mod tests {
         assert!(pinned.truncated);
 
         let impact = json!({ "data": { "items": [{ "path": "a.rs" }] } });
-        let blast = format_blast_summary(Some(&impact), 1);
-        assert!(blast.text.is_empty() && blast.budget_clipped);
+        let (blast, recoverable) = format_blast_summary(Some(&impact), &[], 1);
+        assert!(blast.text.is_empty() && blast.budget_clipped && recoverable);
     }
 }

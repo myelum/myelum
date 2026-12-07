@@ -22,8 +22,11 @@ pub(super) struct HintInput<'a> {
     /// Root-relative `path` or `path:symbol` specs, in request order.
     pub specs: &'a [String],
     pub companions: &'a BTreeSet<String>,
-    /// Validated root-relative paths sent to `impact --blast` (order-preserving, capped at 32).
+    /// Validated root-relative paths sent to `impact --blast` (order-preserving).
     pub impact_paths: &'a [String],
+    /// True when valid impact results were truncated/capped/budget-clipped and can be recovered
+    /// by running `myelum impact --blast`.
+    pub blast_recoverable: bool,
     pub since: Option<&'a str>,
     /// Files whose packed content was degraded or omitted.
     pub clipped_files: &'a [String],
@@ -66,17 +69,16 @@ pub(super) fn expand_hints(packet: &Assembled, input: &HintInput<'_>) -> Vec<Str
     if sections.pinned.truncated || sections.hot.truncated {
         hints.push(format!("myelum boot --budget {budget}"));
     }
-    if sections.blast.truncated {
+    if sections.blast.budget_clipped || input.blast_recoverable {
         let valid: Vec<&str> = input
             .impact_paths
             .iter()
             .map(String::as_str)
             .filter(|path| validate_relative_path(path, "paths").is_ok())
-            .take(MAX_IMPACT_PATHS)
             .collect();
-        if !valid.is_empty() {
-            let paths: Vec<String> = valid.iter().map(|p| quote(p)).collect();
-            let sep = if valid.iter().any(|p| p.starts_with('-')) {
+        for chunk in valid.chunks(MAX_IMPACT_PATHS) {
+            let paths: Vec<String> = chunk.iter().map(|p| quote(p)).collect();
+            let sep = if chunk.iter().any(|p| p.starts_with('-')) {
                 "-- "
             } else {
                 ""
@@ -209,6 +211,7 @@ mod tests {
                 specs: &invalid_only,
                 companions: &empty_set,
                 impact_paths: &invalid_only,
+                blast_recoverable: true,
                 since: None,
                 clipped_files: &[],
                 lens_target_hints: &[],
@@ -222,7 +225,7 @@ mod tests {
             "expected no impact hint for invalid-only paths: {hints:?}"
         );
 
-        // Mixed valid + invalid + >32 paths -> invalid excluded, capped at 32.
+        // Mixed valid + invalid + >32 paths -> invalid excluded, emitted in valid <=32 chunks.
         let mut mixed = vec!["src/a:foo".to_owned()];
         for idx in 0..(MAX_IMPACT_PATHS + 4) {
             mixed.push(format!("src/f{idx:02}.rs"));
@@ -233,6 +236,7 @@ mod tests {
                 specs: &mixed,
                 companions: &empty_set,
                 impact_paths: &mixed,
+                blast_recoverable: true,
                 since: None,
                 clipped_files: &[],
                 lens_target_hints: &[],
@@ -241,18 +245,29 @@ mod tests {
                 skeleton_full_tokens: 0,
             },
         );
-        let impact_hint = hints
+        let impact_hints: Vec<&String> = hints
             .iter()
-            .find(|h| h.starts_with("myelum impact "))
-            .expect("impact hint");
-        assert!(!impact_hint.contains("src/a:foo"), "{impact_hint}");
-        let arg_paths: Vec<&str> = impact_hint
+            .filter(|h| h.starts_with("myelum impact "))
+            .collect();
+        assert_eq!(impact_hints.len(), 2, "{impact_hints:?}");
+        for h in &impact_hints {
+            assert!(!h.contains("src/a:foo"), "{h}");
+        }
+        let first_paths: Vec<&str> = impact_hints[0]
             .split_whitespace()
             .skip_while(|t| *t != "8000")
             .skip(1)
             .collect();
-        assert_eq!(arg_paths.len(), MAX_IMPACT_PATHS, "{impact_hint}");
-        assert_eq!(arg_paths.first().copied(), Some("src/f00.rs"));
-        assert_eq!(arg_paths.last().copied(), Some("src/f31.rs"));
+        let second_paths: Vec<&str> = impact_hints[1]
+            .split_whitespace()
+            .skip_while(|t| *t != "8000")
+            .skip(1)
+            .collect();
+        assert_eq!(first_paths.len(), MAX_IMPACT_PATHS);
+        assert_eq!(first_paths.first().copied(), Some("src/f00.rs"));
+        assert_eq!(first_paths.last().copied(), Some("src/f31.rs"));
+        assert_eq!(second_paths.len(), 4);
+        assert_eq!(second_paths.first().copied(), Some("src/f32.rs"));
+        assert_eq!(second_paths.last().copied(), Some("src/f35.rs"));
     }
 }

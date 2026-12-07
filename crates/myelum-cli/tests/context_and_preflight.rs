@@ -1080,8 +1080,47 @@ fn colon_filenames_resolve_identically_for_impact_and_packing() {
     );
     assert_eq!(strings(&both["targets"]), ["src/a", "src/a:foo"], "{both}");
     assert_eq!(both["impact_ok"], true, "{both}");
+    assert_eq!(
+        strings(&both["impact_omitted_paths"]),
+        ["src/a:foo"],
+        "{both}"
+    );
+    assert_eq!(both["truncated"], true, "{both}");
+    assert_eq!(
+        both["budget_ledger"]["sections"]["blast_radius"]["truncated"], true,
+        "{both}"
+    );
     let blast = section_of(str_at(&both, "text"), "Blast Radius");
     assert!(blast.contains("- src/a: "), "{blast}");
+    assert!(
+        blast.contains("omitted unrepresentable path(s): src/a:foo"),
+        "{blast}"
+    );
+
+    // Mixed representable + unrepresentable in `preflight --pack` also marks impact partial.
+    let pre_both = parse_json(&run_myelum(
+        &repo,
+        &data_dir,
+        &[
+            "preflight",
+            "--pack",
+            "--offline",
+            "--path",
+            "src/a:foo",
+            "--path",
+            "src/a",
+            "--budget",
+            "4000",
+        ],
+    ));
+    assert_eq!(pre_both["impact"]["ok"], true, "{pre_both}");
+    assert_eq!(pre_both["impact"]["truncated"], true, "{pre_both}");
+    assert_eq!(
+        strings(&pre_both["packed"]["impact_omitted_paths"]),
+        ["src/a:foo"],
+        "{pre_both}"
+    );
+    assert_eq!(pre_both["packed"]["truncated"], true, "{pre_both}");
 
     // When blast is truncated with mixed valid + colon paths, the impact recovery hint
     // omits the colon filename so executing the hint succeeds against memory.
@@ -1200,4 +1239,84 @@ fn dot_slash_and_absolute_paths_preserve_impact_and_leading_dash_rerun_hints_exe
     );
     let impact_json = parse_json(&impact_out);
     assert_eq!(impact_json["ok"], true, "{impact_json}");
+}
+
+#[test]
+fn impact_batches_33_valid_targets_across_context_and_preflight_pack() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = make_data_dir(&tmp);
+    let repo = tmp.path().join("repo");
+    seed_repo_with_callers(&repo, &data_dir);
+
+    let mut files = Vec::new();
+    for idx in 0..33 {
+        let rel = format!("src/m{idx:02}.rs");
+        fs::write(
+            repo.join(&rel),
+            format!("pub fn m_{idx}() -> usize {{ {idx} }}\n"),
+        )
+        .expect("write target");
+        files.push(rel);
+    }
+
+    let mut ctx_args: Vec<String> = Vec::new();
+    for f in &files {
+        ctx_args.push("--path".to_owned());
+        ctx_args.push(f.clone());
+    }
+    ctx_args.push("--budget".to_owned());
+    ctx_args.push("8000".to_owned());
+    let ctx_refs: Vec<&str> = ctx_args.iter().map(String::as_str).collect();
+    let ctx = context_json(&repo, &data_dir, &ctx_refs);
+    assert_eq!(ctx["impact_ok"], true, "{ctx}");
+    assert!(strings(&ctx["impact_omitted_paths"]).is_empty(), "{ctx}");
+    let blast = section_of(str_at(&ctx, "text"), "Blast Radius");
+    assert!(blast.contains("- src/m00.rs: "), "{blast}");
+    assert!(blast.contains("- src/m32.rs: "), "{blast}");
+
+    // `preflight --pack` also batches all 33 targets across <=32-path wire requests.
+    let mut pre_args = vec![
+        "preflight".to_owned(),
+        "--pack".to_owned(),
+        "--offline".to_owned(),
+    ];
+    pre_args.extend(ctx_args.iter().cloned());
+    let pre_refs: Vec<&str> = pre_args.iter().map(String::as_str).collect();
+    let pre = parse_json(&run_myelum(&repo, &data_dir, &pre_refs));
+    assert_eq!(pre["impact"]["ok"], true, "{pre}");
+    assert_eq!(
+        pre["impact"]["data"]["items"].as_array().map(Vec::len),
+        Some(33),
+        "{pre}"
+    );
+    assert!(
+        strings(&pre["packed"]["impact_omitted_paths"]).is_empty(),
+        "{pre}"
+    );
+
+    // At tight budget, blast truncation emits two valid <=32-path impact hints that both succeed.
+    let mut tight_args: Vec<String> = Vec::new();
+    for f in &files {
+        tight_args.push("--path".to_owned());
+        tight_args.push(f.clone());
+    }
+    tight_args.push("--budget".to_owned());
+    tight_args.push("100".to_owned());
+    let tight_refs: Vec<&str> = tight_args.iter().map(String::as_str).collect();
+    let tight = context_json(&repo, &data_dir, &tight_refs);
+    let impact_hints: Vec<&str> = strings(&tight["expand_hints"])
+        .into_iter()
+        .filter(|h| h.starts_with("myelum impact --blast "))
+        .collect();
+    assert_eq!(impact_hints.len(), 2, "{impact_hints:?}");
+    for hint in &impact_hints {
+        let args: Vec<&str> = hint.split_whitespace().skip(1).collect();
+        let out = run_myelum(&repo, &data_dir, &args);
+        assert!(
+            out.status.success(),
+            "chunked impact hint failed: {hint}\nstderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(parse_json(&out)["ok"], true);
+    }
 }

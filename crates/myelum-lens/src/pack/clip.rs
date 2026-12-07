@@ -352,6 +352,38 @@ function sample(a, b) {
     }
 
     #[test]
+    fn js_postfix_inc_and_dec_division_never_clip_inside_block_comment() {
+        for (op, cross_line) in [("++", false), ("--", false), ("++", true), ("--", true)] {
+            let expr = if cross_line {
+                format!("  const y = x{op}\n    / 2; /*")
+            } else {
+                format!("  const y = x{op} / 2; /*")
+            };
+            let js = format!(
+                "// src/op.js:1-14\nfunction step(x) {{\n{expr}\n    first line of comment\n    second line of comment\n    third line of comment\n    fourth line of comment\n  */\n  const extra = y * 2;\n  const more = extra + 1;\n  const finalValue = more * 3;\n  return finalValue;\n}}"
+            );
+            let total = js.lines().count() - 1;
+            let block = PackedBlock::verbatim(js.clone(), 1, total);
+            let avail = js.find("third line").unwrap_or(0) + 110;
+            assert!(avail < js.len(), "op={op} cross={cross_line}");
+            let clipped = clip(&block, avail, "javascript", "src/op.js");
+            let expected_kept = if cross_line { 2 } else { 1 };
+            assert!(
+                clipped
+                    .text
+                    .contains(&format!("// [clipped: kept {expected_kept}/{total}")),
+                "op={op} cross={cross_line}: {}",
+                clipped.text
+            );
+            assert!(
+                !clipped.text.contains("first line of comment"),
+                "op={op} cross={cross_line}: clipped inside comment: {}",
+                clipped.text
+            );
+        }
+    }
+
+    #[test]
     fn markers_shrink_to_fit_tiny_windows() {
         let block = rust_block();
         let header = "// src/lib.rs:10-33";

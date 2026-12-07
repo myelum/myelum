@@ -12,11 +12,14 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use clap::Parser;
-use engram::contract::{BootArgs, ImpactArgs, OperationV1, RequestBudget};
+use engram::contract::{BootArgs, OperationV1, RequestBudget};
 use myelum_core::{check_cwd_and_pwd_sentinel, check_no_egress_sentinel, scrub_home_paths};
 use serde_json::{Value, json};
 
-use crate::context::{ContextBuildParams, dispatch_on, impact_paths_for, open_gated_ro_dispatcher};
+use crate::context::{
+    ContextBuildParams, dispatch_impact_batched, dispatch_on, impact_paths_for,
+    open_gated_ro_dispatcher,
+};
 use crate::context_build::build_context_from_memory;
 use crate::dispatch::{RuntimeContext, emit_cli_error};
 #[cfg(feature = "reflex")]
@@ -173,14 +176,7 @@ fn run_memory_and_reflex(
             let paths_ref = &impact_paths;
             let disp_res = shared_dispatcher;
             Some(scope.spawn(move || match disp_res {
-                Ok(mut dispatcher) => dispatch_on(
-                    &mut dispatcher,
-                    OperationV1::Impact(ImpactArgs {
-                        paths: paths_ref.to_vec(),
-                        blast: true,
-                    }),
-                    RequestBudget::default(),
-                ),
+                Ok(mut dispatcher) => dispatch_impact_batched(&mut dispatcher, paths_ref),
                 Err(err_val) => err_val,
             }))
         };
@@ -219,6 +215,13 @@ fn attach_packed_section(
             Err(err) => json!({ "ok": false, "error": scrub_home_paths(&err) }),
         }
     };
+    let has_omitted = packed
+        .get("impact_omitted_paths")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty());
+    if has_omitted && let Some(imp) = payload.get_mut("impact").and_then(Value::as_object_mut) {
+        imp.insert("truncated".to_owned(), json!(true));
+    }
     if let Some(obj) = payload.as_object_mut() {
         obj.insert("packed".to_owned(), packed);
     }

@@ -185,6 +185,17 @@ impl Lexer {
                 self.prev = b'/';
                 self.allow_regex = false;
                 self.pending_cond_kw = false;
+            } else if self.lang == Lang::Js && matches!(pair, Some(b"++" | b"--")) {
+                // Postfix `++`/`--` keeps `allow_regex = false` (so `/` still divides);
+                // prefix `++`/`--` keeps `allow_regex = true`.
+                self.prev = c;
+                self.pending_cond_kw = false;
+                i += 2;
+            } else if self.lang == Lang::Js && b.get(i..i + 3) == Some(b"...") {
+                self.prev = b',';
+                self.allow_regex = true;
+                self.pending_cond_kw = false;
+                i += 3;
             } else {
                 if self.lang == Lang::Js {
                     if c == b'(' {
@@ -538,6 +549,32 @@ mod tests {
             "    inside comment",
         ];
         assert_eq!(cut("javascript", &multiline_if_regex), 3);
+        // Postfix `++` and `--` end an expression, so a following `/` divides (same or next line).
+        let postfix_inc = ["const y = x++ / 2; /*", "inside comment"];
+        assert_eq!(cut("javascript", &postfix_inc), 1);
+        let postfix_dec = ["const y = x-- / 2; /*", "inside comment"];
+        assert_eq!(cut("javascript", &postfix_dec), 1);
+        let multiline_postfix_inc = [
+            "function step(x) {",
+            "  const y = x++",
+            "    / 2; /*",
+            "    inside comment",
+        ];
+        assert_eq!(cut("javascript", &multiline_postfix_inc), 3);
+        let multiline_postfix_dec = [
+            "function step(x) {",
+            "  const y = x--",
+            "    / 2; /*",
+            "    inside comment",
+        ];
+        assert_eq!(cut("javascript", &multiline_postfix_dec), 3);
+        // Postfix `++` followed by binary `+` still allows a regex literal.
+        let postfix_plus_regex = [
+            "function step(x, s) {",
+            "  const y = x++ + /[\"]/.test(s); /*",
+            "  inside comment",
+        ];
+        assert_eq!(cut("javascript", &postfix_plus_regex), 2);
     }
 
     #[test]
