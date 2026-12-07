@@ -1,0 +1,39 @@
+[package]
+name = "myelum-reflex"
+version = "0.2.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Fast, zero-unsafe System-1 Decision library and CLI (decide) for OpenRouter and Gemini Decisions APIs"
+
+[lib]
+name = "engram_reflex"
+path = "src/lib.rs"
+
+[[bin]]
+name = "decide"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.23.1"
+clap = { version = "4.6.10", features = ["derive"] }
+myelum-core = { path = "../myelum-core" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+ureq = "3.5.0"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+too_many_arguments = "deny"
+too_many_lines = "deny"

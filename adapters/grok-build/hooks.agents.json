@@ -1,0 +1,56 @@
+{
+  "version": 1,
+  "hooks": {
+    "sessionStart": [
+      {
+        "command": "/path/to/engram/adapters/grok-build/engram-session-start.sh",
+        "timeout": 30
+      },
+      {
+        "command": "/path/to/engram/adapters/grok-build/engram-hook.sh",
+        "timeout": 15
+      }
+    ],
+    "beforeSubmitPrompt": [
+      {
+        "command": "/path/to/engram/adapters/grok-build/engram-hook.sh",
+        "timeout": 15
+      }
+    ],
+    "preToolUse": [
+      {
+        "command": "/path/to/engram/adapters/grok-build/engram-hook.sh",
+        "timeout": 15
+      }
+    ],
+    "postToolUse": [
+      {
+        "command": "/path/to/engram/adapters/grok-build/engram-match.sh",
+        "timeout": 10,
+        "matcher": "Read|Write"
+      },
+      {
+        "command": "/path/to/engram/adapters/grok-build/engram-hook.sh",
+        "timeout": 15
+      }
+    ],
+    "postToolUseFailure": [
+      {
+        "command": "/path/to/engram/adapters/grok-build/engram-hook.sh",
+        "timeout": 15
+      }
+    ],
+    "stop": [
+      {
+        "command": "/path/to/engram/adapters/grok-build/engram-hook.sh",
+        "timeout": 15
+      }
+    ],
+    "sessionEnd": [
+      {
+        "command": "/path/to/engram/adapters/grok-build/engram-hook.sh",
+        "timeout": 15
+      }
+    ]
+  }
+}

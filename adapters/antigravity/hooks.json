@@ -1,0 +1,12 @@
+{
+  "engram": {
+    "PostToolUse": [
+      {
+        "matcher": "view_file|read_file|edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content",
+        "hooks": [{ "type": "command", "command": "./hooks/post_tool.sh", "timeout": 5 }]
+      }
+    ],
+    "PreInvocation": [{ "type": "command", "command": "./hooks/pre_invocation.sh", "timeout": 8 }],
+    "Stop": [{ "type": "command", "command": "./hooks/stop.sh", "timeout": 10 }]
+  }
+}

@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    name: workspace quality gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: myelum/ci/actions/setup-rust@5d853b59206784a172cc906b8ab86c4a7a4fab44
+        with:
+          toolchain: "1.99"
+          cache-key: myelum-linux-gate
+      - name: rustfmt check
+        run: cargo fmt --all -- --check
+      - name: clippy workspace
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: clippy air-gapped myelum-cli
+        run: cargo clippy -p myelum-cli --no-default-features --all-targets -- -D warnings
+      - name: nextest workspace
+        run: cargo nextest run --workspace
+      - name: air-gapped build and zero-HTTP tree check
+        run: |
+          set -euo pipefail
+          cargo build --locked -p myelum-cli --no-default-features
+          cargo test --locked -p myelum-cli --no-default-features
+          if cargo tree -p myelum-cli --no-default-features | grep -E 'ureq|rustls|webpki|reqwest|hyper'; then
+            echo "ERROR: HTTP/TLS crate leaked into air-gapped myelum-cli build" >&2
+            exit 1
+          fi
+      - name: cargo deny
+        run: cargo deny check
+
+  hygiene:
+    uses: myelum/ci/.github/workflows/hygiene-gate.yml@5d853b59206784a172cc906b8ab86c4a7a4fab44
+    with:
+      check-plans: false
+      privkey-fixture-paths: "crates/myelum-memory/src/contract/secrets.rs,crates/myelum-memory/src/transport/cli_hints.rs,crates/myelum-memory/tests/conformance_v16_fr1.rs"

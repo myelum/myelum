@@ -1,0 +1,67 @@
+[package]
+name = "myelum-memory"
+version = "1.8.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Local project memory and verified code outlines for coding agents"
+
+[lib]
+name = "engram"
+path = "src/lib.rs"
+
+[[bin]]
+name = "engram"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.23.1"
+clap = { version = "4.6.10", features = ["derive"] }
+dirs = "7.0.0"
+gix = { version = "0.91.0", default-features = false, features = ["index", "excludes", "sha1", "sha256"] }
+hex = "0.4.3"
+ignore = "0.4.35"
+jiff = "1.0.3"
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "backup", "cache"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha1 = "0.11.0"
+sha2 = "0.11.2"
+thiserror = "2.0.21"
+tiktoken-rs = "0.12.1"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+tree-sitter = "0.27.2"
+tree-sitter-javascript = "0.25.0"
+tree-sitter-python = "0.25.0"
+tree-sitter-rust = "0.24.2"
+tree-sitter-sequel = "0.3.13"
+tree-sitter-typescript = "0.23.2"
+uuid = { version = "1.29.3", features = ["v4", "v5"] }
+
+[dev-dependencies]
+proptest = "1.12.0"
+tempfile = "3.27.0"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", features = ["fs", "process"] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+allow_attributes_without_reason = "deny"
+dbg_macro = "deny"
+expect_used = "deny"
+panic = "deny"
+print_stderr = "deny"
+print_stdout = "deny"
+todo = "deny"
+too_many_arguments = "deny"
+too_many_lines = "deny"
+undocumented_unsafe_blocks = "deny"
+unimplemented = "deny"
+unwrap_used = "deny"

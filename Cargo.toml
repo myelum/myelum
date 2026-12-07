@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/myelum-core",
+    "crates/myelum-memory",
+    "crates/myelum-lens",
+    "crates/myelum-reflex",
+    "crates/myelum-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0
+
+[profile.test.package."*"]
+debug = 0
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+debug = "line-tables-only"
+strip = "none"
+panic = "unwind"

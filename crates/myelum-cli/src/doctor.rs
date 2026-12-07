@@ -1,0 +1,334 @@
+//! `myelum config` (`show`, `init`) and `myelum doctor` diagnostics.
+//!
+//! Never prints secrets or raw `$HOME` paths; performs read-only SQLite checks.
+
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use clap::{Parser, Subcommand};
+use engram::app::{AppDispatcher, SystemClock};
+use engram::transport::cli_ops::resolve_bound_paths;
+use myelum_core::{
+    SentinelCheck, check_no_egress_sentinel, offline_env_reason_with_env,
+    render_default_config_toml, scrub_home_paths,
+};
+use serde_json::{Value, json};
+
+use crate::dispatch::{RuntimeContext, emit_cli_error};
+
+#[derive(Debug, Parser)]
+#[command(name = "myelum config", about = "Inspect or initialize myelum.toml")]
+struct ConfigCli {
+    #[command(subcommand)]
+    action: ConfigAction,
+}
+
+#[derive(Debug, Subcommand)]
+enum ConfigAction {
+    /// Print effective configuration and provenance (never prints secrets)
+    Show {
+        /// Output human-readable summary instead of JSON
+        #[arg(long)]
+        human: bool,
+    },
+    /// Write a starter myelum.toml file
+    Init {
+        /// Destination file path (defaults to ./myelum.toml)
+        #[arg(long, default_value = "myelum.toml")]
+        path: PathBuf,
+        /// Overwrite an existing configuration file
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "myelum doctor",
+    about = "Inspect compiled features, effective config, egress sentinel, and SQLite health"
+)]
+struct DoctorCli {
+    /// Optional project root to check for SQLite ledger and .engram/no-egress
+    #[arg(long)]
+    root: Option<PathBuf>,
+
+    /// Emit machine-readable JSON output
+    #[arg(long)]
+    json: bool,
+}
+
+/// Dispatch `myelum config <show|init>`.
+pub fn run_config(subargs: &[OsString], ctx: &RuntimeContext) -> ExitCode {
+    let mut argv = Vec::with_capacity(subargs.len() + 1);
+    argv.push(OsString::from("myelum config"));
+    argv.extend(subargs.iter().cloned());
+
+    let parsed = match ConfigCli::try_parse_from(argv) {
+        Ok(cli) => cli,
+        Err(err) => {
+            let _ = err.print();
+            return ExitCode::from(u8::try_from(err.exit_code()).unwrap_or(2));
+        }
+    };
+
+    match parsed.action {
+        ConfigAction::Show { human } => show_config(ctx, human),
+        ConfigAction::Init { path, force } => init_config(&path, force),
+    }
+}
+
+fn show_config(ctx: &RuntimeContext, human: bool) -> ExitCode {
+    let source = ctx
+        .loaded
+        .source_path
+        .as_ref()
+        .map(|p| scrub_home_paths(&p.display().to_string()));
+    let reasons: Vec<String> = ctx
+        .loaded
+        .offline_reasons
+        .iter()
+        .map(|r| scrub_home_paths(r))
+        .collect();
+
+    if human {
+        let mut out = io::stdout().lock();
+        let _ = writeln!(out, "myelum {}", env!("CARGO_PKG_VERSION"));
+        let _ = writeln!(
+            out,
+            "  source: {}",
+            source.as_deref().unwrap_or("<defaults>")
+        );
+        let _ = writeln!(out, "  offline: {}", ctx.effective_offline());
+        let _ = writeln!(
+            out,
+            "  reflex_compiled: {}  reflex_enabled: {}",
+            cfg!(feature = "reflex"),
+            ctx.effective_reflex_enabled()
+        );
+        let _ = writeln!(out, "  visual_enabled: {}", ctx.effective_visual_enabled());
+        let _ = writeln!(
+            out,
+            "  default_budget_tokens: {}",
+            ctx.loaded.config.default_budget_tokens
+        );
+        let _ = writeln!(
+            out,
+            "  preflight_timeout_ms: {}",
+            ctx.loaded.config.preflight_timeout_ms
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    let payload = json!({
+        "ok": true,
+        "version": env!("CARGO_PKG_VERSION"),
+        "source_path": source,
+        "reflex_compiled": cfg!(feature = "reflex"),
+        "effective": {
+            "offline": ctx.effective_offline(),
+            "reflex_enabled": ctx.effective_reflex_enabled(),
+            "visual_enabled": ctx.effective_visual_enabled(),
+            "default_budget_tokens": ctx.loaded.config.default_budget_tokens,
+            "preflight_timeout_ms": ctx.loaded.config.preflight_timeout_ms,
+        },
+        "offline_reasons": reasons,
+    });
+    match serde_json::to_string_pretty(&payload) {
+        Ok(text) => {
+            let _ = writeln!(io::stdout(), "{text}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => emit_cli_error(&format!("failed to serialize config: {err}")),
+    }
+}
+
+fn init_config(path: &Path, force: bool) -> ExitCode {
+    if path.exists() && !force {
+        return emit_cli_error(&format!(
+            "config file already exists at {}; pass --force to overwrite",
+            path.display()
+        ));
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && let Err(err) = fs::create_dir_all(parent)
+    {
+        return emit_cli_error(&format!(
+            "failed to create parent directory {}: {err}",
+            parent.display()
+        ));
+    }
+    if let Err(err) = fs::write(path, render_default_config_toml()) {
+        return emit_cli_error(&format!("failed to write config {}: {err}", path.display()));
+    }
+    let payload = json!({
+        "ok": true,
+        "written": scrub_home_paths(&path.display().to_string()),
+    });
+    let _ = writeln!(io::stdout(), "{payload}");
+    ExitCode::SUCCESS
+}
+
+/// Dispatch `myelum doctor`.
+pub fn run_doctor(subargs: &[OsString], ctx: &RuntimeContext) -> ExitCode {
+    let mut argv = Vec::with_capacity(subargs.len() + 1);
+    argv.push(OsString::from("myelum doctor"));
+    argv.extend(subargs.iter().cloned());
+
+    let parsed = match DoctorCli::try_parse_from(argv) {
+        Ok(cli) => cli,
+        Err(err) => {
+            let _ = err.print();
+            return ExitCode::from(u8::try_from(err.exit_code()).unwrap_or(2));
+        }
+    };
+
+    let target_dir = match parsed.root.clone() {
+        Some(dir) => dir,
+        None => match std::env::current_dir() {
+            Ok(dir) => dir,
+            Err(err) => return emit_cli_error(&format!("failed to read cwd: {err}")),
+        },
+    };
+
+    let sentinel = check_no_egress_sentinel(&target_dir);
+    let sentinel_json = format_sentinel_status(&sentinel);
+    let env_offline = offline_env_reason_with_env(|name| std::env::var_os(name));
+    let sqlite_check = check_sqlite_readonly(parsed.root.as_deref());
+    let source = ctx
+        .loaded
+        .source_path
+        .as_ref()
+        .map(|p| scrub_home_paths(&p.display().to_string()));
+
+    let report = json!({
+        "ok": true,
+        "version": env!("CARGO_PKG_VERSION"),
+        "features": {
+            "memory": true,
+            "lens": true,
+            "reflex": cfg!(feature = "reflex"),
+        },
+        "config": {
+            "source_path": source,
+            "offline": ctx.effective_offline() || sentinel.is_blocked(),
+            "reflex_enabled": ctx.effective_reflex_enabled(),
+            "visual_enabled": ctx.effective_visual_enabled(),
+            "default_budget_tokens": ctx.loaded.config.default_budget_tokens,
+            "preflight_timeout_ms": ctx.loaded.config.preflight_timeout_ms,
+        },
+        "egress": {
+            "sentinel": sentinel_json,
+            "env_offline_reason": env_offline,
+        },
+        "sqlite": sqlite_check,
+    });
+
+    if parsed.json {
+        match serde_json::to_string_pretty(&report) {
+            Ok(text) => {
+                let _ = writeln!(io::stdout(), "{text}");
+                return ExitCode::SUCCESS;
+            }
+            Err(err) => return emit_cli_error(&format!("failed to serialize doctor JSON: {err}")),
+        }
+    }
+
+    print_doctor_human(
+        &report,
+        &sentinel_json,
+        env_offline.as_deref(),
+        &sqlite_check,
+    );
+    ExitCode::SUCCESS
+}
+
+fn print_doctor_human(
+    report: &Value,
+    sentinel_json: &Value,
+    env_offline: Option<&str>,
+    sqlite_check: &Value,
+) {
+    let mut out = io::stdout().lock();
+    let _ = writeln!(out, "myelum doctor v{}", env!("CARGO_PKG_VERSION"));
+    let _ = writeln!(
+        out,
+        "  features: memory=on lens=on reflex={}",
+        if cfg!(feature = "reflex") {
+            "on"
+        } else {
+            "off (air-gapped)"
+        }
+    );
+    let _ = writeln!(
+        out,
+        "  config:   offline={} reflex_enabled={} visual_enabled={} source={}",
+        report["config"]["offline"].as_bool().unwrap_or(false),
+        report["config"]["reflex_enabled"]
+            .as_bool()
+            .unwrap_or(false),
+        report["config"]["visual_enabled"]
+            .as_bool()
+            .unwrap_or(false),
+        report["config"]["source_path"]
+            .as_str()
+            .unwrap_or("<defaults>")
+    );
+    let _ = writeln!(
+        out,
+        "  egress:   sentinel={} env_offline={}",
+        sentinel_json["status"].as_str().unwrap_or("unknown"),
+        env_offline.unwrap_or("none")
+    );
+    let _ = writeln!(
+        out,
+        "  sqlite:   status={}",
+        sqlite_check["status"].as_str().unwrap_or("unknown")
+    );
+}
+
+fn format_sentinel_status(check: &SentinelCheck) -> Value {
+    match check {
+        SentinelCheck::Clear => json!({ "status": "clear", "blocked": false }),
+        SentinelCheck::Found(path) => json!({
+            "status": "blocked",
+            "blocked": true,
+            "path": scrub_home_paths(&path.display().to_string()),
+        }),
+        SentinelCheck::Indeterminate { path, reason } => json!({
+            "status": "indeterminate",
+            "blocked": true,
+            "path": scrub_home_paths(&path.display().to_string()),
+            "reason": scrub_home_paths(reason),
+        }),
+    }
+}
+
+fn check_sqlite_readonly(root: Option<&Path>) -> Value {
+    let paths = match resolve_bound_paths(root) {
+        Ok(p) => p,
+        Err(err) => {
+            return json!({
+                "status": "unregistered",
+                "ok": true,
+                "detail": scrub_home_paths(&err.message),
+            });
+        }
+    };
+    match AppDispatcher::open_strict_read_only(paths, Arc::new(SystemClock)) {
+        Ok(_) => json!({
+            "status": "healthy",
+            "ok": true,
+            "mode": "read_only",
+        }),
+        Err(err) => json!({
+            "status": "error",
+            "ok": false,
+            "detail": scrub_home_paths(&err.message),
+        }),
+    }
+}

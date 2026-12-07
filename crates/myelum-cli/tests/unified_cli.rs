@@ -1,0 +1,635 @@
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::too_many_lines
+)]
+//! Comprehensive integration tests for the unified `myelum` CLI binary.
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+use serde_json::Value;
+use tempfile::TempDir;
+
+fn make_data_dir(tmp: &TempDir) -> PathBuf {
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+    }
+    data_dir
+}
+
+fn myelum_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_myelum"))
+}
+
+fn run_myelum(cwd: &Path, data_dir: &Path, args: &[&str]) -> Output {
+    let mut cmd = Command::new(myelum_bin());
+    cmd.current_dir(cwd)
+        .args(args)
+        .env("ENGRAM_DATA_DIR", data_dir)
+        .env("HOME", data_dir)
+        .env_remove("MYELUM_OFFLINE")
+        .env_remove("DECIDE_OFFLINE")
+        .env_remove("ENGRAM_RERANK_OFFLINE")
+        .env_remove("MYELUM_NO_REFLEX")
+        .env_remove("OPENROUTER_API_KEY")
+        .env_remove("GEMINI_API_KEY")
+        .stdin(Stdio::null());
+    cmd.output().expect("spawn myelum")
+}
+
+fn init_git_repo(dir: &Path) {
+    let status = Command::new("git")
+        .current_dir(dir)
+        .args(["init", "-q", "-b", "main"])
+        .status()
+        .expect("git init");
+    assert!(status.success(), "git init failed");
+
+    for [k, v] in [
+        ["user.name", "trykA123"],
+        ["user.email", "35038870+trykA123@users.noreply.github.com"],
+    ] {
+        let s = Command::new("git")
+            .current_dir(dir)
+            .args(["config", k, v])
+            .status()
+            .expect("git config");
+        assert!(s.success());
+    }
+
+    fs::create_dir_all(dir.join("src")).expect("mkdir src");
+    fs::write(
+        dir.join("src/lib.rs"),
+        "pub fn alpha(x: i32) -> i32 {\n    x + 1\n}\n\npub fn beta(x: i32) -> i32 {\n    alpha(x) * 2\n}\n",
+    )
+    .expect("write src/lib.rs");
+
+    let add = Command::new("git")
+        .current_dir(dir)
+        .args(["add", "."])
+        .status()
+        .expect("git add");
+    assert!(add.success());
+
+    let commit = Command::new("git")
+        .current_dir(dir)
+        .args(["commit", "-q", "-m", "initial"])
+        .status()
+        .expect("git commit");
+    assert!(commit.success());
+}
+
+fn parse_stdout_json(out: &Output) -> Value {
+    let text = String::from_utf8_lossy(&out.stdout);
+    serde_json::from_str(&text).unwrap_or_else(|err| {
+        panic!(
+            "expected JSON stdout ({err}):\nstdout: {text}\nstderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        )
+    })
+}
+
+fn parse_stderr_json(out: &Output) -> Value {
+    let text = String::from_utf8_lossy(&out.stderr);
+    serde_json::from_str(&text).unwrap_or_else(|err| {
+        panic!(
+            "expected JSON stderr ({err}):\nstderr: {text}\nstdout: {}",
+            String::from_utf8_lossy(&out.stdout)
+        )
+    })
+}
+
+#[test]
+fn help_version_config_and_doctor_work() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = make_data_dir(&tmp);
+
+    let help = run_myelum(tmp.path(), &data_dir, &["--help"]);
+    assert!(help.status.success());
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    assert!(help_text.contains("preflight"));
+    assert!(help_text.contains("MEMORY COMMANDS"));
+    assert!(help_text.contains("LENS COMMANDS"));
+
+    let ver = run_myelum(tmp.path(), &data_dir, &["--version"]);
+    assert!(ver.status.success());
+    assert!(
+        String::from_utf8_lossy(&ver.stdout)
+            .trim()
+            .starts_with("myelum ")
+    );
+
+    let init_cfg = run_myelum(tmp.path(), &data_dir, &["config", "init"]);
+    assert!(init_cfg.status.success());
+    assert!(tmp.path().join("myelum.toml").is_file());
+
+    let show = run_myelum(tmp.path(), &data_dir, &["config", "show"]);
+    assert!(show.status.success());
+    let cfg_json = parse_stdout_json(&show);
+    assert_eq!(cfg_json["ok"], true);
+    assert_eq!(cfg_json["effective"]["offline"], false);
+    assert_eq!(cfg_json["effective"]["visual_enabled"], false);
+    assert_eq!(cfg_json["effective"]["default_budget_tokens"], 2500);
+    assert_eq!(cfg_json["reflex_compiled"], cfg!(feature = "reflex"));
+
+    let doctor_json_out = run_myelum(tmp.path(), &data_dir, &["doctor", "--json"]);
+    assert!(doctor_json_out.status.success());
+    let doc = parse_stdout_json(&doctor_json_out);
+    assert_eq!(doc["ok"], true);
+    assert_eq!(doc["features"]["memory"], true);
+    assert_eq!(doc["features"]["lens"], true);
+    assert_eq!(doc["features"]["reflex"], cfg!(feature = "reflex"));
+    assert_eq!(doc["egress"]["sentinel"]["status"], "clear");
+
+    let doctor_human = run_myelum(tmp.path(), &data_dir, &["doctor"]);
+    assert!(doctor_human.status.success());
+    assert!(String::from_utf8_lossy(&doctor_human.stdout).contains("myelum doctor"));
+}
+
+#[test]
+fn memory_commands_work_via_unified_cli() {
+    let tmp = TempDir::new().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    let data_dir = make_data_dir(&tmp);
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    init_git_repo(&repo);
+
+    let init = run_myelum(&repo, &data_dir, &["admin", "init"]);
+    assert!(
+        init.status.success(),
+        "admin init failed: {}",
+        String::from_utf8_lossy(&init.stdout)
+    );
+    assert_eq!(parse_stdout_json(&init)["ok"], true);
+
+    let rem = run_myelum(
+        &repo,
+        &data_dir,
+        &[
+            "remember",
+            "--kind",
+            "decision",
+            "--title",
+            "Unified workspace",
+            "--text",
+            "Use strict dependency firewall across myelum crates.",
+        ],
+    );
+    assert!(
+        rem.status.success(),
+        "remember failed: {}",
+        String::from_utf8_lossy(&rem.stdout)
+    );
+    assert_eq!(parse_stdout_json(&rem)["ok"], true);
+
+    let boot = run_myelum(&repo, &data_dir, &["boot"]);
+    assert!(boot.status.success());
+    let boot_json = parse_stdout_json(&boot);
+    assert_eq!(boot_json["ok"], true);
+    assert!(
+        boot_json["data"]["hot"]
+            .as_array()
+            .is_some_and(|arr| !arr.is_empty()),
+        "expected hot memory in boot: {boot_json}"
+    );
+
+    let pd = run_myelum(&repo, &data_dir, &["preflight-diff", "--base", "HEAD"]);
+    assert!(
+        pd.status.success(),
+        "preflight-diff failed: {}",
+        String::from_utf8_lossy(&pd.stdout)
+    );
+    assert_eq!(parse_stdout_json(&pd)["ok"], true);
+
+    let tel = run_myelum(&repo, &data_dir, &["telemetry", "summary"]);
+    assert!(
+        tel.status.success(),
+        "telemetry summary failed: {}",
+        String::from_utf8_lossy(&tel.stdout)
+    );
+    assert_eq!(parse_stdout_json(&tel)["ok"], true);
+}
+
+#[test]
+fn lens_commands_pack_ci_slice_and_read_work() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = make_data_dir(&tmp);
+    fs::create_dir_all(tmp.path().join("src")).expect("mkdir src");
+    fs::write(
+        tmp.path().join("src/sample.rs"),
+        "pub fn target_fn(a: i32) -> i32 {\n    a + 42\n}\n\npub fn sibling_fn() -> i32 {\n    1\n}\n",
+    )
+    .expect("write sample.rs");
+
+    let pack = run_myelum(
+        tmp.path(),
+        &data_dir,
+        &[
+            "pack",
+            "--target",
+            "src/sample.rs:target_fn",
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        pack.status.success(),
+        "pack failed: {}",
+        String::from_utf8_lossy(&pack.stderr)
+    );
+    let pack_json = parse_stdout_json(&pack);
+    assert_eq!(pack_json["schema"], "engram-lens.pack.v1");
+    assert_eq!(pack_json["targets"][0]["language"], "rust");
+    assert!(
+        pack_json["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("target_fn")
+    );
+
+    let log_file = tmp.path().join("ci.log");
+    fs::write(
+        &log_file,
+        "running 1 test\nerror[E0308]: mismatched types\n  --> src/sample.rs:2:5\n",
+    )
+    .expect("write ci.log");
+    let slice = run_myelum(tmp.path(), &data_dir, &["ci-slice", "ci.log"]);
+    assert!(
+        slice.status.success(),
+        "ci-slice failed: {}",
+        String::from_utf8_lossy(&slice.stderr)
+    );
+    assert!(String::from_utf8_lossy(&slice.stdout).contains("mismatched types"));
+
+    let read = run_myelum(
+        tmp.path(),
+        &data_dir,
+        &["lens", "read", "src/sample.rs", "--from", "1", "--to", "3"],
+    );
+    assert!(
+        read.status.success(),
+        "lens read failed: {}",
+        String::from_utf8_lossy(&read.stderr)
+    );
+    assert!(String::from_utf8_lossy(&read.stdout).contains("target_fn"));
+}
+
+#[test]
+fn reflex_commands_gates_and_no_egress_enforcement() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = make_data_dir(&tmp);
+    fs::create_dir_all(tmp.path().join(".git")).expect("mkdir .git");
+
+    // `--no-reflex` ALWAYS fails closed (in both full and air-gapped builds).
+    let no_reflex = run_myelum(
+        tmp.path(),
+        &data_dir,
+        &["--no-reflex", "route", "--brief", "fix parser"],
+    );
+    assert!(!no_reflex.status.success());
+    let no_reflex_err = parse_stderr_json(&no_reflex);
+    assert_eq!(no_reflex_err["ok"], false);
+
+    // `visual-check` is strictly blocked unless `--enable-visual` (or config visual.enabled = true).
+    let img_path = tmp.path().join("ui.png");
+    fs::write(&img_path, b"not-a-real-png").expect("write dummy png");
+    let vis_blocked = run_myelum(
+        tmp.path(),
+        &data_dir,
+        &["visual-check", "--image", "ui.png"],
+    );
+    assert!(!vis_blocked.status.success());
+    let vis_err = parse_stderr_json(&vis_blocked);
+    assert_eq!(vis_err["ok"], false);
+
+    #[cfg(feature = "reflex")]
+    {
+        assert!(
+            vis_err["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("strictly opt-in"),
+            "unexpected visual-check error: {vis_err}"
+        );
+
+        let route = run_myelum(
+            tmp.path(),
+            &data_dir,
+            &["route", "--offline", "--brief", "fix rust parser bug"],
+        );
+        assert!(
+            route.status.success(),
+            "route --offline failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&route.stdout),
+            String::from_utf8_lossy(&route.stderr)
+        );
+        let route_json = parse_stdout_json(&route);
+        assert_eq!(route_json["ok"], true);
+        assert_eq!(route_json["offline"], true);
+
+        let boot_file = tmp.path().join("boot.json");
+        fs::write(
+            &boot_file,
+            r#"{"v":1,"ok":true,"data":{"hot":[]},"truncated":false}"#,
+        )
+        .expect("write boot.json");
+        let bp = run_myelum(
+            tmp.path(),
+            &data_dir,
+            &[
+                "batch-preflight",
+                "--offline",
+                "--boot-json",
+                "boot.json",
+                "--brief",
+                "refactor router",
+            ],
+        );
+        assert!(
+            bp.status.success(),
+            "batch-preflight --offline failed: {}",
+            String::from_utf8_lossy(&bp.stdout)
+        );
+        let bp_json = parse_stdout_json(&bp);
+        assert_eq!(bp_json["ok"], true);
+        assert_eq!(bp_json["offline"], true);
+
+        // `.engram/no-egress` hard-blocks `visual-check` even with `--enable-visual` with 0 sockets!
+        fs::create_dir_all(tmp.path().join(".engram")).expect("mkdir .engram");
+        fs::write(tmp.path().join(".engram/no-egress"), "").expect("write no-egress");
+        let vis_no_egress = run_myelum(
+            tmp.path(),
+            &data_dir,
+            &["--enable-visual", "visual-check", "--image", "ui.png"],
+        );
+        assert!(!vis_no_egress.status.success());
+        let vis_json = parse_stdout_json(&vis_no_egress);
+        assert_eq!(vis_json["ok"], false);
+        assert_eq!(vis_json["sockets_dialed"], 0);
+        assert_eq!(vis_json["offline"], true);
+    }
+
+    #[cfg(not(feature = "reflex"))]
+    {
+        assert!(
+            vis_err["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("air-gapped"),
+            "expected air-gapped error: {vis_err}"
+        );
+        let route = run_myelum(
+            tmp.path(),
+            &data_dir,
+            &["route", "--offline", "--brief", "fix rust parser bug"],
+        );
+        assert!(!route.status.success());
+        let err = parse_stderr_json(&route);
+        assert_eq!(err["ok"], false);
+        assert!(err["error"].as_str().unwrap_or("").contains("air-gapped"));
+    }
+}
+
+#[test]
+fn in_process_preflight_runs_offline_and_under_no_egress_with_zero_sockets() {
+    let tmp = TempDir::new().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    let data_dir = make_data_dir(&tmp);
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    init_git_repo(&repo);
+
+    assert!(
+        run_myelum(&repo, &data_dir, &["admin", "init"])
+            .status
+            .success()
+    );
+    assert!(
+        run_myelum(
+            &repo,
+            &data_dir,
+            &[
+                "remember",
+                "--kind",
+                "invariant",
+                "--title",
+                "Zero sockets offline",
+                "--text",
+                "Offline preflight must never dial outbound sockets.",
+            ],
+        )
+        .status
+        .success()
+    );
+
+    // Offline via CLI flag
+    let out = run_myelum(
+        &repo,
+        &data_dir,
+        &[
+            "--offline",
+            "preflight",
+            "--brief",
+            "update alpha function",
+            "--path",
+            "src/lib.rs",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "preflight failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json = parse_stdout_json(&out);
+    assert_eq!(json["ok"], true);
+    assert_eq!(json["schema"], "myelum.preflight.v1");
+    assert_eq!(json["offline"], true);
+    assert_eq!(json["sockets_dialed"], 0);
+    assert_eq!(json["boot"]["ok"], true);
+    assert_eq!(json["impact"]["ok"], true);
+    assert!(json["route"].is_object());
+
+    // Offline automatically enforced by `.engram/no-egress`
+    fs::create_dir_all(repo.join(".engram")).expect("mkdir .engram");
+    fs::write(repo.join(".engram/no-egress"), "").expect("write no-egress");
+    let sentinel_out = run_myelum(
+        &repo,
+        &data_dir,
+        &[
+            "preflight",
+            "--brief",
+            "update beta function",
+            "--path",
+            "src/lib.rs",
+        ],
+    );
+    assert!(sentinel_out.status.success());
+    let s_json = parse_stdout_json(&sentinel_out);
+    assert_eq!(s_json["ok"], true);
+    assert_eq!(s_json["offline"], true);
+    assert_eq!(s_json["sockets_dialed"], 0);
+    assert_eq!(s_json["boot"]["ok"], true);
+    assert_eq!(s_json["impact"]["ok"], true);
+}
+
+#[cfg(unix)]
+#[test]
+fn multicall_argv0_symlinks_dispatch_engram_lens_and_decide() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let bin_dir = tmp.path().join("bin");
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&bin_dir).expect("mkdir bin");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+
+    let target = myelum_bin();
+    for name in ["engram", "engram-lens", "decide"] {
+        symlink(&target, bin_dir.join(name)).expect("create multicall symlink");
+    }
+
+    let engram_ver = Command::new(bin_dir.join("engram"))
+        .arg("--version")
+        .env("ENGRAM_DATA_DIR", &data_dir)
+        .output()
+        .expect("run engram symlink");
+    assert!(engram_ver.status.success());
+    assert!(String::from_utf8_lossy(&engram_ver.stdout).starts_with("engram "));
+
+    let sample = tmp.path().join("hello.txt");
+    fs::write(&sample, "line1\nline2\n").expect("write hello.txt");
+    let lens_read = Command::new(bin_dir.join("engram-lens"))
+        .current_dir(tmp.path())
+        .args(["read", "hello.txt", "--from", "1", "--to", "1"])
+        .output()
+        .expect("run engram-lens symlink");
+    assert!(lens_read.status.success());
+    assert!(String::from_utf8_lossy(&lens_read.stdout).contains("line1"));
+
+    let decide_out = Command::new(bin_dir.join("decide"))
+        .current_dir(tmp.path())
+        .args(["route", "--offline", "--brief", "check symlink"])
+        .env("HOME", &data_dir)
+        .output()
+        .expect("run decide symlink");
+    #[cfg(feature = "reflex")]
+    {
+        assert!(decide_out.status.success());
+        let dj = parse_stdout_json(&decide_out);
+        assert_eq!(dj["ok"], true);
+        assert_eq!(dj["offline"], true);
+    }
+    #[cfg(not(feature = "reflex"))]
+    {
+        assert!(!decide_out.status.success());
+        let dj = parse_stderr_json(&decide_out);
+        assert_eq!(dj["ok"], false);
+    }
+}
+
+#[test]
+fn myelum_toml_parsing_precedence_and_duplicate_rejection() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = make_data_dir(&tmp);
+    fs::create_dir_all(tmp.path().join(".git")).expect("mkdir .git");
+
+    let cfg_path = tmp.path().join("custom.toml");
+    fs::write(
+        &cfg_path,
+        "offline = true\nreflex.enabled = false\nvisual.enabled = true\ndefault_budget_tokens = 3200\n",
+    )
+    .expect("write custom.toml");
+
+    let show = run_myelum(
+        tmp.path(),
+        &data_dir,
+        &[
+            "--config",
+            cfg_path.to_str().expect("utf8 path"),
+            "config",
+            "show",
+        ],
+    );
+    assert!(show.status.success());
+    let parsed = parse_stdout_json(&show);
+    assert_eq!(parsed["effective"]["offline"], true);
+    assert_eq!(parsed["effective"]["reflex_enabled"], false);
+    assert_eq!(parsed["effective"]["visual_enabled"], true);
+    assert_eq!(parsed["effective"]["default_budget_tokens"], 3200);
+
+    // Config `reflex.enabled = false` blocks reflex commands fail-closed.
+    let blocked = run_myelum(
+        tmp.path(),
+        &data_dir,
+        &[
+            "--config",
+            cfg_path.to_str().expect("utf8 path"),
+            "route",
+            "--offline",
+            "--brief",
+            "test",
+        ],
+    );
+    assert!(!blocked.status.success());
+
+    // CLI override precedence: local `myelum.toml` has `offline = false`, CLI `--offline` overrides it.
+    let mut f = fs::File::create(tmp.path().join("myelum.toml")).expect("create myelum.toml");
+    writeln!(f, "offline = false\nvisual.enabled = false").expect("write");
+    let cli_override = run_myelum(
+        tmp.path(),
+        &data_dir,
+        &["--offline", "--enable-visual", "config", "show"],
+    );
+    assert!(cli_override.status.success());
+    let ov = parse_stdout_json(&cli_override);
+    assert_eq!(ov["effective"]["offline"], true);
+    assert_eq!(ov["effective"]["visual_enabled"], true);
+
+    // Duplicate key rejection
+    let dup_path = tmp.path().join("dup.toml");
+    fs::write(&dup_path, "offline = true\noffline = false\n").expect("write dup.toml");
+    let dup_res = run_myelum(
+        tmp.path(),
+        &data_dir,
+        &[
+            "--config",
+            dup_path.to_str().expect("utf8 path"),
+            "config",
+            "show",
+        ],
+    );
+    assert!(!dup_res.status.success());
+    let dup_err = parse_stderr_json(&dup_res);
+    assert_eq!(dup_err["ok"], false);
+    assert!(
+        dup_err["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("duplicate")
+    );
+
+    // Unknown / invalid key rejection
+    let bad_path = tmp.path().join("bad.toml");
+    fs::write(&bad_path, "not_a_real_key = true\n").expect("write bad.toml");
+    let bad_res = run_myelum(
+        tmp.path(),
+        &data_dir,
+        &[
+            "--config",
+            bad_path.to_str().expect("utf8 path"),
+            "config",
+            "show",
+        ],
+    );
+    assert!(!bad_res.status.success());
+    let bad_err = parse_stderr_json(&bad_res);
+    assert_eq!(bad_err["ok"], false);
+    assert!(bad_err["error"].as_str().unwrap_or("").contains("unknown"));
+}
