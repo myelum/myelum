@@ -1,6 +1,8 @@
 //! Wire contract facade: request decoding, validation, canonical JSON, budgets, and cursors.
 
 pub mod budget;
+pub(crate) mod cl100k;
+mod cl100k_bpe;
 pub mod cursor;
 pub mod fields;
 pub mod json;

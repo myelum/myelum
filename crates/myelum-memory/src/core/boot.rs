@@ -4,10 +4,10 @@ use std::collections::BTreeSet;
 
 use crate::contract::{
     BootData, BootFocus, BootHandoffHint, BootHotItem, BootReadyItem, DomainError, EffectiveBudget,
-    EnvelopeMeasurement, EnvelopeOk, ErrorCode, ErrorDetails, HandoffTier, MIN_BUDGET_BYTES,
-    MIN_BUDGET_TOKENS, MemoryKind, OutcomeCounts, VerificationStatus, WIRE_VERSION,
-    encode_envelope_if_fits, encode_envelope_with_lf, format_utc_timestamp,
+    ErrorCode, ErrorDetails, HandoffTier, MIN_BUDGET_BYTES, MIN_BUDGET_TOKENS, MemoryKind,
+    OutcomeCounts, VerificationStatus, format_utc_timestamp,
 };
+use crate::core::boot_pack::{PreparedHotCache, measure_boot, pack_ordinary_hot, try_fit_boot};
 pub use crate::core::boot_rank::truncate_utf8_bytes;
 use crate::core::boot_rank::{
     build_handoff_tiers, cap_agent_rows, hint_within_cap, partition_and_rank,
@@ -90,11 +90,19 @@ pub struct BootPackInput {
     pub budget: EffectiveBudget,
 }
 
-struct PackState {
-    data: BootData,
-    best_encoded: String,
-    truncated: bool,
-    budget: EffectiveBudget,
+pub(crate) struct PackState {
+    pub(crate) data: BootData,
+    pub(crate) best_encoded: String,
+    pub(crate) truncated: bool,
+    pub(crate) budget: EffectiveBudget,
+}
+
+struct OptionalInputs<'a> {
+    focus: Option<BootFocus>,
+    ready_stories: Vec<BootReadyItem>,
+    latest_handoff: Option<&'a BootHandoffCandidate>,
+    ordinary: &'a [BootHotItem],
+    early_exit_on_truncate: bool,
 }
 
 /// Packs the deterministic `boot` envelope in strict priority order under exact token/byte caps:
@@ -123,17 +131,25 @@ pub fn pack_boot_envelope(input: BootPackInput) -> Result<String, DomainError> {
     };
     let mut st = init_mandatory_pack(base.clone(), pins, has_optional, input.budget)?;
     let init_truncated = st.truncated;
+    let mut hot_cache = PreparedHotCache::new(ordinary.len());
     let fallbacks = pack_optional_items(
         &mut st,
-        input.focus.clone(),
-        input.ready_stories.clone(),
-        input.latest_handoff.as_ref(),
-        &ordinary,
+        OptionalInputs {
+            focus: input.focus.clone(),
+            ready_stories: input.ready_stories.clone(),
+            latest_handoff: input.latest_handoff.as_ref(),
+            ordinary: &ordinary,
+            early_exit_on_truncate: !init_truncated,
+        },
+        &mut hot_cache,
     )?;
     if !st.truncated {
         return Ok(st.best_encoded);
     }
     if init_truncated {
+        if !st.best_encoded.is_empty() {
+            return Ok(st.best_encoded);
+        }
         return finalize_truncated_boot(st.data, pin_count, fallbacks, st.budget);
     }
     // An omission is required, so the final envelope carries truncated:true. Repack in strict
@@ -156,11 +172,18 @@ pub fn pack_boot_envelope(input: BootPackInput) -> Result<String, DomainError> {
     };
     let fallbacks = pack_optional_items(
         &mut final_st,
-        input.focus,
-        input.ready_stories,
-        input.latest_handoff.as_ref(),
-        &ordinary,
+        OptionalInputs {
+            focus: input.focus,
+            ready_stories: input.ready_stories,
+            latest_handoff: input.latest_handoff.as_ref(),
+            ordinary: &ordinary,
+            early_exit_on_truncate: false,
+        },
+        &mut hot_cache,
     )?;
+    if !final_st.best_encoded.is_empty() {
+        return Ok(final_st.best_encoded);
+    }
     finalize_truncated_boot(final_st.data, pin_count, fallbacks, input.budget)
 }
 
@@ -168,54 +191,41 @@ pub fn pack_boot_envelope(input: BootPackInput) -> Result<String, DomainError> {
 /// `truncated` flag; returns the unused handoff degradation tiers for final fallback.
 fn pack_optional_items(
     st: &mut PackState,
-    focus: Option<BootFocus>,
-    ready_stories: Vec<BootReadyItem>,
-    latest_handoff: Option<&BootHandoffCandidate>,
-    ordinary: &[BootHotItem],
+    opts: OptionalInputs<'_>,
+    hot_cache: &mut PreparedHotCache,
 ) -> Result<Vec<BootHandoffHint>, DomainError> {
-    if let Some(focus) = focus {
+    if let Some(focus) = opts.focus {
         st.data.focus = Some(focus);
         if let Some(enc) = try_fit_boot(&st.data, st.truncated, st.budget)? {
             st.best_encoded = enc;
         } else {
             st.data.focus = None;
             st.truncated = true;
+            if opts.early_exit_on_truncate {
+                return Ok(Vec::new());
+            }
         }
     }
 
-    let mut ready_iter = ready_stories.into_iter();
+    let mut ready_iter = opts.ready_stories.into_iter();
     if let Some(first_ready) = ready_iter.next() {
         try_push_ready(st, first_ready)?;
+        if opts.early_exit_on_truncate && st.truncated {
+            return Ok(Vec::new());
+        }
     }
-    let handoff_fallbacks = pack_handoff_hint(st, latest_handoff)?;
+    let handoff_fallbacks =
+        pack_handoff_hint(st, opts.latest_handoff, opts.early_exit_on_truncate)?;
+    if opts.early_exit_on_truncate && st.truncated {
+        return Ok(Vec::new());
+    }
     for ready in ready_iter {
         try_push_ready(st, ready)?;
-    }
-    for item in ordinary {
-        // O(1) byte pre-check: a candidate whose serialized bytes cannot fit the remaining byte
-        // cap is skipped without cloning or retokenizing the nearly-full envelope. The -1 keeps
-        // the bound sound when the stored best encoding still carries truncated:false.
-        let item_bytes = serde_json::to_string(item)
-            .map_err(|_| DomainError::new(ErrorCode::InternalError, "boot item encode failed"))?
-            .len();
-        if st
-            .best_encoded
-            .len()
-            .saturating_add(item_bytes)
-            .saturating_sub(1)
-            > st.budget.bytes
-        {
-            st.truncated = true;
-            continue;
-        }
-        st.data.hot.push(item.clone());
-        if let Some(enc) = try_fit_boot(&st.data, st.truncated, st.budget)? {
-            st.best_encoded = enc;
-        } else {
-            st.data.hot.pop();
-            st.truncated = true;
+        if opts.early_exit_on_truncate && st.truncated {
+            return Ok(Vec::new());
         }
     }
+    pack_ordinary_hot(st, opts.ordinary, hot_cache, opts.early_exit_on_truncate)?;
     Ok(handoff_fallbacks)
 }
 
@@ -304,6 +314,7 @@ fn try_push_ready(st: &mut PackState, item: BootReadyItem) -> Result<(), DomainE
 fn pack_handoff_hint(
     st: &mut PackState,
     candidate: Option<&BootHandoffCandidate>,
+    early_exit_on_truncate: bool,
 ) -> Result<Vec<BootHandoffHint>, DomainError> {
     let Some(cand) = candidate else {
         return Ok(Vec::new());
@@ -317,6 +328,10 @@ fn pack_handoff_hint(
         }
     }
     st.truncated = true;
+    if early_exit_on_truncate {
+        st.data.latest_handoff = None;
+        return Ok(Vec::new());
+    }
     for (idx, fb) in fallbacks.iter().enumerate() {
         if !hint_within_cap(fb)? {
             continue;
@@ -397,17 +412,6 @@ fn finalize_truncated_boot(
     }
 }
 
-fn measure_boot(data: &BootData, truncated: bool) -> Result<EnvelopeMeasurement, DomainError> {
-    let (_, meas) = encode_envelope_with_lf(&EnvelopeOk {
-        v: WIRE_VERSION,
-        ok: true,
-        data,
-        truncated,
-    })
-    .map_err(|_| DomainError::new(ErrorCode::InternalError, "boot serialization failed"))?;
-    Ok(meas)
-}
-
 fn budget_too_small_error(needed_tokens: usize, needed_bytes: usize) -> DomainError {
     DomainError::new(
         ErrorCode::BudgetTooSmall,
@@ -430,25 +434,13 @@ fn pins_over_budget_error(needed_tokens: usize, needed_bytes: usize) -> DomainEr
     )
 }
 
-fn try_fit_boot(
-    data: &BootData,
-    truncated: bool,
-    budget: EffectiveBudget,
-) -> Result<Option<String>, DomainError> {
-    let env = EnvelopeOk {
-        v: WIRE_VERSION,
-        ok: true,
-        data,
-        truncated,
-    };
-    encode_envelope_if_fits(&env, budget)
-        .map_err(|_| DomainError::new(ErrorCode::InternalError, "boot serialization failed"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::contract::{MIN_BUDGET_BYTES, MIN_BUDGET_TOKENS, TicketKind, count_tokens};
+    use crate::contract::{
+        EnvelopeOk, MIN_BUDGET_BYTES, MIN_BUDGET_TOKENS, TicketKind, WIRE_VERSION, count_tokens,
+        encode_envelope_with_lf,
+    };
     use proptest::prelude::*;
 
     fn base_input() -> BootPackInput {
@@ -1316,6 +1308,310 @@ mod tests {
                     prop_assert!(enc.len() <= retry_budget.bytes);
                 }
             }
+        }
+    }
+
+    fn ref_count_tokens(s: &str) -> usize {
+        static REF_BPE: std::sync::LazyLock<tiktoken_rs::CoreBPE> =
+            std::sync::LazyLock::new(|| tiktoken_rs::cl100k_base().expect("ref cl100k"));
+        REF_BPE.encode_ordinary(s).len()
+    }
+
+    fn ref_fit_boot(data: &BootData, truncated: bool, budget: EffectiveBudget) -> Option<String> {
+        let mut json = serde_json::to_string(&EnvelopeOk {
+            v: WIRE_VERSION,
+            ok: true,
+            data,
+            truncated,
+        })
+        .unwrap();
+        json.push('\n');
+        (json.len() <= budget.bytes && ref_count_tokens(&json) <= budget.tokens).then_some(json)
+    }
+
+    fn ref_hint_within_cap(hint: &BootHandoffHint) -> bool {
+        let json = serde_json::to_string(hint).unwrap();
+        json.len() <= BOOT_HANDOFF_MAX_BYTES && ref_count_tokens(&json) <= BOOT_HANDOFF_MAX_TOKENS
+    }
+
+    fn ref_pack_handoff(
+        st: &mut PackState,
+        candidate: Option<&BootHandoffCandidate>,
+    ) -> Vec<BootHandoffHint> {
+        let Some(cand) = candidate else {
+            return Vec::new();
+        };
+        let (rich, fallbacks) = build_handoff_tiers(cand);
+        if ref_hint_within_cap(&rich) {
+            st.data.latest_handoff = Some(rich);
+            if let Some(enc) = ref_fit_boot(&st.data, st.truncated, st.budget) {
+                st.best_encoded = enc;
+                return fallbacks;
+            }
+        }
+        st.truncated = true;
+        for (idx, fb) in fallbacks.iter().enumerate() {
+            if !ref_hint_within_cap(fb) {
+                continue;
+            }
+            st.data.latest_handoff = Some(fb.clone());
+            if let Some(enc) = ref_fit_boot(&st.data, true, st.budget) {
+                st.best_encoded = enc;
+                return fallbacks[idx + 1..].to_vec();
+            }
+        }
+        st.data.latest_handoff = None;
+        Vec::new()
+    }
+
+    fn ref_push_ready(st: &mut PackState, item: BootReadyItem) {
+        st.data.ready.push(item);
+        if let Some(enc) = ref_fit_boot(&st.data, st.truncated, st.budget) {
+            st.best_encoded = enc;
+        } else {
+            st.data.ready.pop();
+            st.truncated = true;
+        }
+    }
+
+    fn ref_pack_optional(
+        st: &mut PackState,
+        focus: Option<BootFocus>,
+        ready_stories: Vec<BootReadyItem>,
+        latest_handoff: Option<&BootHandoffCandidate>,
+        ordinary: &[BootHotItem],
+    ) -> Vec<BootHandoffHint> {
+        if let Some(focus) = focus {
+            st.data.focus = Some(focus);
+            if let Some(enc) = ref_fit_boot(&st.data, st.truncated, st.budget) {
+                st.best_encoded = enc;
+            } else {
+                st.data.focus = None;
+                st.truncated = true;
+            }
+        }
+        let mut ready_iter = ready_stories.into_iter();
+        if let Some(first) = ready_iter.next() {
+            ref_push_ready(st, first);
+        }
+        let fallbacks = ref_pack_handoff(st, latest_handoff);
+        for ready in ready_iter {
+            ref_push_ready(st, ready);
+        }
+        for item in ordinary {
+            st.data.hot.push(item.clone());
+            if let Some(enc) = ref_fit_boot(&st.data, st.truncated, st.budget) {
+                st.best_encoded = enc;
+            } else {
+                st.data.hot.pop();
+                st.truncated = true;
+            }
+        }
+        fallbacks
+    }
+
+    /// Verbatim reference naive O(N^2) boot packer using `tiktoken_rs::cl100k_base()` directly
+    /// to prove byte-for-byte equivalence of the optimized incremental packer.
+    fn reference_naive_pack_boot(input: BootPackInput) -> Result<String, DomainError> {
+        let as_of = format_utc_timestamp(input.as_of_secs);
+        let (pins, mut ordinary, scoped_omitted) =
+            partition_and_rank(&input.active_memories, &input.scope, input.as_of_secs);
+        let agent_rows_omitted =
+            cap_agent_rows(&mut ordinary, &input.active_memories, input.agent_row_cap);
+        let pin_count = pins.len();
+        let has_optional = input.focus.is_some()
+            || !input.ready_stories.is_empty()
+            || input.latest_handoff.is_some()
+            || !ordinary.is_empty();
+        let base = BootData {
+            snapshot: input.snapshot,
+            as_of,
+            hot: Vec::new(),
+            ready: Vec::new(),
+            focus: None,
+            latest_handoff: None,
+            scoped_omitted,
+            agent_rows_omitted,
+        };
+        let mut st = init_mandatory_pack(base.clone(), pins, has_optional, input.budget)?;
+        let init_truncated = st.truncated;
+        let fallbacks = ref_pack_optional(
+            &mut st,
+            input.focus.clone(),
+            input.ready_stories.clone(),
+            input.latest_handoff.as_ref(),
+            &ordinary,
+        );
+        if !st.truncated {
+            return Ok(st.best_encoded);
+        }
+        if init_truncated {
+            return finalize_truncated_boot(st.data, pin_count, fallbacks, st.budget);
+        }
+        let mut final_hot = st.data.hot;
+        final_hot.truncate(pin_count);
+        let final_data = BootData {
+            hot: final_hot,
+            scoped_omitted: st.data.scoped_omitted,
+            agent_rows_omitted: st.data.agent_rows_omitted,
+            ..base
+        };
+        let best_encoded = ref_fit_boot(&final_data, true, input.budget).unwrap_or_default();
+        let mut final_st = PackState {
+            data: final_data,
+            best_encoded,
+            truncated: true,
+            budget: input.budget,
+        };
+        let fallbacks = ref_pack_optional(
+            &mut final_st,
+            input.focus,
+            input.ready_stories,
+            input.latest_handoff.as_ref(),
+            &ordinary,
+        );
+        finalize_truncated_boot(final_st.data, pin_count, fallbacks, input.budget)
+    }
+
+    #[test]
+    fn boot_incremental_matches_naive_on_adversarial_tail_shapes() {
+        let mut input = base_input();
+        let tails = [
+            ("P1", true, Some("owner "), None, vec![]),
+            ("P2", true, Some("owner  "), None, vec![]),
+            ("H1", false, Some(""), Some("title!!!"), vec![]),
+            ("H2", false, Some(" "), None, vec!["C1".to_owned()]),
+            ("H3", false, Some("a'"), None, vec![]),
+            ("H4", false, Some("foo\u{00A0}"), None, vec![]),
+            ("H5", false, Some("🚀"), Some("t"), vec![]),
+            ("H6", false, None, None, vec![]),
+        ];
+        for (idx, (id, pinned, origin, title, contradicted_by)) in tails.into_iter().enumerate() {
+            let mut c = if pinned {
+                pin_candidate(format!("pin body {idx} with \"quotes\" and \\backslash"))
+            } else {
+                ordinary_candidate(
+                    id,
+                    MemoryKind::Finding,
+                    &format!("ordinary item {idx} {}", "xyz ".repeat(idx * 8 + 1)),
+                    None,
+                )
+            };
+            c.id = id.to_owned();
+            c.last_touch = input.as_of_secs - (idx as i64) * 100;
+            if let Some(o) = origin {
+                c.origin = o.to_owned();
+            }
+            c.title = title.map(str::to_owned);
+            c.contradicted_by = contradicted_by;
+            input.active_memories.push(c);
+        }
+        // Sweep tight token and byte caps across exact boundaries.
+        for tokens in [128, 180, 220, 260, 320, 450, 1024] {
+            for bytes in [512, 700, 900, 1100, 1400, 4096] {
+                let mut case = input.clone();
+                case.budget = EffectiveBudget { tokens, bytes };
+                let got = pack_boot_envelope(case.clone());
+                let want = reference_naive_pack_boot(case);
+                assert_eq!(got, want, "mismatch at tokens={tokens} bytes={bytes}");
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        #[test]
+        fn proptest_optimized_boot_matches_naive_reference_byte_for_byte(
+            pin_texts in prop::collection::vec("[a-zA-Z0-9 !?\"'\\\\🚀]{1,60}", 0..=3),
+            ord_specs in prop::collection::vec(
+                (
+                    "[a-zA-Z0-9 !?\"'\\\\\\n\\t🚀日]{1,180}",
+                    prop::option::of("[a-zA-Z0-9 !?']{0,20}"),
+                    prop::option::of(prop_oneof![
+                        Just("agent".to_owned()),
+                        Just("owner".to_owned()),
+                        Just("owner ".to_owned()),
+                        Just("  ".to_owned()),
+                        Just("a'".to_owned()),
+                        Just("!".repeat(12)),
+                    ]),
+                    any::<bool>(),
+                ),
+                0..=18,
+            ),
+            has_focus in any::<bool>(),
+            ready_count in 0usize..=4,
+            has_handoff in any::<bool>(),
+            handoff_len in 10usize..=160,
+            agent_cap in prop_oneof![Just(0u16), 1u16..=6],
+            max_tokens in 128usize..=900,
+            max_bytes in 512usize..=4_500,
+        ) {
+            let t0 = 1_795_700_000;
+            let mut active = Vec::new();
+            for (i, text) in pin_texts.into_iter().enumerate() {
+                let mut p = pin_candidate(text);
+                p.id = format!("P{i:02}");
+                active.push(p);
+            }
+            for (i, (text, title, origin, verified)) in ord_specs.into_iter().enumerate() {
+                let mut c = ordinary_candidate(
+                    &format!("M{i:02}"),
+                    if i % 2 == 0 { MemoryKind::Finding } else { MemoryKind::Decision },
+                    &text,
+                    None,
+                );
+                c.last_touch = t0 - (i as i64) * 3_600;
+                c.title = title;
+                if let Some(o) = origin {
+                    c.origin = o;
+                }
+                if verified {
+                    c.verification = VerificationStatus::Verified;
+                }
+                active.push(c);
+            }
+            let ready_stories = (0..ready_count)
+                .map(|i| BootReadyItem {
+                    id: format!("S{i}"),
+                    title: format!("Ready story {i}"),
+                    epic: "E1".to_owned(),
+                    priority: (i as u8) + 1,
+                })
+                .collect();
+            let focus = has_focus.then(|| BootFocus {
+                kind: TicketKind::Story,
+                id: "S0".to_owned(),
+                title: "Focused story".to_owned(),
+            });
+            let latest_handoff = has_handoff.then(|| BootHandoffCandidate {
+                id: "7".to_owned(),
+                at: format_utc_timestamp(t0),
+                story: None,
+                branch: Some("main".to_owned()),
+                summary: "s!".repeat(handoff_len),
+                next_steps: vec!["step one".to_owned(), "step two".to_owned()],
+                verification: Some("verified ok".to_owned()),
+                tier: HandoffTier::Rich,
+            });
+            let input = BootPackInput {
+                snapshot: "a".repeat(64),
+                as_of_secs: t0,
+                scope: BootScope::Global,
+                focus,
+                latest_handoff,
+                ready_stories,
+                active_memories: active,
+                agent_row_cap: agent_cap,
+                budget: EffectiveBudget {
+                    tokens: max_tokens,
+                    bytes: max_bytes,
+                },
+            };
+            let got = pack_boot_envelope(input.clone());
+            let want = reference_naive_pack_boot(input);
+            prop_assert_eq!(got, want);
         }
     }
 }

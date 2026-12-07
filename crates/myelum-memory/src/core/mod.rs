@@ -2,6 +2,7 @@
 
 pub mod activity;
 pub mod boot;
+mod boot_pack;
 pub mod boot_rank;
 pub mod brief;
 pub mod heat;

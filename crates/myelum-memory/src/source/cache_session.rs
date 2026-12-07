@@ -1,6 +1,6 @@
 //! Warm cache handle checkout/lifecycle and evidence helper methods for [`SourceEngine`].
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::contract::{DomainError, ErrorCode, SkippedCounts};
 use crate::source::SourceEngine;
@@ -193,10 +193,15 @@ impl SourceEngine {
             && self.cache_db_path.exists()
             && has_missing_sidecars(&self.cache_db_path)
         {
-            return Ok(CacheOpenResult::Unreadable(DomainError::new(
-                ErrorCode::IoError,
-                "cache.db WAL sidecars (-wal/-shm) are missing; run `engram index` with a writable data directory",
-            )));
+            // Give a concurrent writable close one 10 ms window to restore `-wal`/`-shm`
+            // before failing closed as unreadable (matching `retry_sidecar_block_once`).
+            std::thread::sleep(Duration::from_millis(10));
+            if has_missing_sidecars(&self.cache_db_path) {
+                return Ok(CacheOpenResult::Unreadable(DomainError::new(
+                    ErrorCode::IoError,
+                    "cache.db WAL sidecars (-wal/-shm) are missing; run `engram index` with a writable data directory",
+                )));
+            }
         }
         match WorktreeCache::open_existing(
             &self.cache_db_path,

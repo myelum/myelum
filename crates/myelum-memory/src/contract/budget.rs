@@ -1,10 +1,8 @@
-//! Bundled `cl100k_base` reference tokenizer, exact budget packing, and pin admission checks.
-
-use std::sync::LazyLock;
+//! Precompiled `cl100k_base` reference tokenizer, exact budget packing, and pin admission checks.
 
 use serde::Serialize;
-use tiktoken_rs::CoreBPE;
 
+use crate::contract::cl100k;
 use crate::contract::responses::BootHotItem;
 
 /// Default token budget for `boot` and `decay`.
@@ -49,8 +47,6 @@ pub const PIN_ADMISSION_MAX_BYTES: usize = 12_288;
 /// `{"v":1,"ok":true,"data":{"snapshot":"` (37) + 64 hex + `","asOf":"` (10) + 20 UTC + `","hot` (6) = 137.
 pub const BOOT_PREFIX_MAX_BYTES: usize = 37 + 64 + 10 + 20 + 6;
 
-static CL100K: LazyLock<Option<CoreBPE>> = LazyLock::new(|| tiktoken_rs::cl100k_base().ok());
-
 /// Effective token and byte ceilings for one request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EffectiveBudget {
@@ -66,14 +62,10 @@ pub struct EnvelopeMeasurement {
 }
 
 /// Counts ordinary `cl100k_base` reference tokens (never interpreting special tokens).
-/// If the bundled vocabulary ever fails to initialize, falls back conservatively to the UTF-8
-/// byte length, a proven upper bound on cl100k_base ordinary token counts (no panics).
+/// Uses build-time precompiled tables for exact results with zero runtime startup overhead.
 #[must_use]
 pub fn count_tokens(text: &str) -> usize {
-    match CL100K.as_ref() {
-        Some(bpe) => bpe.encode_ordinary(text).len(),
-        None => text.len(),
-    }
+    cl100k::count_ordinary(text)
 }
 
 /// Resolves optional caller budget fields against operation defaults and server bounds.

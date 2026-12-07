@@ -1826,6 +1826,7 @@ dependencies = [
  "ignore",
  "jiff",
  "proptest",
+ "regex-syntax",
  "rusqlite",
  "rustix",
  "serde",
