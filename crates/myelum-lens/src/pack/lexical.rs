@@ -56,6 +56,10 @@ struct Lexer {
     attr_depth: usize,
     /// Kind of the line that opened whatever is still open.
     carry: Kind,
+    /// JS: open `(` stack marking whether each paren belongs to `if`/`while`/`for`/`with`.
+    cond_parens: Vec<bool>,
+    /// JS: the preceding token was a control-flow keyword expecting a `(...)` condition.
+    pending_cond_kw: bool,
 }
 
 impl Lexer {
@@ -71,6 +75,8 @@ impl Lexer {
             open: Open::Clean,
             attr_depth: 0,
             carry: Kind::Trivia,
+            cond_parens: Vec::new(),
+            pending_cond_kw: false,
         }
     }
 
@@ -159,19 +165,39 @@ impl Lexer {
                 i += len;
                 prev = b'"';
                 allow_regex = false;
+                self.pending_cond_kw = false;
             } else if self.lang == Lang::Js && is_name_byte(c) {
                 let start = i;
                 while i < b.len() && is_name_byte(b[i]) {
                     i += 1;
                 }
-                allow_regex = prev != b'.' && js_regex_keyword(&b[start..i]);
+                let word = &b[start..i];
+                let not_prop = prev != b'.';
+                allow_regex = not_prop && js_regex_keyword(word);
+                self.pending_cond_kw = (not_prop && js_cond_keyword(word))
+                    || (self.pending_cond_kw && word == b"await");
                 prev = b[i - 1];
             } else if c == b'/' && self.lang == Lang::Js && allow_regex {
                 i = skip_regex(b, i);
                 prev = b'/';
                 allow_regex = false;
+                self.pending_cond_kw = false;
             } else {
-                allow_regex = regex_allowed(c);
+                if self.lang == Lang::Js {
+                    if c == b'(' {
+                        self.cond_parens.push(self.pending_cond_kw);
+                        self.pending_cond_kw = false;
+                        allow_regex = true;
+                    } else if c == b')' {
+                        allow_regex = self.cond_parens.pop().unwrap_or(false);
+                        self.pending_cond_kw = false;
+                    } else {
+                        allow_regex = regex_allowed(c);
+                        self.pending_cond_kw = false;
+                    }
+                } else {
+                    allow_regex = regex_allowed(c);
+                }
                 prev = c;
                 i += 1;
             }
@@ -344,6 +370,11 @@ fn js_regex_keyword(word: &[u8]) -> bool {
     )
 }
 
+/// JS control-flow keywords whose `(...)` header can be followed directly by a regex statement.
+fn js_cond_keyword(word: &[u8]) -> bool {
+    matches!(word, b"if" | b"while" | b"for" | b"with")
+}
+
 /// Skips a one-line JS regex literal; an unterminated one is treated as a lone `/`.
 fn skip_regex(b: &[u8], start: usize) -> usize {
     let (mut i, mut class) = (start + 1, false);
@@ -455,6 +486,33 @@ mod tests {
         // Property named `return` still divides rather than starting a regex.
         let prop_div = ["const x = obj.return / 2; /*", "inside comment"];
         assert_eq!(cut("javascript", &prop_div), 1);
+        // Regex immediately following a control-flow condition `if (...)`, `while (...)`, `for await (...)`.
+        let if_regex = [
+            "function check(ok, value) {",
+            "  if (ok) /[\"]/.test(value); /*",
+            "  inside comment",
+            "  still comment",
+        ];
+        assert_eq!(cut("javascript", &if_regex), 2);
+        let if_regex_closed = [
+            "function check(ok, value) {",
+            "  if (",
+            "    ok && (value != null)",
+            "  ) /[\"]/.test(value); /*",
+            "  comment body",
+            "  */",
+            "}",
+        ];
+        assert_eq!(cut("javascript", &if_regex_closed), 8);
+        let for_await_regex = [
+            "async function run(xs) {",
+            "  for await (const x of xs) /[\"]/.test(x); /*",
+            "  inside comment",
+        ];
+        assert_eq!(cut("javascript", &for_await_regex), 2);
+        // Plain expression paren still divides.
+        let expr_div = ["const r = (a + b) / 2; /*", "inside comment"];
+        assert_eq!(cut("javascript", &expr_div), 1);
     }
 
     #[test]

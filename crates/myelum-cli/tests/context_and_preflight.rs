@@ -1150,4 +1150,27 @@ fn dot_slash_and_absolute_paths_preserve_impact_and_leading_dash_rerun_hints_exe
         rerun,
         String::from_utf8_lossy(&rerun_out.stderr)
     );
+
+    // Impact hint for a leading-dash path uses `-- -a` (no `./`) and succeeds against memory.
+    let tighter = context_json(&repo, &data_dir, &["--path", "./-a", "--budget", "30"]);
+    let tighter_hints = strings(&tighter["expand_hints"]);
+    let impact_hint = tighter_hints
+        .iter()
+        .find(|h| h.starts_with("myelum impact --blast "))
+        .unwrap_or_else(|| panic!("expected impact hint in {tighter_hints:?}"));
+    assert!(
+        impact_hint.contains(" -- -a") && !impact_hint.contains("./-a"),
+        "{impact_hint}"
+    );
+    let impact_args: Vec<&str> = impact_hint.split_whitespace().skip(1).collect();
+    let impact_out = run_myelum(&repo, &data_dir, &impact_args);
+    assert!(
+        impact_out.status.success(),
+        "impact hint failed: {}\nstdout={}\nstderr={}",
+        impact_hint,
+        String::from_utf8_lossy(&impact_out.stdout),
+        String::from_utf8_lossy(&impact_out.stderr)
+    );
+    let impact_json = parse_json(&impact_out);
+    assert_eq!(impact_json["ok"], true, "{impact_json}");
 }

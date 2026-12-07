@@ -64,9 +64,14 @@ pub(super) fn expand_hints(packet: &Assembled, input: &HintInput<'_>) -> Vec<Str
         hints.push(format!("myelum boot --budget {budget}"));
     }
     if sections.blast.truncated {
-        let paths: Vec<String> = input.target_files.iter().map(|p| quote_path(p)).collect();
+        let paths: Vec<String> = input.target_files.iter().map(|p| quote(p)).collect();
+        let sep = if input.target_files.iter().any(|p| p.starts_with('-')) {
+            "-- "
+        } else {
+            ""
+        };
         hints.push(format!(
-            "myelum impact --blast --budget 8000 {}",
+            "myelum impact --blast --budget 8000 {sep}{}",
             paths.join(" ")
         ));
     }
