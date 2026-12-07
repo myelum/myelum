@@ -75,13 +75,13 @@ flowchart LR
     Reflex -.->|"blocked by .engram/no-egress"| Net((Localhost / HTTPS))
 ```
 
-| What you run | What happens under the hood | Typical offline latency (Linux x86_64, v1.2.1, 20-iter median) |
+| What you run | What happens under the hood | Typical offline latency (Linux x86_64, v1.3.0, 20-iter median) |
 | --- | --- | --- |
-| `myelum memory --read-only boot` | Pinned invariants + hot decisions under exact `cl100k_base` budget | **~3.9 ms** |
-| `myelum hook match` / `myelum hook preflight` | Native Rust lifecycle hooks (replaces bash/Python hook startup) | **~2.0 ms / ~3.5 ms** |
-| `myelum context --path src/lib.rs --budget 4000` | One RO ledger open + blast callers + AST-packed code + stable prelude | **~13.2 ms** |
-| `myelum preflight --offline --path src/lib.rs --pack` | Concurrent boot + blast + offline route + AST pack in one call | **~15-70 ms** |
-| `myelum pack --target a.rs --caller b.rs --since v1.1.0` | Change-aware AST folding + call-site windows | **~6-120 ms** |
+| `myelum memory --read-only boot` | Pinned invariants + hot decisions under exact `cl100k_base` budget | **~2.8-3.7 ms** |
+| `myelum hook match` / `myelum hook preflight` | Native Rust lifecycle hooks (replaces bash/Python hook startup) | **~0.78 ms / ~3.6 ms** |
+| `myelum context --path src/lib.rs --budget 4000` | One RO ledger open + blast callers + AST-packed code + stable prelude | **~8.4 ms** |
+| `myelum preflight --offline --path src/lib.rs --pack` | Concurrent boot + blast + offline route + AST pack in one call | **~8.7 ms** |
+| `myelum pack --target a.rs --caller b.rs --since v1.1.0` | Change-aware AST folding + call-site windows | **~3-17 ms** |
 
 ---
 
@@ -122,7 +122,7 @@ install -m 755 myelum ~/.local/bin/myelum
 **Windows (x86_64 MSVC, PowerShell):**
 
 ```powershell
-$ver = "1.2.1"
+$ver = "1.3.0"
 $asset = "myelum-$ver-x86_64-pc-windows-msvc.zip"
 $base = "https://github.com/myelum/myelum/releases/download/v$ver"
 Invoke-WebRequest "$base/$asset" -OutFile $asset
@@ -240,6 +240,7 @@ Four of the five crates (`myelum-core`, `myelum-lens`, `myelum-reflex`, `myelum-
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): Crate dependency firewall, Mermaid execution diagrams, SQLite storage and WAL sidecar invariants, AST folding, zero-egress boundary, configuration precedence, and transport layer.
 - [docs/USER-GUIDE.md](docs/USER-GUIDE.md): Step-by-step installation, configuration, trust pinning, everyday workflows, harness integration, and troubleshooting.
+- [docs/BENCHMARKS.md](docs/BENCHMARKS.md): Reproducible offline CLI micro-benchmarks (`benchmarks/micro.py`), isolated 8-model A/B coding results, and sanitized JSON aggregates (`benchmarks/results/v1.3.0.json`).
 - [adapters/README.md](adapters/README.md): Native `myelum hook` lifecycle hooks and MCP setup for Claude Code, Pi, Antigravity, and Grok Build.
 
 ---
