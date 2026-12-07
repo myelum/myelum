@@ -192,16 +192,12 @@ impl SourceEngine {
         if !allow_cache_refresh
             && self.cache_db_path.exists()
             && has_missing_sidecars(&self.cache_db_path)
+            && let Some(early) = wait_for_missing_cache_sidecars(&self.cache_db_path, deadline)
         {
-            // Give a concurrent writable close one 10 ms window to restore `-wal`/`-shm`
-            // before failing closed as unreadable (matching `retry_sidecar_block_once`).
-            std::thread::sleep(Duration::from_millis(10));
-            if has_missing_sidecars(&self.cache_db_path) {
-                return Ok(CacheOpenResult::Unreadable(DomainError::new(
-                    ErrorCode::IoError,
-                    "cache.db WAL sidecars (-wal/-shm) are missing; run `engram index` with a writable data directory",
-                )));
-            }
+            return Ok(early);
+        }
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            return Ok(CacheOpenResult::Busy);
         }
         match WorktreeCache::open_existing(
             &self.cache_db_path,
@@ -219,6 +215,33 @@ impl SourceEngine {
             other => Ok(other),
         }
     }
+}
+
+fn wait_for_missing_cache_sidecars(
+    cache_db_path: &std::path::Path,
+    deadline: Option<Instant>,
+) -> Option<CacheOpenResult> {
+    const SIDECAR_RETRY_WAIT: Duration = Duration::from_millis(10);
+    if let Some(dl) = deadline {
+        let now = Instant::now();
+        if now >= dl {
+            return Some(CacheOpenResult::Busy);
+        }
+        std::thread::sleep(SIDECAR_RETRY_WAIT.min(dl.saturating_duration_since(now)));
+        if Instant::now() >= dl {
+            return Some(CacheOpenResult::Busy);
+        }
+    } else {
+        // Give a concurrent writable close one 10 ms window to restore `-wal`/`-shm`
+        // before failing closed as unreadable (matching `retry_sidecar_block_once`).
+        std::thread::sleep(SIDECAR_RETRY_WAIT);
+    }
+    has_missing_sidecars(cache_db_path).then(|| {
+        CacheOpenResult::Unreadable(DomainError::new(
+            ErrorCode::IoError,
+            "cache.db WAL sidecars (-wal/-shm) are missing; run `engram index` with a writable data directory",
+        ))
+    })
 }
 
 pub(super) fn count_text_lines(bytes: &[u8]) -> usize {
@@ -253,5 +276,90 @@ pub(super) fn map_evidence_skip_reason(reason: FileSkipReason) -> DomainError {
         FileSkipReason::Secret | FileSkipReason::ParseError | FileSkipReason::Unsupported => {
             DomainError::new(ErrorCode::InvalidInput, "evidence file cannot be verified")
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "unit tests for bounded deadline handling on missing WAL sidecars"
+)]
+mod tests {
+    use super::*;
+    use crate::store::path_fs_identity;
+    use std::fs;
+    use std::path::PathBuf;
+    use tempfile::TempDir;
+
+    fn engine_with_missing_cache_sidecars() -> (TempDir, SourceEngine) {
+        let dir = TempDir::new().unwrap();
+        let root_raw = dir.path().join("repo");
+        fs::create_dir_all(&root_raw).unwrap();
+        let root = fs::canonicalize(&root_raw).unwrap();
+        let fs_id = path_fs_identity(&root).unwrap();
+        let cache_dir = dir.path().join("cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&cache_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let cache_db = cache_dir.join("cache.db");
+        {
+            let _cache =
+                WorktreeCache::open_or_rebuild_quiesced(&cache_db, "proj-1", "root-1").unwrap();
+        }
+        // Remove WAL sidecars so the non-strict RO path hits the missing-sidecar retry branch.
+        let mut wal = cache_db.as_os_str().to_os_string();
+        wal.push("-wal");
+        let mut shm = cache_db.as_os_str().to_os_string();
+        shm.push("-shm");
+        let _ = fs::remove_file(PathBuf::from(wal));
+        let _ = fs::remove_file(PathBuf::from(shm));
+        assert!(has_missing_sidecars(&cache_db));
+        let engine = SourceEngine::new(
+            root,
+            cache_db,
+            "proj-1".to_owned(),
+            "root-1".to_owned(),
+            fs_id,
+        )
+        .unwrap();
+        (dir, engine)
+    }
+
+    #[test]
+    fn missing_sidecar_retry_returns_busy_immediately_on_expired_deadline() {
+        let (_dir, engine) = engine_with_missing_cache_sidecars();
+        let expired = Instant::now()
+            .checked_sub(Duration::from_millis(1))
+            .unwrap();
+        let t0 = Instant::now();
+        let res = engine
+            .open_cache_for_recall_until(false, Some(expired))
+            .unwrap();
+        assert!(matches!(res, CacheOpenResult::Busy));
+        assert!(
+            t0.elapsed() < Duration::from_millis(8),
+            "expired deadline must not sleep 10 ms (took {:?})",
+            t0.elapsed()
+        );
+    }
+
+    #[test]
+    fn missing_sidecar_retry_caps_sleep_and_returns_busy_when_deadline_under_10ms() {
+        let (_dir, engine) = engine_with_missing_cache_sidecars();
+        let short_dl = Instant::now() + Duration::from_millis(2);
+        let t0 = Instant::now();
+        let res = engine
+            .open_cache_for_recall_until(false, Some(short_dl))
+            .unwrap();
+        assert!(matches!(res, CacheOpenResult::Busy));
+        assert!(
+            t0.elapsed() < Duration::from_millis(50),
+            "short deadline must not stall (took {:?})",
+            t0.elapsed()
+        );
     }
 }

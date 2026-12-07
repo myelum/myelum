@@ -36,33 +36,31 @@ impl PreparedHotCache {
         Self { entries }
     }
 
-    fn ensure_json(&mut self, idx: usize, item: &BootHotItem) -> Result<usize, DomainError> {
-        let slot = self
-            .entries
-            .get_mut(idx)
-            .ok_or_else(|| DomainError::new(ErrorCode::InternalError, "boot cache index error"))?;
-        if let Some(entry) = slot {
-            return Ok(entry.json.len());
-        }
-        let json = serde_json::to_string(item)
-            .map_err(|_| DomainError::new(ErrorCode::InternalError, "boot item encode failed"))?;
-        let len = json.len();
-        *slot = Some(CachedHotItem { json, split: None });
-        Ok(len)
+    fn take_entry(&mut self, idx: usize) -> Option<CachedHotItem> {
+        self.entries.get_mut(idx)?.take()
     }
 
-    fn ensure_split(&mut self, idx: usize) -> Option<(usize, &str)> {
-        let entry = self.entries.get_mut(idx)?.as_mut()?;
-        let split = *entry
-            .split
-            .get_or_insert_with(|| cl100k::split_json_object_tokens(&entry.json));
-        let (mid_tokens, tail_start) = split?;
-        let tail = entry.json.get(tail_start..)?;
-        Some((mid_tokens, tail))
+    fn store_entry(&mut self, idx: usize, entry: CachedHotItem) {
+        if let Some(slot) = self.entries.get_mut(idx) {
+            *slot = Some(entry);
+        }
     }
 
     fn json_at(&self, idx: usize) -> Option<&str> {
         self.entries.get(idx)?.as_ref().map(|e| e.json.as_str())
+    }
+
+    #[cfg(test)]
+    fn retained_count(&self) -> usize {
+        self.entries.iter().filter(|e| e.is_some()).count()
+    }
+
+    #[cfg(test)]
+    fn retained_bytes(&self) -> usize {
+        self.entries
+            .iter()
+            .filter_map(|e| e.as_ref().map(|c| c.json.len()))
+            .sum()
     }
 }
 
@@ -237,26 +235,47 @@ pub(crate) fn pack_ordinary_hot(
 
     let mut accepted = Vec::new();
     for (idx, item) in ordinary.iter().enumerate() {
-        let json_len = cache.ensure_json(idx, item)?;
+        let mut entry = match cache.take_entry(idx) {
+            Some(existing) => existing,
+            None => {
+                let json = serde_json::to_string(item).map_err(|_| {
+                    DomainError::new(ErrorCode::InternalError, "boot item encode failed")
+                })?;
+                CachedHotItem { json, split: None }
+            }
+        };
+        let json_len = entry.json.len();
         let added_bytes = json_len + usize::from(inc.hot_count > 0);
         if inc.cur_bytes.saturating_add(added_bytes) > st.budget.bytes {
             st.truncated = true;
             if early_exit_on_truncate {
+                cache.store_entry(idx, entry);
                 return Ok(());
             }
+            // Final pass: release rejected candidate immediately rather than retaining it.
             continue;
         }
-        let Some((mid_tokens, tail)) = cache.ensure_split(idx) else {
+        let split = *entry
+            .split
+            .get_or_insert_with(|| cl100k::split_json_object_tokens(&entry.json));
+        let Some((mid_tokens, tail_start)) = split else {
+            apply_accepted(st, &shell, &inc, &accepted, ordinary, cache)?;
+            return pack_ordinary_fallback(st, &ordinary[idx..], early_exit_on_truncate);
+        };
+        let Some(tail) = entry.json.get(tail_start..) else {
             apply_accepted(st, &shell, &inc, &accepted, ordinary, cache)?;
             return pack_ordinary_fallback(st, &ordinary[idx..], early_exit_on_truncate);
         };
         if inc.try_accept(json_len, mid_tokens, tail, st.budget) {
+            cache.store_entry(idx, entry);
             accepted.push(idx);
         } else {
             st.truncated = true;
             if early_exit_on_truncate {
+                cache.store_entry(idx, entry);
                 return Ok(());
             }
+            // Final pass: drop rejected candidate so cache memory stays within output budget.
         }
     }
     apply_accepted(st, &shell, &inc, &accepted, ordinary, cache)
@@ -335,4 +354,89 @@ fn pack_ordinary_fallback(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "unit test verifying rejected boot candidates are released outside output budget"
+)]
+mod tests {
+    use super::*;
+    use crate::contract::MemoryKind;
+
+    fn make_item(id: &str, text: String) -> BootHotItem {
+        BootHotItem {
+            id: id.to_owned(),
+            kind: MemoryKind::Decision,
+            text,
+            heat: 500,
+            path: None,
+            title: None,
+            pinned: false,
+            origin: None,
+            verification_status: None,
+            contradicted_by: Vec::new(),
+            legacy_text: None,
+        }
+    }
+
+    #[test]
+    fn final_pass_releases_oversized_rejected_candidates_and_keeps_small_later_item() {
+        let budget = EffectiveBudget {
+            tokens: 512,
+            bytes: 4_096,
+        };
+        let mut ordinary = Vec::with_capacity(514);
+        ordinary.push(make_item("FIT-FIRST", "small first entry".to_owned()));
+        for i in 0..512 {
+            ordinary.push(make_item(
+                &format!("BIG-{i:04}"),
+                format!("payload-{i:04}-") + &"x".repeat(4_000),
+            ));
+        }
+        ordinary.push(make_item("FIT-LAST", "tiny trailing entry".to_owned()));
+
+        let base_data = BootData {
+            snapshot: "a".repeat(64),
+            as_of: "2026-12-07T12:00:00Z".to_owned(),
+            hot: Vec::new(),
+            ready: Vec::new(),
+            focus: None,
+            latest_handoff: None,
+            scoped_omitted: 0,
+            agent_rows_omitted: 0,
+        };
+        let mut cache = PreparedHotCache::new(ordinary.len());
+
+        // Pass 1 (truncated=false): stops at the very first oversized item (BIG-0000).
+        let mut st1 = PackState {
+            data: base_data.clone(),
+            best_encoded: try_fit_boot(&base_data, false, budget).unwrap().unwrap(),
+            truncated: false,
+            budget,
+        };
+        pack_ordinary_hot(&mut st1, &ordinary, &mut cache, true).unwrap();
+        assert!(st1.truncated);
+        assert!(cache.retained_count() <= 2);
+
+        // Pass 2 (truncated=true, final pass): rejects all 512 BIG-* items and accepts FIT-LAST.
+        let mut st2 = PackState {
+            data: base_data.clone(),
+            best_encoded: try_fit_boot(&base_data, true, budget).unwrap().unwrap(),
+            truncated: true,
+            budget,
+        };
+        pack_ordinary_hot(&mut st2, &ordinary, &mut cache, false).unwrap();
+
+        let kept_ids: Vec<&str> = st2.data.hot.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(kept_ids, vec!["FIT-FIRST", "FIT-LAST"]);
+        assert_eq!(cache.retained_count(), 2);
+        assert!(
+            cache.retained_bytes() <= budget.bytes,
+            "retained bytes {} exceeded budget {}",
+            cache.retained_bytes(),
+            budget.bytes
+        );
+    }
 }
