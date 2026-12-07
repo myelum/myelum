@@ -185,6 +185,10 @@ pub(super) fn assemble(mut prelude: String, mut sections: Sections, requested: u
     loop {
         let (dynamic, text) = render_with_ledger(&prelude, &sections, requested, frame);
         if estimate_tokens(&text) <= requested {
+            let any_trunc =
+                frame.final_trimmed || sections.named().iter().any(|(_, _, s)| s.truncated);
+            let (dynamic, text) =
+                ensure_truncation_visible(&prelude, dynamic, text, requested, any_trunc);
             return Assembled {
                 prelude,
                 dynamic,
@@ -197,6 +201,46 @@ pub(super) fn assemble(mut prelude: String, mut sections: Sections, requested: u
         frame.final_trimmed = true;
         shrink(&mut prelude, &mut sections, &mut frame);
     }
+}
+
+fn ensure_truncation_visible(
+    prelude: &str,
+    dynamic: String,
+    text: String,
+    requested: usize,
+    any_truncated: bool,
+) -> (String, String) {
+    if !text.is_empty() || !any_truncated {
+        return (dynamic, text);
+    }
+    let fallback = compact_truncation_marker(requested);
+    let joined = join(prelude, &fallback);
+    if estimate_tokens(&joined) <= requested {
+        (fallback, joined)
+    } else {
+        (fallback.clone(), fallback)
+    }
+}
+
+/// Non-empty truncation marker guaranteed to fit within `requested` tokens (even for 1..=10).
+fn compact_truncation_marker(requested: usize) -> String {
+    let candidates = [
+        format!("// [context truncated to fit budget_tokens={requested}]"),
+        format!("// [truncated; budget_tokens={requested}]"),
+        "// [truncated]".to_owned(),
+    ];
+    for c in &candidates {
+        if estimate_tokens(c) <= requested {
+            return c.clone();
+        }
+    }
+    let cap = requested.saturating_mul(4);
+    let base = "// [truncated]";
+    let mut end = cap.min(base.len());
+    while end > 0 && !base.is_char_boundary(end) {
+        end -= 1;
+    }
+    base[..end].to_owned()
 }
 
 /// Give up one piece, least valuable first: blast, hot, code lines, then framing.

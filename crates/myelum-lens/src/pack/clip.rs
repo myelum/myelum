@@ -162,24 +162,60 @@ fn marker_text(
 
 /// Number of leading `lines` to keep once trailing attributes, decorators, comments and blank
 /// lines (which would dangle without the item they belong to) are dropped. Never below 1, so a
-/// header that fits is always kept.
+/// header that fits is always kept. Tracks string literals and block comments across lines so
+/// quoted brackets or unstarred block-comment interiors never break an attribute or comment run.
 fn trim_dangling(lines: &[&str], language: &str) -> usize {
     let mut run_start: Option<usize> = None;
-    let mut depth = 0isize;
+    let mut attr_depth = 0isize;
+    let mut block_comment_depth = 0usize;
+    let has_c_comments = matches!(
+        language,
+        "rust" | "typescript" | "tsx" | "javascript" | "jsx"
+    );
+    let nested_c_comments = language == "rust";
     for (idx, line) in lines.iter().enumerate().skip(1) {
         let text = line.trim();
-        if depth > 0 {
-            depth += bracket_delta(text);
+        if block_comment_depth > 0 {
+            let (next_depth, trailing_code) =
+                scan_block_comment_line(text, block_comment_depth, nested_c_comments);
+            block_comment_depth = next_depth;
+            if trailing_code {
+                run_start = None;
+                attr_depth = 0;
+            }
             continue;
         }
-        if is_dangling(text, language) {
-            run_start.get_or_insert(idx);
-            if is_attribute(text, language) {
-                depth = bracket_delta(text).max(0);
-            }
-        } else {
-            run_start = None;
+        if attr_depth > 0 {
+            attr_depth = (attr_depth + lexical_bracket_delta(text, language)).max(0);
+            continue;
         }
+        if text.is_empty() {
+            run_start.get_or_insert(idx);
+            continue;
+        }
+        if is_attribute(text, language) {
+            run_start.get_or_insert(idx);
+            attr_depth = lexical_bracket_delta(text, language).max(0);
+            continue;
+        }
+        if language == "python" && text.starts_with('#') {
+            run_start.get_or_insert(idx);
+            continue;
+        }
+        if has_c_comments && text.starts_with("//") {
+            run_start.get_or_insert(idx);
+            continue;
+        }
+        if has_c_comments && text.starts_with("/*") {
+            run_start.get_or_insert(idx);
+            let (next_depth, trailing_code) = scan_block_comment_line(text, 0, nested_c_comments);
+            block_comment_depth = next_depth;
+            if trailing_code {
+                run_start = None;
+            }
+            continue;
+        }
+        run_start = None;
     }
     run_start.unwrap_or(lines.len()).max(1)
 }
@@ -192,34 +228,159 @@ fn is_attribute(text: &str, language: &str) -> bool {
     }
 }
 
-fn is_dangling(text: &str, language: &str) -> bool {
-    if text.is_empty() || is_attribute(text, language) {
-        return true;
-    }
-    match language {
-        "python" => text.starts_with('#'),
-        "rust" | "typescript" | "tsx" | "javascript" | "jsx" => {
-            text.starts_with("//")
-                || text.starts_with("/*")
-                || text.starts_with("*/")
-                || text == "*"
-                || text.starts_with("* ")
+/// Advance C/Rust `/* ... */` block-comment state across one trimmed line and report whether
+/// non-comment code appears after the closing `*/` on the same line.
+fn scan_block_comment_line(text: &str, mut depth: usize, nested: bool) -> (usize, bool) {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    let mut trailing_code = false;
+    while i < bytes.len() {
+        if depth == 0 {
+            if bytes[i].is_ascii_whitespace() {
+                i += 1;
+                continue;
+            }
+            if bytes.get(i..i + 2) == Some(b"//") {
+                break;
+            }
+            if bytes.get(i..i + 2) == Some(b"/*") {
+                depth = 1;
+                i += 2;
+                continue;
+            }
+            trailing_code = true;
+            break;
         }
-        _ => false,
+        if nested && bytes.get(i..i + 2) == Some(b"/*") {
+            depth += 1;
+            i += 2;
+        } else if bytes.get(i..i + 2) == Some(b"*/") {
+            depth -= 1;
+            i += 2;
+        } else {
+            i += 1;
+        }
     }
+    (depth, trailing_code)
 }
 
-fn bracket_delta(text: &str) -> isize {
-    text.bytes().fold(0isize, |acc, b| match b {
-        b'(' | b'[' | b'{' => acc + 1,
-        b')' | b']' | b'}' => acc - 1,
-        _ => acc,
-    })
+/// Net bracket depth delta on a single attribute/decorator line, ignoring brackets inside
+/// string/char literals and trailing line comments.
+fn lexical_bracket_delta(text: &str, language: &str) -> isize {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    let mut delta = 0isize;
+    let is_rust = language == "rust";
+    let is_py = language == "python";
+    while i < bytes.len() {
+        let b = bytes[i];
+        if (is_py && b == b'#') || (!is_py && bytes.get(i..i + 2) == Some(b"//")) {
+            break;
+        }
+        if !is_py && bytes.get(i..i + 2) == Some(b"/*") {
+            i += 2;
+            while i + 1 < bytes.len() && bytes.get(i..i + 2) != Some(b"*/") {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if is_rust && b == b'r' && matches!(bytes.get(i + 1), Some(b'"' | b'#')) {
+            let mut hashes = 0usize;
+            let mut j = i + 1;
+            while bytes.get(j) == Some(&b'#') {
+                hashes += 1;
+                j += 1;
+            }
+            if bytes.get(j) == Some(&b'"') {
+                i = j + 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'"'
+                        && bytes.get(i + 1..).is_some_and(|rest| {
+                            rest.len() >= hashes && rest[..hashes].iter().all(|&c| c == b'#')
+                        })
+                    {
+                        i += 1 + hashes;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        if b == b'"'
+            || (!is_rust && b == b'\'')
+            || (is_rust && b == b'\'' && is_rust_char_lit(bytes, i))
+        {
+            let quote = b;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        match b {
+            b'(' | b'[' | b'{' => delta += 1,
+            b')' | b']' | b'}' => delta -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    delta
+}
+
+fn is_rust_char_lit(bytes: &[u8], i: usize) -> bool {
+    match bytes.get(i + 1) {
+        Some(b'\\') => bytes.get(i + 3) == Some(&b'\'') || bytes.get(i + 4) == Some(&b'\''),
+        Some(_) => bytes.get(i + 2) == Some(&b'\''),
+        None => false,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quoted_brackets_and_unstarred_block_comments_never_dangle() {
+        let rust_lines = [
+            "// src/attr.rs:1-12",
+            "pub fn ok() {}",
+            "#[cfg(all(",
+            "    feature = \"weird)\",",
+            "    unix,",
+            "))]",
+        ];
+        assert_eq!(trim_dangling(&rust_lines, "rust"), 2);
+
+        let block_comment_lines = [
+            "// src/doc.rs:1-8",
+            "pub fn ok() {}",
+            "/*",
+            "unstarred interior explanation line",
+            "still inside block comment",
+            "*/",
+        ];
+        assert_eq!(trim_dangling(&block_comment_lines, "rust"), 2);
+
+        let py_lines = [
+            "# app.py:1-8",
+            "def ok(): return 1",
+            "@route(",
+            "    path=')',",
+            "    methods=['GET'],",
+            ")",
+        ];
+        assert_eq!(trim_dangling(&py_lines, "python"), 2);
+    }
 
     fn rust_block() -> PackedBlock {
         let mut body = vec![

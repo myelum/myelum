@@ -170,8 +170,22 @@ pub(crate) fn run_report(args: &PackArgs, deadline: Instant) -> io::Result<PackR
         .saturating_sub(footer_reserve);
     let mut target_sections = Vec::new();
     let count = target_files.len();
-    for (index, (plan, file, changes)) in target_files.into_iter().enumerate() {
-        let allocated = target_units / (count - index);
+    let raw_estimates: Vec<usize> = target_files
+        .iter()
+        .map(|(_, file, _)| tokens::units(&file.source).saturating_add(64))
+        .collect();
+    let mut remaining_raw: usize = raw_estimates.iter().copied().sum();
+    for (index, ((plan, file, changes), raw_est)) in
+        target_files.into_iter().zip(raw_estimates).enumerate()
+    {
+        let equal = target_units / (count - index);
+        let allocated = if remaining_raw <= target_units {
+            target_units
+        } else {
+            let others_raw = remaining_raw.saturating_sub(raw_est);
+            target_units.saturating_sub(others_raw).max(equal)
+        };
+        remaining_raw = remaining_raw.saturating_sub(raw_est);
         let section = file.target(&plan, changes.as_ref(), args.skeleton, allocated)?;
         target_units =
             target_units.saturating_sub(budget::section_units(std::slice::from_ref(&section)));

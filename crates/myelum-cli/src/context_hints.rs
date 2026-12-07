@@ -22,6 +22,8 @@ pub(super) struct HintInput<'a> {
     pub since: Option<&'a str>,
     /// Files whose packed content was degraded or omitted.
     pub clipped_files: &'a [String],
+    /// Exact lens expand hints for folded/degraded targets (e.g. `--since` folded bodies).
+    pub lens_target_hints: &'a [String],
     pub code_full_tokens: usize,
     pub skeleton_full_tokens: usize,
 }
@@ -43,8 +45,15 @@ pub(super) fn expand_hints(packet: &Assembled, input: &HintInput<'_>) -> Vec<Str
             .iter()
             .filter(|path| seen.insert(path.as_str()))
             .take(MAX_READ_HINTS)
-            .map(|path| format!("myelum lens read {}", quote(path))),
+            .map(|path| format!("myelum lens read {} --from 1 --to 100", quote(path))),
     );
+    if !sections.code.budget_clipped && sections.code.truncated {
+        for hint in input.lens_target_hints.iter().take(MAX_READ_HINTS) {
+            if !hints.contains(hint) {
+                hints.push(hint.clone());
+            }
+        }
+    }
     if sections.pinned.truncated || sections.hot.truncated {
         hints.push(format!("myelum boot --budget {budget}"));
     }

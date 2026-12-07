@@ -7,8 +7,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use engram_lens::{
-    CallSiteLines, PackArgs, PackFormat, PackReport as LensPackReport, TargetSpec, estimate_tokens,
-    pack_in_process_detailed,
+    CallSiteLines, PackArgs, PackFormat, PackReport as LensPackReport, SectionCompleteness,
+    TargetSpec, estimate_tokens, pack_in_process_detailed,
 };
 
 const PACK_DEADLINE: Duration = Duration::from_secs(10);
@@ -33,6 +33,11 @@ pub(super) struct PackReport {
     pub text: String,
     pub degraded_targets: Vec<String>,
     pub omitted_callers: Vec<String>,
+    /// True when any target section was folded, clipped, or omitted (even without budget pressure,
+    /// e.g. `--since` folding unchanged functions).
+    pub targets_incomplete: bool,
+    /// Actionable expand hints from `engram-lens` for any folded/clipped/omitted targets.
+    pub target_hints: Vec<String>,
     pub folded_items: u64,
     pub raw_tokens: u64,
     /// Estimated size of the same pack without budget pressure (used to suggest a larger budget).
@@ -58,17 +63,22 @@ impl PackRequest<'_> {
     /// Budget too small to pack at all: still validate targets, then say so explicitly.
     fn omitted(&self, budget_tokens: usize) -> Result<PackReport, String> {
         let full = self.run(UNBOUNDED_TOKENS)?;
-        let degraded_targets = full
+        let degraded_targets: Vec<String> = full
             .targets
             .iter()
-            .filter(|s| !s.content.is_empty())
+            .filter(|s| s.raw_bytes > 0 || !s.content.is_empty())
             .map(|s| s.path.clone())
             .collect();
-        let omitted_callers = full
+        let omitted_callers: Vec<String> = full
             .callers
             .iter()
-            .filter(|s| !s.content.is_empty())
+            .filter(|s| s.raw_bytes > 0 || !s.content.is_empty())
             .map(|s| s.path.clone())
+            .collect();
+        let target_hints: Vec<String> = full
+            .targets
+            .iter()
+            .filter_map(|s| s.expand_hint.clone())
             .collect();
         let marker = format!("// [{} omitted: budget_tokens={budget_tokens}]", self.label);
         let text = if estimate_tokens(&marker) <= budget_tokens {
@@ -76,9 +86,12 @@ impl PackRequest<'_> {
         } else {
             String::new()
         };
+        let full_tokens = full.raw_tokens.max(estimate_tokens(full.text.trim_end()));
         Ok(PackReport {
-            full_tokens: estimate_tokens(full.text.trim_end()),
+            full_tokens,
             text,
+            targets_incomplete: !degraded_targets.is_empty(),
+            target_hints,
             degraded_targets,
             omitted_callers,
             folded_items: u64::try_from(full.folded_items).unwrap_or(u64::MAX),
@@ -123,6 +136,16 @@ fn from_detailed(detailed: LensPackReport) -> PackReport {
         .filter(|s| s.budget_degraded)
         .map(|s| s.path.clone())
         .collect();
+    let targets_incomplete = detailed
+        .targets
+        .iter()
+        .any(|s| s.completeness != SectionCompleteness::Full);
+    let target_hints: Vec<String> = detailed
+        .targets
+        .iter()
+        .filter(|s| s.completeness != SectionCompleteness::Full)
+        .filter_map(|s| s.expand_hint.clone())
+        .collect();
     let full_tokens = if degraded_targets.is_empty() && omitted_callers.is_empty() {
         emitted
     } else {
@@ -132,7 +155,7 @@ fn from_detailed(detailed: LensPackReport) -> PackReport {
             .iter()
             .map(|s| {
                 if s.budget_degraded {
-                    s.raw_tokens
+                    s.raw_tokens.saturating_add(16)
                 } else {
                     s.emitted_tokens
                 }
@@ -143,7 +166,7 @@ fn from_detailed(detailed: LensPackReport) -> PackReport {
             .iter()
             .map(|s| {
                 if s.budget_degraded {
-                    s.raw_tokens
+                    s.raw_tokens.saturating_add(16)
                 } else {
                     s.emitted_tokens
                 }
@@ -155,6 +178,8 @@ fn from_detailed(detailed: LensPackReport) -> PackReport {
         text,
         degraded_targets,
         omitted_callers,
+        targets_incomplete,
+        target_hints,
         folded_items: u64::try_from(detailed.folded_items).unwrap_or(u64::MAX),
         raw_tokens: u64::try_from(detailed.raw_tokens).unwrap_or(u64::MAX),
         full_tokens,

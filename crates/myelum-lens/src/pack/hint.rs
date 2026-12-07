@@ -76,13 +76,18 @@ pub(crate) fn pack_hint_upper_len(path: &str, expand: Expand<'_>) -> usize {
     pack_hint(path, expand, usize::MAX).len()
 }
 
-/// `engram-lens read <path> --from <from> --to <to>` for an inclusive 1-based line range.
+/// Default line ceiling of `engram-lens read`; hints never promise more lines than one page.
+const DEFAULT_READ_PAGE_LINES: usize = 100;
+
+/// `engram-lens read <path> --from <from> --to <to>` bounded to one default `read` page (<=100 lines).
 pub(crate) fn read_hint(path: &str, from: usize, to: usize) -> String {
     let from = from.max(1);
+    let page_end = to
+        .max(from)
+        .min(from.saturating_add(DEFAULT_READ_PAGE_LINES - 1));
     format!(
-        "{PROGRAM} read {} --from {from} --to {}",
+        "{PROGRAM} read {} --from {from} --to {page_end}",
         quote_path(path),
-        to.max(from)
     )
 }
 
@@ -131,7 +136,11 @@ mod tests {
         let many: Vec<usize> = (1000..1100).collect();
         assert_eq!(
             pack_hint("src/c.rs", Expand::Caller(&many), 0),
-            "engram-lens read src/c.rs --from 998 --to 1101"
+            "engram-lens read src/c.rs --from 998 --to 1097"
+        );
+        assert_eq!(
+            read_hint("README.md", 4, 269),
+            "engram-lens read README.md --from 4 --to 103"
         );
         assert_eq!(
             read_hint("it's.rs", 0, 0),

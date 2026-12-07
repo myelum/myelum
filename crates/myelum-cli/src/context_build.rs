@@ -183,6 +183,10 @@ fn build_tail(
     };
     if code_report.budget_clipped() {
         code.mark_budget_clipped();
+    } else if code_report.targets_incomplete && params.since.is_some() {
+        // `--since` intentionally folds unchanged target items; surface truncation cleanly
+        // without falsely attributing it to budget pressure.
+        code.truncated = true;
     }
     Ok(Tail {
         code,
@@ -203,9 +207,9 @@ fn context_hints(
         .specs
         .iter()
         .filter_map(|spec| {
-            let file = confine_existing_file(&spec.path, &inputs.root)?;
-            Some(match &spec.symbol {
-                Some(symbol) => format!("{file}:{symbol}"),
+            let (file, symbol) = resolve_target_spec(spec, &inputs.root).ok()?;
+            Some(match symbol {
+                Some(sym) => format!("{file}:{sym}"),
                 None => file,
             })
         })
@@ -227,6 +231,7 @@ fn context_hints(
             target_files: &inputs.target_files,
             since,
             clipped_files: &clipped_files,
+            lens_target_hints: &code.target_hints,
             code_full_tokens: code.full_tokens,
             skeleton_full_tokens: skeletons.full_tokens,
         },
@@ -288,18 +293,32 @@ fn parse_target_specs(raw_paths: &[String]) -> Result<Vec<TargetSpec>, String> {
         .collect()
 }
 
+/// Match `myelum-lens` literal-filename precedence so colon-containing paths deduplicate cleanly.
+fn resolve_target_spec(
+    spec: &TargetSpec,
+    canon_root: &Path,
+) -> Result<(String, Option<String>), String> {
+    if spec.symbol.is_some()
+        && let Some(raw_rel) = confine_existing_file(Path::new(&spec.raw), canon_root)
+    {
+        return Ok((raw_rel, None));
+    }
+    let rel = confine_existing_file(&spec.path, canon_root).ok_or_else(|| {
+        format!(
+            "target path '{}' does not exist inside root",
+            spec.raw.to_string_lossy()
+        )
+    })?;
+    Ok((rel, spec.symbol.clone()))
+}
+
 fn resolve_confined_targets(
     specs: &[TargetSpec],
     canon_root: &Path,
 ) -> Result<BTreeSet<String>, String> {
     let mut files = BTreeSet::new();
     for spec in specs {
-        let rel = confine_existing_file(&spec.path, canon_root).ok_or_else(|| {
-            format!(
-                "target path '{}' does not exist inside root",
-                spec.raw.to_string_lossy()
-            )
-        })?;
+        let (rel, _) = resolve_target_spec(spec, canon_root)?;
         files.insert(rel);
     }
     Ok(files)

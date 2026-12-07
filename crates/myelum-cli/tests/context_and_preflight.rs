@@ -817,7 +817,10 @@ fn truncation_is_surfaced_and_the_suggested_budget_actually_restores_the_target(
     assert_eq!(strings(&body["degraded_targets"]), ["src/big.rs"], "{body}");
     assert!(str_at(&body, "text").contains("clipped=code"), "{body}");
     let hints = strings(&body["expand_hints"]);
-    assert!(hints.contains(&"myelum lens read src/big.rs"), "{hints:?}");
+    assert!(
+        hints.contains(&"myelum lens read src/big.rs --from 1 --to 100"),
+        "{hints:?}"
+    );
     let rerun = hints
         .iter()
         .find(|h| h.starts_with("myelum context "))
