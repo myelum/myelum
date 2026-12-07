@@ -91,8 +91,9 @@ impl Lexer {
         if !continuing && let Some(after) = self.attribute_start(b) {
             (i, in_attr) = (after, true);
         }
-        // Last significant byte outside literals, for JS regex detection (0 = line start).
+        // Last significant byte outside literals and whether `/` starts a JS regex literal.
         let mut prev = 0u8;
+        let mut allow_regex = true;
         let mut escaped_eol = false;
         while i < b.len() {
             match self.open {
@@ -156,12 +157,24 @@ impl Lexer {
             kind = Kind::Code;
             if let Some(len) = self.string_start(b, i) {
                 i += len;
-            } else if c == b'/' && self.lang == Lang::Js && regex_allowed(prev) {
+                prev = b'"';
+                allow_regex = false;
+            } else if self.lang == Lang::Js && is_name_byte(c) {
+                let start = i;
+                while i < b.len() && is_name_byte(b[i]) {
+                    i += 1;
+                }
+                allow_regex = prev != b'.' && js_regex_keyword(&b[start..i]);
+                prev = b[i - 1];
+            } else if c == b'/' && self.lang == Lang::Js && allow_regex {
                 i = skip_regex(b, i);
+                prev = b'/';
+                allow_regex = false;
             } else {
+                allow_regex = regex_allowed(c);
+                prev = c;
                 i += 1;
             }
-            prev = c;
         }
         if let Open::Str {
             multiline: false, ..
@@ -307,7 +320,28 @@ fn char_literal_len(b: &[u8], i: usize) -> Option<usize> {
 
 /// A `/` after an operator, opener or line start begins a JS regex literal, not a division.
 fn regex_allowed(prev: u8) -> bool {
-    prev == 0 || b"(,=:[!&|?{};+-*%<>~^".contains(&prev)
+    prev == 0 || b"(,=:[!&|?{};+-*/%<>~^".contains(&prev)
+}
+
+/// JS keywords that introduce an expression, so a following `/` begins a regex literal.
+fn js_regex_keyword(word: &[u8]) -> bool {
+    matches!(
+        word,
+        b"return"
+            | b"case"
+            | b"throw"
+            | b"in"
+            | b"instanceof"
+            | b"typeof"
+            | b"void"
+            | b"delete"
+            | b"new"
+            | b"yield"
+            | b"await"
+            | b"of"
+            | b"else"
+            | b"do"
+    )
 }
 
 /// Skips a one-line JS regex literal; an unterminated one is treated as a lone `/`.
@@ -402,6 +436,25 @@ mod tests {
         assert_eq!(cut("typescript", &ts), 3);
         let regex = ["s = s.replace(/\\/*$/, '');", "@cache"];
         assert_eq!(cut("javascript", &regex), 2);
+        // Regex after keywords like `return` must not open a fake string and hide `/*`.
+        let kw_regex = [
+            "function f() {",
+            "  return /[\"]/ ; /*",
+            "  still inside comment",
+            "  more comment",
+        ];
+        assert_eq!(cut("javascript", &kw_regex), 2);
+        let kw_regex_closed = [
+            "function f() {",
+            "  return /* inline */ /[\"]/; /*",
+            "  comment body",
+            "  */",
+            "}",
+        ];
+        assert_eq!(cut("javascript", &kw_regex_closed), 6);
+        // Property named `return` still divides rather than starting a regex.
+        let prop_div = ["const x = obj.return / 2; /*", "inside comment"];
+        assert_eq!(cut("javascript", &prop_div), 1);
     }
 
     #[test]

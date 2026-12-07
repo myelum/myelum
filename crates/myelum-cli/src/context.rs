@@ -24,6 +24,7 @@ use myelum_core::scrub_home_paths;
 use serde_json::{Value, json};
 
 use crate::context_build::build_context_from_memory;
+use crate::context_format::confine_existing_file;
 use crate::context_ledger::check_budget;
 use crate::dispatch::{RuntimeContext, emit_cli_error};
 
@@ -135,22 +136,23 @@ fn emit_context_output(payload: &Value, as_json: bool, compact: bool) -> ExitCod
     }
 }
 
-/// File paths for `impact`: symbol suffixes stripped with the same literal-filename precedence
-/// packing uses, so an existing `a:foo` is that file and never its prefix `a`. Paths the memory
-/// contract cannot represent (it never indexes colon filenames) are left out rather than failing
-/// the whole query; duplicates are removed and order preserved.
+/// File paths for `impact`: resolved and root-confined with the same literal-filename
+/// precedence packing uses, so `./src/lib.rs` and absolute in-root paths normalize to
+/// `src/lib.rs` and an existing `a:foo` is never misattributed to `a`. Paths outside the root
+/// or unrepresentable by memory's contract (such as colon filenames) are left out; duplicates
+/// are removed and order preserved.
 pub fn impact_paths_for(root: &Path, raw_paths: &[String]) -> Vec<String> {
-    let canon_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let Ok(canon_root) = root.canonicalize() else {
+        return Vec::new();
+    };
     let mut seen = BTreeSet::new();
     raw_paths
         .iter()
-        .map(|raw| {
-            TargetSpec::from_str(raw)
-                .map(|spec| {
-                    let spec = spec.with_literal_precedence(&canon_root);
-                    spec.path.to_string_lossy().replace('\\', "/")
-                })
-                .unwrap_or_else(|_| raw.clone())
+        .filter_map(|raw| {
+            let spec = TargetSpec::from_str(raw)
+                .ok()?
+                .with_literal_precedence(&canon_root);
+            confine_existing_file(&spec.path, &canon_root)
         })
         .filter(|path| validate_relative_path(path, "paths").is_ok())
         .filter(|path| seen.insert(path.clone()))
@@ -237,6 +239,7 @@ fn memory_error_json(err: &engram::contract::DomainError) -> Value {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn impact_paths_resolve_colon_filenames_like_the_packer() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -251,5 +254,29 @@ mod tests {
         assert_eq!(impact_paths_for(root, &specs), ["a"]);
         let missing = ["a:bar".to_owned()];
         assert_eq!(impact_paths_for(root, &missing), ["a"]);
+    }
+
+    #[test]
+    fn impact_paths_normalize_dot_slash_and_absolute_in_root_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).expect("mkdir src");
+        let lib_file = root.join("src/lib.rs");
+        std::fs::write(&lib_file, "pub fn hi() {}\n").expect("write lib.rs");
+        let abs = lib_file.canonicalize().expect("canon lib");
+        let specs = [
+            "./src/lib.rs".to_owned(),
+            abs.to_string_lossy().into_owned(),
+            format!("{}:hi", abs.to_string_lossy()),
+        ];
+        assert_eq!(impact_paths_for(root, &specs), ["src/lib.rs"]);
+        // Paths outside the root are confined out.
+        let outside = tempfile::tempdir().expect("outside tempdir");
+        let esc_file = outside.path().join("secret.rs");
+        std::fs::write(&esc_file, "fn no() {}\n").expect("write secret");
+        assert_eq!(
+            impact_paths_for(root, &[esc_file.to_string_lossy().into_owned()]),
+            Vec::<String>::new()
+        );
     }
 }

@@ -64,7 +64,7 @@ pub(super) fn expand_hints(packet: &Assembled, input: &HintInput<'_>) -> Vec<Str
         hints.push(format!("myelum boot --budget {budget}"));
     }
     if sections.blast.truncated {
-        let paths: Vec<String> = input.target_files.iter().map(|p| quote(p)).collect();
+        let paths: Vec<String> = input.target_files.iter().map(|p| quote_path(p)).collect();
         hints.push(format!(
             "myelum impact --blast --budget 8000 {}",
             paths.join(" ")
@@ -106,7 +106,12 @@ fn suggested_budget(packet: &Assembled, input: &HintInput<'_>) -> usize {
 
 fn rerun_command(input: &HintInput<'_>, budget: usize) -> String {
     let mut parts = vec!["myelum context".to_owned()];
-    parts.extend(input.specs.iter().map(|s| format!("--path {}", quote(s))));
+    parts.extend(
+        input
+            .specs
+            .iter()
+            .map(|s| format!("--path {}", quote_path(s))),
+    );
     if let Some(rev) = input.since {
         parts.push(format!("--since {}", quote(rev)));
     }
@@ -114,10 +119,20 @@ fn rerun_command(input: &HintInput<'_>, budget: usize) -> String {
         input
             .companions
             .iter()
-            .map(|p| format!("--skeleton {}", quote(p))),
+            .map(|p| format!("--skeleton {}", quote_path(p))),
     );
     parts.push(format!("--budget {budget}"));
     parts.join(" ")
+}
+
+/// Quotes a path/spec argument and prefixes a leading `-` with `./` so Clap never parses it
+/// as an option flag.
+fn quote_path(raw: &str) -> String {
+    if raw.starts_with('-') {
+        quote(&format!("./{raw}"))
+    } else {
+        quote(raw)
+    }
 }
 
 /// POSIX single-quote anything outside a conservative safe set.
@@ -146,5 +161,9 @@ mod tests {
         assert_eq!(quote("my dir/a.rs"), "'my dir/a.rs'");
         assert_eq!(quote("a'b;rm.rs"), "'a'\\''b;rm.rs'");
         assert_eq!(quote(""), "''");
+        assert_eq!(quote_path("-a"), "./-a");
+        assert_eq!(quote_path("-a:foo"), "./-a:foo");
+        assert_eq!(quote_path("-my file.rs"), "'./-my file.rs'");
+        assert_eq!(quote_path("src/lib.rs"), "src/lib.rs");
     }
 }

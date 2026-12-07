@@ -310,6 +310,7 @@ fn find_last_single_colon_bytes(bytes: &[u8]) -> Option<usize> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn literal_colon_filenames_take_precedence_over_symbol_split() {
         let dir = tempfile::tempdir().unwrap();

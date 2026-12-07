@@ -1045,6 +1045,7 @@ fn oversized_and_empty_targets_are_named_and_recovered_without_impossible_reruns
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn colon_filenames_resolve_identically_for_impact_and_packing() {
     let tmp = TempDir::new().expect("tempdir");
@@ -1100,5 +1101,53 @@ fn colon_filenames_resolve_identically_for_impact_and_packing() {
     assert!(
         !pre["impact"].to_string().contains("\"path\":\"src/a\""),
         "{pre}"
+    );
+}
+
+#[test]
+fn dot_slash_and_absolute_paths_preserve_impact_and_leading_dash_rerun_hints_execute() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = make_data_dir(&tmp);
+    let repo = tmp.path().join("repo");
+    seed_repo_with_callers(&repo, &data_dir);
+
+    // `./src/core.rs` and absolute in-root path both keep blast-radius impact analysis.
+    let abs_core = repo.join("src/core.rs").canonicalize().expect("canon core");
+    for spec in [
+        "./src/core.rs".to_owned(),
+        abs_core.to_string_lossy().into_owned(),
+    ] {
+        let ctx = context_json(&repo, &data_dir, &["--path", &spec, "--budget", "4000"]);
+        assert_eq!(ctx["impact_ok"], true, "spec={spec}: {ctx}");
+        let blast = section_of(str_at(&ctx, "text"), "Blast Radius");
+        assert!(blast.contains("- src/core.rs: "), "spec={spec}: {blast}");
+        assert!(blast.contains("src/caller.rs"), "spec={spec}: {blast}");
+    }
+
+    // Leading-dash filename (`-a`) produces executable `--path ./-a` and `--skeleton ./-b` hints.
+    let big = (0..120)
+        .map(|i| format!("pub fn f_{i}() -> usize {{ {i} }}\n"))
+        .collect::<String>();
+    fs::write(repo.join("-a"), &big).expect("write -a");
+    fs::write(repo.join("-b"), "pub fn companion() -> usize { 1 }\n").expect("write -b");
+    let tight = context_json(
+        &repo,
+        &data_dir,
+        &["--path", "./-a", "--skeleton", "./-b", "--budget", "120"],
+    );
+    let hints = strings(&tight["expand_hints"]);
+    let rerun = hints
+        .iter()
+        .find(|h| h.starts_with("myelum context "))
+        .expect("context rerun hint");
+    assert!(rerun.contains("--path ./-a"), "{rerun}");
+    assert!(rerun.contains("--skeleton ./-b"), "{rerun}");
+    let args: Vec<&str> = rerun.split_whitespace().skip(1).collect();
+    let rerun_out = run_myelum(&repo, &data_dir, &args);
+    assert!(
+        rerun_out.status.success(),
+        "rerun failed: {}\nstderr={}",
+        rerun,
+        String::from_utf8_lossy(&rerun_out.stderr)
     );
 }
