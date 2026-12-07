@@ -280,7 +280,14 @@ fn pack_validation_error(
     if args.paths.is_empty() {
         return Some("--pack requires at least one --path".to_owned());
     }
-    validate_context_inputs(target_root, &args.paths, &[], budget_tokens).err()
+    validate_context_inputs(
+        target_root,
+        &args.paths,
+        &[],
+        budget_tokens,
+        args.since.as_deref(),
+    )
+    .err()
 }
 
 fn resolve_target_root(explicit: Option<&Path>) -> Result<PathBuf, String> {

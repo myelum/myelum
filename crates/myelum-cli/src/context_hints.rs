@@ -57,8 +57,12 @@ pub(super) fn expand_hints(packet: &Assembled, input: &HintInput<'_>) -> Vec<Str
     let need = suggested_budget(packet, input);
     let mut hints = Vec::new();
     // Past the ceiling no rerun can restore what was clipped, so the read pages below stand in.
-    if sections.any_budget_clipped() && need > packet.requested && need <= MAX_BUDGET {
-        hints.push(rerun_command(input, hint_root, need));
+    if sections.any_budget_clipped()
+        && need > packet.requested
+        && need <= MAX_BUDGET
+        && let Some(cmd) = rerun_command(input, hint_root, need)
+    {
+        hints.push(cmd);
     }
     let budget = need.min(MAX_BUDGET);
     let mut seen = BTreeSet::new();
@@ -205,7 +209,7 @@ fn suggested_budget(packet: &Assembled, input: &HintInput<'_>) -> usize {
     need.div_ceil(100).saturating_mul(100)
 }
 
-fn rerun_command(input: &HintInput<'_>, hint_root: Option<&str>, budget: usize) -> String {
+fn rerun_command(input: &HintInput<'_>, hint_root: Option<&str>, budget: usize) -> Option<String> {
     let mut parts = vec!["myelum context".to_owned()];
     if let Some(root) = hint_root {
         parts.push(format!("--root {}", quote_path(root)));
@@ -217,6 +221,9 @@ fn rerun_command(input: &HintInput<'_>, hint_root: Option<&str>, budget: usize) 
             .map(|s| format!("--path {}", quote_path(s))),
     );
     if let Some(rev) = input.since {
+        if myelum_core::detect_secret(rev).is_some() {
+            return None;
+        }
         parts.push(format!("--since {}", quote(rev)));
     }
     parts.extend(
@@ -226,7 +233,7 @@ fn rerun_command(input: &HintInput<'_>, hint_root: Option<&str>, budget: usize) 
             .map(|p| format!("--skeleton {}", quote_path(p))),
     );
     parts.push(format!("--budget {budget}"));
-    parts.join(" ")
+    Some(parts.join(" "))
 }
 
 /// Quotes a path/spec argument and prefixes a leading `-` with `./` so Clap never parses it
@@ -418,5 +425,35 @@ mod tests {
             Some("myelum memory init --root /tmp/other")
         );
         assert_eq!(memory_error_recovery_hint("secret_blocked", None), None);
+    }
+
+    #[test]
+    fn secret_since_revision_suppresses_rerun_hint() {
+        let empty_set = BTreeSet::new();
+        let empty_pages = BTreeMap::new();
+        let specs = vec!["src/core.rs".to_owned()];
+        assert_eq!(
+            rerun_command(
+                &HintInput {
+                    specs: &specs,
+                    companions: &empty_set,
+                    impact_paths: &specs,
+                    hint_root: &HintRoot::Local,
+                    blast_recoverable: false,
+                    boot_error_code: None,
+                    impact_error_code: None,
+                    impact_failed_codes: &[],
+                    since: Some(":/ghp_0123456789abcdef0123456789abcdef0123"),
+                    clipped_files: &[],
+                    lens_target_hints: &[],
+                    read_pages: &empty_pages,
+                    code_full_tokens: 0,
+                    skeleton_full_tokens: 0,
+                },
+                None,
+                1000
+            ),
+            None
+        );
     }
 }

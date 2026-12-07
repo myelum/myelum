@@ -95,8 +95,9 @@ pub(crate) fn validate_context_inputs(
     paths: &[String],
     skeletons: &[String],
     budget_tokens: usize,
+    since: Option<&str>,
 ) -> Result<(), String> {
-    resolve_inputs_raw(root, paths, skeletons, budget_tokens).map(|_| ())
+    resolve_inputs_raw(root, paths, skeletons, budget_tokens, since).map(|_| ())
 }
 
 fn resolve_inputs(params: &ContextBuildParams<'_>) -> Result<Inputs, String> {
@@ -105,6 +106,7 @@ fn resolve_inputs(params: &ContextBuildParams<'_>) -> Result<Inputs, String> {
         params.paths,
         params.skeletons,
         params.budget_tokens,
+        params.since,
     )
 }
 
@@ -113,8 +115,12 @@ fn resolve_inputs_raw(
     raw_paths: &[String],
     raw_skeletons: &[String],
     budget_tokens: usize,
+    since: Option<&str>,
 ) -> Result<Inputs, String> {
     check_budget(budget_tokens)?;
+    if since.is_some_and(|rev| detect_secret(rev).is_some()) {
+        return Err("--since revision rejected by secret screening".to_owned());
+    }
     let root = raw_root.canonicalize().map_err(|e| {
         format!(
             "failed to canonicalize root {}: {e}",

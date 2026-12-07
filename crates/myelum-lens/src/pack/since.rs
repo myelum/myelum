@@ -145,6 +145,12 @@ fn validate_rev(rev: &str) -> io::Result<()> {
             "--since revision cannot contain whitespace or control characters",
         ));
     }
+    if myelum_core::detect_secret(rev).is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--since revision rejected by secret screening",
+        ));
+    }
     Ok(())
 }
 
@@ -322,6 +328,7 @@ mod tests {
         assert!(validate_rev("-n").is_err());
         assert!(validate_rev("").is_err());
         assert!(validate_rev("HEAD main").is_err());
+        assert!(validate_rev(":/ghp_0123456789abcdef0123456789abcdef0123").is_err());
     }
 
     #[test]

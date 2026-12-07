@@ -2035,7 +2035,46 @@ timeout_ms = 2000
     assert_eq!(sec_pack_json["packed"]["ok"], false, "{sec_pack_json}");
     assert_eq!(sec_pack_json["sockets_dialed"], 0, "{sec_pack_json}");
 
-    // 2. Runtime packing failure (bad `--since` rev) ALSO sets top-level ok=false and exits non-zero.
+    // 2. Runtime packing failure (bad `--since` rev) ALSO sets top-level ok=false and exits non-zero,
+    // and a secret-bearing `--since` rev is rejected fail-closed before dialing reflex.
+    let secret_rev = format!(":/{secret}");
+    let hits_before_rev = hits.load(Ordering::SeqCst);
+    let sec_rev_pre = run_online(&[
+        "preflight",
+        "--pack",
+        "--path",
+        "src/ok.rs",
+        "--since",
+        &secret_rev,
+    ]);
+    assert!(
+        !sec_rev_pre.status.success(),
+        "secret --since must fail closed"
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        hits_before_rev,
+        "secret --since must not dial reflex"
+    );
+    assert!(
+        !String::from_utf8_lossy(&sec_rev_pre.stdout).contains(secret),
+        "secret --since leaked to stdout"
+    );
+    assert!(
+        !String::from_utf8_lossy(&sec_rev_pre.stderr).contains(secret),
+        "secret --since leaked to stderr"
+    );
+    let sec_rev_ctx = run_myelum(
+        &repo,
+        &data_dir,
+        &["context", "--path", "src/ok.rs", "--since", &secret_rev],
+    );
+    assert!(
+        !sec_rev_ctx.status.success(),
+        "context must reject secret --since"
+    );
+    assert!(!String::from_utf8_lossy(&sec_rev_ctx.stderr).contains(secret));
+
     let bad_since = run_myelum(
         &repo,
         &data_dir,

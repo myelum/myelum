@@ -76,10 +76,7 @@ pub struct ContextBuildParams<'a> {
 /// Run `myelum context` in-process using one shared strict read-only ledger open.
 pub fn run(subargs: &[OsString], ctx: &RuntimeContext) -> ExitCode {
     let started = Instant::now();
-    let mut argv = Vec::with_capacity(subargs.len() + 1);
-    argv.push(OsString::from("myelum context"));
-    argv.extend(subargs.iter().cloned());
-
+    let argv = std::iter::once(OsString::from("myelum context")).chain(subargs.iter().cloned());
     let args = match ContextArgs::try_parse_from(argv) {
         Ok(parsed) => parsed,
         Err(err) => {
@@ -94,9 +91,13 @@ pub fn run(subargs: &[OsString], ctx: &RuntimeContext) -> ExitCode {
     let budget_tokens = args
         .budget
         .unwrap_or(ctx.loaded.config.default_budget_tokens);
-    if let Err(err) =
-        validate_context_inputs(&target_root, &args.paths, &args.skeletons, budget_tokens)
-    {
+    if let Err(err) = validate_context_inputs(
+        &target_root,
+        &args.paths,
+        &args.skeletons,
+        budget_tokens,
+        args.since.as_deref(),
+    ) {
         return emit_cli_error(&err);
     }
     let impact_paths = impact_paths_for(&target_root, &args.paths);
