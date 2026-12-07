@@ -27,6 +27,6 @@ debug = 0
 [profile.release]
 lto = "thin"
 codegen-units = 1
-debug = "line-tables-only"
-strip = "none"
+debug = 0
+strip = "symbols"
 panic = "unwind"
