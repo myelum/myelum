@@ -816,3 +816,381 @@ fn config_show_offline_reason_tilde_init_and_doctor_sqlite_error() {
     assert_eq!(doc_json["sqlite"]["status"], "error");
     assert_eq!(doc_json["sqlite"]["ok"], false);
 }
+
+#[test]
+fn myelum_toml_reflex_never_leaks_custom_api_key_in_doctor_config_or_errors() {
+    let tmp = TempDir::new().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    let data_dir = make_data_dir(&tmp);
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    init_git_repo(&repo);
+
+    let secret_val = "super-secret-work-token-never-print-987654";
+    fs::write(
+        repo.join("myelum.toml"),
+        r#"
+offline = false
+[reflex]
+enabled = true
+provider = "openai-compatible"
+base_url = "https://gateway.corp.example/v1"
+allow_custom_base_url = true
+decision_model = "gpt-6-luna"
+extract_model = "gpt-6-luna"
+api_key_env = "MYELUM_TEST_WORK_KEY"
+timeout_ms = 4500
+"#,
+    )
+    .expect("write myelum.toml");
+
+    let run_with_secret = |args: &[&str]| -> Output {
+        Command::new(myelum_bin())
+            .current_dir(&repo)
+            .args(args)
+            .env("ENGRAM_DATA_DIR", &data_dir)
+            .env("HOME", &data_dir)
+            .env("MYELUM_TEST_WORK_KEY", secret_val)
+            .env_remove("MYELUM_OFFLINE")
+            .env_remove("DECIDE_OFFLINE")
+            .env_remove("ENGRAM_RERANK_OFFLINE")
+            .env_remove("MYELUM_NO_REFLEX")
+            .stdin(Stdio::null())
+            .output()
+            .expect("spawn myelum")
+    };
+
+    let show = run_with_secret(&["config", "show"]);
+    assert!(show.status.success());
+    let show_json = parse_stdout_json(&show);
+    assert_eq!(
+        show_json["effective"]["reflex"]["provider"],
+        "openai-compatible"
+    );
+    assert_eq!(
+        show_json["effective"]["reflex"]["decision_model"],
+        "gpt-6-luna"
+    );
+    assert_eq!(
+        show_json["effective"]["reflex"]["extract_model"],
+        "gpt-6-luna"
+    );
+    assert_eq!(
+        show_json["effective"]["reflex"]["base_url"],
+        "https://gateway.corp.example/v1"
+    );
+    assert_eq!(
+        show_json["effective"]["reflex"]["api_key_env"],
+        "MYELUM_TEST_WORK_KEY"
+    );
+    assert_eq!(show_json["effective"]["reflex"]["api_key_present"], true);
+
+    let show_human = run_with_secret(&["config", "show", "--human"]);
+    assert!(show_human.status.success());
+
+    let doc_json_out = run_with_secret(&["doctor", "--json"]);
+    assert!(doc_json_out.status.success());
+    let doc_json = parse_stdout_json(&doc_json_out);
+    assert_eq!(doc_json["reflex"]["api_key_env"], "MYELUM_TEST_WORK_KEY");
+    assert_eq!(doc_json["reflex"]["api_key_present"], true);
+
+    let doc_human = run_with_secret(&["doctor"]);
+    assert!(doc_human.status.success());
+
+    let offline_pf = run_with_secret(&["--offline", "preflight", "--brief", "secret leak check"]);
+    assert!(offline_pf.status.success());
+
+    for out in [&show, &show_human, &doc_json_out, &doc_human, &offline_pf] {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stdout.contains(secret_val), "secret leaked to stdout!");
+        assert!(!stderr.contains(secret_val), "secret leaked to stderr!");
+    }
+
+    // Pasted secret in api_key_env fails closed with exit code 2.
+    let bad_cfg = tmp.path().join("pasted-secret.toml");
+    fs::write(&bad_cfg, "[reflex]\napi_key_env = \"sk-proj-secret123\"\n").expect("write bad cfg");
+    let bad = run_myelum(
+        &repo,
+        &data_dir,
+        &[
+            "--config",
+            bad_cfg.to_str().expect("utf8"),
+            "config",
+            "show",
+        ],
+    );
+    assert_eq!(bad.status.code(), Some(2));
+    let bad_err = parse_stderr_json(&bad);
+    assert_eq!(bad_err["ok"], false);
+    assert!(
+        bad_err["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("never a raw secret"),
+        "expected secret rejection error: {bad_err}"
+    );
+}
+
+#[cfg(feature = "reflex")]
+fn parse_content_length(headers: &str) -> usize {
+    headers
+        .lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().parse().unwrap_or(0))
+        })
+        .unwrap_or(0)
+}
+
+#[cfg(feature = "reflex")]
+fn build_mock_compat_content(req_body: &Value) -> String {
+    if req_body["response_format"]["type"] == "json_schema" {
+        return serde_json::json!({
+            "error_code": "E0308",
+            "primary_file": "src/lib.rs",
+            "line_number": 2,
+            "failing_test": "tests::alpha"
+        })
+        .to_string();
+    }
+    let user_msg = req_body["messages"][1]["content"].as_str().unwrap_or("");
+    let q_json = user_msg.split("Questions:\n").nth(1).unwrap_or("[]");
+    let specs: Vec<Value> = serde_json::from_str(q_json).unwrap_or_default();
+    let answers: Vec<Value> = specs
+        .iter()
+        .map(|q| {
+            let id = q["id"].as_u64().unwrap_or(0);
+            match q["kind"].as_str().unwrap_or("") {
+                "yes_no" => serde_json::json!({ "id": id, "yes": false, "prob": 0.95 }),
+                "score" => serde_json::json!({ "id": id, "score": 2.4 }),
+                _ => serde_json::json!({ "id": id }),
+            }
+        })
+        .collect();
+    serde_json::json!({ "answers": answers }).to_string()
+}
+
+#[cfg(feature = "reflex")]
+fn handle_mock_compat_connection(
+    mut stream: std::net::TcpStream,
+    hits: &std::sync::atomic::AtomicUsize,
+    auths: &std::sync::Mutex<Vec<Option<String>>>,
+) {
+    use std::io::Read;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut header_end = None;
+    let mut content_len = 0usize;
+    while let Ok(n) = stream.read(&mut chunk) {
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if header_end.is_none()
+            && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+        {
+            header_end = Some(pos + 4);
+            content_len = parse_content_length(&String::from_utf8_lossy(&buf[..pos]));
+        }
+        if let Some(end) = header_end
+            && buf.len() >= end + content_len
+        {
+            break;
+        }
+    }
+    let end = header_end.unwrap_or(buf.len());
+    let head = String::from_utf8_lossy(&buf[..end]);
+    let auth = head.lines().find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        k.eq_ignore_ascii_case("authorization")
+            .then(|| v.trim().to_owned())
+    });
+    if let Ok(mut g) = auths.lock() {
+        g.push(auth);
+    }
+    hits.fetch_add(1, Ordering::SeqCst);
+
+    let req_body: Value =
+        serde_json::from_slice(&buf[end..buf.len().min(end + content_len)]).unwrap_or(Value::Null);
+    let model = req_body["model"]
+        .as_str()
+        .unwrap_or("local-model")
+        .to_owned();
+    let content = build_mock_compat_content(&req_body);
+    let resp_body = serde_json::json!({
+        "id": "chatcmpl-cli",
+        "model": model,
+        "choices": [{ "index": 0, "message": { "role": "assistant", "content": content } }],
+        "usage": { "prompt_tokens": 80 }
+    })
+    .to_string();
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+        resp_body.len()
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+}
+
+#[cfg(feature = "reflex")]
+#[test]
+fn myelum_toml_reflex_drives_preflight_route_and_extract_against_mock_server() {
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::thread;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().expect("addr").port();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let auths = Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
+    let hits_bg = Arc::clone(&hits);
+    let auths_bg = Arc::clone(&auths);
+
+    let _srv = thread::spawn(move || {
+        for _ in 0..4 {
+            let Ok((stream, _)) = listener.accept() else {
+                break;
+            };
+            handle_mock_compat_connection(stream, &hits_bg, &auths_bg);
+        }
+    });
+
+    let tmp = TempDir::new().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    let data_dir = make_data_dir(&tmp);
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    init_git_repo(&repo);
+    assert!(
+        run_myelum(&repo, &data_dir, &["admin", "init"])
+            .status
+            .success()
+    );
+    assert!(
+        run_myelum(
+            &repo,
+            &data_dir,
+            &[
+                "remember",
+                "--kind",
+                "decision",
+                "--title",
+                "Alpha invariant",
+                "--text",
+                "Keep alpha pure and deterministic.",
+            ],
+        )
+        .status
+        .success()
+    );
+
+    let secret_val = "cli-mock-byok-secret-value-777";
+    fs::write(
+        repo.join("myelum.toml"),
+        format!(
+            r#"
+offline = false
+[reflex]
+enabled = true
+provider = "openai-compatible"
+base_url = "http://127.0.0.1:{port}/v1"
+decision_model = "local-model-v1"
+extract_model = "local-extract-v1"
+api_key_env = "MYELUM_TEST_WORK_KEY"
+timeout_ms = 4000
+"#
+        ),
+    )
+    .expect("write myelum.toml");
+
+    let run_cli = |args: &[&str]| -> Output {
+        Command::new(myelum_bin())
+            .current_dir(&repo)
+            .args(args)
+            .env("ENGRAM_DATA_DIR", &data_dir)
+            .env("HOME", &data_dir)
+            .env("MYELUM_TEST_WORK_KEY", secret_val)
+            .env_remove("MYELUM_OFFLINE")
+            .env_remove("DECIDE_OFFLINE")
+            .env_remove("ENGRAM_RERANK_OFFLINE")
+            .env_remove("MYELUM_NO_REFLEX")
+            .env_remove("DECIDE_BASE_URL")
+            .env_remove("DECIDE_ROUTE_MODEL")
+            .env_remove("DECIDE_EXTRACT_MODEL")
+            .stdin(Stdio::null())
+            .output()
+            .expect("spawn myelum")
+    };
+
+    // 1. `myelum preflight` uses [reflex] from myelum.toml!
+    let pf = run_cli(&[
+        "preflight",
+        "--brief",
+        "update alpha function",
+        "--path",
+        "src/lib.rs",
+    ]);
+    assert!(
+        pf.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&pf.stderr)
+    );
+    let pf_json = parse_stdout_json(&pf);
+    assert_eq!(pf_json["sockets_dialed"], 1);
+    assert_eq!(pf_json["route"]["backend"], "openai_compatible");
+    assert_eq!(pf_json["route"]["model"], "local-model-v1");
+
+    // 2. `myelum route` uses [reflex] from myelum.toml!
+    let rt = run_cli(&["route", "--brief", "update alpha function"]);
+    assert!(
+        rt.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&rt.stderr)
+    );
+    let rt_json = parse_stdout_json(&rt);
+    assert_eq!(rt_json["backend"], "openai_compatible");
+    assert_eq!(rt_json["model"], "local-model-v1");
+
+    // 3. `myelum extract` uses `extract_model` from myelum.toml!
+    let ext = run_cli(&[
+        "extract",
+        "--schema",
+        "failure.v1",
+        "--input",
+        "error[E0308]: mismatched types in src/lib.rs:2",
+    ]);
+    assert!(
+        ext.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&ext.stderr)
+    );
+    let ext_json = parse_stdout_json(&ext);
+    assert_eq!(ext_json["backend"], "openai_compatible");
+    assert_eq!(ext_json["model"], "local-extract-v1");
+
+    assert_eq!(hits.load(Ordering::SeqCst), 3);
+    let seen_auths = auths.lock().expect("lock");
+    assert_eq!(seen_auths.len(), 3);
+    for a in seen_auths.iter() {
+        assert_eq!(a.as_deref(), Some("Bearer cli-mock-byok-secret-value-777"));
+    }
+    for out in [&pf, &rt, &ext] {
+        assert!(!String::from_utf8_lossy(&out.stdout).contains(secret_val));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains(secret_val));
+    }
+
+    // 4. `.engram/no-egress` blocks even loopback mock server (0 additional requests)!
+    fs::create_dir_all(repo.join(".engram")).expect("mkdir .engram");
+    fs::write(repo.join(".engram/no-egress"), "").expect("write no-egress");
+    let blocked_pf = run_cli(&["preflight", "--brief", "must stay offline"]);
+    assert!(blocked_pf.status.success());
+    let blocked_json = parse_stdout_json(&blocked_pf);
+    assert_eq!(blocked_json["offline"], true);
+    assert_eq!(blocked_json["sockets_dialed"], 0);
+    assert_eq!(hits.load(Ordering::SeqCst), 3);
+}

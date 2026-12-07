@@ -19,6 +19,7 @@ use myelum_core::{
 use serde_json::{Value, json};
 
 use crate::dispatch::{RuntimeContext, emit_cli_error};
+use crate::reflex_bridge::reflex_status_json;
 
 #[derive(Debug, Parser)]
 #[command(name = "myelum config", about = "Inspect or initialize myelum.toml")]
@@ -88,6 +89,7 @@ fn show_config(ctx: &RuntimeContext, human: bool) -> ExitCode {
         .as_ref()
         .map(|p| scrub_home_paths(&p.display().to_string()));
     let reasons = ctx.offline_reasons();
+    let reflex = reflex_status_json(ctx);
 
     if human {
         let mut out = io::stdout().lock();
@@ -115,6 +117,16 @@ fn show_config(ctx: &RuntimeContext, human: bool) -> ExitCode {
             "  preflight_timeout_ms: {}",
             ctx.loaded.config.preflight_timeout_ms
         );
+        let _ = writeln!(
+            out,
+            "  reflex: provider={} decision_model={} extract_model={} base_url={} api_key_env={} api_key_present={}",
+            reflex["provider"].as_str().unwrap_or("none"),
+            reflex["decision_model"].as_str().unwrap_or("none"),
+            reflex["extract_model"].as_str().unwrap_or("none"),
+            reflex["base_url"].as_str().unwrap_or("none"),
+            reflex["api_key_env"].as_str().unwrap_or("none"),
+            reflex["api_key_present"].as_bool().unwrap_or(false),
+        );
         return ExitCode::SUCCESS;
     }
 
@@ -129,6 +141,7 @@ fn show_config(ctx: &RuntimeContext, human: bool) -> ExitCode {
             "visual_enabled": ctx.effective_visual_enabled(),
             "default_budget_tokens": ctx.loaded.config.default_budget_tokens,
             "preflight_timeout_ms": ctx.loaded.config.preflight_timeout_ms,
+            "reflex": reflex,
         },
         "offline_reasons": reasons,
     });
@@ -207,6 +220,8 @@ pub fn run_doctor(subargs: &[OsString], ctx: &RuntimeContext) -> ExitCode {
         .as_ref()
         .map(|p| scrub_home_paths(&p.display().to_string()));
 
+    let reflex = reflex_status_json(ctx);
+
     let report = json!({
         "ok": sqlite_ok,
         "version": env!("CARGO_PKG_VERSION"),
@@ -223,6 +238,7 @@ pub fn run_doctor(subargs: &[OsString], ctx: &RuntimeContext) -> ExitCode {
             "default_budget_tokens": ctx.loaded.config.default_budget_tokens,
             "preflight_timeout_ms": ctx.loaded.config.preflight_timeout_ms,
         },
+        "reflex": reflex,
         "egress": {
             "sentinel": sentinel_json,
             "env_offline_reason": env_offline,
@@ -285,6 +301,20 @@ fn print_doctor_human(
         report["config"]["source_path"]
             .as_str()
             .unwrap_or("<defaults>")
+    );
+    let _ = writeln!(
+        out,
+        "  reflex:   provider={} decision_model={} extract_model={} base_url={} api_key_env={} api_key_present={}",
+        report["reflex"]["provider"].as_str().unwrap_or("none"),
+        report["reflex"]["decision_model"]
+            .as_str()
+            .unwrap_or("none"),
+        report["reflex"]["extract_model"].as_str().unwrap_or("none"),
+        report["reflex"]["base_url"].as_str().unwrap_or("none"),
+        report["reflex"]["api_key_env"].as_str().unwrap_or("none"),
+        report["reflex"]["api_key_present"]
+            .as_bool()
+            .unwrap_or(false),
     );
     let _ = writeln!(
         out,

@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! `engram_reflex` — Fast, zero-unsafe System-1 Decisions API client and workflows.
+//! `engram_reflex`: Fast, zero-unsafe System-1 Decisions API client and workflows.
 //!
 //! Exposes a clean library surface (`Config`, `Client`, `Question`, `DecisionRequest`,
 //! `DecisionResponse`, `Answer`, and workflows `rerank_engram`, `triage_memory`,
@@ -24,6 +24,7 @@ pub mod extract_offline;
 mod extract_pr_offline;
 pub mod extract_schema;
 pub mod media;
+pub mod openai_compat;
 pub mod param_profiles;
 pub mod rerank;
 pub mod route;
@@ -54,13 +55,17 @@ pub use batch_preflight::{
 pub use client::{Client, FailoverDecision, GEMINI_URL, OPENROUTER_URL};
 pub use config::{
     Config, DECIDE_BASE_URL_ENV, DECIDE_OFFLINE_ENV, DEFAULT_CONFIG_PATH, DEFAULT_SECRETS_FILE,
-    ENGRAM_RERANK_OFFLINE_ENV, NO_EGRESS_SENTINEL, Provider, SentinelCheck,
-    check_no_egress_sentinel, find_no_egress_sentinel, is_offline_env, is_truthy_flag,
-    offline_env_reason_with_env, validate_base_url,
+    ENGRAM_RERANK_OFFLINE_ENV, NO_EGRESS_SENTINEL, OPENAI_COMPAT_DEFAULT_BASE_URL, Provider,
+    SentinelCheck, apply_myelum_reflex_overrides, check_no_egress_sentinel,
+    effective_api_key_env_for_config, effective_base_url_for_config, find_no_egress_sentinel,
+    has_api_key_configured, is_offline_env, is_truthy_flag, offline_env_reason_with_env,
+    validate_base_url,
 };
 pub use egress::{
     DECIDE_ALLOW_CUSTOM_BASE_URL_ENV, DECIDE_CUSTOM_API_KEY_ENV, ParsedUrl, is_custom_gateway_url,
-    is_loopback_host, is_trusted_openrouter_host, parse_http_url, validate_base_url_with_policy,
+    is_loopback_host, is_trusted_openai_compat_host, is_trusted_openai_host,
+    is_trusted_openrouter_host, parse_http_url, validate_base_url_with_policy,
+    validate_openai_compat_base_url,
 };
 pub use envelope::{
     ENGRAM_ENVELOPE_VERSION, is_protected_memory, is_protected_tag, validate_engram_envelope,
@@ -72,6 +77,7 @@ pub use extract::{
 };
 pub use extract_offline::{extract_failure_v1_offline, extract_pr_v1_offline, strip_ansi};
 pub use media::{ContentBlock, MAX_MEDIA_BYTES, MAX_PDF_BYTES, build_media_block};
+pub use openai_compat::{derive_openai_compat_chat_url, is_no_temperature_model};
 pub use param_profiles::{
     DECIDE_EXTRACT_MODEL_ENV, DECIDE_RERANK_MODEL_ENV, DECIDE_ROUTE_MODEL_ENV,
     DEFAULT_EXTRACT_FALLBACK_MODEL, DEFAULT_EXTRACT_MODEL, DEFAULT_RERANK_FALLBACK_MODEL,
@@ -94,8 +100,9 @@ pub use route_offline::{
     load_playbooks, load_roles_catalog, score_playbooks_offline, select_mcp_profile,
 };
 pub use secret::{
-    SecretString, expand_tilde, expand_tilde_with_env, load_api_key, redact_secrets,
-    scrub_home_paths, scrub_home_paths_with_env,
+    SecretString, expand_tilde, expand_tilde_with_env, has_named_api_key, load_api_key,
+    load_named_api_key, load_named_api_key_with_env, redact_secrets, scrub_home_paths,
+    scrub_home_paths_with_env,
 };
 pub use types::{
     Answer, AnswerValue, DecisionRequest, DecisionResponse, Question, normalize_questions,
@@ -116,6 +123,18 @@ where
     I: IntoIterator<Item = T>,
     T: Into<std::ffi::OsString> + Clone,
 {
+    run_cli_from_args_with_overrides(args, None)
+}
+
+/// Run the `decide` CLI in-process with optional `myelum.toml` `[reflex]` overrides.
+pub fn run_cli_from_args_with_overrides<I, T>(
+    args: I,
+    reflex_overrides: Option<&myelum_core::ReflexConfig>,
+) -> std::process::ExitCode
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
     use clap::Parser as _;
     use serde_json::json;
     use std::process::ExitCode;
@@ -131,7 +150,7 @@ where
         parsed.command,
         cli::Commands::RerankEngram { .. } | cli::Commands::Extract(_)
     );
-    match cli::execute_cli(&parsed, None) {
+    match cli::execute_cli_with_overrides(&parsed, None, reflex_overrides) {
         Ok((payload, code)) => {
             println!("{}", cli_io::format_json(&payload, parsed.compact));
             if code == 0 {

@@ -80,7 +80,7 @@ myelum config init
 myelum config init --path ~/.config/myelum/config.toml
 ```
 
-Pass `--force` to overwrite an existing file. The starter template looks like this:
+Pass `--force` to overwrite an existing file. The starter template includes commented plug-and-play recipes under `[reflex]` for OpenRouter ZDR, BYOK OpenAI / OpenRouter Chat / work HTTPS gateways, local hosted Ollama / `llama-server` / vLLM, and air-gapped offline mode:
 
 ```toml
 # myelum workspace configuration
@@ -90,14 +90,19 @@ preflight_timeout_ms = 1500
 
 [reflex]
 enabled = true
+# provider = "openai-compatible"
+# base_url = "https://api.openai.com/v1"
+# decision_model = "gpt-4o-mini"
+# extract_model = "gpt-4o-mini"
+# api_key_env = "OPENAI_API_KEY"
 
 [visual]
 enabled = false
 ```
 
-The parser is strict: it rejects duplicate keys, duplicate sections, unknown keys or sections, non-boolean/non-integer types, and out-of-range values (`default_budget_tokens` must be `128..=100000`; `preflight_timeout_ms` must be `1..=120000`).
+The parser is strict: it rejects duplicate keys, duplicate sections, unknown keys or sections, non-boolean/non-integer types, pasted raw secrets in `api_key_env`, non-loopback plaintext `http://` URLs, URLs with credentials (`user:pass@`), and out-of-range values (`default_budget_tokens` must be `128..=100000`; `preflight_timeout_ms` must be `1..=120000`; `reflex.timeout_ms` must be `100..=120000`).
 
-Inspect the effective merged configuration (including active environment and sentinel overrides):
+Inspect the effective merged configuration (including active `[reflex]` provider, models, base URL, `api_key_env`, boolean `api_key_present`, and offline reasons; secret values are never printed):
 
 ```sh
 myelum config show --human
@@ -127,21 +132,79 @@ You can enforce zero-egress mode at any scope. All of these block outbound netwo
 - **Config file**: Set `offline = true` in `myelum.toml` or `~/.config/myelum/config.toml`.
 - **Disable Reflex completely at runtime**: Set `MYELUM_NO_REFLEX=1`, pass `--no-reflex`, or set `[reflex] enabled = false`.
 
-### Optional Reflex Provider Configuration
+### Provider-Agnostic `[reflex]` Configuration (BYOK, Work Gateways, Local Hosted)
 
-When using online Reflex workflows (`route`, `rerank`, `extract`, `batch-preflight`, `visual-check`), API keys are read from environment variables (`OPENROUTER_API_KEY` for OpenRouter text models, `GEMINI_API_KEY` for opt-in `visual-check`) or from `~/.config/secrets/ai-keys.env`.
+All Reflex workflows (`preflight`, `route`, `rerank`, `batch-preflight`, `extract`) can be configured in a single `myelum.toml` or `~/.config/myelum/config.toml` file under `[reflex]`, while remaining 100% backward-compatible with `~/.config/decide/config.json` and `DECIDE_*` environment variables (precedence: explicit `decide --config <json>` or `DECIDE_*` env > `myelum.toml` `[reflex]` > `~/.config/decide/config.json` > defaults).
 
-You can optionally customize Reflex models or timeouts in `~/.config/decide/config.json` (or point `DECIDE_CONFIG` to a JSON file):
+#### Recipe 1: Default OpenRouter ZDR
 
-```json
-{
-  "default_text_provider": "openrouter",
-  "default_text_model": "perplexity/pplx-decider-v1.3:free",
-  "paid_text_model": "liquid/d1.3-ultra",
-  "timeout_ms": 5000,
-  "offline": false
-}
+Uses `OPENROUTER_API_KEY` from the environment or `~/.config/secrets/ai-keys.env`:
+
+```toml
+[reflex]
+enabled = true
+provider = "openrouter"
+decision_model = "liquid/d1.3-ultra"
+extract_model = "openai/gpt-6-luna"
 ```
+
+#### Recipe 2: OpenAI BYOK or OpenRouter Chat (Single Model for Decisions + Extract)
+
+```toml
+[reflex]
+enabled = true
+provider = "openai-compatible"
+base_url = "https://api.openai.com/v1"
+decision_model = "gpt-4o-mini"
+extract_model = "gpt-4o-mini"
+api_key_env = "OPENAI_API_KEY"
+timeout_ms = 4000
+```
+
+To use a single OpenRouter Chat model (such as `openai/gpt-6-luna`) for both decisions and extraction:
+
+```toml
+[reflex]
+enabled = true
+provider = "openai-compatible"
+base_url = "https://openrouter.ai/api/v1"
+decision_model = "openai/gpt-6-luna"
+extract_model = "openai/gpt-6-luna"
+api_key_env = "OPENROUTER_API_KEY"
+```
+
+#### Recipe 3: Corporate / LiteLLM / Copilot-Compatible HTTPS Gateway
+
+Custom remote HTTPS gateways require explicit opt-in (`allow_custom_base_url = true`) and an environment variable name in `api_key_env` (never paste a raw secret into `myelum.toml`):
+
+```toml
+[reflex]
+enabled = true
+provider = "openai-compatible"
+base_url = "https://llm-gateway.corp.example/v1"
+allow_custom_base_url = true
+decision_model = "gpt-4o-mini"
+extract_model = "gpt-4o-mini"
+api_key_env = "WORK_AI_KEY"
+timeout_ms = 5000
+```
+
+#### Recipe 4: Local Hosted Ollama / `llama-server` / vLLM (Keyless Loopback)
+
+Strict loopback URLs (`http://127.0.0.1:...`, `http://localhost:...`, `http://[::1]:...`) work without `allow_custom_base_url` and send keyless requests (omitting `Authorization`) when `api_key_env` is empty or unset. Zero-egress controls (`.engram/no-egress`, `--offline`, `MYELUM_OFFLINE=1`) still block loopback requests with 0 sockets dialed.
+
+```toml
+[reflex]
+enabled = true
+provider = "openai-compatible"
+base_url = "http://127.0.0.1:11434/v1"
+decision_model = "qwen2.5:7b"
+extract_model = "qwen2.5:7b"
+api_key_env = ""
+timeout_ms = 5000
+```
+
+Legacy `~/.config/decide/config.json` files (or `DECIDE_CONFIG`) continue to work unchanged when `[reflex]` fields are omitted from `myelum.toml`.
 
 ## 3. Everyday Workflows
 
@@ -359,9 +422,10 @@ If you intentionally want online calls in a non-sensitive repo, remove `.engram/
 
 ### Missing API key or forbidden secrets file
 
-- Set `OPENROUTER_API_KEY` (for OpenRouter text workflows) or `GEMINI_API_KEY` (for opt-in `visual-check`) in your environment or in `~/.config/secrets/ai-keys.env`.
-- Never point `secrets_file` in `~/.config/decide/config.json` at `anthropic.env`; `myelum-reflex` explicitly rejects `anthropic.env` / `ANTHROPIC_API_KEY`.
-- If you point `DECIDE_BASE_URL` to a non-OpenRouter endpoint, you must also opt in with `--allow-custom-base-url` (or `DECIDE_ALLOW_CUSTOM_BASE_URL=1`) and supply `DECIDE_CUSTOM_API_KEY`.
+- Set `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, or your custom `reflex.api_key_env` variable in your environment or in `~/.config/secrets/ai-keys.env`.
+- Never paste a raw secret (`sk-...`, `ghp_...`, etc.) into `reflex.api_key_env` in `myelum.toml`; `myelum` rejects it at config parse time.
+- Never point `secrets_file` in `~/.config/decide/config.json` at `anthropic.env` or set `api_key_env = "ANTHROPIC_API_KEY"`; `myelum-reflex` explicitly rejects both.
+- If you point `base_url` (or `DECIDE_BASE_URL`) to a custom remote HTTPS gateway, opt in with `allow_custom_base_url = true` in `myelum.toml` (or `--allow-custom-base-url` / `DECIDE_ALLOW_CUSTOM_BASE_URL=1`) and configure `api_key_env` or `DECIDE_CUSTOM_API_KEY`. Plaintext `http://` is permitted only on strict loopback (`127.0.0.1`, `localhost`, `[::1]`).
 
 ### `visual-check` rejected as opt-in
 

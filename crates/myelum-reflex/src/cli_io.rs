@@ -222,3 +222,80 @@ fn read_pipe<R: io::Read>(pipe: Option<R>) -> String {
     let _ = reader.read_to_end(&mut buf);
     String::from_utf8_lossy(&buf).into_owned()
 }
+
+/// Parse `id=value` CLI specifications.
+pub fn parse_kv_flag(spec: &str, flag_name: &str) -> Result<(String, String), String> {
+    let Some((raw_id, raw_rest)) = spec.split_once('=') else {
+        return Err(format!("{flag_name} expects 'id=question', got {spec:?}"));
+    };
+    let qid = raw_id.trim();
+    let rest = raw_rest.trim();
+    if qid.is_empty() || rest.is_empty() {
+        return Err(format!(
+            "{flag_name} expects non-empty 'id=question', got {spec:?}"
+        ));
+    }
+    Ok((qid.to_owned(), rest.to_owned()))
+}
+
+/// Parse `id=item1,item2:question` for `--choice` and `--score`.
+pub fn parse_list_question(
+    spec: &str,
+    flag_name: &str,
+) -> Result<(String, Vec<String>, String), String> {
+    let (qid, rest) = parse_kv_flag(spec, flag_name)?;
+    let Some((raw_items, raw_prompt)) = rest.split_once(':') else {
+        return Err(format!(
+            "{flag_name} expects 'id=a,b:question', got {spec:?}"
+        ));
+    };
+    let items: Vec<String> = raw_items
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let prompt = raw_prompt.trim();
+    if items.len() < 2 || prompt.is_empty() {
+        return Err(format!(
+            "{flag_name} requires at least 2 items and a question, got {spec:?}"
+        ));
+    }
+    Ok((qid, items, prompt.to_owned()))
+}
+
+/// Assemble validated `ask` questions from `--questions-json`, `--noul`, `--choice`, and `--score`.
+pub fn build_ask_questions(
+    questions_json: Option<&str>,
+    noul: &[String],
+    choice: &[String],
+    score: &[String],
+) -> Result<std::collections::BTreeMap<String, crate::Question>, String> {
+    let mut questions = std::collections::BTreeMap::new();
+    if let Some(raw_spec) = questions_json {
+        let raw_json = read_text_arg(Some(raw_spec))?;
+        let parsed: std::collections::BTreeMap<String, crate::Question> =
+            serde_json::from_str(&raw_json)
+                .map_err(|err| format!("invalid --questions-json: {err}"))?;
+        questions.extend(parsed);
+    }
+    for spec in noul {
+        let (qid, prompt) = parse_kv_flag(spec, "--noul")?;
+        questions.insert(qid, crate::Question::noul(prompt));
+    }
+    for spec in choice {
+        let (qid, options, prompt) = parse_list_question(spec, "--choice")?;
+        questions.insert(qid, crate::Question::choice_options(prompt, options));
+    }
+    for spec in score {
+        let (qid, levels, prompt) = parse_list_question(spec, "--score")?;
+        questions.insert(qid, crate::Question::score(prompt, levels));
+    }
+    if questions.is_empty() {
+        return Err(
+            "at least one question is required (--noul, --choice, --score, or --questions-json)"
+                .to_owned(),
+        );
+    }
+    Ok(questions)
+}

@@ -22,6 +22,8 @@ use myelum_core::{check_cwd_and_pwd_sentinel, check_no_egress_sentinel, scrub_ho
 use serde_json::{Value, json};
 
 use crate::dispatch::{RuntimeContext, emit_cli_error};
+#[cfg(feature = "reflex")]
+use crate::reflex_bridge::build_reflex_client;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -110,6 +112,7 @@ pub fn run(subargs: &[OsString], ctx: &RuntimeContext) -> ExitCode {
             ctx,
             effective_offline,
             args.timeout_ms
+                .or(ctx.loaded.config.reflex.timeout_ms)
                 .unwrap_or(ctx.loaded.config.preflight_timeout_ms),
         );
 
@@ -261,7 +264,7 @@ fn run_reflex_stage(
         Ok(o) => o,
         Err(err) => return reflex_error_output(effective_offline, &err),
     };
-    let client = match build_reflex_client(effective_offline) {
+    let client = match build_reflex_client(&ctx.loaded.config.reflex, effective_offline) {
         Ok(c) => c,
         Err(err) => return reflex_error_output(effective_offline, &err),
     };
@@ -321,20 +324,6 @@ fn build_batch_opts(
         model: None,
         timeout_ms: Some(timeout_ms),
         offline: effective_offline,
-    })
-}
-
-#[cfg(feature = "reflex")]
-fn build_reflex_client(effective_offline: bool) -> Result<engram_reflex::Client, String> {
-    let mut cfg = engram_reflex::Config::load(None)?;
-    if effective_offline {
-        cfg.offline = true;
-    }
-    let client = engram_reflex::Client::new(cfg)?;
-    Ok(if effective_offline {
-        client.with_offline_reason("offline mode active in myelum preflight")
-    } else {
-        client
     })
 }
 

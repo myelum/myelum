@@ -12,7 +12,11 @@
 //!    `google/gemini-3.5-flash-lite`.
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value, json};
+
+use crate::config::{Config, Provider};
+use crate::egress::parse_http_url;
+use crate::route_types::RouteBackend;
 
 /// Default OpenRouter Chat Completions endpoint for strict ZDR structured extraction.
 pub const OPENROUTER_CHAT_URL: &str = "https://openrouter.ai/api/v1/chat/completions";
@@ -253,6 +257,113 @@ pub fn derive_chat_completions_url(decisions_or_base_url: &str) -> String {
         return format!("{prefix}/chat/completions");
     }
     format!("{trimmed}/api/v1/chat/completions")
+}
+
+/// Return `true` when `model` is a strict-ZDR or reasoning model that rejects `temperature`.
+pub fn is_no_temperature_model(model: &str) -> bool {
+    let slug = model.trim().to_ascii_lowercase();
+    let without_tag = slug.split(':').next().unwrap_or(slug.as_str());
+    let bare = without_tag.rsplit_once('/').map_or(without_tag, |(_, t)| t);
+    const NO_TEMP: [&str; 13] = [
+        "gpt-6-luna",
+        "claude-haiku-5.5",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+        "gpt-4.1-nano",
+        "llama-4-scout",
+        "ministral-8b-2512",
+        "gpt-oss-20b",
+        "qwen3.5-9b",
+        "o1",
+        "o3",
+        "o4-mini",
+        "gpt-5",
+    ];
+    NO_TEMP
+        .iter()
+        .any(|p| bare == *p || bare.starts_with(&format!("{p}-")))
+}
+
+/// Resolve `(provider, primary_model, fallback_model, default_timeout_ms)` for `route` and
+/// `batch-preflight`, preserving OpenRouter pinning when `default_text_provider` is Gemini (P2-12)
+/// while honoring `Provider::OpenAiCompatible` and custom `decision_model` overrides.
+pub(crate) fn resolve_route_dispatch(
+    cfg: &Config,
+    explicit_model: Option<&str>,
+    env_var: &str,
+    openrouter_default_timeout_ms: u64,
+) -> (Provider, String, &'static str, u64) {
+    if cfg.default_text_provider == Provider::OpenAiCompatible {
+        let model = resolve_env_model_with(explicit_model, env_var, &cfg.default_text_model, |n| {
+            std::env::var(n).ok()
+        });
+        return (Provider::OpenAiCompatible, model, "", cfg.timeout_ms);
+    }
+    let default_cfg_model = Config::default().default_text_model;
+    let base_default = if cfg.default_text_model != default_cfg_model {
+        cfg.default_text_model.as_str()
+    } else {
+        DEFAULT_ROUTE_MODEL
+    };
+    let model = resolve_env_model_with(explicit_model, env_var, base_default, |n| {
+        std::env::var(n).ok()
+    });
+    (
+        Provider::OpenRouter,
+        model,
+        DEFAULT_ROUTE_FALLBACK_MODEL,
+        openrouter_default_timeout_ms,
+    )
+}
+
+/// Map a resolved decision `Provider` to its `RouteBackend` wire identifier.
+pub(crate) const fn route_backend_for(provider: Provider) -> RouteBackend {
+    match provider {
+        Provider::OpenAiCompatible => RouteBackend::OpenaiCompatible,
+        Provider::OpenRouter | Provider::Gemini => RouteBackend::OpenrouterDecisions,
+    }
+}
+
+/// Build an OpenAI-compatible `/chat/completions` JSON body for structured `extract`,
+/// omitting OpenRouter-only `provider` / `reasoning` fields when targeting non-OpenRouter hosts.
+pub(crate) fn build_extract_chat_payload(
+    model: &str,
+    system_prompt: &str,
+    user_content: &str,
+    schema_name: &str,
+    json_schema: Value,
+    target_url: &str,
+) -> Result<Vec<u8>, String> {
+    let is_openrouter = parse_http_url(target_url)
+        .map(|parsed| parsed.is_trusted_openrouter())
+        .unwrap_or(false);
+    if is_openrouter {
+        let zdr =
+            build_zdr_chat_payload(model, system_prompt, user_content, schema_name, json_schema);
+        return serde_json::to_vec(&zdr)
+            .map_err(|err| format!("failed to serialize extract request: {err}"));
+    }
+    let mut body = Map::new();
+    body.insert("model".to_owned(), Value::String(model.trim().to_owned()));
+    body.insert(
+        "messages".to_owned(),
+        json!([
+            { "role": "system", "content": system_prompt },
+            { "role": "user", "content": user_content }
+        ]),
+    );
+    body.insert(
+        "response_format".to_owned(),
+        json!({
+            "type": "json_schema",
+            "json_schema": { "name": schema_name, "strict": true, "schema": json_schema }
+        }),
+    );
+    if !is_no_temperature_model(model) {
+        body.insert("temperature".to_owned(), json!(0));
+    }
+    serde_json::to_vec(&Value::Object(body))
+        .map_err(|err| format!("failed to serialize openai-compatible extract request: {err}"))
 }
 
 #[cfg(test)]

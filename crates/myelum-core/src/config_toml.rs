@@ -1,0 +1,352 @@
+//! Strict duplicate-key-rejecting TOML parser for `myelum.toml`.
+
+use std::collections::BTreeSet;
+
+use crate::config::{MyelumConfig, normalize_provider_name};
+
+/// Strictly parse `myelum.toml`, rejecting duplicate keys, duplicate sections,
+/// unknown keys/sections, and invalid types.
+pub fn parse_config_toml(input: &str) -> Result<MyelumConfig, String> {
+    let mut cfg = MyelumConfig::default();
+    let mut section: Option<String> = None;
+    let mut seen_sections = BTreeSet::new();
+    let mut seen_keys = BTreeSet::new();
+
+    for (idx, raw_line) in input.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(header) = parse_section_header(line, line_no)? {
+            if !seen_sections.insert(header.clone()) {
+                return Err(format!("line {line_no}: duplicate section [{header}]"));
+            }
+            if !matches!(
+                header.as_str(),
+                "reflex" | "visual" | "budget" | "preflight"
+            ) {
+                return Err(format!("line {line_no}: unknown section [{header}]"));
+            }
+            section = Some(header);
+            continue;
+        }
+        let (raw_key, raw_val) = line
+            .split_once('=')
+            .ok_or_else(|| format!("line {line_no}: expected 'key = value'"))?;
+        let key = raw_key.trim();
+        let val = raw_val.trim();
+        if key.is_empty() || val.is_empty() {
+            return Err(format!("line {line_no}: empty key or value"));
+        }
+        let canonical = canonicalize_key(section.as_deref(), key, line_no)?;
+        if !seen_keys.insert(canonical) {
+            return Err(format!(
+                "line {line_no}: duplicate config key '{canonical}'"
+            ));
+        }
+        apply_key_value(&mut cfg, canonical, val, line_no)?;
+    }
+
+    cfg.validate()?;
+    Ok(cfg)
+}
+
+fn parse_section_header(line: &str, line_no: usize) -> Result<Option<String>, String> {
+    if !line.starts_with('[') {
+        return Ok(None);
+    }
+    let Some(inner) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+        return Err(format!("line {line_no}: malformed section header"));
+    };
+    let name = inner.trim();
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(format!("line {line_no}: invalid section name {name:?}"));
+    }
+    Ok(Some(name.to_owned()))
+}
+
+fn canonicalize_key(
+    section: Option<&str>,
+    raw_key: &str,
+    line_no: usize,
+) -> Result<&'static str, String> {
+    let full = match section {
+        Some(sec) => format!("{sec}.{raw_key}"),
+        None => raw_key.to_owned(),
+    };
+    match full.as_str() {
+        "offline" => Ok("offline"),
+        "reflex.enabled" | "reflex_enabled" => Ok("reflex.enabled"),
+        "reflex.provider" => Ok("reflex.provider"),
+        "reflex.base_url" => Ok("reflex.base_url"),
+        "reflex.allow_custom_base_url" => Ok("reflex.allow_custom_base_url"),
+        "reflex.decision_model" => Ok("reflex.decision_model"),
+        "reflex.extract_model" => Ok("reflex.extract_model"),
+        "reflex.api_key_env" => Ok("reflex.api_key_env"),
+        "reflex.timeout_ms" => Ok("reflex.timeout_ms"),
+        "visual.enabled" | "visual_enabled" => Ok("visual.enabled"),
+        "default_budget_tokens" | "budget.default_tokens" => Ok("default_budget_tokens"),
+        "preflight_timeout_ms" | "preflight.timeout_ms" => Ok("preflight_timeout_ms"),
+        other => Err(format!("line {line_no}: unknown config key '{other}'")),
+    }
+}
+
+fn apply_key_value(
+    cfg: &mut MyelumConfig,
+    canonical: &str,
+    raw_val: &str,
+    line_no: usize,
+) -> Result<(), String> {
+    match canonical {
+        "offline" => cfg.offline = parse_toml_bool(raw_val, line_no)?,
+        "reflex.enabled" => cfg.reflex_enabled = parse_toml_bool(raw_val, line_no)?,
+        "reflex.provider" => {
+            let parsed = parse_toml_string(raw_val, line_no)?;
+            let normalized =
+                normalize_provider_name(&parsed).map_err(|err| format!("line {line_no}: {err}"))?;
+            cfg.reflex.provider = Some(normalized.to_owned());
+        }
+        "reflex.base_url" => {
+            let parsed = parse_toml_string(raw_val, line_no)?;
+            let trimmed = parsed.trim();
+            cfg.reflex.base_url = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            };
+        }
+        "reflex.allow_custom_base_url" => {
+            cfg.reflex.allow_custom_base_url = parse_toml_bool(raw_val, line_no)?;
+        }
+        "reflex.decision_model" => {
+            cfg.reflex.decision_model = Some(parse_toml_string(raw_val, line_no)?);
+        }
+        "reflex.extract_model" => {
+            cfg.reflex.extract_model = Some(parse_toml_string(raw_val, line_no)?);
+        }
+        "reflex.api_key_env" => {
+            cfg.reflex.api_key_env = Some(parse_toml_string(raw_val, line_no)?);
+        }
+        "reflex.timeout_ms" => {
+            cfg.reflex.timeout_ms = Some(parse_toml_u64(raw_val, line_no)?);
+        }
+        "visual.enabled" => cfg.visual_enabled = parse_toml_bool(raw_val, line_no)?,
+        "default_budget_tokens" => {
+            cfg.default_budget_tokens = parse_toml_usize(raw_val, line_no)?;
+        }
+        "preflight_timeout_ms" => {
+            cfg.preflight_timeout_ms = parse_toml_u64(raw_val, line_no)?;
+        }
+        other => return Err(format!("line {line_no}: unknown config key '{other}'")),
+    }
+    Ok(())
+}
+
+fn parse_toml_bool(raw: &str, line_no: usize) -> Result<bool, String> {
+    match raw {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        other => Err(format!(
+            "line {line_no}: expected boolean 'true' or 'false', got {other:?}"
+        )),
+    }
+}
+
+fn parse_toml_u64(raw: &str, line_no: usize) -> Result<u64, String> {
+    let cleaned = raw.replace('_', "");
+    if cleaned.is_empty() || !cleaned.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "line {line_no}: expected unsigned integer, got {raw:?}"
+        ));
+    }
+    cleaned
+        .parse::<u64>()
+        .map_err(|err| format!("line {line_no}: invalid integer {raw:?}: {err}"))
+}
+
+fn parse_toml_usize(raw: &str, line_no: usize) -> Result<usize, String> {
+    let v = parse_toml_u64(raw, line_no)?;
+    usize::try_from(v).map_err(|_| format!("line {line_no}: integer out of range: {raw:?}"))
+}
+
+fn parse_toml_string(raw: &str, line_no: usize) -> Result<String, String> {
+    if let Some(inner) = raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        if inner.contains('\'') || inner.chars().any(|c| c.is_control() && c != '\t') {
+            return Err(format!("line {line_no}: invalid literal string {raw:?}"));
+        }
+        return Ok(inner.to_owned());
+    }
+    let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return Err(format!(
+            "line {line_no}: expected quoted string, got {raw:?}"
+        ));
+    };
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            let Some(esc) = chars.next() else {
+                return Err(format!("line {line_no}: trailing backslash in string"));
+            };
+            match esc {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                other => {
+                    return Err(format!(
+                        "line {line_no}: unsupported escape sequence '\\{other}'"
+                    ));
+                }
+            }
+        } else if ch == '"' || (ch.is_control() && ch != '\t') {
+            return Err(format!("line {line_no}: invalid character in string"));
+        } else {
+            out.push(ch);
+        }
+    }
+    Ok(out)
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (i, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_double => escaped = true,
+            '"' if !in_single => in_double = !in_double,
+            '\'' if !in_double => in_single = !in_single,
+            '#' if !in_double && !in_single => return &line[..i],
+            _ => {}
+        }
+    }
+    line
+}
+
+/// Return `true` when `url` is a structurally valid `http://` or `https://` URL pointing to a
+/// strict loopback host (`127.0.0.1`, `localhost`, or `[::1]`) with no userinfo credentials.
+#[must_use]
+pub fn is_loopback_http_url(url: &str) -> bool {
+    parse_structural_http_url(url)
+        .map(|(_, host)| is_strict_loopback_host(&host))
+        .unwrap_or(false)
+}
+
+/// Validate a `[reflex]` `base_url` against scheme, authority, credential, and loopback rules.
+pub fn validate_reflex_base_url(url: &str) -> Result<(), String> {
+    let (scheme, host) = parse_structural_http_url(url)?;
+    if scheme == "http" && !is_strict_loopback_host(&host) {
+        return Err(format!(
+            "invalid config: reflex.base_url {url:?} uses plaintext http:// for non-loopback host; \
+             only strict loopback (127.0.0.1, localhost, [::1]) may use http://"
+        ));
+    }
+    Ok(())
+}
+
+fn is_strict_loopback_host(host: &str) -> bool {
+    host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost") || host == "[::1]"
+}
+
+fn parse_structural_http_url(raw: &str) -> Result<(&'static str, String), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '#')
+    {
+        return Err(format!(
+            "invalid config: invalid reflex.base_url {trimmed:?}"
+        ));
+    }
+    let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        ("https", r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        ("http", r)
+    } else {
+        return Err(format!(
+            "invalid config: reflex.base_url must start with https:// or http://, got {trimmed:?}"
+        ));
+    };
+
+    let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() || authority.contains('@') {
+        return Err(format!(
+            "invalid config: reflex.base_url must not contain credentials or empty host: {trimmed:?}"
+        ));
+    }
+
+    let host = parse_authority_host(authority, trimmed)?;
+    Ok((scheme, host.to_ascii_lowercase()))
+}
+
+fn parse_authority_host<'a>(authority: &'a str, full_url: &str) -> Result<&'a str, String> {
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let Some(close_idx) = after_open.find(']') else {
+            return Err(format!(
+                "invalid config: unclosed IPv6 host in reflex.base_url {full_url:?}"
+            ));
+        };
+        let host = &authority[..=close_idx + 1];
+        let tail = &after_open[close_idx + 1..];
+        if host.len() <= 2 {
+            return Err(format!(
+                "invalid config: empty IPv6 host in reflex.base_url {full_url:?}"
+            ));
+        }
+        if !tail.is_empty() {
+            let Some(port_str) = tail.strip_prefix(':') else {
+                return Err(format!(
+                    "invalid config: unexpected characters after IPv6 host in reflex.base_url {full_url:?}"
+                ));
+            };
+            parse_nonzero_port(port_str, full_url)?;
+        }
+        return Ok(host);
+    }
+
+    let (host, port_tail) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+    {
+        return Err(format!(
+            "invalid config: invalid host in reflex.base_url {full_url:?}"
+        ));
+    }
+    if let Some(port_str) = port_tail {
+        parse_nonzero_port(port_str, full_url)?;
+    }
+    Ok(host)
+}
+
+fn parse_nonzero_port(port_str: &str, full_url: &str) -> Result<u16, String> {
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| format!("invalid config: invalid port in reflex.base_url {full_url:?}"))?;
+    if port == 0 {
+        return Err(format!(
+            "invalid config: port 0 is not valid in reflex.base_url {full_url:?}"
+        ));
+    }
+    Ok(port)
+}

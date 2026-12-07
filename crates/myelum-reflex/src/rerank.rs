@@ -163,12 +163,13 @@ pub fn rerank_engram(
 
     let budget_ms = opts.timeout_ms.unwrap_or(client.config().timeout_ms);
     let deadline = started + Duration::from_millis(budget_ms);
-    let out = client.decide_with_failover_deadline(
-        &req,
-        &primary_model,
-        DEFAULT_RERANK_FALLBACK_MODEL,
-        deadline,
-    );
+    let (eff_provider, _) = client.resolve_route(&req);
+    let fb_model = if eff_provider == Provider::OpenAiCompatible {
+        ""
+    } else {
+        DEFAULT_RERANK_FALLBACK_MODEL
+    };
+    let out = client.decide_with_failover_deadline(&req, &primary_model, fb_model, deadline);
     if !out.response.ok {
         let error = out
             .response

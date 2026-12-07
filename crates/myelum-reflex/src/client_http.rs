@@ -4,9 +4,16 @@
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
-use crate::config::Provider;
-use crate::egress::{DECIDE_CUSTOM_API_KEY_ENV, is_custom_gateway_url};
-use crate::secret::{SecretString, load_api_key, redact_secrets};
+use crate::config::{Config, Provider, effective_api_key_env_for_url};
+use crate::egress::{
+    DECIDE_CUSTOM_API_KEY_ENV, is_custom_gateway_url, validate_base_url_with_policy,
+    validate_openai_compat_base_url,
+};
+use crate::openai_compat::{
+    build_decision_chat_payload, derive_openai_compat_chat_url, parse_decision_chat_response,
+};
+use crate::param_profiles::derive_chat_completions_url;
+use crate::secret::{SecretString, load_api_key, load_named_api_key, redact_secrets};
 use crate::types::{DecisionResponse, Question};
 use crate::wire::{
     GeminiPayload, OpenRouterPayload, WireInput, format_http_error_diagnostic, parse_success,
@@ -81,7 +88,7 @@ pub(crate) fn error_attempt(
     }
 }
 
-/// Outcome of an OpenRouter `/api/v1/chat/completions` HTTP call with parsed payload.
+/// Outcome of a `/chat/completions` HTTP call with parsed payload.
 ///
 /// Both non-2xx error messages AND HTTP-200 parse/schema errors are scrubbed against the
 /// loaded secret while it is still in scope (P1-2).
@@ -93,27 +100,97 @@ pub(crate) enum ChatHttpOutcome<T> {
 
 pub(crate) struct ProviderCall<'a> {
     pub(crate) url: &'a str,
-    pub(crate) auth_header_name: &'static str,
-    pub(crate) auth_header_value: String,
+    pub(crate) auth_header: Option<(&'static str, String)>,
     pub(crate) body: Vec<u8>,
 }
 
-pub(crate) fn resolve_api_key_for_url(
+pub(crate) struct DecisionCallMeta<'a> {
+    pub(crate) provider: Provider,
+    pub(crate) model: &'a str,
+    pub(crate) questions: &'a BTreeMap<String, Question>,
+    pub(crate) deadline: Option<Instant>,
+    pub(crate) timeout_ms: u64,
+    pub(crate) started: Instant,
+}
+
+pub(crate) fn resolve_validated_target_url(
+    provider: Provider,
+    openrouter_url: &str,
+    gemini_url: &str,
+    openai_compat_base_url: &str,
+    allow_custom: bool,
+    chat_mode: bool,
+) -> Result<String, String> {
+    match provider {
+        Provider::OpenAiCompatible => {
+            let u = derive_openai_compat_chat_url(openai_compat_base_url);
+            validate_openai_compat_base_url(&u, allow_custom)?;
+            Ok(u)
+        }
+        Provider::OpenRouter => {
+            let u = if chat_mode {
+                derive_chat_completions_url(openrouter_url)
+            } else {
+                openrouter_url.to_owned()
+            };
+            validate_base_url_with_policy(&u, allow_custom)?;
+            Ok(u)
+        }
+        Provider::Gemini => {
+            if chat_mode {
+                let u = derive_chat_completions_url(openrouter_url);
+                validate_base_url_with_policy(&u, allow_custom)?;
+                Ok(u)
+            } else {
+                Ok(gemini_url.to_owned())
+            }
+        }
+    }
+}
+
+pub(crate) fn resolve_optional_api_key_for_url(
     overrides: &HashMap<Provider, SecretString>,
-    secrets_file: &str,
+    config: &Config,
     provider: Provider,
     url: &str,
-) -> Result<SecretString, String> {
+) -> Result<Option<SecretString>, String> {
     if let Some(secret) = overrides.get(&provider)
         && !secret.is_empty()
     {
-        return Ok(secret.clone());
+        return Ok(Some(secret.clone()));
     }
+    if provider == Provider::OpenAiCompatible {
+        let is_loopback = myelum_core::is_loopback_http_url(url);
+        if let Some(ref env_var) = config.api_key_env {
+            let trimmed = env_var.trim();
+            if trimmed.is_empty() {
+                if is_loopback {
+                    return Ok(None);
+                }
+                return Err(
+                    "missing API key for remote openai-compatible endpoint (api_key_env is empty)"
+                        .to_owned(),
+                );
+            }
+            return match load_named_api_key(trimmed, &config.secrets_file) {
+                Ok(secret) => Ok(Some(secret)),
+                Err(_) if is_loopback => Ok(None),
+                Err(err) => Err(err),
+            };
+        }
+        if is_loopback {
+            return Ok(None);
+        }
+        let env_var = effective_api_key_env_for_url(config, provider, url)
+            .unwrap_or_else(|| DECIDE_CUSTOM_API_KEY_ENV.to_owned());
+        return load_named_api_key(&env_var, &config.secrets_file).map(Some);
+    }
+
     if provider == Provider::OpenRouter && is_custom_gateway_url(url) {
         if let Ok(raw) = std::env::var(DECIDE_CUSTOM_API_KEY_ENV) {
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
-                return Ok(SecretString::new(trimmed));
+                return Ok(Some(SecretString::new(trimmed)));
             }
         }
         return Err(format!(
@@ -121,20 +198,20 @@ pub(crate) fn resolve_api_key_for_url(
              refusing to send OPENROUTER_API_KEY to non-OpenRouter base_url"
         ));
     }
-    load_api_key(provider, secrets_file)
+    load_api_key(provider, &config.secrets_file).map(Some)
 }
 
 pub(crate) fn build_provider_call<'a>(
     provider: Provider,
-    openrouter_url: &'a str,
-    gemini_url: &'a str,
+    target_url: &'a str,
     model: &str,
-    api_key: &SecretString,
+    api_key: Option<&SecretString>,
     content: &WireInput,
     questions: &BTreeMap<String, Question>,
 ) -> Result<ProviderCall<'a>, String> {
     match provider {
         Provider::OpenRouter => {
+            let key = api_key.ok_or_else(|| "missing API key for openrouter".to_owned())?;
             let body = serde_json::to_vec(&OpenRouterPayload {
                 model,
                 state: content,
@@ -142,13 +219,13 @@ pub(crate) fn build_provider_call<'a>(
             })
             .map_err(|err| format!("failed to serialize OpenRouter request: {err}"))?;
             Ok(ProviderCall {
-                url: openrouter_url,
-                auth_header_name: "Authorization",
-                auth_header_value: format!("Bearer {}", api_key.expose()),
+                url: target_url,
+                auth_header: Some(("Authorization", format!("Bearer {}", key.expose()))),
                 body,
             })
         }
         Provider::Gemini => {
+            let key = api_key.ok_or_else(|| "missing API key for gemini".to_owned())?;
             let body = serde_json::to_vec(&GeminiPayload {
                 model,
                 input: content,
@@ -156,9 +233,17 @@ pub(crate) fn build_provider_call<'a>(
             })
             .map_err(|err| format!("failed to serialize Gemini request: {err}"))?;
             Ok(ProviderCall {
-                url: gemini_url,
-                auth_header_name: "x-goog-api-key",
-                auth_header_value: api_key.expose().to_owned(),
+                url: target_url,
+                auth_header: Some(("x-goog-api-key", key.expose().to_owned())),
+                body,
+            })
+        }
+        Provider::OpenAiCompatible => {
+            let body = build_decision_chat_payload(model, content, questions, target_url)?;
+            let auth_header = api_key.map(|k| ("Authorization", format!("Bearer {}", k.expose())));
+            Ok(ProviderCall {
+                url: target_url,
+                auth_header,
                 body,
             })
         }
@@ -170,11 +255,11 @@ pub(crate) fn build_provider_call<'a>(
 pub(crate) fn post_json(
     agent: &ureq::Agent,
     url: &str,
-    auth_header: (&'static str, &str),
+    auth_header: Option<(&'static str, &str)>,
     body: &[u8],
     timeout: Duration,
 ) -> Result<(u16, Vec<u8>), (bool, String)> {
-    let result = agent
+    let mut req = agent
         .post(url)
         .config()
         .timeout_global(Some(timeout))
@@ -182,11 +267,12 @@ pub(crate) fn post_json(
         .max_redirects(0)
         .build()
         .header("Content-Type", "application/json")
-        .header("User-Agent", USER_AGENT)
-        .header(auth_header.0, auth_header.1)
-        .send(body);
+        .header("User-Agent", USER_AGENT);
+    if let Some((name, val)) = auth_header {
+        req = req.header(name, val);
+    }
 
-    let mut resp = result.map_err(format_transport_error)?;
+    let mut resp = req.send(body).map_err(format_transport_error)?;
     let status = resp.status().as_u16();
     let bytes = resp
         .body_mut()
@@ -200,40 +286,42 @@ pub(crate) fn post_json(
 pub(crate) fn send_decision_call(
     agent: &ureq::Agent,
     call: &ProviderCall<'_>,
-    provider: Provider,
-    model: &str,
-    deadline: Option<Instant>,
-    timeout_ms: u64,
-    started: Instant,
+    meta: &DecisionCallMeta<'_>,
 ) -> Result<DecisionResponse, ExecuteErr> {
-    let timeout =
-        remaining_before_deadline(deadline, timeout_ms).map_err(|(retryable, message)| {
-            ExecuteErr::Transport {
-                retryable,
-                dialed: false,
-                message,
-            }
-        })?;
-    let (status, raw_bytes) = post_json(
-        agent,
-        call.url,
-        (call.auth_header_name, &call.auth_header_value),
-        &call.body,
-        timeout,
-    )
-    .map_err(|(retryable, message)| ExecuteErr::Transport {
-        retryable,
-        dialed: true,
-        message,
-    })?;
-    let elapsed_ms = elapsed_millis(started);
+    let timeout = remaining_before_deadline(meta.deadline, meta.timeout_ms).map_err(
+        |(retryable, message)| ExecuteErr::Transport {
+            retryable,
+            dialed: false,
+            message,
+        },
+    )?;
+    let auth_ref = call
+        .auth_header
+        .as_ref()
+        .map(|(name, val)| (*name, val.as_str()));
+    let (status, raw_bytes) = post_json(agent, call.url, auth_ref, &call.body, timeout).map_err(
+        |(retryable, message)| ExecuteErr::Transport {
+            retryable,
+            dialed: true,
+            message,
+        },
+    )?;
+    let elapsed_ms = elapsed_millis(meta.started);
     if !(200..300).contains(&status) {
         return Err(ExecuteErr::Http {
             status,
             message: format_http_error_diagnostic(status),
         });
     }
-    parse_success(provider, model, elapsed_ms, &raw_bytes).map_err(|message| ExecuteErr::Other {
+    let parsed = match meta.provider {
+        Provider::OpenAiCompatible => {
+            parse_decision_chat_response(meta.model, elapsed_ms, meta.questions, &raw_bytes)
+        }
+        Provider::OpenRouter | Provider::Gemini => {
+            parse_success(meta.provider, meta.model, elapsed_ms, &raw_bytes)
+        }
+    };
+    parsed.map_err(|message| ExecuteErr::Other {
         dialed: true,
         message,
     })
@@ -257,13 +345,12 @@ pub(crate) fn remaining_before_deadline(
     }
 }
 
-/// Execute an OpenRouter `/api/v1/chat/completions` POST, recomputing remaining deadline
-/// immediately before transport and decoding+redacting ALL error messages (both non-2xx
-/// HTTP errors and HTTP-200 parse/schema errors) while `api_key` is still in scope.
-pub(crate) fn send_openrouter_chat_parsed<T, F>(
+/// Execute a `/chat/completions` POST, recomputing remaining deadline immediately before
+/// transport and decoding+redacting ALL error messages while `api_key` is still in scope.
+pub(crate) fn send_chat_parsed<T, F>(
     agent: &ureq::Agent,
     url: &str,
-    api_key: &SecretString,
+    api_key: Option<&SecretString>,
     body: &[u8],
     deadline: Instant,
     parser: F,
@@ -275,16 +362,17 @@ where
     if remaining.is_zero() {
         return Err((true, "request timed out: deadline exhausted".to_owned()));
     }
-    let auth_val = format!("Bearer {}", api_key.expose());
-    let (status, raw_bytes) = post_json(agent, url, ("Authorization", &auth_val), body, remaining)
-        .map_err(|(retryable, err)| (retryable, redact_secrets(&err, &[api_key])))?;
+    let auth_val = api_key.map(|k| format!("Bearer {}", k.expose()));
+    let auth_ref = auth_val.as_deref().map(|v| ("Authorization", v));
+    let secrets: Vec<&SecretString> = api_key.into_iter().collect();
+    let (status, raw_bytes) = post_json(agent, url, auth_ref, body, remaining)
+        .map_err(|(retryable, err)| (retryable, redact_secrets(&err, &secrets)))?;
 
     if (200..300).contains(&status) {
         return match parser(&raw_bytes) {
             Ok(parsed) => Ok(ChatHttpOutcome::Parsed(parsed)),
             Err(parse_err) => Ok(ChatHttpOutcome::ParseError(redact_secrets(
-                &parse_err,
-                &[api_key],
+                &parse_err, &secrets,
             ))),
         };
     }

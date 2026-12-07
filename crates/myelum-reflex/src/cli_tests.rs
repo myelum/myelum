@@ -1,4 +1,5 @@
 use super::*;
+use crate::Question;
 
 #[test]
 fn parses_kv_and_list_question_flags() {

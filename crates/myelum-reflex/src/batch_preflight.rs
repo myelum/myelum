@@ -22,10 +22,8 @@ use crate::batch_preflight_types::{
 };
 use crate::client::Client;
 use crate::envelope::{is_protected_memory, validate_engram_envelope};
-use crate::param_profiles::{
-    DECIDE_ROUTE_MODEL_ENV, DEFAULT_ROUTE_FALLBACK_MODEL, DEFAULT_ROUTE_MODEL,
-    resolve_env_model_with,
-};
+use crate::openai_compat::{resolve_route_dispatch, route_backend_for};
+use crate::param_profiles::DECIDE_ROUTE_MODEL_ENV;
 use crate::route::{
     DEFAULT_ROUTE_MIN_SCORE, MAX_ROUTE_BRIEF_BYTES, MAX_SELECTED_PLAYBOOKS, PlaybookScore,
     PlaybookSpec, RouteBackend,
@@ -183,28 +181,26 @@ fn validate_inputs(brief: &str, opts: &BatchPreflightOptions) -> Result<(), Stri
 }
 
 fn execute_online_batch(mut ctx: BatchCtx<'_>) -> Result<BatchPreflightResult, String> {
-    let timeout_ms = ctx.opts.timeout_ms.unwrap_or(DEFAULT_BATCH_TIMEOUT_MS);
-    let deadline = ctx.started + Duration::from_millis(timeout_ms);
-    let primary_model = resolve_env_model_with(
+    let (provider, primary_model, fallback_model, default_timeout) = resolve_route_dispatch(
+        ctx.client.config(),
         ctx.opts.model.as_deref(),
         DECIDE_ROUTE_MODEL_ENV,
-        DEFAULT_ROUTE_MODEL,
-        |name| std::env::var(name).ok(),
+        DEFAULT_BATCH_TIMEOUT_MS,
     );
+    let timeout_ms = ctx.opts.timeout_ms.unwrap_or(default_timeout);
+    let deadline = ctx.started + Duration::from_millis(timeout_ms);
 
     let req = build_combined_request(
         ctx.brief,
         &ctx.candidates,
         ctx.playbooks,
         ctx.opts,
+        provider,
         timeout_ms,
     );
-    let outcome = ctx.client.decide_with_failover_deadline(
-        &req,
-        &primary_model,
-        DEFAULT_ROUTE_FALLBACK_MODEL,
-        deadline,
-    );
+    let outcome =
+        ctx.client
+            .decide_with_failover_deadline(&req, &primary_model, fallback_model, deadline);
     let resp = outcome.response;
     let http_requests = outcome.attempts;
 
@@ -220,7 +216,7 @@ fn execute_online_batch(mut ctx: BatchCtx<'_>) -> Result<BatchPreflightResult, S
 
     let mut fallback_used = outcome.failover_used;
     let mut errors: Vec<String> = Vec::new();
-    let mut backend = RouteBackend::OpenrouterDecisions;
+    let mut backend = route_backend_for(resp.provider);
 
     let route_scores = match parse_route_answers(ctx.playbooks, &resp) {
         Ok((scores, noul_flags)) => {

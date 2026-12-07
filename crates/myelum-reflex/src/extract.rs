@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::client::{ChatHttpOutcome, Client, is_retryable_status};
+use crate::config::Provider;
 use crate::extract_offline::{extract_failure_v1_offline, extract_pr_v1_offline};
 pub use crate::extract_schema::{
     ExtractSchema, ExtractedData, FailureV1, PrV1, json_schema_for, parse_strict_data,
@@ -25,6 +26,7 @@ pub use crate::extract_schema::{
 use crate::extract_schema::{
     TrustedStage0Outcome, parse_trusted_ci_slice_envelope, system_prompt_for,
 };
+use crate::openai_compat::build_extract_chat_payload;
 use crate::param_profiles::{
     DECIDE_EXTRACT_MODEL_ENV, DEFAULT_EXTRACT_FALLBACK_MODEL, DEFAULT_EXTRACT_MODEL,
     build_zdr_chat_payload, resolve_env_model_with,
@@ -46,6 +48,7 @@ pub const MAX_EXTRACT_INPUT_CHARS: usize = 32_000;
 pub enum ExtractBackend {
     Stage0Passthrough,
     OpenrouterZdr,
+    OpenaiCompatible,
     OfflineRust,
 }
 
@@ -192,28 +195,42 @@ pub fn extract(
     Ok(result)
 }
 
-fn execute_online_extract(
+fn resolve_extract_dispatch(
     client: &Client,
-    schema: ExtractSchema,
-    effective_text: &str,
     opts: &ExtractOptions,
-    started: Instant,
-    raw_bytes: usize,
-) -> Result<ExtractResult, String> {
-    let timeout_ms = opts.timeout_ms.unwrap_or(DEFAULT_EXTRACT_TIMEOUT_MS);
-    if timeout_ms == 0 {
-        return Err("timeout_ms must be positive".to_owned());
-    }
-    let deadline = started + Duration::from_millis(timeout_ms);
-
+) -> (String, Option<String>, ExtractBackend, u64) {
+    let is_compat = client.config().default_text_provider == Provider::OpenAiCompatible;
+    let timeout_ms = opts.timeout_ms.unwrap_or(if is_compat {
+        client.config().timeout_ms
+    } else {
+        DEFAULT_EXTRACT_TIMEOUT_MS
+    });
+    let cfg_default = client
+        .config()
+        .extract_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            is_compat
+                .then_some(client.config().default_text_model.trim())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or(DEFAULT_EXTRACT_MODEL);
     let primary_model = resolve_env_model_with(
         opts.model.as_deref(),
         DECIDE_EXTRACT_MODEL_ENV,
-        DEFAULT_EXTRACT_MODEL,
+        cfg_default,
         |name| std::env::var(name).ok(),
     );
     let fallback_model = if opts.model.is_some() {
         None
+    } else if is_compat {
+        opts.fallback_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != primary_model)
+            .map(str::to_owned)
     } else {
         let fb = opts
             .fallback_model
@@ -223,14 +240,36 @@ fn execute_online_extract(
             .unwrap_or(DEFAULT_EXTRACT_FALLBACK_MODEL);
         (fb != primary_model).then(|| fb.to_owned())
     };
+    let backend = if is_compat {
+        ExtractBackend::OpenaiCompatible
+    } else {
+        ExtractBackend::OpenrouterZdr
+    };
+    (primary_model, fallback_model, backend, timeout_ms)
+}
+
+fn execute_online_extract(
+    client: &Client,
+    schema: ExtractSchema,
+    effective_text: &str,
+    opts: &ExtractOptions,
+    started: Instant,
+    raw_bytes: usize,
+) -> Result<ExtractResult, String> {
+    let (primary_model, fallback_model, online_backend, timeout_ms) =
+        resolve_extract_dispatch(client, opts);
+    if timeout_ms == 0 {
+        return Err("timeout_ms must be positive".to_owned());
+    }
+    let deadline = started + Duration::from_millis(timeout_ms);
 
     let (bounded, _) = truncate_chars_owned(effective_text, MAX_EXTRACT_INPUT_CHARS);
-    match call_openrouter_extract(client, schema, &bounded, &primary_model, deadline) {
+    match call_chat_extract(client, schema, &bounded, &primary_model, deadline) {
         Ok((data, resolved_model)) => Ok(finish_result(
             data,
             ResultMeta {
                 schema,
-                backend: ExtractBackend::OpenrouterZdr,
+                backend: online_backend,
                 model: Some(resolved_model),
                 stage0_resolved: false,
                 fallback_used: false,
@@ -248,13 +287,13 @@ fn execute_online_extract(
                 && has_budget
                 && let Some(fb_model) = fallback_model
             {
-                match call_openrouter_extract(client, schema, &bounded, &fb_model, deadline) {
+                match call_chat_extract(client, schema, &bounded, &fb_model, deadline) {
                     Ok((data, resolved_model)) => {
                         return Ok(finish_result(
                             data,
                             ResultMeta {
                                 schema,
-                                backend: ExtractBackend::OpenrouterZdr,
+                                backend: online_backend,
                                 model: Some(resolved_model),
                                 stage0_resolved: false,
                                 fallback_used: true,
@@ -297,27 +336,48 @@ fn run_offline_extractor(schema: ExtractSchema, text: &str) -> Result<ExtractedD
     }
 }
 
-fn call_openrouter_extract(
+fn call_chat_extract(
     client: &Client,
     schema: ExtractSchema,
     text: &str,
     model: &str,
     deadline: Instant,
 ) -> Result<(ExtractedData, String), CallFailure> {
-    let payload = build_zdr_chat_payload(
-        model,
-        system_prompt_for(schema),
-        text,
-        schema.wire_schema_name(),
-        json_schema_for(schema),
-    );
-    let body = serde_json::to_vec(&payload).map_err(|err| CallFailure::Upstream {
-        retryable: false,
-        message: format!("failed to serialize extract request: {err}"),
-    })?;
+    let provider = if client.config().default_text_provider == Provider::OpenAiCompatible {
+        Provider::OpenAiCompatible
+    } else {
+        Provider::OpenRouter
+    };
+    let body = if provider == Provider::OpenAiCompatible {
+        let target_url = client.openai_compat_chat_url();
+        build_extract_chat_payload(
+            model,
+            system_prompt_for(schema),
+            text,
+            schema.wire_schema_name(),
+            json_schema_for(schema),
+            &target_url,
+        )
+        .map_err(|message| CallFailure::Upstream {
+            retryable: false,
+            message,
+        })?
+    } else {
+        let payload = build_zdr_chat_payload(
+            model,
+            system_prompt_for(schema),
+            text,
+            schema.wire_schema_name(),
+            json_schema_for(schema),
+        );
+        serde_json::to_vec(&payload).map_err(|err| CallFailure::Upstream {
+            retryable: false,
+            message: format!("failed to serialize extract request: {err}"),
+        })?
+    };
 
     match client
-        .post_openrouter_chat_parsed(&body, deadline, |raw_bytes| {
+        .post_chat_parsed(provider, &body, deadline, |raw_bytes| {
             parse_chat_completion_strict(schema, model, raw_bytes)
         })
         .map_err(|(retryable, message)| CallFailure::Upstream { retryable, message })?

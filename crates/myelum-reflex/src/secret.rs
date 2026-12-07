@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 
 use crate::config::Provider;
 
-/// Allowed secret key names when reading an env file.
-const ALLOWED_SECRET_KEYS: [&str; 2] = ["OPENROUTER_API_KEY", "GEMINI_API_KEY"];
+/// Allowed secret key names when reading an env file via `parse_env_file`.
+const ALLOWED_SECRET_KEYS: [&str; 3] = ["OPENROUTER_API_KEY", "GEMINI_API_KEY", "OPENAI_API_KEY"];
 
 /// Opaque wrapper around a secret string whose `Debug` and `Display`
 /// implementations always emit `[REDACTED]`.
@@ -265,6 +265,77 @@ fn strip_matching_quotes(val: &str) -> &str {
     } else {
         val
     }
+}
+
+/// Resolve a specific validated API key env var from the environment first, then `secrets_file`.
+/// Refuses `anthropic.env` and `ANTHROPIC_API_KEY`.
+pub fn load_named_api_key(env_var: &str, secrets_file: &str) -> Result<SecretString, String> {
+    load_named_api_key_with_env(env_var, secrets_file, |name| std::env::var(name).ok())
+}
+
+/// Injectable variant of `load_named_api_key` for deterministic testing.
+pub fn load_named_api_key_with_env<F>(
+    env_var: &str,
+    secrets_file: &str,
+    env_lookup: F,
+) -> Result<SecretString, String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    myelum_core::validate_api_key_env_name(env_var)?;
+    let path = expand_tilde_with_env(secrets_file, &env_lookup);
+    if is_forbidden_secrets_path(&path) {
+        return Err(
+            "refusing to read anthropic.env: ANTHROPIC_API_KEY and anthropic.env are forbidden"
+                .to_owned(),
+        );
+    }
+    if let Some(raw) = env_lookup(env_var) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Ok(SecretString::new(trimmed));
+        }
+    }
+    if let Some(secret) = read_named_key_from_env_file(&path, env_var)? {
+        return Ok(secret);
+    }
+    Err(format!("missing API key ({env_var})"))
+}
+
+/// Return `true` when `env_var` resolves to a non-empty key without exposing its value.
+pub fn has_named_api_key(env_var: &str, secrets_file: &str) -> bool {
+    load_named_api_key(env_var, secrets_file).is_ok()
+}
+
+fn read_named_key_from_env_file(
+    path: &Path,
+    target_key: &str,
+) -> Result<Option<SecretString>, String> {
+    if is_forbidden_secrets_path(path) {
+        return Err(
+            "refusing to read anthropic.env: ANTHROPIC_API_KEY and anthropic.env are forbidden"
+                .to_owned(),
+        );
+    }
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let content = fs::read_to_string(path).map_err(|err| {
+        scrub_home_paths(&format!(
+            "failed to read secrets file {}: {err}",
+            path.display()
+        ))
+    })?;
+    let mut found = None;
+    for raw_line in content.lines() {
+        let Some((key, val)) = parse_env_line(raw_line) else {
+            continue;
+        };
+        if key == target_key && !val.is_empty() {
+            found = Some(SecretString::new(val));
+        }
+    }
+    Ok(found)
 }
 
 /// Resolve the API key for `provider` from the environment first, then `secrets_file`.

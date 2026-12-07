@@ -7,11 +7,12 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::Value;
 
 use crate::{
-    Client, Config, DECIDE_ALLOW_CUSTOM_BASE_URL_ENV, DecisionRequest, Provider, Question,
-    WorkflowOptions, check_ui, rerank_engram, review_risk, triage_memory,
+    Client, Config, DECIDE_ALLOW_CUSTOM_BASE_URL_ENV, DecisionRequest, Provider, WorkflowOptions,
+    check_ui, rerank_engram, review_risk, triage_memory,
 };
 
-use crate::cli_io::{load_boot_packet, load_diff_input, read_text_arg};
+use crate::cli_io::{build_ask_questions, load_boot_packet, load_diff_input, read_text_arg};
+pub use crate::cli_io::{parse_kv_flag, parse_list_question};
 use crate::cli_v2::{
     ExtractCmdArgs, RouteCmdArgs, check_command_no_egress, run_extract, run_route,
 };
@@ -50,6 +51,13 @@ pub struct Cli {
 pub enum ProviderArg {
     Openrouter,
     Gemini,
+    #[value(
+        name = "openai-compatible",
+        alias = "openai",
+        alias = "openai_compatible",
+        alias = "openai-compat"
+    )]
+    OpenaiCompatible,
 }
 
 impl From<ProviderArg> for Provider {
@@ -57,6 +65,7 @@ impl From<ProviderArg> for Provider {
         match value {
             ProviderArg::Openrouter => Self::OpenRouter,
             ProviderArg::Gemini => Self::Gemini,
+            ProviderArg::OpenaiCompatible => Self::OpenAiCompatible,
         }
     }
 }
@@ -223,6 +232,15 @@ pub enum Commands {
 /// `Err(message)` when execution fails closed (callers must emit zero stdout and write the error
 /// diagnostic to stderr).
 pub fn execute_cli(cli: &Cli, injected_client: Option<&Client>) -> Result<(Value, i32), String> {
+    execute_cli_with_overrides(cli, injected_client, None)
+}
+
+/// Run the parsed CLI with optional `myelum.toml` `[reflex]` overrides (no env mutation).
+pub fn execute_cli_with_overrides(
+    cli: &Cli,
+    injected_client: Option<&Client>,
+    reflex_overrides: Option<&myelum_core::ReflexConfig>,
+) -> Result<(Value, i32), String> {
     let owned_client;
     let client = match injected_client {
         Some(c) => {
@@ -235,12 +253,16 @@ pub fn execute_cli(cli: &Cli, injected_client: Option<&Client>) -> Result<(Value
         }
         None => {
             let allow_custom = cli.allow_custom_base_url;
-            let cfg = Config::load_with_os_env(cli.config.as_deref(), |name| {
-                if allow_custom && name == DECIDE_ALLOW_CUSTOM_BASE_URL_ENV {
-                    return Some(std::ffi::OsString::from("1"));
-                }
-                std::env::var_os(name)
-            })?;
+            let cfg = Config::load_with_os_env_and_overrides(
+                cli.config.as_deref(),
+                reflex_overrides,
+                |name| {
+                    if allow_custom && name == DECIDE_ALLOW_CUSTOM_BASE_URL_ENV {
+                        return Some(std::ffi::OsString::from("1"));
+                    }
+                    std::env::var_os(name)
+                },
+            )?;
             let cfg_offline = cfg.offline;
             let mut created = Client::new(cfg)?;
             if let Some(reason) = resolve_offline_reason(cli, cfg_offline) {
@@ -321,8 +343,11 @@ fn dispatch(command: &Commands, client: &Client) -> Result<Value, String> {
         }
         Commands::TriageMemory { input, route } => {
             let text = read_text_arg(Some(input.as_str()))?;
-            let opts = route.to_workflow_options(false);
-            to_json_value(triage_memory(client, &text, &opts)?)
+            to_json_value(triage_memory(
+                client,
+                &text,
+                &route.to_workflow_options(false),
+            )?)
         }
         Commands::ReviewRisk {
             input,
@@ -331,8 +356,11 @@ fn dispatch(command: &Commands, client: &Client) -> Result<Value, String> {
             route,
         } => {
             let diff = load_diff_input(input.as_deref(), repo.as_deref(), base)?;
-            let opts = route.to_workflow_options(false);
-            to_json_value(review_risk(client, &diff, &opts)?)
+            to_json_value(review_risk(
+                client,
+                &diff,
+                &route.to_workflow_options(false),
+            )?)
         }
         Commands::CheckUi {
             image,
@@ -344,13 +372,13 @@ fn dispatch(command: &Commands, client: &Client) -> Result<Value, String> {
                 let (qid, prompt) = parse_kv_flag(spec, "--check")?;
                 custom.insert(qid, prompt);
             }
-            let checks_ref = if custom.is_empty() {
-                None
-            } else {
-                Some(&custom)
-            };
-            let opts = route.to_workflow_options(false);
-            to_json_value(check_ui(client, image, checks_ref, &opts)?)
+            let checks_ref = (!custom.is_empty()).then_some(&custom);
+            to_json_value(check_ui(
+                client,
+                image,
+                checks_ref,
+                &route.to_workflow_options(false),
+            )?)
         }
         Commands::Extract(args) => run_extract(args, client),
         Commands::Route(args) => run_route(args, client),
@@ -361,81 +389,6 @@ fn dispatch(command: &Commands, client: &Client) -> Result<Value, String> {
 
 fn to_json_value<T: serde::Serialize>(value: T) -> Result<Value, String> {
     serde_json::to_value(value).map_err(|err| format!("failed to serialize result JSON: {err}"))
-}
-
-/// Parse `id=value` CLI specifications.
-pub fn parse_kv_flag(spec: &str, flag_name: &str) -> Result<(String, String), String> {
-    let Some((raw_id, raw_rest)) = spec.split_once('=') else {
-        return Err(format!("{flag_name} expects 'id=question', got {spec:?}"));
-    };
-    let qid = raw_id.trim();
-    let rest = raw_rest.trim();
-    if qid.is_empty() || rest.is_empty() {
-        return Err(format!(
-            "{flag_name} expects non-empty 'id=question', got {spec:?}"
-        ));
-    }
-    Ok((qid.to_owned(), rest.to_owned()))
-}
-
-/// Parse `id=item1,item2:question` for `--choice` and `--score`.
-pub fn parse_list_question(
-    spec: &str,
-    flag_name: &str,
-) -> Result<(String, Vec<String>, String), String> {
-    let (qid, rest) = parse_kv_flag(spec, flag_name)?;
-    let Some((raw_items, raw_prompt)) = rest.split_once(':') else {
-        return Err(format!(
-            "{flag_name} expects 'id=a,b:question', got {spec:?}"
-        ));
-    };
-    let items: Vec<String> = raw_items
-        .split(',')
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-        .map(str::to_owned)
-        .collect();
-    let prompt = raw_prompt.trim();
-    if items.len() < 2 || prompt.is_empty() {
-        return Err(format!(
-            "{flag_name} requires at least 2 items and a question, got {spec:?}"
-        ));
-    }
-    Ok((qid, items, prompt.to_owned()))
-}
-
-fn build_ask_questions(
-    questions_json: Option<&str>,
-    noul: &[String],
-    choice: &[String],
-    score: &[String],
-) -> Result<BTreeMap<String, Question>, String> {
-    let mut questions = BTreeMap::new();
-    if let Some(raw_spec) = questions_json {
-        let raw_json = read_text_arg(Some(raw_spec))?;
-        let parsed: BTreeMap<String, Question> = serde_json::from_str(&raw_json)
-            .map_err(|err| format!("invalid --questions-json: {err}"))?;
-        questions.extend(parsed);
-    }
-    for spec in noul {
-        let (qid, prompt) = parse_kv_flag(spec, "--noul")?;
-        questions.insert(qid, Question::noul(prompt));
-    }
-    for spec in choice {
-        let (qid, options, prompt) = parse_list_question(spec, "--choice")?;
-        questions.insert(qid, Question::choice_options(prompt, options));
-    }
-    for spec in score {
-        let (qid, levels, prompt) = parse_list_question(spec, "--score")?;
-        questions.insert(qid, Question::score(prompt, levels));
-    }
-    if questions.is_empty() {
-        return Err(
-            "at least one question is required (--noul, --choice, --score, or --questions-json)"
-                .to_owned(),
-        );
-    }
-    Ok(questions)
 }
 
 #[cfg(test)]

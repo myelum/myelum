@@ -142,6 +142,7 @@ pub(crate) fn build_combined_request(
     candidates: &[Value],
     playbooks: &[PlaybookSpec],
     opts: &BatchPreflightOptions,
+    provider: Provider,
     timeout_ms: u64,
 ) -> DecisionRequest {
     let (bounded_brief, _) = truncate_chars_owned(brief.trim(), MAX_BRIEF_CHARS);
@@ -163,7 +164,7 @@ pub(crate) fn build_combined_request(
         text: lines.join("\n"),
         questions,
         media_paths: Vec::new(),
-        provider: Some(Provider::OpenRouter),
+        provider: Some(provider),
         model: normalize_optional_model(opts.model.as_deref()),
         timeout_ms: Some(timeout_ms),
     }

@@ -4,7 +4,7 @@
 
 - **Memory (`myelum-memory` / `engram`)**: Local SQLite project memory ledger, verified tree-sitter code outlines, blast-radius impact radar (`impact --blast`), story leases, session handoffs, WAL telemetry, and deterministic diff gating (`preflight-diff`).
 - **Lens (`myelum-lens` / `engram-lens`)**: Deterministic, zero-ML, zero-HTTP bounded file/log inspection, Stage-0 CI log slicing (`ci-slice`), and tree-sitter AST-folded context packaging (`pack`).
-- **Reflex (`myelum-reflex` / `decide`)**: Optional System-1 decision router, memory reranker, structured JSON extractor, single-call `batch-preflight`, and strictly opt-in multimodal `visual-check` with fail-closed offline fallbacks.
+- **Reflex (`myelum-reflex` / `decide`)**: Optional System-1 decision router, memory reranker, structured JSON extractor, single-call `batch-preflight`, and strictly opt-in multimodal `visual-check` with fail-closed offline fallbacks. Supports OpenRouter ZDR, Gemini Decisions, and any provider-agnostic `openai-compatible` `/v1/chat/completions` endpoint (OpenAI BYOK, OpenRouter Chat, corporate/LiteLLM/Copilot HTTPS gateways, or keyless local Ollama / `llama-server` / vLLM) configured under `[reflex]` in a single `myelum.toml`.
 
 ## Key Design Principles
 
@@ -16,13 +16,13 @@
 
 ## Workspace Crates
 
-| Crate | Binary / Lib | Role | HTTP / Network | Tests |
-| --- | --- | --- | --- | --- |
-| `myelum-core` | `myelum_core` (lib) | Shared `MyelumConfig` (`myelum.toml`), `.engram/no-egress` guard, home-path redaction | None (`serde` only) | 10 |
-| `myelum-memory` | `engram` (bin + lib) | Authoritative SQLite ledger (`engram.db`), per-worktree L2 `cache.db`, `impact --blast`, `preflight-diff`, `telemetry`, stdio MCP (`2025-06-18`) | None | 833 |
-| `myelum-lens` | `engram-lens` (bin) / `engram_lens` (lib) | Deterministic AST packer (`pack`), Stage-0 CI log slicer (`ci-slice`), bounded reads/checks, opt-in `http-probe` via pinned `curl` | None in Rust (`http-probe` is opt-in via `curl` and obeys zero-egress) | 159 |
-| `myelum-reflex` | `decide` (bin) / `engram_reflex` (lib) | OpenRouter ZDR / Gemini Decisions client: `route`, `rerank-engram`, `extract`, `batch-preflight`, opt-in `visual-check` | Sole `ureq` crate (optional via `reflex` feature) | 149 |
-| `myelum-cli` | `myelum` (bin) | Unified multi-call CLI (`preflight`, `config`, `doctor`, direct shortcuts, `argv[0]` dispatch) | Optional (`default = ["reflex"]`) | 17 |
+| Crate | Binary / Lib | Role | HTTP / Network |
+| --- | --- | --- | --- |
+| `myelum-core` | `myelum_core` (lib) | Shared `MyelumConfig` + `[reflex]` (`myelum.toml`), `.engram/no-egress` guard, loopback URL validation, home-path redaction | None (`serde` only) |
+| `myelum-memory` | `engram` (bin + lib) | Authoritative SQLite ledger (`engram.db`), per-worktree L2 `cache.db`, `impact --blast`, `preflight-diff`, `telemetry`, stdio MCP (`2025-06-18`) | None |
+| `myelum-lens` | `engram-lens` (bin) / `engram_lens` (lib) | Deterministic AST packer (`pack`), Stage-0 CI log slicer (`ci-slice`), bounded reads/checks, opt-in `http-probe` via pinned `curl` | None in Rust (`http-probe` is opt-in via `curl` and obeys zero-egress) |
+| `myelum-reflex` | `decide` (bin) / `engram_reflex` (lib) | OpenRouter ZDR, Gemini Decisions, and provider-agnostic `openai-compatible` client (BYOK / local Ollama / work gateways): `route`, `rerank-engram`, `extract`, `batch-preflight`, opt-in `visual-check` | Sole `ureq` crate (optional via `reflex` feature) |
+| `myelum-cli` | `myelum` (bin) | Unified multi-call CLI (`preflight`, `config`, `doctor`, direct shortcuts, `argv[0]` dispatch) | Optional (`default = ["reflex"]`) |
 
 Workspace verification also includes 26 Python unit tests for the optional Claude Code ELR hooks in `adapters/claude-code/`.
 

@@ -10,6 +10,7 @@
 mod dispatch;
 mod doctor;
 mod preflight;
+mod reflex_bridge;
 
 use std::ffi::OsString;
 use std::path::Path;

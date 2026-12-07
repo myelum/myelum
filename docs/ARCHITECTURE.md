@@ -63,7 +63,7 @@ sequenceDiagram
     participant Guard as myelum-core (config + egress)
     participant Mem as myelum-memory (read-only AppDispatcher)
     participant Ref as myelum-reflex (batch-preflight)
-    participant API as OpenRouter ZDR Decisions API
+    participant API as Decisions / OpenAI-Compatible API
 
     Caller->>CLI: myelum preflight --path src/lib.rs --brief "..."
     CLI->>Guard: Load MyelumConfig + check env & .engram/no-egress on root and paths
@@ -182,8 +182,12 @@ Out-of-process network calls are isolated behind four layered defenses:
 ### Secret Hygiene, Provider Defaults & Opt-In Multimodal Isolation
 
 - **Home-path redaction**: `myelum_core::scrub_home_paths` replaces `$HOME` and `USERPROFILE` (plus canonicalized targets) with `~` at path boundaries across CLI errors, config errors, and JSON diagnostics.
-- **Provider & key isolation**: Default text workflows (`route`, `rerank-engram`, `extract`, `batch-preflight`, `triage-memory`, `review-risk`) use OpenRouter ZDR (`OPENROUTER_API_KEY`, defaults: `perplexity/pplx-decider-v1.3:free`, `liquid/d1.3-ultra`, `baseten/bison-1`, extract default `openai/gpt-6-luna` with fallback `anthropic/claude-haiku-5.5`). Keys are loaded from environment variables or `~/.config/secrets/ai-keys.env`; pointing `secrets_file` at `anthropic.env` is explicitly rejected.
-- **Custom gateway protection**: Non-OpenRouter endpoints via `DECIDE_BASE_URL` are rejected unless explicitly opted in with `--allow-custom-base-url` or `DECIDE_ALLOW_CUSTOM_BASE_URL=1`, and use a separate `DECIDE_CUSTOM_API_KEY` credential.
+- **Provider & key isolation (v1.1 provider-agnostic Reflex)**:
+  - Supported text providers: `openrouter` (default ZDR Decisions + Chat using `OPENROUTER_API_KEY`), `gemini` (`GEMINI_API_KEY`), and `openai-compatible` (any `/v1/chat/completions` server: OpenAI BYOK `https://api.openai.com/v1`, OpenRouter Chat `https://openrouter.ai/api/v1`, corporate/LiteLLM/Copilot HTTPS gateways with `allow_custom_base_url = true`, or local Ollama / `llama-server` / vLLM on strict loopback `127.0.0.1` / `localhost` / `[::1]`).
+  - **BYOK `api_key_env` guard**: `reflex.api_key_env` accepts ONLY an environment variable name (`^[A-Za-z_][A-Za-z0-9_]*$`, max 64 chars) and rejects pasted raw secrets (`sk-...`, `ghp_...`, dashes, whitespace) as well as forbidden `ANTHROPIC_API_KEY` / `anthropic.env`. `myelum doctor` and `myelum config show` report `api_key_env` and boolean `api_key_present` without ever printing a secret value.
+  - **Keyless loopback & SSRF protection**: Under `provider = "openai-compatible"`, strict loopback URLs (`http://127.0.0.1:...`, `http://localhost:...`, `http://[::1]:...`) work out of the box without `allow_custom_base_url` and omit the `Authorization` header when no key is configured, never leaking `OPENAI_API_KEY` or `OPENROUTER_API_KEY` to localhost. Plaintext `http://` on any non-loopback host and URLs containing credentials (`user:pass@`) are always rejected.
+  - **Capability-aware OpenAI-compatible payloads (`crates/myelum-reflex/src/openai_compat.rs`)**: Batches `yes_no`, `choice`, and `score` questions into one `response_format: {"type": "json_object"}` `/chat/completions` call, strictly validating every answer's ID, type, option label, and numeric bounds before mapping into `DecisionResponse` (failing closed to `offline_rust` on any parse/schema/HTTP error). Respects `ModelParamProfile` (omitting `temperature` for `gpt-6-luna` / `claude-haiku-5.5` / reasoning models, omitting OpenRouter-only `provider`/`reasoning` fields on non-OpenRouter hosts, and sending `temperature: 0` on generic/local models).
+- **Custom gateway protection**: Non-default remote HTTPS endpoints require explicit opt-in via `allow_custom_base_url = true` in `myelum.toml`, `DECIDE_ALLOW_CUSTOM_BASE_URL=1`, or `--allow-custom-base-url`, and resolve keys from `reflex.api_key_env` or `DECIDE_CUSTOM_API_KEY`.
 - **Closed-world `visual-check`**: Isolates Gemini `gemini-decision-1` (`GEMINI_API_KEY`) behind strict opt-in (`--enable-visual` or `[visual] enabled = true` in `myelum.toml`). Zero-egress checks execute **before** reading `GEMINI_API_KEY`, reading the screenshot file, or opening any socket. Evaluates 4 built-in checks (`blank_or_crashed`, `clipped_or_overlapping_text`, `broken_layout_or_theme`, `horizontal_overflow`) plus optional `--check id=criteria` predicates.
 
 ## 6. Configuration & Multi-Call Dispatch
@@ -209,11 +213,18 @@ The TOML parser (`crates/myelum-core/src/config.rs`) is strictly validating: it 
 | --- | --- | --- | --- |
 | `offline` | `offline` | `bool` | `false` |
 | `reflex.enabled` | `[reflex] enabled`, `reflex_enabled` | `bool` | `true` |
+| `reflex.provider` | `[reflex] provider` | `string` (`openrouter`, `gemini`, `openai-compatible`; aliases `openai`, `openai_compatible`, `openai-compat`) | unset (`openrouter`) |
+| `reflex.base_url` | `[reflex] base_url` | `string` (`https://...`, or `http://` on strict loopback only; no userinfo) | unset |
+| `reflex.allow_custom_base_url` | `[reflex] allow_custom_base_url` | `bool` | `false` |
+| `reflex.decision_model` | `[reflex] decision_model` | `string` (non-empty) | unset |
+| `reflex.extract_model` | `[reflex] extract_model` | `string` (non-empty) | unset |
+| `reflex.api_key_env` | `[reflex] api_key_env` | `string` (env var name `^[A-Za-z_][A-Za-z0-9_]*$`, max 64 chars, or `""` for keyless loopback) | unset |
+| `reflex.timeout_ms` | `[reflex] timeout_ms` | `u64` (`100..=120000`) | unset |
 | `visual.enabled` | `[visual] enabled`, `visual_enabled` | `bool` | `false` |
 | `default_budget_tokens` | `[budget] default_tokens` | `usize` (`128..=100000`) | `2500` |
 | `preflight_timeout_ms` | `[preflight] timeout_ms` | `u64` (`1..=120000`) | `1500` |
 
-Reflex provider and model overrides (models, `timeout_ms`, `secrets_file`, `base_url`) are read separately by `myelum-reflex` from `decide --config <PATH>`, `DECIDE_CONFIG`, or `~/.config/decide/config.json`.
+Effective Reflex configuration merges in strict precedence order without env mutation or temp files: explicit `decide --config <PATH>` or `DECIDE_*` env > `myelum.toml` `[reflex]` > `~/.config/decide/config.json` > built-in defaults.
 
 ### Multi-Call `argv[0]` Dispatch (`myelum-cli`)
 

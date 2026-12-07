@@ -10,10 +10,8 @@ use std::time::{Duration, Instant};
 
 use crate::client::Client;
 use crate::config::Provider;
-use crate::param_profiles::{
-    DECIDE_ROUTE_MODEL_ENV, DEFAULT_ROUTE_FALLBACK_MODEL, DEFAULT_ROUTE_MODEL,
-    resolve_env_model_with,
-};
+use crate::openai_compat::{resolve_route_dispatch, route_backend_for};
+use crate::param_profiles::DECIDE_ROUTE_MODEL_ENV;
 use crate::route_catalog::{
     check_route_options_no_egress, load_playbooks_checked, load_roles_checked,
 };
@@ -173,25 +171,21 @@ struct OnlineRouteCtx<'a> {
 }
 
 fn execute_online_route(mut ctx: OnlineRouteCtx<'_>) -> Result<RouteResult, String> {
-    let timeout_ms = ctx.opts.timeout_ms.unwrap_or(DEFAULT_ROUTE_TIMEOUT_MS);
+    let (provider, primary_model, fallback_model, default_timeout) = resolve_route_dispatch(
+        ctx.client.config(),
+        ctx.opts.model.as_deref(),
+        DECIDE_ROUTE_MODEL_ENV,
+        DEFAULT_ROUTE_TIMEOUT_MS,
+    );
+    let timeout_ms = ctx.opts.timeout_ms.unwrap_or(default_timeout);
     if timeout_ms == 0 {
         return Err("timeout_ms must be positive".to_owned());
     }
     let deadline = ctx.started + Duration::from_millis(timeout_ms);
-    let primary_model = resolve_env_model_with(
-        ctx.opts.model.as_deref(),
-        DECIDE_ROUTE_MODEL_ENV,
-        DEFAULT_ROUTE_MODEL,
-        |name| std::env::var(name).ok(),
-    );
-
-    let req = build_batched_route_request(ctx.brief, ctx.playbooks, ctx.opts, timeout_ms);
-    let outcome = ctx.client.decide_with_failover_deadline(
-        &req,
-        &primary_model,
-        DEFAULT_ROUTE_FALLBACK_MODEL,
-        deadline,
-    );
+    let req = build_batched_route_request(ctx.brief, ctx.playbooks, ctx.opts, provider, timeout_ms);
+    let outcome =
+        ctx.client
+            .decide_with_failover_deadline(&req, &primary_model, fallback_model, deadline);
     let resp = outcome.response;
 
     if resp.ok {
@@ -206,7 +200,7 @@ fn execute_online_route(mut ctx: OnlineRouteCtx<'_>) -> Result<RouteResult, Stri
                     risk_flags: ctx.risk_flags,
                     max_k: ctx.max_k,
                     min_score: ctx.min_score,
-                    backend: RouteBackend::OpenrouterDecisions,
+                    backend: route_backend_for(resp.provider),
                     model: Some(resp.model),
                     fallback_used: outcome.failover_used,
                     offline: false,
@@ -257,6 +251,7 @@ fn build_batched_route_request(
     brief: &str,
     playbooks: &[PlaybookSpec],
     opts: &RouteOptions,
+    provider: Provider,
     timeout_ms: u64,
 ) -> DecisionRequest {
     let (bounded_brief, _) = truncate_chars_owned(brief.trim(), MAX_BRIEF_CHARS);
@@ -313,8 +308,7 @@ fn build_batched_route_request(
         text: lines.join("\n"),
         questions,
         media_paths: Vec::new(),
-        // Pin explicitly to OpenRouter so a Gemini default provider can never intercept route (P2-12).
-        provider: Some(Provider::OpenRouter),
+        provider: Some(provider),
         model: opts.model.clone(),
         timeout_ms: Some(timeout_ms),
     }

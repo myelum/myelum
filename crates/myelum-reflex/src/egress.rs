@@ -14,6 +14,10 @@ pub const DECIDE_CUSTOM_API_KEY_ENV: &str = "DECIDE_CUSTOM_API_KEY";
 /// Trusted default OpenRouter hosts allowed without custom-gateway opt-in.
 const TRUSTED_OPENROUTER_HOSTS: [&str; 2] = ["openrouter.ai", "api.openrouter.ai"];
 
+/// Trusted default OpenAI-compatible hosts allowed without custom-gateway opt-in.
+const TRUSTED_OPENAI_COMPAT_HOSTS: [&str; 3] =
+    ["api.openai.com", "openrouter.ai", "api.openrouter.ai"];
+
 /// Maximum symlink hops followed during filesystem-aware path resolution (matches Linux SYMLOOP_MAX).
 const MAX_SYMLINK_HOPS: usize = 40;
 
@@ -358,6 +362,45 @@ pub fn is_trusted_openrouter_host(host: &str) -> bool {
     TRUSTED_OPENROUTER_HOSTS
         .iter()
         .any(|trusted| host.eq_ignore_ascii_case(trusted))
+}
+
+/// Return `true` when `host` is the official OpenAI API host (`api.openai.com`).
+pub fn is_trusted_openai_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("api.openai.com")
+}
+
+/// Return `true` when `host` is a default trusted OpenAI-compatible host
+/// (`api.openai.com`, `openrouter.ai`, or `api.openrouter.ai`).
+pub fn is_trusted_openai_compat_host(host: &str) -> bool {
+    TRUSTED_OPENAI_COMPAT_HOSTS
+        .iter()
+        .any(|trusted| host.eq_ignore_ascii_case(trusted))
+}
+
+/// Validate a base URL for `Provider::OpenAiCompatible`:
+/// - Always rejects credentials (`@`), invalid schemes, and non-loopback `http://`.
+/// - Without `allow_custom`: permits `https://api.openai.com/...`, `https://openrouter.ai/...`,
+///   and strict loopback (`http://127.0.0.1:...`, `http://localhost:...`, `http://[::1]:...`).
+/// - With `allow_custom`: also permits any remote `https://` gateway.
+pub fn validate_openai_compat_base_url(raw: &str, allow_custom: bool) -> Result<String, String> {
+    let parsed = parse_http_url(raw)?;
+    if parsed.scheme == "http" {
+        if !parsed.is_loopback() {
+            return Err(format!(
+                "plaintext http:// base_url {raw:?} is permitted only for loopback hosts \
+                 (127.0.0.1, localhost, [::1]); use https:// for remote custom gateways"
+            ));
+        }
+        return Ok(parsed.normalized);
+    }
+    if parsed.is_loopback() || is_trusted_openai_compat_host(&parsed.host) || allow_custom {
+        return Ok(parsed.normalized);
+    }
+    Err(format!(
+        "untrusted base_url {raw:?}: openai-compatible default policy permits https://api.openai.com, \
+         https://openrouter.ai, and strict loopback hosts (set allow_custom_base_url = true, \
+         {DECIDE_ALLOW_CUSTOM_BASE_URL_ENV}=1, or --allow-custom-base-url to opt into a custom HTTPS gateway)"
+    ))
 }
 
 /// Return `true` when `host` is a local loopback address (`127.0.0.1`, `localhost`, `[::1]`).

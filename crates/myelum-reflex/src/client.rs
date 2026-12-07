@@ -4,12 +4,14 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use crate::client_http::{
-    AttemptOutcome, ExecuteErr, build_provider_call, error_attempt, offline_attempt,
-    resolve_api_key_for_url, send_decision_call, send_openrouter_chat_parsed,
+    AttemptOutcome, DecisionCallMeta, ExecuteErr, build_provider_call, error_attempt,
+    offline_attempt, resolve_optional_api_key_for_url, resolve_validated_target_url,
+    send_chat_parsed, send_decision_call,
 };
 pub(crate) use crate::client_http::{ChatHttpOutcome, is_retryable_status};
-use crate::config::{Config, Provider};
-use crate::egress::{check_no_egress_sentinel, validate_base_url_with_policy};
+use crate::config::{Config, OPENAI_COMPAT_DEFAULT_BASE_URL, Provider};
+use crate::egress::check_no_egress_sentinel;
+use crate::openai_compat::derive_openai_compat_chat_url;
 use crate::param_profiles::derive_chat_completions_url;
 use crate::secret::{SecretString, expand_tilde_path};
 use crate::types::{DecisionRequest, DecisionResponse, normalize_questions};
@@ -39,7 +41,7 @@ struct ExecuteSpec<'a> {
     started: Instant,
 }
 
-/// Unified blocking Decisions API client supporting OpenRouter and Gemini Direct.
+/// Unified blocking Decisions API client supporting OpenRouter, Gemini Direct, and OpenAI-compatible servers.
 #[derive(Debug, Clone)]
 pub struct Client {
     config: Config,
@@ -56,12 +58,12 @@ impl Client {
     /// Create a validated client from configuration (automatic redirects disabled).
     pub fn new(config: Config) -> Result<Self, String> {
         config.validate()?;
-        let openrouter_url = config
+        let base_trimmed = config
             .base_url
             .as_deref()
             .map(str::trim)
-            .unwrap_or(OPENROUTER_URL)
-            .to_owned();
+            .filter(|s| !s.is_empty());
+        let openrouter_url = base_trimmed.unwrap_or(OPENROUTER_URL).to_owned();
         let allow_custom_endpoints = config.allow_custom_base_url;
         let offline = config.offline;
         let offline_reason = offline.then(|| "offline mode enabled (zero-egress)".to_owned());
@@ -194,6 +196,18 @@ impl Client {
         derive_chat_completions_url(&self.openrouter_url)
     }
 
+    /// Return the derived OpenAI-compatible `/chat/completions` endpoint URL.
+    pub fn openai_compat_chat_url(&self) -> String {
+        derive_openai_compat_chat_url(
+            self.config
+                .base_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(OPENAI_COMPAT_DEFAULT_BASE_URL),
+        )
+    }
+
     /// Return the configured Gemini Decisions endpoint URL.
     pub fn gemini_url(&self) -> &str {
         &self.gemini_url
@@ -255,22 +269,15 @@ impl Client {
         }
         let primary = self.decide_attempt_with_content(&primary_req, None, Some(deadline));
         let primary_attempts = u8::from(primary.dialed);
-        if primary.response.ok || primary.response.offline {
-            return FailoverDecision {
-                response: primary.response,
-                failover_used: false,
-                attempts: primary_attempts,
-            };
-        }
-
         let retryable = is_retryable_status(primary.http_status) || primary.transport_retryable;
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if req.model.is_some()
-            || fallback_model.trim().is_empty()
-            || primary.response.model == fallback_model
-            || !retryable
-            || remaining.is_zero()
-        {
+        let can_failover = !primary.response.ok
+            && !primary.response.offline
+            && req.model.is_none()
+            && !fallback_model.trim().is_empty()
+            && primary.response.model != fallback_model
+            && retryable
+            && !deadline.saturating_duration_since(Instant::now()).is_zero();
+        if !can_failover {
             return FailoverDecision {
                 response: primary.response,
                 failover_used: false,
@@ -282,14 +289,8 @@ impl Client {
         fallback_req.model = Some(fallback_model.to_owned());
         let mut fallback = self.decide_attempt_with_content(&fallback_req, None, Some(deadline));
         let total_attempts = primary_attempts.saturating_add(u8::from(fallback.dialed));
-        if fallback.response.ok {
-            return FailoverDecision {
-                response: fallback.response,
-                failover_used: true,
-                attempts: total_attempts,
-            };
-        }
-        if let Some(primary_err) = &primary.response.error {
+        let failover_used = fallback.response.ok;
+        if !failover_used && let Some(primary_err) = &primary.response.error {
             let fb_err = fallback
                 .response
                 .error
@@ -299,7 +300,7 @@ impl Client {
         }
         FailoverDecision {
             response: fallback.response,
-            failover_used: false,
+            failover_used,
             attempts: total_attempts,
         }
     }
@@ -317,11 +318,24 @@ impl Client {
             .response
     }
 
-    /// Send a raw JSON body to OpenRouter `/api/v1/chat/completions` bounded by `deadline`,
-    /// running `parser` while the loaded credential is still in scope so even HTTP-200
+    fn validated_target_url(&self, provider: Provider, chat_mode: bool) -> Result<String, String> {
+        let compat_url = self.openai_compat_chat_url();
+        resolve_validated_target_url(
+            provider,
+            &self.openrouter_url,
+            &self.gemini_url,
+            &compat_url,
+            self.allow_custom_endpoints,
+            chat_mode,
+        )
+    }
+
+    /// Send a raw JSON body to a `/chat/completions` endpoint bounded by `deadline`,
+    /// running `parser` while any loaded credential is still in scope so even HTTP-200
     /// schema/parse errors are scrubbed before returning to the caller.
-    pub(crate) fn post_openrouter_chat_parsed<T, F>(
+    pub(crate) fn post_chat_parsed<T, F>(
         &self,
+        provider: Provider,
         body: &[u8],
         deadline: Instant,
         parser: F,
@@ -335,17 +349,13 @@ impl Client {
         if deadline.saturating_duration_since(Instant::now()).is_zero() {
             return Err((true, "request timed out: deadline exhausted".to_owned()));
         }
-        let url = self.chat_completions_url();
-        validate_base_url_with_policy(&url, self.allow_custom_endpoints)
-            .map_err(|err| (false, err))?;
-        let api_key = resolve_api_key_for_url(
-            &self.api_key_overrides,
-            &self.config.secrets_file,
-            Provider::OpenRouter,
-            &url,
-        )
-        .map_err(|err| (false, err))?;
-        send_openrouter_chat_parsed(&self.agent, &url, &api_key, body, deadline, parser)
+        let url = self
+            .validated_target_url(provider, true)
+            .map_err(|e| (false, e))?;
+        let api_key =
+            resolve_optional_api_key_for_url(&self.api_key_overrides, &self.config, provider, &url)
+                .map_err(|e| (false, e))?;
+        send_chat_parsed(&self.agent, &url, api_key.as_ref(), body, deadline, parser)
     }
 
     fn decide_attempt_with_content(
@@ -360,8 +370,9 @@ impl Client {
             return offline_attempt(provider, model, started, reason);
         }
         for media_path in &req.media_paths {
-            let expanded = expand_tilde_path(media_path);
-            if let Some(reason) = check_no_egress_sentinel(&expanded).offline_reason() {
+            if let Some(reason) =
+                check_no_egress_sentinel(&expand_tilde_path(media_path)).offline_reason()
+            {
                 return offline_attempt(provider, model, started, reason);
             }
         }
@@ -399,47 +410,38 @@ impl Client {
             Some(c) => c,
             None => build_input_content(spec.req).map_err(pre_err)?,
         };
-        let target_url = match spec.provider {
-            Provider::OpenRouter => self.openrouter_url.as_str(),
-            Provider::Gemini => self.gemini_url.as_str(),
-        };
-        if spec.provider == Provider::OpenRouter {
-            validate_base_url_with_policy(target_url, self.allow_custom_endpoints)
-                .map_err(pre_err)?;
-        }
-        let api_key = resolve_api_key_for_url(
+        let target_url = self
+            .validated_target_url(spec.provider, false)
+            .map_err(pre_err)?;
+        let api_key = resolve_optional_api_key_for_url(
             &self.api_key_overrides,
-            &self.config.secrets_file,
+            &self.config,
             spec.provider,
-            target_url,
+            &target_url,
         )
         .map_err(pre_err)?;
-        loaded_secrets.push(api_key.clone());
-
+        loaded_secrets.extend(api_key.iter().cloned());
         let timeout_ms = spec.req.timeout_ms.unwrap_or(self.config.timeout_ms);
         if timeout_ms == 0 {
             return Err(pre_err("timeout_ms must be positive".to_owned()));
         }
         let call = build_provider_call(
             spec.provider,
-            &self.openrouter_url,
-            &self.gemini_url,
+            &target_url,
             spec.model,
-            &api_key,
+            api_key.as_ref(),
             &content,
             &questions,
         )
         .map_err(pre_err)?;
-
-        // Recompute remaining budget immediately before transport (after local prep & key load).
-        send_decision_call(
-            &self.agent,
-            &call,
-            spec.provider,
-            spec.model,
-            spec.deadline,
+        let meta = DecisionCallMeta {
+            provider: spec.provider,
+            model: spec.model,
+            questions: &questions,
+            deadline: spec.deadline,
             timeout_ms,
-            spec.started,
-        )
+            started: spec.started,
+        };
+        send_decision_call(&self.agent, &call, &meta)
     }
 }

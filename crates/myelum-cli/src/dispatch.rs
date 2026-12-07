@@ -267,7 +267,7 @@ fn run_reflex_subcommand(subargs: &[OsString], ctx: &RuntimeContext) -> ExitCode
             argv.push(OsString::from("--offline"));
         }
         argv.extend(subargs.iter().cloned());
-        engram_reflex::run_cli_from_args(argv)
+        engram_reflex::run_cli_from_args_with_overrides(argv, Some(&ctx.loaded.config.reflex))
     }
 
     #[cfg(not(feature = "reflex"))]

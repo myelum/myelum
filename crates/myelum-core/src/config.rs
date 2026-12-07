@@ -1,13 +1,13 @@
-//! Unified `myelum.toml` configuration model, strict duplicate-key-rejecting parser,
-//! and environment / sentinel override resolution.
+//! Unified `myelum.toml` configuration model, validation, and environment / sentinel
+//! override resolution.
 
-use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::config_toml::{is_loopback_http_url, parse_config_toml, validate_reflex_base_url};
 use crate::egress::{check_cwd_and_pwd_sentinel_with, is_truthy_flag, offline_env_reason_with_env};
 use crate::redact::{expand_tilde_with_env, scrub_home_paths};
 
@@ -26,6 +26,31 @@ pub const PROJECT_CONFIG_FILENAME: &str = "myelum.toml";
 /// Maximum configuration file size read from disk (256 KiB).
 const MAX_CONFIG_BYTES: usize = 256 * 1024;
 
+/// Maximum length permitted for an environment variable name in `reflex.api_key_env`.
+const MAX_ENV_VAR_NAME_LEN: usize = 64;
+
+/// Secret-like prefixes rejected in `reflex.api_key_env` even if they use underscores.
+const FORBIDDEN_SECRET_PREFIXES: [&str; 6] = ["sk_", "ghp_", "github_pat_", "AIza", "hf_", "npm_"];
+
+/// Provider-agnostic `[reflex]` configuration in `myelum.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReflexConfig {
+    /// Provider name: `"openrouter"`, `"gemini"`, or `"openai-compatible"`.
+    pub provider: Option<String>,
+    /// Endpoint base URL (e.g. `"https://api.openai.com/v1"` or `"http://127.0.0.1:11434/v1"`).
+    pub base_url: Option<String>,
+    /// Explicit opt-in for custom remote HTTPS gateways.
+    pub allow_custom_base_url: bool,
+    /// Model ID for `route`, `rerank`, and `batch-preflight`.
+    pub decision_model: Option<String>,
+    /// Model ID for `extract`.
+    pub extract_model: Option<String>,
+    /// BYOK environment variable name (e.g. `"OPENAI_API_KEY"`); empty/None = provider default or keyless loopback.
+    pub api_key_env: Option<String>,
+    /// Optional request timeout override in milliseconds (`100..=120000`).
+    pub timeout_ms: Option<u64>,
+}
+
 /// Effective runtime configuration for `myelum`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MyelumConfig {
@@ -39,6 +64,9 @@ pub struct MyelumConfig {
     pub default_budget_tokens: usize,
     /// Default deadline in milliseconds for unified `myelum preflight`.
     pub preflight_timeout_ms: u64,
+    /// Provider-agnostic `[reflex]` settings.
+    #[serde(default)]
+    pub reflex: ReflexConfig,
 }
 
 impl Default for MyelumConfig {
@@ -49,6 +77,7 @@ impl Default for MyelumConfig {
             visual_enabled: false,
             default_budget_tokens: DEFAULT_BUDGET_TOKENS,
             preflight_timeout_ms: DEFAULT_PREFLIGHT_TIMEOUT_MS,
+            reflex: ReflexConfig::default(),
         }
     }
 }
@@ -59,6 +88,89 @@ pub struct LoadedConfig {
     pub config: MyelumConfig,
     pub source_path: Option<PathBuf>,
     pub offline_reasons: Vec<String>,
+}
+
+/// Normalize a reflex provider string to its canonical wire name.
+pub fn normalize_provider_name(raw: &str) -> Result<&'static str, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "openrouter" => Ok("openrouter"),
+        "gemini" => Ok("gemini"),
+        "openai-compatible" | "openai_compatible" | "openai-compat" | "openai" => {
+            Ok("openai-compatible")
+        }
+        other => Err(format!(
+            "invalid config: unsupported reflex.provider {other:?}; expected 'openrouter', 'gemini', or 'openai-compatible'"
+        )),
+    }
+}
+
+/// Strictly validate that `reflex.api_key_env` is an environment variable name, never a raw secret.
+pub fn validate_api_key_env_name(raw: &str) -> Result<(), String> {
+    let err = || {
+        "invalid config: reflex.api_key_env must be an environment variable name (e.g. OPENAI_API_KEY), never a raw secret".to_owned()
+    };
+    if raw.is_empty() || raw.len() > MAX_ENV_VAR_NAME_LEN {
+        return Err(err());
+    }
+    let bytes = raw.as_bytes();
+    if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+        return Err(err());
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    {
+        return Err(err());
+    }
+    if FORBIDDEN_SECRET_PREFIXES
+        .iter()
+        .any(|prefix| raw.starts_with(prefix))
+    {
+        return Err(err());
+    }
+    if raw.eq_ignore_ascii_case("ANTHROPIC_API_KEY") {
+        return Err(
+            "invalid config: reflex.api_key_env cannot be ANTHROPIC_API_KEY (forbidden)".to_owned(),
+        );
+    }
+    Ok(())
+}
+
+impl ReflexConfig {
+    /// Validate all `[reflex]` invariants.
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(ref provider) = self.provider {
+            let _ = normalize_provider_name(provider)?;
+        }
+        if let Some(ref env_name) = self.api_key_env
+            && !env_name.is_empty()
+        {
+            validate_api_key_env_name(env_name)?;
+        }
+        if let Some(ref url) = self.base_url
+            && !url.is_empty()
+        {
+            validate_reflex_base_url(url)?;
+        }
+        if let Some(ref model) = self.decision_model
+            && model.trim().is_empty()
+        {
+            return Err("invalid config: reflex.decision_model cannot be empty".to_owned());
+        }
+        if let Some(ref model) = self.extract_model
+            && model.trim().is_empty()
+        {
+            return Err("invalid config: reflex.extract_model cannot be empty".to_owned());
+        }
+        if let Some(ms) = self.timeout_ms
+            && !(100..=120_000).contains(&ms)
+        {
+            return Err(format!(
+                "invalid config: reflex.timeout_ms must be in 100..=120000, got {ms}"
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl MyelumConfig {
@@ -76,6 +188,7 @@ impl MyelumConfig {
                 self.preflight_timeout_ms
             ));
         }
+        self.reflex.validate()?;
         Ok(())
     }
 
@@ -136,17 +249,44 @@ impl MyelumConfig {
     }
 }
 
-/// Render a clean starter `myelum.toml` template.
+/// Render a clean starter `myelum.toml` template with commented provider-agnostic recipes.
 #[must_use]
 pub fn render_default_config_toml() -> String {
     format!(
         "# myelum workspace configuration\n\
+         # Place in ./myelum.toml (project) or ~/.config/myelum/config.toml (user).\n\
          offline = false\n\
          default_budget_tokens = {DEFAULT_BUDGET_TOKENS}\n\
          preflight_timeout_ms = {DEFAULT_PREFLIGHT_TIMEOUT_MS}\n\
          \n\
          [reflex]\n\
          enabled = true\n\
+         # --- Option 1: Default OpenRouter ZDR (uses OPENROUTER_API_KEY) ---\n\
+         # provider = \"openrouter\"\n\
+         # decision_model = \"liquid/d1.3-ultra\"\n\
+         # extract_model = \"openai/gpt-6-luna\"\n\
+         #\n\
+         # --- Option 2: BYOK OpenAI / OpenRouter Chat / Work HTTPS Gateway ---\n\
+         # provider = \"openai-compatible\"\n\
+         # base_url = \"https://api.openai.com/v1\"          # or \"https://openrouter.ai/api/v1\"\n\
+         # decision_model = \"gpt-4o-mini\"                  # or \"openai/gpt-6-luna\" for both\n\
+         # extract_model = \"gpt-4o-mini\"\n\
+         # api_key_env = \"OPENAI_API_KEY\"                  # env var name only, NEVER a raw secret\n\
+         # For a corporate / LiteLLM / Copilot-compatible HTTPS gateway, also set:\n\
+         # base_url = \"https://llm-gateway.corp.example/v1\"\n\
+         # allow_custom_base_url = true\n\
+         # api_key_env = \"WORK_AI_KEY\"\n\
+         #\n\
+         # --- Option 3: Local Hosted (Ollama / llama-server / vLLM, keyless loopback) ---\n\
+         # provider = \"openai-compatible\"\n\
+         # base_url = \"http://127.0.0.1:11434/v1\"\n\
+         # decision_model = \"qwen2.5:7b\"\n\
+         # extract_model = \"qwen2.5:7b\"\n\
+         # api_key_env = \"\"\n\
+         # timeout_ms = 5000\n\
+         #\n\
+         # --- Option 4: Air-Gapped / Strictly Offline ---\n\
+         # Set top-level `offline = true` or `enabled = false` above (or touch .engram/no-egress).\n\
          \n\
          [visual]\n\
          enabled = false\n"
@@ -202,166 +342,13 @@ fn read_bounded_config(path: &Path) -> Result<String, String> {
     })
 }
 
-/// Strictly parse `myelum.toml`, rejecting duplicate keys, duplicate sections,
-/// unknown keys/sections, and invalid types.
-pub fn parse_config_toml(input: &str) -> Result<MyelumConfig, String> {
-    let mut cfg = MyelumConfig::default();
-    let mut section: Option<String> = None;
-    let mut seen_sections = BTreeSet::new();
-    let mut seen_keys = BTreeSet::new();
-
-    for (idx, raw_line) in input.lines().enumerate() {
-        let line_no = idx + 1;
-        let line = strip_toml_comment(raw_line).trim();
-        if line.is_empty() {
-            continue;
-        }
-        if let Some(header) = parse_section_header(line, line_no)? {
-            if !seen_sections.insert(header.clone()) {
-                return Err(format!("line {line_no}: duplicate section [{header}]"));
-            }
-            if !matches!(
-                header.as_str(),
-                "reflex" | "visual" | "budget" | "preflight"
-            ) {
-                return Err(format!("line {line_no}: unknown section [{header}]"));
-            }
-            section = Some(header);
-            continue;
-        }
-        let (raw_key, raw_val) = line
-            .split_once('=')
-            .ok_or_else(|| format!("line {line_no}: expected 'key = value'"))?;
-        let key = raw_key.trim();
-        let val = raw_val.trim();
-        if key.is_empty() || val.is_empty() {
-            return Err(format!("line {line_no}: empty key or value"));
-        }
-        let canonical = canonicalize_key(section.as_deref(), key, line_no)?;
-        if !seen_keys.insert(canonical) {
-            return Err(format!(
-                "line {line_no}: duplicate config key '{canonical}'"
-            ));
-        }
-        apply_key_value(&mut cfg, canonical, val, line_no)?;
-    }
-
-    cfg.validate()?;
-    Ok(cfg)
-}
-
-fn parse_section_header(line: &str, line_no: usize) -> Result<Option<String>, String> {
-    if !line.starts_with('[') {
-        return Ok(None);
-    }
-    let Some(inner) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
-        return Err(format!("line {line_no}: malformed section header"));
-    };
-    let name = inner.trim();
-    if name.is_empty()
-        || !name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-    {
-        return Err(format!("line {line_no}: invalid section name {name:?}"));
-    }
-    Ok(Some(name.to_owned()))
-}
-
-fn canonicalize_key(
-    section: Option<&str>,
-    raw_key: &str,
-    line_no: usize,
-) -> Result<&'static str, String> {
-    let full = match section {
-        Some(sec) => format!("{sec}.{raw_key}"),
-        None => raw_key.to_owned(),
-    };
-    match full.as_str() {
-        "offline" => Ok("offline"),
-        "reflex.enabled" | "reflex_enabled" => Ok("reflex.enabled"),
-        "visual.enabled" | "visual_enabled" => Ok("visual.enabled"),
-        "default_budget_tokens" | "budget.default_tokens" => Ok("default_budget_tokens"),
-        "preflight_timeout_ms" | "preflight.timeout_ms" => Ok("preflight_timeout_ms"),
-        other => Err(format!("line {line_no}: unknown config key '{other}'")),
-    }
-}
-
-fn apply_key_value(
-    cfg: &mut MyelumConfig,
-    canonical: &str,
-    raw_val: &str,
-    line_no: usize,
-) -> Result<(), String> {
-    match canonical {
-        "offline" => cfg.offline = parse_toml_bool(raw_val, line_no)?,
-        "reflex.enabled" => cfg.reflex_enabled = parse_toml_bool(raw_val, line_no)?,
-        "visual.enabled" => cfg.visual_enabled = parse_toml_bool(raw_val, line_no)?,
-        "default_budget_tokens" => {
-            cfg.default_budget_tokens = parse_toml_usize(raw_val, line_no)?;
-        }
-        "preflight_timeout_ms" => {
-            cfg.preflight_timeout_ms = parse_toml_u64(raw_val, line_no)?;
-        }
-        other => return Err(format!("line {line_no}: unknown config key '{other}'")),
-    }
-    Ok(())
-}
-
-fn parse_toml_bool(raw: &str, line_no: usize) -> Result<bool, String> {
-    match raw {
-        "true" => Ok(true),
-        "false" => Ok(false),
-        other => Err(format!(
-            "line {line_no}: expected boolean 'true' or 'false', got {other:?}"
-        )),
-    }
-}
-
-fn parse_toml_u64(raw: &str, line_no: usize) -> Result<u64, String> {
-    let cleaned = raw.replace('_', "");
-    if cleaned.is_empty() || !cleaned.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!(
-            "line {line_no}: expected unsigned integer, got {raw:?}"
-        ));
-    }
-    cleaned
-        .parse::<u64>()
-        .map_err(|err| format!("line {line_no}: invalid integer {raw:?}: {err}"))
-}
-
-fn parse_toml_usize(raw: &str, line_no: usize) -> Result<usize, String> {
-    let v = parse_toml_u64(raw, line_no)?;
-    usize::try_from(v).map_err(|_| format!("line {line_no}: integer out of range: {raw:?}"))
-}
-
-fn strip_toml_comment(line: &str) -> &str {
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for (i, ch) in line.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match ch {
-            '\\' if in_double => escaped = true,
-            '"' if !in_single => in_double = !in_double,
-            '\'' if !in_double => in_single = !in_single,
-            '#' if !in_double && !in_single => return &line[..i],
-            _ => {}
-        }
-    }
-    line
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::TempDir;
 
     #[test]
-    fn parses_table_and_dotted_myelum_toml() {
+    fn parses_table_and_dotted_myelum_toml_including_reflex_section() {
         let cfg = parse_config_toml(
             r#"
             # Workspace config
@@ -371,6 +358,13 @@ mod tests {
 
             [reflex]
             enabled = false
+            provider = "openai"
+            base_url = "https://gateway.corp.example/v1"
+            allow_custom_base_url = true
+            decision_model = "gpt-6-luna"
+            extract_model = "gpt-6-luna"
+            api_key_env = "WORK_AI_KEY"
+            timeout_ms = 4500
 
             [visual]
             enabled = true
@@ -382,14 +376,85 @@ mod tests {
         assert!(cfg.visual_enabled);
         assert_eq!(cfg.default_budget_tokens, 4000);
         assert_eq!(cfg.preflight_timeout_ms, 900);
+        assert_eq!(cfg.reflex.provider.as_deref(), Some("openai-compatible"));
+        assert_eq!(
+            cfg.reflex.base_url.as_deref(),
+            Some("https://gateway.corp.example/v1")
+        );
+        assert!(cfg.reflex.allow_custom_base_url);
+        assert_eq!(cfg.reflex.decision_model.as_deref(), Some("gpt-6-luna"));
+        assert_eq!(cfg.reflex.extract_model.as_deref(), Some("gpt-6-luna"));
+        assert_eq!(cfg.reflex.api_key_env.as_deref(), Some("WORK_AI_KEY"));
+        assert_eq!(cfg.reflex.timeout_ms, Some(4500));
 
         let dotted = parse_config_toml(
-            "reflex.enabled = false\nvisual.enabled = true\nbudget.default_tokens = 3000\n",
+            "reflex.enabled = false\nreflex.provider = 'openai_compatible'\nreflex.base_url = 'http://127.0.0.1:11434/v1'\nreflex.api_key_env = ''\nvisual.enabled = true\nbudget.default_tokens = 3000\n",
         )
         .expect("dotted valid");
         assert!(!dotted.reflex_enabled);
+        assert_eq!(dotted.reflex.provider.as_deref(), Some("openai-compatible"));
+        assert_eq!(
+            dotted.reflex.base_url.as_deref(),
+            Some("http://127.0.0.1:11434/v1")
+        );
+        assert_eq!(dotted.reflex.api_key_env.as_deref(), Some(""));
         assert!(dotted.visual_enabled);
         assert_eq!(dotted.default_budget_tokens, 3000);
+    }
+
+    #[test]
+    fn rejects_pasted_secrets_bad_urls_and_invalid_reflex_settings() {
+        for bad_env in [
+            "sk-proj-1234567890",
+            "sk_live_abcdef",
+            "ghp_123456",
+            "AIzaSyTest123",
+            "MY-KEY-WITH-DASH",
+            "MY KEY",
+            "123_STARTS_WITH_DIGIT",
+            &"A".repeat(65),
+        ] {
+            let err =
+                parse_config_toml(&format!("[reflex]\napi_key_env = \"{bad_env}\"\n")).unwrap_err();
+            assert!(
+                err.contains("environment variable name") && err.contains("never a raw secret"),
+                "expected secret rejection for {bad_env:?}, got: {err}"
+            );
+        }
+
+        let anthropic_err =
+            parse_config_toml("[reflex]\napi_key_env = \"ANTHROPIC_API_KEY\"\n").unwrap_err();
+        assert!(anthropic_err.contains("forbidden"), "{anthropic_err}");
+
+        for bad_url in [
+            "http://api.openai.com/v1",
+            "http://169.254.169.254/latest/meta-data",
+            "http://10.0.0.1:8080/v1",
+            "http://127.0.0.1.evil.com/v1",
+            "http://localhost.evil.com/v1",
+            "https://user:pass@api.openai.com/v1",
+            "http://user:pass@127.0.0.1:11434/v1",
+            "ftp://127.0.0.1:11434/v1",
+            "http://127.0.0.1:0/v1",
+        ] {
+            assert!(
+                parse_config_toml(&format!("[reflex]\nbase_url = \"{bad_url}\"\n")).is_err(),
+                "expected base_url rejection for {bad_url:?}"
+            );
+        }
+
+        assert!(is_loopback_http_url("http://127.0.0.1:11434/v1"));
+        assert!(is_loopback_http_url("http://localhost:8080/v1"));
+        assert!(is_loopback_http_url("http://[::1]:8000/v1"));
+        assert!(is_loopback_http_url("https://127.0.0.1:8443/v1"));
+        assert!(!is_loopback_http_url("http://169.254.169.254/v1"));
+        assert!(!is_loopback_http_url("http://127.0.0.1.evil.com/v1"));
+        assert!(!is_loopback_http_url("http://user:pass@127.0.0.1:11434/v1"));
+        assert!(!is_loopback_http_url("https://api.openai.com/v1"));
+
+        assert!(parse_config_toml("[reflex]\nprovider = \"unknown\"\n").is_err());
+        assert!(parse_config_toml("[reflex]\ntimeout_ms = 50\n").is_err());
+        assert!(parse_config_toml("[reflex]\ntimeout_ms = 200000\n").is_err());
     }
 
     #[test]
@@ -400,6 +465,12 @@ mod tests {
         let dup_alias =
             parse_config_toml("reflex.enabled = true\n[reflex]\nenabled = false\n").unwrap_err();
         assert!(dup_alias.contains("duplicate"), "{dup_alias}");
+
+        let dup_reflex_key = parse_config_toml(
+            "reflex.provider = \"openrouter\"\n[reflex]\nprovider = \"gemini\"\n",
+        )
+        .unwrap_err();
+        assert!(dup_reflex_key.contains("duplicate"), "{dup_reflex_key}");
 
         let dup_sec = parse_config_toml("[reflex]\nenabled = true\n[reflex]\n").unwrap_err();
         assert!(dup_sec.contains("duplicate section"), "{dup_sec}");

@@ -154,6 +154,7 @@ pub struct PlaybookScore {
 #[serde(rename_all = "snake_case")]
 pub enum RouteBackend {
     OpenrouterDecisions,
+    OpenaiCompatible,
     OfflineRust,
 }
 
