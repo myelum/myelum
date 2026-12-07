@@ -23,6 +23,7 @@ use crate::core::ledger::{
 use crate::source::SourceEngine;
 use crate::store::ProjectPaths;
 use crate::store::ledger::LedgerStore;
+use crate::store::quick_check_stamp::discard_suspect_ledger;
 
 /// Injectable UTC clock for deterministic tests and pure dispatch.
 pub trait Clock: Send + Sync {
@@ -217,7 +218,7 @@ impl AppDispatcher {
         let outcome = self.execute_op(req.op, budget);
         let outcome = match outcome {
             Err(err) if touches_ledger && err.code == ErrorCode::Corrupt => {
-                let _ = self.ledger.take();
+                discard_suspect_ledger(&mut self.ledger);
                 Err(err)
             }
             Err(err) if touches_ledger && err.code == ErrorCode::IoError => {
@@ -391,8 +392,9 @@ impl AppDispatcher {
         probe: Option<(String, [u8; 32])>,
         budget: EffectiveBudget,
     ) -> Result<String, DomainError> {
-        let _ = self.ledger.take();
-        let mut reopened = LedgerStore::open_with_mode(self.paths.clone(), !self.caps.allow_write)?;
+        discard_suspect_ledger(&mut self.ledger);
+        let mut reopened =
+            LedgerStore::open_with_full_check(self.paths.clone(), !self.caps.allow_write)?;
         reopened.set_operator(self.caps.operator);
         self.ledger = Some(reopened);
         if let Some((req_id, digest)) = probe

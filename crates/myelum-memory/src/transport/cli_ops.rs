@@ -22,6 +22,7 @@ use crate::store::{
     ProjectPaths, build_project_paths, compute_project_key, compute_root_id, is_data_dir_read_only,
     resolve_data_dir, resolve_registered_root,
 };
+pub use crate::transport::cli_handoff::auto_checkpoint;
 pub use crate::transport::cli_io::{
     parse_cli_handoff_checks, read_bounded_memory_text_file, read_bounded_notes_file,
     read_bounded_notes_stdin, read_bounded_stdin, read_commit_changes_stdin,
@@ -101,7 +102,7 @@ pub fn open_dispatcher(
     op: &OperationV1,
 ) -> Result<AppDispatcher, DomainError> {
     if matches!(op, OperationV1::Impact(args) if args.blast) {
-        return AppDispatcher::open_strict_read_only(paths, Arc::new(SystemClock));
+        return AppDispatcher::open_strict_read_only_gated(paths, Arc::new(SystemClock));
     }
     if read_only {
         return AppDispatcher::open(paths, Capabilities::read_only(), Arc::new(SystemClock));
@@ -198,29 +199,33 @@ pub fn cmd_status(root_arg: Option<&Path>, read_only: bool) -> ExitCode {
 /// Operator `engram check [--root DIR]` (under `--read-only`, runs every read-only check and
 /// skips SQLite's writable FTS5 `integrity-check` command).
 pub fn cmd_check(root_arg: Option<&Path>, read_only: bool) -> ExitCode {
-    let res = (|| -> Result<serde_json::Value, DomainError> {
-        let paths = resolve_bound_paths(root_arg)?;
-        if read_only {
-            let store = LedgerStore::open_with_mode(paths, true)?;
-            let verified_snapshots = store.deep_check_read_only()?;
-            return Ok(json!({
-                "integrity": "ok",
-                "verifiedSnapshots": verified_snapshots,
-                "ftsCheckSkipped": true,
-                "note": "FTS5 integrity-check skipped under --read-only"
-            }));
-        }
-        let store = LedgerStore::open(paths)?;
-        let verified_snapshots = store.deep_check()?;
-        Ok(json!({
-            "integrity": "ok",
-            "verifiedSnapshots": verified_snapshots
-        }))
-    })();
-    match res {
+    match resolve_bound_paths(root_arg).and_then(|paths| check_ledger(paths, read_only)) {
         Ok(val) => emit_ok_json(val),
         Err(err) => emit_domain_error(&err),
     }
+}
+
+/// Deep check behind `engram check`. The operator asked for a check, so the open always runs
+/// the real `PRAGMA quick_check` instead of trusting the ledger's change stamp.
+pub(crate) fn check_ledger(
+    paths: ProjectPaths,
+    read_only: bool,
+) -> Result<serde_json::Value, DomainError> {
+    let store = LedgerStore::open_with_full_check(paths, read_only)?;
+    if read_only {
+        let verified_snapshots = store.deep_check_read_only()?;
+        return Ok(json!({
+            "integrity": "ok",
+            "verifiedSnapshots": verified_snapshots,
+            "ftsCheckSkipped": true,
+            "note": "FTS5 integrity-check skipped under --read-only"
+        }));
+    }
+    let verified_snapshots = store.deep_check()?;
+    Ok(json!({
+        "integrity": "ok",
+        "verifiedSnapshots": verified_snapshots
+    }))
 }
 
 /// Operator `engram backup --out FILE [--root DIR]`.

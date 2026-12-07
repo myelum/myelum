@@ -11,6 +11,7 @@ use rusqlite::{Connection, OpenFlags};
 
 use crate::contract::{DomainError, ErrorCode};
 use crate::store::ledger_init::sidecar_path;
+pub(crate) use crate::store::sidecar_restore::keep_sidecars;
 use crate::store::{open_lock_file, verify_private_path};
 
 /// Suffix of the dedicated close-coordination lock beside each WAL database (`<db>.close.lock`).
@@ -309,11 +310,14 @@ impl Drop for SidecarConnection {
             return;
         };
         if let Some(fence) = self.fence.take() {
+            // Best effort: a failed restore warns once on its own and never fails the close.
             let locked = close_writable_connection(
                 conn,
                 &fence.db,
                 || fence.lock_file.lock(),
-                keep_sidecars,
+                |db| {
+                    keep_sidecars(db);
+                },
             );
             if locked {
                 let _ = fence.lock_file.unlock();
@@ -387,17 +391,6 @@ pub(crate) fn open_staged_immutable_sqlite(db: &Path) -> Result<Connection, rusq
         db,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
-}
-
-/// SQLite deletes `-wal`/`-shm` on the last writable close, and a read-only data directory cannot
-/// create them again. One read-only open, read and close brings them back and never removes them.
-/// Call it after the writable close, under the database's lock. Best effort: errors are ignored.
-pub(crate) fn keep_sidecars(db: &Path) {
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let _ = Connection::open_with_flags(db, flags).and_then(|ro| {
-        ro.busy_timeout(Duration::from_millis(250))?;
-        ro.query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))
-    });
 }
 
 /// Actionable error when a strict read-only open cannot proceed without creating WAL sidecars.

@@ -11,7 +11,9 @@ pub mod pack;
 mod pdf;
 mod read;
 
-pub use pack::{DEFAULT_BUDGET_TOKENS, PackArgs, PackFormat, TargetSpec};
+pub use pack::{
+    CallSiteLines, DEFAULT_BUDGET_TOKENS, PackArgs, PackFormat, TargetSpec, estimate_tokens,
+};
 
 use capture::{Capture, End, Limits};
 use clap::Parser;

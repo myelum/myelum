@@ -1,0 +1,317 @@
+//! WAL sidecar restoration after a writable close (`INV-3e66e624`): one overall deadline, retries
+//! inside it, and at most one compact warning per database when it really fails.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::{self, ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rusqlite::{Connection, ErrorCode as SqliteCode, OpenFlags};
+
+/// Total time one restore may take, across the open, every retry and the read.
+const KEEP_SIDECARS_BUDGET: Duration = Duration::from_millis(250);
+/// Pause before retrying a lock that SQLite reported without waiting on it.
+const RETRY_PAUSE: Duration = Duration::from_millis(5);
+/// Databases remembered for the once-per-process warning; any beyond that stay silent.
+const MAX_WARNED_DBS: usize = 256;
+
+/// Databases this process already warned about.
+static WARNED_DBS: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+/// What one sidecar restore did. Callers may ignore it: the restore is best effort.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeepSidecarsOutcome {
+    /// The read-only open and read succeeded, so a WAL database has its `-wal`/`-shm` again.
+    Restored,
+    /// The database file is gone, so there are no sidecars to keep.
+    NothingToKeep,
+    /// The restore did not happen.
+    Failed(KeepSidecarsFailure),
+}
+
+/// Why a sidecar restore failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeepSidecarsFailure {
+    /// Another connection kept the database locked until the deadline.
+    Busy,
+    /// The file is not a readable SQLite database.
+    NotADatabase,
+    /// Any other open or read failure.
+    Io,
+}
+
+impl KeepSidecarsFailure {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Busy => "busy",
+            Self::NotADatabase => "not a database",
+            Self::Io => "io error",
+        }
+    }
+}
+
+/// SQLite deletes `-wal`/`-shm` on the last writable close, and a read-only data directory cannot
+/// create them again. One read-only open, read and close brings them back and never removes them.
+/// Call it after the writable close, under the database's lock. Best effort: a missing database
+/// is silent, a real failure warns once per database and is returned for callers that care.
+pub(crate) fn keep_sidecars(db: &Path) -> KeepSidecarsOutcome {
+    keep_sidecars_until(db, Instant::now() + KEEP_SIDECARS_BUDGET)
+}
+
+/// [`keep_sidecars`] bounded by the caller's `deadline`. One attempt always runs, even when the
+/// deadline has already passed.
+pub(crate) fn keep_sidecars_until(db: &Path, deadline: Instant) -> KeepSidecarsOutcome {
+    let outcome = restore_until(db, deadline);
+    if let KeepSidecarsOutcome::Failed(failure) = outcome {
+        warn_once(db, failure);
+    }
+    outcome
+}
+
+fn restore_until(db: &Path, deadline: Instant) -> KeepSidecarsOutcome {
+    loop {
+        if is_missing(db) {
+            return KeepSidecarsOutcome::NothingToKeep;
+        }
+        let wait = deadline.saturating_duration_since(Instant::now());
+        let failure = match read_once(db, wait) {
+            Ok(()) => return KeepSidecarsOutcome::Restored,
+            Err(err) => classify(&err),
+        };
+        // The file can vanish between the check above and the open: still nothing to keep.
+        if is_missing(db) {
+            return KeepSidecarsOutcome::NothingToKeep;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if failure != KeepSidecarsFailure::Busy || left.is_zero() {
+            return KeepSidecarsOutcome::Failed(failure);
+        }
+        thread::sleep(RETRY_PAUSE.min(left));
+    }
+}
+
+fn is_missing(db: &Path) -> bool {
+    matches!(fs::symlink_metadata(db), Err(err) if err.kind() == ErrorKind::NotFound)
+}
+
+/// One read-only open, read and close; SQLite itself waits on a lock for at most `wait`.
+fn read_once(db: &Path, wait: Duration) -> rusqlite::Result<()> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let ro = Connection::open_with_flags(db, flags)?;
+    ro.busy_timeout(wait)?;
+    ro.query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))
+}
+
+fn classify(err: &rusqlite::Error) -> KeepSidecarsFailure {
+    match err.sqlite_error_code() {
+        Some(SqliteCode::DatabaseBusy | SqliteCode::DatabaseLocked) => KeepSidecarsFailure::Busy,
+        Some(SqliteCode::NotADatabase | SqliteCode::DatabaseCorrupt) => {
+            KeepSidecarsFailure::NotADatabase
+        }
+        _ => KeepSidecarsFailure::Io,
+    }
+}
+
+/// Writes one compact stderr line the first time `db` fails in this process. It names the file
+/// only: never a directory, the SQLite message or any row content.
+fn warn_once(db: &Path, failure: KeepSidecarsFailure) {
+    let first = WARNED_DBS
+        .lock()
+        .is_ok_and(|mut warned| warned.len() < MAX_WARNED_DBS && warned.insert(db.to_path_buf()));
+    if !first {
+        return;
+    }
+    let line = format!(
+        "engram[sidecar_restore]: WAL sidecars of {} were not restored ({}); a read-only open \
+         may fail until the next writable open",
+        file_label(db),
+        failure.label()
+    );
+    #[cfg(test)]
+    RECORDED_WARNINGS.with(|cell| cell.borrow_mut().push(line.clone()));
+    let _ = writeln!(io::stderr().lock(), "{line}");
+}
+
+/// The database's file name, reduced to a short plain token.
+fn file_label(db: &Path) -> String {
+    let name = db.file_name().unwrap_or_default().to_string_lossy();
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_');
+    name.chars()
+        .take(64)
+        .map(|c| if plain(c) { c } else { '?' })
+        .collect()
+}
+
+#[cfg(test)]
+thread_local! {
+    static RECORDED_WARNINGS: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Test seam: warning lines this thread emitted since the last call.
+#[cfg(test)]
+pub(crate) fn take_recorded_warnings() -> Vec<String> {
+    RECORDED_WARNINGS.with(|cell| std::mem::take(&mut *cell.borrow_mut()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::thread;
+
+    use super::*;
+
+    fn sidecar(db: &Path, suffix: &str) -> PathBuf {
+        PathBuf::from(format!("{}{}", db.to_string_lossy(), suffix))
+    }
+
+    /// A WAL database whose only connection has closed, so SQLite removed its sidecars.
+    fn closed_wal_db(dir: &Path, name: &str) -> PathBuf {
+        let db = dir.join(name);
+        Connection::open(&db)
+            .unwrap()
+            .execute_batch(
+                "PRAGMA journal_mode = WAL; CREATE TABLE t (x); INSERT INTO t VALUES (1);",
+            )
+            .unwrap();
+        db
+    }
+
+    /// A rollback-journal database and a connection holding its exclusive lock.
+    fn exclusively_locked_db(dir: &Path, name: &str) -> (PathBuf, Connection) {
+        let db = dir.join(name);
+        let holder = Connection::open(&db).unwrap();
+        holder
+            .execute_batch("CREATE TABLE t (x); BEGIN EXCLUSIVE;")
+            .unwrap();
+        (db, holder)
+    }
+
+    #[test]
+    fn a_healthy_database_gets_its_sidecars_back_quietly() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = closed_wal_db(tmp.path(), "engram.db");
+        assert!(!sidecar(&db, "-wal").exists(), "fixture kept its WAL");
+
+        assert_eq!(keep_sidecars(&db), KeepSidecarsOutcome::Restored);
+
+        assert!(sidecar(&db, "-wal").exists() && sidecar(&db, "-shm").exists());
+        assert!(take_recorded_warnings().is_empty());
+    }
+
+    #[test]
+    fn a_missing_database_is_silent_and_has_nothing_to_keep() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = tmp.path().join("gone.db");
+
+        assert_eq!(keep_sidecars(&db), KeepSidecarsOutcome::NothingToKeep);
+        assert_eq!(keep_sidecars(&db), KeepSidecarsOutcome::NothingToKeep);
+
+        assert!(take_recorded_warnings().is_empty());
+        assert!(
+            fs::read_dir(tmp.path()).unwrap().next().is_none(),
+            "a restore for a missing database created files"
+        );
+    }
+
+    #[test]
+    fn a_non_database_file_reports_its_category_and_warns_once() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = tmp.path().join("engram.db");
+        fs::write(&db, vec![b'x'; 4096]).unwrap();
+
+        for _ in 0..3 {
+            assert_eq!(
+                keep_sidecars(&db),
+                KeepSidecarsOutcome::Failed(KeepSidecarsFailure::NotADatabase)
+            );
+        }
+
+        let warnings = take_recorded_warnings();
+        assert_eq!(warnings.len(), 1, "one warning per database: {warnings:?}");
+        let line = &warnings[0];
+        assert!(line.starts_with("engram[sidecar_restore]: "), "{line}");
+        assert!(
+            line.contains("engram.db") && line.contains("not a database"),
+            "{line}"
+        );
+        assert!(
+            !line.contains('/') && !line.contains(&*tmp.path().to_string_lossy()),
+            "the warning must name only the file: {line}"
+        );
+        assert!(!line.contains('\n'), "one compact line: {line:?}");
+
+        // Another database in the same process still gets its own single warning.
+        let other = tmp.path().join("cache.db");
+        fs::write(&other, vec![b'y'; 4096]).unwrap();
+        let _ = keep_sidecars(&other);
+        let _ = keep_sidecars(&other);
+        let warnings = take_recorded_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("cache.db"), "{warnings:?}");
+    }
+
+    #[test]
+    fn a_held_exclusive_lock_fails_busy_inside_the_deadline() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (db, _holder) = exclusively_locked_db(tmp.path(), "telemetry.db");
+
+        let start = Instant::now();
+        let outcome = keep_sidecars_until(&db, start + Duration::from_millis(40));
+        let short = start.elapsed();
+        assert_eq!(
+            outcome,
+            KeepSidecarsOutcome::Failed(KeepSidecarsFailure::Busy)
+        );
+        assert!(
+            short < Duration::from_millis(200),
+            "a 40 ms deadline was overrun: {short:?}"
+        );
+
+        let start = Instant::now();
+        let outcome = keep_sidecars(&db);
+        let full = start.elapsed();
+        assert_eq!(
+            outcome,
+            KeepSidecarsOutcome::Failed(KeepSidecarsFailure::Busy)
+        );
+        assert!(
+            full < KEEP_SIDECARS_BUDGET + Duration::from_millis(500),
+            "retries must share the one budget: {full:?}"
+        );
+        let warnings = take_recorded_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("telemetry.db") && warnings[0].contains("busy"));
+    }
+
+    #[test]
+    fn a_lock_released_inside_the_deadline_is_waited_out() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (db, holder) = exclusively_locked_db(tmp.path(), "engram.db");
+        let release = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(30));
+            holder.execute_batch("COMMIT;").unwrap();
+        });
+
+        let outcome = keep_sidecars_until(&db, Instant::now() + Duration::from_secs(10));
+        release.join().unwrap();
+
+        assert_eq!(outcome, KeepSidecarsOutcome::Restored);
+        assert!(take_recorded_warnings().is_empty());
+    }
+
+    #[test]
+    fn an_expired_deadline_still_makes_one_attempt() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = closed_wal_db(tmp.path(), "engram.db");
+        assert_eq!(
+            keep_sidecars_until(&db, Instant::now()),
+            KeepSidecarsOutcome::Restored
+        );
+        assert!(sidecar(&db, "-wal").exists());
+    }
+}

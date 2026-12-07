@@ -14,7 +14,7 @@ use crate::cli_args::{
     extract_anchor_root, has_enable_visual_flag, is_help_or_version_only, parse_top_flags,
     requests_visual_command, resolve_lens_subcommand,
 };
-use crate::{doctor, preflight, trust};
+use crate::{context, doctor, hook, preflight, telemetry_report, trust};
 
 /// Effective runtime options after merging `myelum.toml`, environment, sentinel, and CLI flags.
 #[derive(Debug, Clone)]
@@ -187,7 +187,12 @@ fn load_compat_context(anchor_root: Option<&Path>) -> Result<RuntimeContext, Str
 
 fn dispatch_subcommand(subcmd: &str, subargs: &[OsString], ctx: &RuntimeContext) -> ExitCode {
     match subcmd {
+        "context" => context::run(subargs, ctx),
+        "hook" => hook::run(subargs, ctx),
         "preflight" => preflight::run(subargs, ctx),
+        "telemetry" if subargs.first().and_then(|s| s.to_str()) == Some("report") => {
+            telemetry_report::run(&subargs[1..])
+        }
         "config" => doctor::run_config(subargs, ctx),
         "doctor" => doctor::run_doctor(subargs, ctx),
 
@@ -354,7 +359,10 @@ TOP-LEVEL FLAGS:
   -h, --help          Print this help message
 
 UNIFIED COMMANDS:
-  preflight           Concurrent in-process boot + impact --blast + batch-preflight
+  context             Byte-stable prelude + blast callers + AST-packed target context
+  hook <event>        Native in-process Claude Code / Antigravity hook handler
+  preflight           Concurrent in-process boot + impact --blast + batch-preflight [--pack]
+  telemetry report    Measured token savings, hit rates, and median latencies from telemetry.db
   config <show|init>  Inspect effective config or write starter myelum.toml
   trust               Pin, inspect (--status), or revoke (--revoke) project myelum.toml trust
   doctor              Verify features, config, .engram/no-egress (--explain-egress), and SQLite

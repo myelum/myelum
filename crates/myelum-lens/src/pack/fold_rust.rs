@@ -1,16 +1,17 @@
 //! Deterministic tree-sitter AST folding for Rust source files.
 
+use super::elide::{LeafSpan, emit_leaf};
 use super::fold::{
-    FoldCtx, PackedBlock, SigStyle, Trivia, byte_slice, check_deadline, collapse_signature_for,
-    extract_body_safety_comments, format_indented_full_block, join_enclosing, line_count,
-    match_target_symbol, node_slice, within_depth,
+    FileMode, FoldCtx, PackedBlock, SigStyle, Trivia, byte_slice, check_deadline,
+    format_indented_full_block, join_enclosing, match_target_symbol, node_slice, within_depth,
+};
+use super::omit::{OmitKind, OmitRun};
+use super::rust_items::{
+    collapse, extract_type_ident, fold_const, fold_function, fold_macro, fold_macro_call,
+    fold_record, fold_simple, fold_test_mod, item_name, macro_call,
 };
 use std::{collections::BTreeSet, fmt::Write as _, io};
 use tree_sitter::Node;
-
-const MAX_INLINE_RECORD_BYTES: usize = 160;
-const MAX_INLINE_RECORD_MEMBERS: usize = 4;
-const MAX_SKELETON_NAMES: usize = 8;
 
 #[derive(Clone, Copy)]
 struct Scope<'a> {
@@ -18,10 +19,6 @@ struct Scope<'a> {
     alt_enclosing: Option<&'a str>,
     indent: &'a str,
     depth: usize,
-}
-
-fn collapse(raw: &str) -> String {
-    collapse_signature_for(raw, SigStyle::Rust)
 }
 
 pub(crate) fn fold_tree(
@@ -50,6 +47,7 @@ fn walk_container(
         return Ok(());
     }
     let mut trivia = Trivia::default();
+    let mut omitted = OmitRun::new(ctx, scope.indent, SigStyle::Rust);
     for i in 0..container.child_count() {
         if i % 64 == 0 {
             check_deadline(ctx.deadline)?;
@@ -66,19 +64,47 @@ fn walk_container(
                 trivia.push_tag(node, ctx.src, SigStyle::Rust);
                 continue;
             }
-            "inner_attribute_item" | "use_declaration" | "extern_crate_declaration" | "{" | "}" => {
+            "inner_attribute_item" | "empty_statement" | "{" | "}" | ";" => {
                 trivia.reset();
+                continue;
+            }
+            "use_declaration" | "extern_crate_declaration" => {
+                trivia.reset();
+                omitted.push(node, OmitKind::Uses, blocks);
                 continue;
             }
             _ => {}
         }
         trivia.detach_if_blank(node, ctx.src);
         let item_trivia = std::mem::take(&mut trivia);
-        if let Some(rendered) = render_item(node, &item_trivia, ctx, scope, found)? {
-            blocks.push(rendered);
+        match render_item(node, &item_trivia, ctx, scope, found)? {
+            Some(rendered) => {
+                omitted.flush(blocks);
+                blocks.push(rendered);
+            }
+            None if node.is_named() => omitted.push(node, OmitKind::Other, blocks),
+            None => {}
         }
     }
+    omitted.flush(blocks);
     Ok(())
+}
+
+/// Renders a leaf item through the ladder: full, windowed around kept lines, or folded.
+fn leaf(
+    node: Node<'_>,
+    trivia: &Trivia,
+    ctx: FoldCtx<'_>,
+    scope: Scope<'_>,
+    fold: impl FnOnce() -> String,
+) -> PackedBlock {
+    let name = item_name(node, ctx.src);
+    let head_end = node
+        .child_by_field_name("body")
+        .map(|body| body.start_position().row + 1);
+    let span =
+        LeafSpan::new(node, trivia.start(), head_end, name.as_deref()).test(trivia.marks_test());
+    emit_leaf(ctx, &span, scope.indent, SigStyle::Rust, fold)
 }
 
 fn render_item(
@@ -90,6 +116,9 @@ fn render_item(
 ) -> io::Result<Option<PackedBlock>> {
     let name = item_name(node, ctx.src);
     if let Some(ref sym) = name {
+        if scope.depth == 0 {
+            ctx.declare(sym);
+        }
         let m1 = match_target_symbol(ctx.mode, sym, scope.enclosing, found);
         let m2 = scope
             .alt_enclosing
@@ -104,35 +133,28 @@ fn render_item(
         }
     }
 
-    match node.kind() {
-        "function_item" => Ok(Some(PackedBlock::folded(fold_function(
-            node,
-            trivia,
-            ctx,
-            scope.indent,
-        )))),
-        "function_signature_item" | "type_item" => Ok(Some(PackedBlock::folded(fold_simple(
-            node,
-            trivia,
-            ctx,
-            scope.indent,
-        )))),
-        "struct_item" | "union_item" => Ok(Some(PackedBlock::folded(fold_record(
-            node,
-            trivia,
-            ctx,
-            scope.indent,
-            "field_declaration",
-            "fields",
-        )))),
-        "enum_item" => Ok(Some(PackedBlock::folded(fold_record(
-            node,
-            trivia,
-            ctx,
-            scope.indent,
-            "enum_variant",
-            "variants",
-        )))),
+    let indent = scope.indent;
+    let block = match node.kind() {
+        "function_item" => leaf(node, trivia, ctx, scope, || {
+            fold_function(node, trivia, ctx, indent)
+        }),
+        "function_signature_item" | "type_item" | "associated_type" => {
+            leaf(node, trivia, ctx, scope, || {
+                fold_simple(node, trivia, ctx, indent)
+            })
+        }
+        "struct_item" | "union_item" => leaf(node, trivia, ctx, scope, || {
+            fold_record(node, trivia, ctx, indent, "field_declaration", "fields")
+        }),
+        "enum_item" => leaf(node, trivia, ctx, scope, || {
+            fold_record(node, trivia, ctx, indent, "enum_variant", "variants")
+        }),
+        "const_item" | "static_item" => leaf(node, trivia, ctx, scope, || {
+            fold_const(node, trivia, ctx, indent)
+        }),
+        "macro_definition" => leaf(node, trivia, ctx, scope, || {
+            fold_macro(node, trivia, ctx, indent)
+        }),
         "trait_item" | "foreign_mod_item" => {
             let child_enc = join_enclosing(scope.enclosing, name.as_deref());
             let next = Scope {
@@ -140,77 +162,45 @@ fn render_item(
                 alt_enclosing: None,
                 ..scope
             };
-            fold_container(node, trivia, ctx, next, found)
+            return fold_container(node, trivia, ctx, next, found);
         }
-        "impl_item" => {
-            let type_name = node
-                .child_by_field_name("type")
-                .and_then(|n| extract_type_ident(n, ctx.src));
-            let trait_name = node
-                .child_by_field_name("trait")
-                .and_then(|n| extract_type_ident(n, ctx.src));
-            let type_enc = join_enclosing(scope.enclosing, type_name.as_deref());
-            let trait_enc = trait_name
-                .as_deref()
-                .and_then(|t| join_enclosing(scope.enclosing, Some(t)));
-            let next = Scope {
-                enclosing: type_enc.as_deref(),
-                alt_enclosing: trait_enc.as_deref(),
-                ..scope
-            };
-            fold_container(node, trivia, ctx, next, found)
-        }
-        "mod_item" => fold_mod_item(node, trivia, ctx, scope, name.as_deref(), found),
-        "const_item" | "static_item" => Ok(Some(PackedBlock::folded(fold_const(
-            node,
-            trivia,
-            ctx,
-            scope.indent,
-        )))),
-        "macro_definition" => Ok(Some(PackedBlock::folded(fold_macro(
-            node,
-            trivia,
-            ctx,
-            scope.indent,
-        )))),
-        _ => Ok(None),
-    }
-}
-
-fn item_name(node: Node<'_>, src: &str) -> Option<String> {
-    if node.kind() == "impl_item" {
-        return node
-            .child_by_field_name("type")
-            .and_then(|n| extract_type_ident(n, src));
-    }
-    let text = node_slice(node.child_by_field_name("name")?, src).trim();
-    (!text.is_empty()).then(|| text.to_owned())
-}
-
-fn extract_type_ident(node: Node<'_>, src: &str) -> Option<String> {
-    match node.kind() {
-        "generic_type" | "reference_type" | "pointer_type" => node
-            .child_by_field_name("type")
-            .and_then(|inner| extract_type_ident(inner, src)),
-        "scoped_type_identifier" => node
-            .child_by_field_name("name")
-            .map(|n| node_slice(n, src).trim().to_owned())
-            .filter(|s| !s.is_empty()),
-        "parenthesized_type" => (0..node.child_count())
-            .filter_map(|i| node.child(i))
-            .filter(Node::is_named)
-            .find_map(|child| extract_type_ident(child, src)),
-        "type_identifier" | "primitive_type" => {
-            let text = node_slice(node, src).trim();
-            (!text.is_empty()).then(|| text.to_owned())
-        }
+        "impl_item" => return fold_impl(node, trivia, ctx, scope, found),
+        "mod_item" => return fold_mod_item(node, trivia, ctx, scope, found),
         _ => {
-            let raw = node_slice(node, src).trim();
-            let base = raw.split('<').next().unwrap_or(raw).trim();
-            let short = base.rsplit("::").next().unwrap_or(base).trim();
-            (!short.is_empty()).then(|| short.to_owned())
+            let Some(call) = macro_call(node) else {
+                return Ok(None);
+            };
+            leaf(node, trivia, ctx, scope, || {
+                fold_macro_call(node, call, trivia, ctx, indent)
+            })
         }
-    }
+    };
+    Ok(Some(block))
+}
+
+fn fold_impl(
+    node: Node<'_>,
+    trivia: &Trivia,
+    ctx: FoldCtx<'_>,
+    scope: Scope<'_>,
+    found: &mut BTreeSet<String>,
+) -> io::Result<Option<PackedBlock>> {
+    let type_name = node
+        .child_by_field_name("type")
+        .and_then(|n| extract_type_ident(n, ctx.src));
+    let trait_name = node
+        .child_by_field_name("trait")
+        .and_then(|n| extract_type_ident(n, ctx.src));
+    let type_enc = join_enclosing(scope.enclosing, type_name.as_deref());
+    let trait_enc = trait_name
+        .as_deref()
+        .and_then(|t| join_enclosing(scope.enclosing, Some(t)));
+    let next = Scope {
+        enclosing: type_enc.as_deref(),
+        alt_enclosing: trait_enc.as_deref(),
+        ..scope
+    };
+    fold_container(node, trivia, ctx, next, found)
 }
 
 fn emit_full_item(node: Node<'_>, trivia: &Trivia, ctx: FoldCtx<'_>, indent: &str) -> String {
@@ -227,129 +217,6 @@ fn emit_full_item(node: Node<'_>, trivia: &Trivia, ctx: FoldCtx<'_>, indent: &st
         indent,
         "//",
     )
-}
-
-fn fold_function(node: Node<'_>, trivia: &Trivia, ctx: FoldCtx<'_>, indent: &str) -> String {
-    let line = node.start_position().row + 1;
-    let mut out = String::new();
-    let Some(body) = node.child_by_field_name("body") else {
-        trivia.write_header(&mut out, ctx.display_path, line, indent, &[], "//");
-        let _ = write!(out, "{indent}{}", collapse(node_slice(node, ctx.src)));
-        return out;
-    };
-    let body_safety = extract_body_safety_comments(node_slice(body, ctx.src), SigStyle::Rust);
-    trivia.write_header(&mut out, ctx.display_path, line, indent, &body_safety, "//");
-    let sig = collapse(byte_slice(ctx.src, node.start_byte(), body.start_byte()));
-    let _ = write!(
-        out,
-        "{indent}{sig} {{ /* ... {} lines */ }}",
-        line_count(body)
-    );
-    out
-}
-
-fn fold_simple(node: Node<'_>, trivia: &Trivia, ctx: FoldCtx<'_>, indent: &str) -> String {
-    let line = node.start_position().row + 1;
-    let mut out = String::new();
-    trivia.write_header(&mut out, ctx.display_path, line, indent, &[], "//");
-    let _ = write!(out, "{indent}{}", collapse(node_slice(node, ctx.src)));
-    out
-}
-
-fn fold_const(node: Node<'_>, trivia: &Trivia, ctx: FoldCtx<'_>, indent: &str) -> String {
-    let line = node.start_position().row + 1;
-    let mut out = String::new();
-    trivia.write_header(&mut out, ctx.display_path, line, indent, &[], "//");
-    let full = collapse(node_slice(node, ctx.src));
-    if full.len() <= 140 && line_count(node) == 1 {
-        let _ = write!(out, "{indent}{full}");
-        return out;
-    }
-    if let Some(val) = node.child_by_field_name("value") {
-        let prefix = collapse(byte_slice(ctx.src, node.start_byte(), val.start_byte()));
-        let _ = write!(out, "{indent}{prefix} /* ... {} lines */;", line_count(val));
-        return out;
-    }
-    let _ = write!(out, "{indent}{full}");
-    out
-}
-
-fn fold_macro(node: Node<'_>, trivia: &Trivia, ctx: FoldCtx<'_>, indent: &str) -> String {
-    let line = node.start_position().row + 1;
-    let mut out = String::new();
-    trivia.write_header(&mut out, ctx.display_path, line, indent, &[], "//");
-    let name = node
-        .child_by_field_name("name")
-        .map_or("_", |n| node_slice(n, ctx.src).trim());
-    let _ = write!(
-        out,
-        "{indent}macro_rules! {name} {{ /* ... {} lines */ }}",
-        line_count(node)
-    );
-    out
-}
-
-fn fold_record(
-    node: Node<'_>,
-    trivia: &Trivia,
-    ctx: FoldCtx<'_>,
-    indent: &str,
-    member_kind: &str,
-    label: &str,
-) -> String {
-    let line = node.start_position().row + 1;
-    let mut out = String::new();
-    trivia.write_header(&mut out, ctx.display_path, line, indent, &[], "//");
-    let Some(body) = node.child_by_field_name("body") else {
-        let _ = write!(out, "{indent}{}", collapse(node_slice(node, ctx.src)));
-        return out;
-    };
-    let compact = collapse(node_slice(node, ctx.src));
-    if body.kind() == "ordered_field_declaration_list" {
-        let mut cursor = body.walk();
-        let field_count = body.children_by_field_name("type", &mut cursor).count();
-        if compact.len() <= MAX_INLINE_RECORD_BYTES && field_count <= MAX_INLINE_RECORD_MEMBERS {
-            let _ = write!(out, "{indent}{compact}");
-            return out;
-        }
-        let header = collapse(byte_slice(ctx.src, node.start_byte(), body.start_byte()));
-        let tail = collapse(byte_slice(ctx.src, body.end_byte(), node.end_byte()));
-        let tail_sep = if tail.is_empty() || tail.starts_with(';') {
-            ""
-        } else {
-            " "
-        };
-        let _ = write!(
-            out,
-            "{indent}{header}(/* ... {field_count} fields */){tail_sep}{tail}"
-        );
-        return out;
-    }
-    let mut names = Vec::new();
-    for i in 0..body.child_count() {
-        if let Some(child) = body.child(i)
-            && child.kind() == member_kind
-            && let Some(n) = child.child_by_field_name("name")
-        {
-            names.push(node_slice(n, ctx.src).trim());
-        }
-    }
-    if compact.len() <= MAX_INLINE_RECORD_BYTES && names.len() <= MAX_INLINE_RECORD_MEMBERS {
-        let _ = write!(out, "{indent}{compact}");
-        return out;
-    }
-    let header = collapse(byte_slice(ctx.src, node.start_byte(), body.start_byte()));
-    let summary = if names.len() <= MAX_SKELETON_NAMES {
-        names.join(", ")
-    } else {
-        format!(
-            "{}, /* ... {} {label} total */",
-            names[..MAX_SKELETON_NAMES].join(", "),
-            names.len()
-        )
-    };
-    let _ = write!(out, "{indent}{header} {{ {summary} }}");
-    out
 }
 
 fn fold_container(
@@ -403,40 +270,33 @@ fn fold_mod_item(
     trivia: &Trivia,
     ctx: FoldCtx<'_>,
     scope: Scope<'_>,
-    mod_name: Option<&str>,
     found: &mut BTreeSet<String>,
 ) -> io::Result<Option<PackedBlock>> {
+    let indent = scope.indent;
     let Some(body) = node.child_by_field_name("body") else {
-        return Ok(Some(PackedBlock::folded(fold_simple(
-            node,
-            trivia,
-            ctx,
-            scope.indent,
-        ))));
+        return Ok(Some(leaf(node, trivia, ctx, scope, || {
+            fold_simple(node, trivia, ctx, indent)
+        })));
     };
-    let child_enc = join_enclosing(scope.enclosing, mod_name);
+    let mod_name = item_name(node, ctx.src);
+    let child_enc = join_enclosing(scope.enclosing, mod_name.as_deref());
     let next = Scope {
         enclosing: child_enc.as_deref(),
         alt_enclosing: None,
         ..scope
     };
-    if trivia.has_cfg_test {
+    if !trivia.has_cfg_test {
+        return fold_container(node, trivia, ctx, next, found);
+    }
+    // A test module opens up only when a requested target symbol lives inside it.
+    if matches!(ctx.mode, FileMode::TargetSymbols(_)) {
         let before = found.len();
         let expanded = fold_container(node, trivia, ctx, next, found)?;
         if found.len() > before {
             return Ok(expanded);
         }
-        let line = node.start_position().row + 1;
-        let indent = scope.indent;
-        let mut out = String::new();
-        trivia.write_header(&mut out, ctx.display_path, line, indent, &[], "//");
-        let header = collapse(byte_slice(ctx.src, node.start_byte(), body.start_byte()));
-        let _ = write!(
-            out,
-            "{indent}{header} {{ /* ... {} lines */ }}",
-            line_count(body)
-        );
-        return Ok(Some(PackedBlock::folded(out)));
     }
-    fold_container(node, trivia, ctx, next, found)
+    Ok(Some(leaf(node, trivia, ctx, scope, || {
+        fold_test_mod(node, body, trivia, ctx, indent)
+    })))
 }

@@ -315,6 +315,12 @@ fn open_and_check_inner(
     close_lock: Option<File>,
 ) -> Result<SidecarConnection, OpenCheckErr> {
     let raw = Connection::open_with_flags(db_path, flags).map_err(OpenCheckErr::Sqlite)?;
+    // `synchronous` is per connection, never stored in the file. The cache is derived data that
+    // a rebuild restores, so a writable handle runs at NORMAL: WAL commits skip their fsync.
+    let pragmas = match close_lock {
+        Some(_) => "PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL;",
+        None => "PRAGMA foreign_keys = ON;",
+    };
     let conn = match close_lock {
         Some(lock) => SidecarConnection::writable(raw, db_path, lock),
         None => SidecarConnection::readonly(raw),
@@ -322,8 +328,7 @@ fn open_and_check_inner(
     if conn.busy_timeout(Duration::from_millis(0)).is_err() {
         return Err(OpenCheckErr::Rebuild);
     }
-    conn.execute_batch("PRAGMA foreign_keys = ON;")
-        .map_err(OpenCheckErr::Sqlite)?;
+    conn.execute_batch(pragmas).map_err(OpenCheckErr::Sqlite)?;
     let app_id: Result<i32, _> = conn.pragma_query_value(None, "application_id", |r| r.get(0));
     match app_id {
         Ok(id) if id == CACHE_APPLICATION_ID => {}
@@ -479,6 +484,42 @@ mod tests {
             sidecar(&db, "-wal").exists() && sidecar(&db, "-shm").exists(),
             "the writable close deleted the WAL sidecars"
         );
+    }
+
+    fn synchronous_level(cache: &WorktreeCache) -> i64 {
+        cache
+            .conn
+            .pragma_query_value(None, "synchronous", |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn every_writable_cache_handle_runs_with_synchronous_normal() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("worktree");
+        ensure_private_dir(&dir).unwrap();
+        let db = dir.join("cache.db");
+
+        // The cache is derived data: a lost tail after power loss is rebuilt, so NORMAL (1) is
+        // enough. `synchronous` is per connection, so every writable open must set it again.
+        let CacheOpenResult::Ready(created) =
+            WorktreeCache::open_or_rebuild_quiesced(&db, "project", "root").unwrap()
+        else {
+            panic!("a new cache must open ready");
+        };
+        assert_eq!(
+            synchronous_level(&created),
+            1,
+            "handle that built the cache"
+        );
+        drop(created);
+
+        let CacheOpenResult::Ready(reopened) =
+            WorktreeCache::open_existing(&db, "project", "root", false).unwrap()
+        else {
+            panic!("an existing cache must open ready");
+        };
+        assert_eq!(synchronous_level(&reopened), 1, "writable reopen");
     }
 
     #[test]

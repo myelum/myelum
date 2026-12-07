@@ -19,12 +19,32 @@ use crate::store::ledger_sets::StoredMemoryRev;
 impl AppDispatcher {
     /// Strictly zero-write dispatcher open for `impact --blast`: opens `engram.db` read-only
     /// without creating missing WAL sidecars and sets `Capabilities::read_only()`.
+    ///
+    /// It always runs the real `PRAGMA quick_check` (`myelum doctor` relies on that);
+    /// [`Self::open_strict_read_only_gated`] is the hot-path variant.
     pub fn open_strict_read_only(
         paths: ProjectPaths,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, DomainError> {
+        Self::open_strict_with(paths, clock, LedgerStore::open_strict_read_only_until)
+    }
+
+    /// [`Self::open_strict_read_only`] that skips `PRAGMA quick_check` when the ledger's change
+    /// stamp still vouches for the files. It only reads the stamp, so it stays zero-write.
+    pub fn open_strict_read_only_gated(
+        paths: ProjectPaths,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, DomainError> {
+        Self::open_strict_with(paths, clock, LedgerStore::open_strict_read_only_gated_until)
+    }
+
+    fn open_strict_with(
+        paths: ProjectPaths,
+        clock: Arc<dyn Clock>,
+        open_ledger: fn(ProjectPaths, Option<Instant>) -> Result<LedgerStore, DomainError>,
+    ) -> Result<Self, DomainError> {
         let deadline = Instant::now() + L2_SERVICE_DEADLINE;
-        let ledger = LedgerStore::open_strict_read_only_until(paths.clone(), Some(deadline))?;
+        let ledger = open_ledger(paths.clone(), Some(deadline))?;
         let mut source = SourceEngine::new(
             paths.root_path.clone(),
             paths.cache_db.clone(),

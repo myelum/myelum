@@ -9,18 +9,16 @@ use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::time::Instant;
 
 use clap::Parser;
-use engram::app::{AppDispatcher, SystemClock};
-use engram::contract::{
-    BootArgs, ImpactArgs, OperationV1, RequestBudget, RequestV1, WIRE_VERSION, validate_request,
-};
-use engram::transport::cli_ops::resolve_bound_paths;
+use engram::contract::{BootArgs, ImpactArgs, OperationV1, RequestBudget};
 use myelum_core::{check_cwd_and_pwd_sentinel, check_no_egress_sentinel, scrub_home_paths};
 use serde_json::{Value, json};
 
+use crate::context::{
+    ContextBuildParams, build_context_from_memory, dispatch_on, open_gated_ro_dispatcher,
+};
 use crate::dispatch::{RuntimeContext, emit_cli_error};
 #[cfg(feature = "reflex")]
 use crate::reflex_bridge::build_reflex_client;
@@ -70,6 +68,14 @@ struct PreflightArgs {
     /// Emit compact single-line JSON
     #[arg(long)]
     compact: bool,
+
+    /// Also build a unified AST-packed context section from boot + impact --blast
+    #[arg(long)]
+    pack: bool,
+
+    /// Optional Git revision for `--pack` change-aware folding
+    #[arg(long, value_name = "REV")]
+    since: Option<String>,
 }
 
 /// Run `myelum preflight` in-process with zero subprocess forks.
@@ -96,35 +102,11 @@ pub fn run(subargs: &[OsString], ctx: &RuntimeContext) -> ExitCode {
         .budget
         .unwrap_or(ctx.loaded.config.default_budget_tokens);
 
-    let boot_value = run_boot_in_process(args.root.as_deref(), budget_tokens);
-    let (impact_value, reflex_output) = std::thread::scope(|scope| {
-        let impact_handle = if args.paths.is_empty() {
-            None
-        } else {
-            let root_ref = args.root.as_deref();
-            let paths_ref = &args.paths;
-            Some(scope.spawn(move || run_impact_blast_in_process(root_ref, paths_ref)))
-        };
-
-        let reflex_res = run_reflex_stage(
-            &boot_value,
-            &args,
-            ctx,
-            effective_offline,
-            args.timeout_ms
-                .or(ctx.loaded.config.reflex.timeout_ms)
-                .unwrap_or(ctx.loaded.config.preflight_timeout_ms),
-        );
-
-        let impact = impact_handle.map(|h| match h.join() {
-            Ok(val) => val,
-            Err(_) => json!({ "ok": false, "error": "impact worker panicked" }),
-        });
-        (impact, reflex_res)
-    });
+    let (boot_value, impact_value, reflex_output) =
+        run_memory_and_reflex(&args, ctx, effective_offline, budget_tokens);
 
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let payload = build_preflight_envelope(
+    let mut payload = build_preflight_envelope(
         boot_value,
         impact_value,
         reflex_output,
@@ -132,6 +114,9 @@ pub fn run(subargs: &[OsString], ctx: &RuntimeContext) -> ExitCode {
         ctx.effective_reflex_enabled(),
         elapsed_ms,
     );
+    if args.pack {
+        attach_packed_section(&mut payload, &args, &target_root, budget_tokens, elapsed_ms);
+    }
 
     let ok = payload.get("ok").and_then(Value::as_bool) == Some(true);
     let rendered = if args.compact {
@@ -149,6 +134,86 @@ pub fn run(subargs: &[OsString], ctx: &RuntimeContext) -> ExitCode {
             }
         }
         Err(err) => emit_cli_error(&format!("failed to serialize preflight output: {err}")),
+    }
+}
+
+fn run_memory_and_reflex(
+    args: &PreflightArgs,
+    ctx: &RuntimeContext,
+    effective_offline: bool,
+    budget_tokens: usize,
+) -> (Value, Option<Value>, ReflexStageOutput) {
+    // Share ONE gated strict read-only ledger open across boot + impact --blast.
+    let mut shared_dispatcher = open_gated_ro_dispatcher(args.root.as_deref());
+    let boot_value = match shared_dispatcher.as_mut() {
+        Ok(dispatcher) => dispatch_on(
+            dispatcher,
+            OperationV1::Boot(BootArgs::default()),
+            RequestBudget {
+                tokens: Some(budget_tokens),
+                bytes: None,
+            },
+        ),
+        Err(err_val) => err_val.clone(),
+    };
+    let timeout_ms = args
+        .timeout_ms
+        .or(ctx.loaded.config.reflex.timeout_ms)
+        .unwrap_or(ctx.loaded.config.preflight_timeout_ms);
+    let (impact_value, reflex_output) = std::thread::scope(|scope| {
+        let impact_handle = if args.paths.is_empty() {
+            None
+        } else {
+            let paths_ref = &args.paths;
+            let disp_res = shared_dispatcher;
+            Some(scope.spawn(move || match disp_res {
+                Ok(mut dispatcher) => dispatch_on(
+                    &mut dispatcher,
+                    OperationV1::Impact(ImpactArgs {
+                        paths: paths_ref.to_vec(),
+                        blast: true,
+                    }),
+                    RequestBudget::default(),
+                ),
+                Err(err_val) => err_val,
+            }))
+        };
+        let reflex_res = run_reflex_stage(&boot_value, args, ctx, effective_offline, timeout_ms);
+        let impact = impact_handle.map(|h| match h.join() {
+            Ok(val) => val,
+            Err(_) => json!({ "ok": false, "error": "impact worker panicked" }),
+        });
+        (impact, reflex_res)
+    });
+    (boot_value, impact_value, reflex_output)
+}
+
+fn attach_packed_section(
+    payload: &mut Value,
+    args: &PreflightArgs,
+    target_root: &Path,
+    budget_tokens: usize,
+    elapsed_ms: u64,
+) {
+    let packed = if args.paths.is_empty() {
+        json!({ "ok": false, "error": "--pack requires at least one --path" })
+    } else {
+        let params = ContextBuildParams {
+            root: target_root,
+            paths: &args.paths,
+            budget_tokens,
+            since: args.since.as_deref(),
+            boot: &payload["boot"],
+            impact: payload.get("impact").filter(|v| !v.is_null()),
+            elapsed_ms,
+        };
+        match build_context_from_memory(&params) {
+            Ok(val) => val,
+            Err(err) => json!({ "ok": false, "error": scrub_home_paths(&err) }),
+        }
+    };
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("packed".to_owned(), packed);
     }
 }
 
@@ -183,58 +248,6 @@ fn compute_effective_offline(
         }
     }
     false
-}
-
-fn run_boot_in_process(root: Option<&Path>, budget_tokens: usize) -> Value {
-    let op = OperationV1::Boot(BootArgs::default());
-    let budget = RequestBudget {
-        tokens: Some(budget_tokens),
-        bytes: None,
-    };
-    dispatch_memory_ro(root, op, budget)
-}
-
-fn run_impact_blast_in_process(root: Option<&Path>, paths: &[String]) -> Value {
-    let op = OperationV1::Impact(ImpactArgs {
-        paths: paths.to_vec(),
-        blast: true,
-    });
-    dispatch_memory_ro(root, op, RequestBudget::default())
-}
-
-fn memory_error_json(err: &engram::contract::DomainError) -> Value {
-    json!({
-        "v": WIRE_VERSION,
-        "ok": false,
-        "error": { "code": err.code, "message": scrub_home_paths(&err.message) }
-    })
-}
-
-fn dispatch_memory_ro(root: Option<&Path>, op: OperationV1, budget: RequestBudget) -> Value {
-    let req = match validate_request(RequestV1 {
-        v: WIRE_VERSION,
-        op,
-        budget,
-    }) {
-        Ok(r) => r,
-        Err(err) => return memory_error_json(&err),
-    };
-    let paths = match resolve_bound_paths(root) {
-        Ok(p) => p,
-        Err(err) => return memory_error_json(&err),
-    };
-    let mut dispatcher = match AppDispatcher::open_strict_read_only(paths, Arc::new(SystemClock)) {
-        Ok(d) => d,
-        Err(err) => return memory_error_json(&err),
-    };
-    let resp = dispatcher.dispatch(req);
-    serde_json::from_str(&resp.json_with_lf).unwrap_or_else(|err| {
-        json!({
-            "v": WIRE_VERSION,
-            "ok": false,
-            "error": { "code": "internal_error", "message": format!("decode failed: {err}") }
-        })
-    })
 }
 
 struct ReflexStageOutput {

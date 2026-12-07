@@ -19,8 +19,8 @@ pub use crate::store::ledger_tx::{
 use crate::store::ledger_tx::{execute_commit_tx, execute_rollback_tx};
 use crate::store::migrations::{
     configure_ledger_connection, configure_ledger_readonly, online_backup_ledger,
-    verify_ledger_on_open,
 };
+use crate::store::quick_check_stamp::{QuickCheckPolicy, QuickCheckSession};
 pub(crate) use crate::store::sidecars::{
     SidecarCloseLockOutcome, SidecarConnection, acquire_sidecar_close_shared_until,
     acquire_strict_ledger_close_lock, ensure_sidecar_close_lock, explain_missing_sidecars,
@@ -56,7 +56,9 @@ pub struct LedgerStore {
     pub(crate) root_fs_identity: String,
     /// Operator channel (D4) for the commit rules; false until the app grants it.
     operator: bool,
-    // Drop order: `conn` closes + restores sidecars under `.close.lock`, then `_lock` releases.
+    // Drop order: `conn` closes + restores sidecars under `.close.lock`, then `quick_check`
+    // re-stamps the closed files, then `_lock` releases.
+    pub(crate) quick_check: QuickCheckSession,
     _lock: MaintenanceLockGuard,
 }
 
@@ -69,7 +71,7 @@ impl LedgerStore {
     /// Coordinated read-only open (`impact --blast`): fences missing-sidecar verification and
     /// SQLite WAL/SHM establishment under `engram.db.close.lock` (`LOCK_SH`, `INV-3e66e624`).
     pub fn open_strict_read_only(paths: ProjectPaths) -> Result<Self, DomainError> {
-        Self::open_inner(paths, true, true, None)
+        Self::open_inner(paths, true, true, None, QuickCheckPolicy::Forced)
     }
 
     /// Deadline-bounded variant of [`Self::open_strict_read_only`]: returns `Busy` if
@@ -78,20 +80,21 @@ impl LedgerStore {
         paths: ProjectPaths,
         deadline: Option<Instant>,
     ) -> Result<Self, DomainError> {
-        Self::open_inner(paths, true, true, deadline)
+        Self::open_inner(paths, true, true, deadline, QuickCheckPolicy::Forced)
     }
 
     /// Opens an existing `engram.db`, checking permissions, sidecars, maintenance lock, header,
     /// `PRAGMA quick_check`, root registration, and project identity (`ARCHITECTURE.md:171`).
     pub fn open_with_mode(paths: ProjectPaths, read_only: bool) -> Result<Self, DomainError> {
-        Self::open_inner(paths, read_only, false, None)
+        Self::open_inner(paths, read_only, false, None, QuickCheckPolicy::Gated)
     }
 
-    fn open_inner(
+    pub(crate) fn open_inner(
         paths: ProjectPaths,
         read_only: bool,
         require_existing_sidecars: bool,
         close_deadline: Option<Instant>,
+        policy: QuickCheckPolicy,
     ) -> Result<Self, DomainError> {
         verify_private_path(&paths.project_dir, true)?;
         if !require_existing_sidecars {
@@ -110,7 +113,7 @@ impl LedgerStore {
         conn.busy_timeout(Duration::from_millis(250))
             .map_err(|_| DomainError::new(ErrorCode::IoError, "failed setting busy_timeout"))?;
         // Verify header, user_version, FTS5, migrations, and quick_check BEFORE setting WAL mode.
-        verify_ledger_on_open(&conn)
+        let quick_check = QuickCheckSession::open(&conn, &paths.ledger_db, read_only, policy)
             .map_err(|e| explain_missing_sidecars(e, read_only, &paths.ledger_db))?;
         if read_only {
             configure_ledger_readonly(&conn)?;
@@ -148,6 +151,7 @@ impl LedgerStore {
             project_id,
             root_fs_identity: current_fs_id,
             operator: false,
+            quick_check,
             _lock: lock,
         })
     }

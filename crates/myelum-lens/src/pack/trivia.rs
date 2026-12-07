@@ -23,6 +23,20 @@ impl Trivia {
         *self = Self::default();
     }
 
+    /// Byte offset and 1-based line where the leading trivia starts.
+    pub(crate) fn start(&self) -> Option<(usize, usize)> {
+        self.start_byte.zip(self.start_line)
+    }
+
+    /// True for `#[cfg(test)]` items and `#[test]`-style functions.
+    pub(crate) fn marks_test(&self) -> bool {
+        self.has_cfg_test
+            || self
+                .tags
+                .iter()
+                .any(|tag| tag == "#[test]" || tag.ends_with("::test]"))
+    }
+
     fn record_start(&mut self, node: Node<'_>) {
         if self.start_byte.is_none() {
             self.start_byte = Some(node.start_byte());

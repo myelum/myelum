@@ -5,20 +5,28 @@
 
 mod args;
 mod budget;
+mod elide;
 mod fold;
 mod fold_js;
 mod fold_py;
 mod fold_rust;
+mod js_items;
+mod ladder;
+mod omit;
+mod rust_items;
 mod sig;
+mod since;
+mod tokens;
 mod trivia;
 
-pub use args::{DEFAULT_BUDGET_TOKENS, PackArgs, PackFormat, TargetSpec};
+pub use args::{CallSiteLines, DEFAULT_BUDGET_TOKENS, PackArgs, PackFormat, TargetSpec};
+pub use tokens::estimate_tokens;
 
 use crate::read::open_regular;
-use budget::{PackedSection, assemble_within_budget, render_json};
-use fold::{FileMode, check_deadline, pack_file};
+use budget::{assemble_within_budget, caller_footer_reserve, render_json};
+use fold::check_deadline;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     env,
     io::{self, Read},
     path::{Path, PathBuf},
@@ -65,85 +73,80 @@ pub(crate) fn run(args: &PackArgs, deadline: Instant) -> io::Result<String> {
         None => None,
     };
     let cwd = env::current_dir()?.canonicalize()?;
-    let (target_plans, caller_plans) = build_plans(args, explicit_root.as_deref(), &cwd, deadline)?;
-
-    let mut raw_bytes = 0usize;
-    let mut target_sections = Vec::with_capacity(target_plans.len());
-    for plan in target_plans {
-        let source = read_source(&plan.canon, deadline)?;
-        raw_bytes = raw_bytes.saturating_add(source.len());
-        let emitted = if !plan.symbols.is_empty() {
-            let checked = pack_file(
-                &plan.display,
-                &plan.canon,
-                &source,
-                FileMode::TargetSymbols(&plan.symbols),
-                deadline,
-            )?;
-            for wanted in &plan.symbols {
-                if !checked.found_symbols.contains(wanted) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        format!("symbol '{wanted}' not found in {}", plan.display),
-                    ));
-                }
-            }
-            if plan.whole_file {
-                pack_file(
-                    &plan.display,
-                    &plan.canon,
-                    &source,
-                    FileMode::FullFile,
-                    deadline,
-                )?
-            } else {
-                checked
-            }
-        } else {
-            pack_file(
-                &plan.display,
-                &plan.canon,
-                &source,
-                FileMode::FullFile,
-                deadline,
-            )?
-        };
-        target_sections.push(PackedSection {
-            display: plan.display,
-            language: emitted.language.as_str(),
-            symbols: plan.symbols.into_iter().collect(),
-            raw_bytes: source.len(),
-            blocks: emitted.blocks,
-        });
+    let root = explicit_root.as_deref();
+    let (targets, callers) = build_plans(args, root, &cwd, deadline)?;
+    let revision = args
+        .since
+        .as_deref()
+        .map(|rev| since::Revision::resolve(root.unwrap_or(&cwd), rev, deadline))
+        .transpose()?;
+    let mut sites = BTreeMap::<PathBuf, BTreeSet<usize>>::new();
+    for spec in &args.call_sites {
+        let (canon, _) = resolve_path(&spec.path, root, &cwd)?;
+        sites.entry(canon).or_default().extend(&spec.lines);
     }
-
-    let mut caller_sections = Vec::with_capacity(caller_plans.len());
-    for plan in caller_plans {
-        let source = read_source(&plan.canon, deadline)?;
-        raw_bytes = raw_bytes.saturating_add(source.len());
-        let folded = pack_file(
-            &plan.display,
-            &plan.canon,
-            &source,
-            FileMode::FoldAll,
-            deadline,
-        )?;
-        caller_sections.push(PackedSection {
-            display: plan.display,
-            language: folded.language.as_str(),
-            symbols: Vec::new(),
-            raw_bytes: source.len(),
-            blocks: folded.blocks,
-        });
+    let mut names: BTreeSet<String> = args
+        .symbols
+        .iter()
+        .chain(targets.iter().flat_map(|target| &target.symbols))
+        .filter_map(|name| name.rsplit("::").next().map(str::to_owned))
+        .collect();
+    let infer_names = names.is_empty() && !callers.is_empty();
+    let mut target_files = Vec::new();
+    for plan in targets {
+        let file = ladder::SourceFile::load(&plan.display, &plan.canon, deadline)?;
+        if infer_names {
+            names.extend(file.names());
+        }
+        let changes = revision
+            .as_ref()
+            .map(|rev| rev.lines(&plan.canon, &file.source, deadline))
+            .transpose()?;
+        target_files.push((plan, file, changes));
     }
+    let caller_sections = callers
+        .iter()
+        .map(|plan| {
+            let file = ladder::SourceFile::load(&plan.display, &plan.canon, deadline)?;
+            let mut lines = sites.remove(&plan.canon).unwrap_or_default();
+            file.add_reference_lines(&names, &mut lines)?;
+            file.caller(&lines)
+        })
+        .collect::<io::Result<Vec<_>>>()?;
 
+    let budget = args.budget_tokens as usize;
+    let cap = budget.saturating_mul(tokens::UNITS_PER_TOKEN);
+    let caller_units = budget::section_units(&caller_sections);
+    let non_empty_callers = caller_sections
+        .iter()
+        .filter(|s| !s.blocks.is_empty())
+        .count();
+    let total_sections = target_files.len().saturating_add(non_empty_callers);
+    let sep_overhead = total_sections
+        .saturating_sub(1)
+        .saturating_mul(2)
+        .saturating_add(1);
+    let reserved_callers = caller_units.min(cap / 3);
+    let footer_reserve = if caller_units > reserved_callers {
+        caller_footer_reserve(caller_sections.len(), budget)
+    } else {
+        0
+    };
+    let mut target_units = cap
+        .saturating_sub(reserved_callers)
+        .saturating_sub(sep_overhead)
+        .saturating_sub(footer_reserve);
+    let mut target_sections = Vec::new();
+    let count = target_files.len();
+    for (index, (plan, file, changes)) in target_files.into_iter().enumerate() {
+        let allocated = target_units / (count - index);
+        let section = file.target(&plan, changes.as_ref(), args.skeleton, allocated)?;
+        target_units =
+            target_units.saturating_sub(budget::section_units(std::slice::from_ref(&section)));
+        target_sections.push(section);
+    }
     check_deadline(deadline)?;
-    let outcome = assemble_within_budget(
-        target_sections,
-        caller_sections,
-        raw_bytes,
-        args.budget_tokens as usize,
-    );
+    let outcome = assemble_within_budget(target_sections, caller_sections, budget);
     Ok(match args.format {
         PackFormat::Text => outcome.text,
         PackFormat::Json => render_json(&outcome),
@@ -197,7 +200,11 @@ fn build_plans(
     }
 
     let mut callers: Vec<CallerPlan> = Vec::new();
-    for path in &args.callers {
+    for path in args
+        .callers
+        .iter()
+        .chain(args.call_sites.iter().map(|site| &site.path))
+    {
         check_deadline(deadline)?;
         let (canon, display) = resolve_path(path, explicit_root, cwd)?;
         if targets.iter().any(|t| t.canon == canon) || callers.iter().any(|c| c.canon == canon) {

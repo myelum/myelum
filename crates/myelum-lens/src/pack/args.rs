@@ -14,7 +14,19 @@ pub struct PackArgs {
     /// Caller file whose items are folded to 1-line AST signatures; repeatable.
     #[arg(long = "caller", alias = "callers", value_name = "PATH")]
     pub callers: Vec<PathBuf>,
-    /// Strict token budget (`ceil(bytes / 4)`); targets have priority over callers.
+    /// Symbol to look for in callers; repeatable.
+    #[arg(long = "symbol")]
+    pub symbols: Vec<String>,
+    /// Explicit caller source lines (`path:line[,line...]`); repeatable.
+    #[arg(long = "call-site-lines", value_name = "PATH:LINES")]
+    pub call_sites: Vec<CallSiteLines>,
+    /// Keep target items overlapping changes from this Git revision.
+    #[arg(long, value_name = "REV")]
+    pub since: Option<String>,
+    /// Emit target signatures only.
+    #[arg(skip)]
+    pub skeleton: bool,
+    /// Strict estimated token budget (one token per four UTF-8 bytes, rounded up).
     #[arg(
         long = "budget-tokens",
         default_value_t = DEFAULT_BUDGET_TOKENS,
@@ -27,6 +39,37 @@ pub struct PackArgs {
     /// Optional workspace root directory; rejects traversal and symlink escapes outside it.
     #[arg(long, value_name = "DIR")]
     pub root: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CallSiteLines {
+    pub path: PathBuf,
+    pub lines: Vec<usize>,
+}
+
+impl FromStr for CallSiteLines {
+    type Err = &'static str;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let invalid = "expected call-site lines as PATH:LINE[,LINE...]";
+        let (path, lines) = raw.rsplit_once(':').ok_or(invalid)?;
+        let lines = lines
+            .split(',')
+            .map(|line| {
+                line.parse::<usize>()
+                    .ok()
+                    .filter(|n| *n != 0)
+                    .ok_or(invalid)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if path.is_empty() {
+            return Err(invalid);
+        }
+        Ok(Self {
+            path: path.into(),
+            lines,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]

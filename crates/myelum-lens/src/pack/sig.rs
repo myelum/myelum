@@ -287,6 +287,52 @@ pub(crate) fn clip_utf8(text: &str, max_bytes: usize) -> &str {
     &text[..end]
 }
 
+/// Cut an oversized target block on a line boundary and attach an explicit truncation marker.
+pub(crate) fn clip_block_on_line_boundary(text: &str, avail: usize, language: &str) -> String {
+    if avail == 0 {
+        return String::new();
+    }
+    if text.len() <= avail {
+        return text.to_owned();
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let total = lines.len();
+    if total <= 1 {
+        return clip_utf8(text, avail).trim_end().to_owned();
+    }
+    let marker_for = |hidden: usize| -> String {
+        if language == "python" {
+            format!("\n# ... {hidden} lines truncated")
+        } else {
+            format!("\n// /* ... {hidden} lines truncated */")
+        }
+    };
+    let mut prefix = String::new();
+    let mut best: Option<(usize, String)> = None;
+    for (idx, line) in lines.iter().enumerate() {
+        if idx > 0 {
+            prefix.push('\n');
+        }
+        prefix.push_str(line);
+        let hidden = total.saturating_sub(idx + 1);
+        if hidden == 0 {
+            break;
+        }
+        let marker = marker_for(hidden);
+        if prefix.len().saturating_add(marker.len()) <= avail {
+            best = Some((prefix.len(), marker));
+        } else {
+            break;
+        }
+    }
+    if let Some((prefix_len, marker)) = best {
+        prefix.truncate(prefix_len);
+        prefix.push_str(&marker);
+        return prefix;
+    }
+    clip_utf8(text, avail).trim_end().to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

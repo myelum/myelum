@@ -9,10 +9,16 @@
 //! - anything else -> unified `myelum` CLI router
 
 mod cli_args;
+mod context;
+mod context_format;
 mod dispatch;
 mod doctor;
+mod hook;
+mod hook_lease;
+mod hook_match;
 mod preflight;
 mod reflex_bridge;
+mod telemetry_report;
 mod trust;
 
 use std::ffi::OsString;

@@ -381,6 +381,29 @@ pub fn verify_ledger_at_version(
     conn: &Connection,
     expected_user_version: Option<i32>,
 ) -> Result<(), DomainError> {
+    verify_ledger_with(conn, expected_user_version, run_quick_check)
+}
+
+/// [`verify_ledger_at_version`] with the page-level integrity step chosen by the caller: the
+/// header, FTS5 and migration-checksum checks always run, in the same order around it.
+pub(crate) fn verify_ledger_with<F>(
+    conn: &Connection,
+    expected_user_version: Option<i32>,
+    integrity: F,
+) -> Result<(), DomainError>
+where
+    F: FnOnce(&Connection) -> Result<(), DomainError>,
+{
+    let user_ver = verify_ledger_header(conn, expected_user_version)?;
+    integrity(conn)?;
+    verify_migration_checksums_up_to(conn, user_ver)
+}
+
+/// Checks `application_id`, `user_version` and FTS5 support; returns the stored `user_version`.
+fn verify_ledger_header(
+    conn: &Connection,
+    expected_user_version: Option<i32>,
+) -> Result<i32, DomainError> {
     let app_id: i32 = conn
         .pragma_query_value(None, "application_id", |r| r.get(0))
         .map_err(|e| crate::store::map_sqlite_read_err(&e, "failed reading application_id"))?;
@@ -430,14 +453,13 @@ pub fn verify_ledger_at_version(
             "bundled SQLite lacks FTS5 support",
         ));
     }
-
-    run_quick_check(conn)?;
-    verify_migration_checksums_up_to(conn, user_ver)?;
-    Ok(())
+    Ok(user_ver)
 }
 
 /// Runs `PRAGMA quick_check` and requires exactly one row `"ok"`.
 pub fn run_quick_check(conn: &Connection) -> Result<(), DomainError> {
+    #[cfg(test)]
+    crate::store::quick_check_stamp::note_real_quick_check();
     let mut stmt = conn
         .prepare("PRAGMA quick_check")
         .map_err(|e| crate::store::map_sqlite_read_err(&e, "quick_check prepare failed"))?;

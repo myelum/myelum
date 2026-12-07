@@ -14,6 +14,7 @@ use crate::contract::{
     encode_envelope_with_lf, limits, validate_request, validate_text,
 };
 use crate::source::dirty::DirtyState;
+use crate::store::ProjectPaths;
 use crate::transport::cli_args::Command;
 use crate::transport::cli_ops::{
     emit_domain_error, new_uuid_v4, parse_cli_handoff_checks, read_bounded_notes_file,
@@ -95,7 +96,12 @@ pub(super) fn cmd_handoff_save_auto(
     budget: RequestBudget,
     args: CliHandoffSaveArgs,
 ) -> ExitCode {
-    match run_auto_save(root, budget, args) {
+    let input = AutoSaveInput {
+        story: args.story,
+        session: args.session,
+        request_id: args.request_id,
+    };
+    match resolve_bound_paths(root).and_then(|paths| run_auto_save(paths, budget, input)) {
         Ok(res) => {
             if write_stdout(&res.json_with_lf).is_err() {
                 return ExitCode::from(ErrorCode::IoError.exit_code());
@@ -106,19 +112,51 @@ pub(super) fn cmd_handoff_save_auto(
     }
 }
 
-fn run_auto_save(
-    root: Option<&Path>,
-    budget: RequestBudget,
-    args: CliHandoffSaveArgs,
+/// What a caller of an auto checkpoint may choose; the rest is derived from the worktree.
+struct AutoSaveInput {
+    story: Option<String>,
+    session: Option<String>,
+    request_id: Option<String>,
+}
+
+/// Library entry for an auto checkpoint (the native hook calls it): the same behaviour as
+/// `engram --root <root> handoff save --auto [--story S] [--session ID]` with the default budget
+/// and a fresh request id. A clean tree answers the `{skipped:"clean"}` ok envelope and writes
+/// nothing; `session` falls back to `ENGRAM_SESSION` only when it is `None`.
+pub fn auto_checkpoint(
+    root: &Path,
+    story: Option<String>,
+    session: Option<String>,
 ) -> Result<DispatchResult, DomainError> {
-    let paths = resolve_bound_paths(root)?;
+    auto_checkpoint_at(resolve_bound_paths(Some(root))?, story, session)
+}
+
+/// [`auto_checkpoint`] for already resolved project paths.
+fn auto_checkpoint_at(
+    paths: ProjectPaths,
+    story: Option<String>,
+    session: Option<String>,
+) -> Result<DispatchResult, DomainError> {
+    let input = AutoSaveInput {
+        story,
+        session,
+        request_id: None,
+    };
+    run_auto_save(paths, RequestBudget::default(), input)
+}
+
+fn run_auto_save(
+    paths: ProjectPaths,
+    budget: RequestBudget,
+    input: AutoSaveInput,
+) -> Result<DispatchResult, DomainError> {
     let mut dispatcher = AppDispatcher::open(paths, Capabilities::full(), Arc::new(SystemClock))?;
-    let session = args.session.clone().or_else(env_session);
+    let session = input.session.clone().or_else(env_session);
     // A retry answers from its receipt: the worktree may have changed or become clean since.
-    if let Some(request_id) = args.request_id.as_deref()
+    if let Some(request_id) = input.request_id.as_deref()
         && let Some(json_with_lf) = dispatcher.auto_save_replay(
             request_id,
-            args.story.as_deref(),
+            input.story.as_deref(),
             session.as_deref(),
             &budget,
         )?
@@ -135,7 +173,7 @@ fn run_auto_save(
     }
     let req = validate_request(RequestV1 {
         v: WIRE_VERSION,
-        op: OperationV1::HandoffSave(Box::new(build_auto_args(&args, session, &dirty))),
+        op: OperationV1::HandoffSave(Box::new(build_auto_args(&input, session, &dirty))),
         budget,
     })?;
     Ok(dispatcher.dispatch(req))
@@ -165,7 +203,7 @@ fn clean_skip_result() -> DispatchResult {
 /// Builds the tier-auto save from the dirty state; only `--story`, `--session` (or its resolved
 /// fallback) and `--request-id` come from the caller, the rest is derived from the worktree.
 fn build_auto_args(
-    args: &CliHandoffSaveArgs,
+    input: &AutoSaveInput,
     session: Option<String>,
     dirty: &DirtyState,
 ) -> HandoffSaveArgs {
@@ -179,8 +217,8 @@ fn build_auto_args(
         dirty.untracked.len()
     );
     HandoffSaveArgs {
-        request_id: args.request_id.clone().unwrap_or_else(new_uuid_v4),
-        story: args.story.clone(),
+        request_id: input.request_id.clone().unwrap_or_else(new_uuid_v4),
+        story: input.story.clone(),
         branch: dirty.branch.clone(),
         session,
         harness: None,
@@ -215,4 +253,146 @@ fn env_session() -> Option<String> {
     )
     .ok()?;
     Some(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+
+    use serde_json::Value;
+
+    use super::*;
+    use crate::store::ledger::LedgerStore;
+    use crate::store::{build_project_paths, compute_project_key, compute_root_id};
+
+    fn git(repo: &Path, home: &Path, args: &[&str]) {
+        let ok = Command::new("git")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HOME", home)
+            .args(["-c", "user.name=admin", "-c", "user.email=admin@localhost"])
+            .args(args)
+            .current_dir(repo)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(ok, "git {args:?} failed");
+    }
+
+    /// A registered Git worktree on branch `hook-branch` with one committed file.
+    fn clean_repo() -> (tempfile::TempDir, ProjectPaths) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("repo");
+        fs::create_dir_all(root.join("src")).unwrap();
+        git(
+            &root,
+            tmp.path(),
+            &["-c", "init.defaultBranch=hook-branch", "init", "-q"],
+        );
+        fs::write(root.join("src/a.rs"), "pub fn a() {}\n").unwrap();
+        git(&root, tmp.path(), &["add", "src/a.rs"]);
+        git(&root, tmp.path(), &["commit", "-q", "-m", "seed"]);
+        let root = fs::canonicalize(&root).unwrap();
+        let paths = build_project_paths(
+            tmp.path().join("data"),
+            compute_project_key(None, &root),
+            compute_root_id(&root),
+            root,
+        );
+        LedgerStore::init_or_register_root(&paths, 1_795_700_000).unwrap();
+        (tmp, paths)
+    }
+
+    fn envelope(res: &DispatchResult) -> Value {
+        assert!(res.json_with_lf.ends_with('\n'), "envelope must end in LF");
+        serde_json::from_str(&res.json_with_lf).unwrap()
+    }
+
+    fn saved_handoffs(paths: &ProjectPaths) -> Vec<Value> {
+        let mut reader = AppDispatcher::open(
+            paths.clone(),
+            Capabilities::read_only(),
+            Arc::new(SystemClock),
+        )
+        .unwrap();
+        let req = validate_request(RequestV1 {
+            v: WIRE_VERSION,
+            op: OperationV1::Handoff(HandoffArgs {
+                id: None,
+                story: None,
+                include_resolved: false,
+                limit: None,
+                cursor: None,
+            }),
+            budget: RequestBudget::default(),
+        })
+        .unwrap();
+        let resp: Value = serde_json::from_str(&reader.dispatch(req).json_with_lf).unwrap();
+        assert_eq!(resp["ok"], true, "{resp}");
+        resp["data"]["items"].as_array().unwrap().clone()
+    }
+
+    #[test]
+    fn auto_checkpoint_skips_a_clean_tree_without_writing() {
+        let (_tmp, paths) = clean_repo();
+
+        let res = auto_checkpoint_at(paths.clone(), None, Some("sess-hook".to_owned())).unwrap();
+
+        assert!(res.ok && res.exit_code == 0, "{}", res.json_with_lf);
+        let env = envelope(&res);
+        assert_eq!(env["ok"], true, "{env}");
+        assert_eq!(env["data"]["skipped"], "clean", "{env}");
+        assert!(
+            saved_handoffs(&paths).is_empty(),
+            "a clean skip must not write a handoff"
+        );
+    }
+
+    #[test]
+    fn auto_checkpoint_saves_a_dirty_tree_as_a_tier_auto_handoff() {
+        let (_tmp, paths) = clean_repo();
+        fs::write(
+            paths.root_path.join("src/a.rs"),
+            "pub fn a() { /* changed */ }\n",
+        )
+        .unwrap();
+        fs::write(paths.root_path.join("notes.txt"), "untracked\n").unwrap();
+
+        let res = auto_checkpoint_at(paths.clone(), None, Some("sess-hook".to_owned())).unwrap();
+
+        assert!(res.ok && res.exit_code == 0, "{}", res.json_with_lf);
+        let env = envelope(&res);
+        assert!(env["data"].get("skipped").is_none(), "{env}");
+        let id = env["data"]["handoffId"].as_str().unwrap().to_owned();
+        let items = saved_handoffs(&paths);
+        assert_eq!(items.len(), 1, "{items:?}");
+        let item = &items[0];
+        assert_eq!(item["handoffId"], id.as_str(), "{item}");
+        assert_eq!(item["tier"], "auto", "{item}");
+        assert_eq!(item["session"], "sess-hook", "{item}");
+        assert_eq!(item["branch"], "hook-branch", "{item}");
+        assert_eq!(
+            item["summary"],
+            "Auto checkpoint on hook-branch: 1 modified, 0 deleted, 1 untracked"
+        );
+
+        // A second checkpoint of the identical dirty tree returns skipped="unchanged".
+        let unchanged =
+            auto_checkpoint_at(paths.clone(), None, Some("sess-hook".to_owned())).unwrap();
+        assert!(unchanged.ok, "{}", unchanged.json_with_lf);
+        let unchanged_env = envelope(&unchanged);
+        assert_eq!(
+            unchanged_env["data"]["skipped"], "unchanged",
+            "{unchanged_env}"
+        );
+        assert_eq!(unchanged_env["data"]["handoffId"], id.as_str());
+
+        // Touching a new file produces a fresh checkpoint superseding the first.
+        fs::write(paths.root_path.join("extra.txt"), "more\n").unwrap();
+        let again = auto_checkpoint_at(paths.clone(), None, Some("sess-hook".to_owned())).unwrap();
+        assert!(again.ok, "{}", again.json_with_lf);
+        assert_ne!(envelope(&again)["data"]["handoffId"], id.as_str());
+    }
 }

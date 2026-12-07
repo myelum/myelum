@@ -1,5 +1,6 @@
 //! Deterministic tree-sitter AST folding dispatcher and shared tree helpers.
 
+pub(crate) use super::elide::{FoldAux, LadderPlan};
 pub(crate) use super::sig::{
     SigStyle, byte_slice, clip_utf8, collapse_signature_for, format_full_block,
     format_indented_full_block,
@@ -19,6 +20,8 @@ const MAX_AST_DEPTH: usize = 128;
 pub(crate) struct PackedBlock {
     pub text: String,
     pub is_target: bool,
+    /// An elision marker standing in for omitted declarations, not an item of its own.
+    pub is_marker: bool,
 }
 
 impl PackedBlock {
@@ -26,6 +29,7 @@ impl PackedBlock {
         Self {
             text,
             is_target: true,
+            is_marker: false,
         }
     }
 
@@ -33,6 +37,15 @@ impl PackedBlock {
         Self {
             text,
             is_target: false,
+            is_marker: false,
+        }
+    }
+
+    pub(crate) fn marker(text: String) -> Self {
+        Self {
+            text,
+            is_target: false,
+            is_marker: true,
         }
     }
 }
@@ -93,6 +106,8 @@ pub(crate) enum FileMode<'a> {
     FullFile,
     TargetSymbols(&'a BTreeSet<String>),
     FoldAll,
+    /// Per-item full, windowed or folded rendering chosen by a degradation ladder plan.
+    Ladder(&'a LadderPlan),
 }
 
 #[derive(Clone, Copy)]
@@ -101,25 +116,78 @@ pub(crate) struct FoldCtx<'a> {
     pub display_path: &'a str,
     pub mode: FileMode<'a>,
     pub deadline: Instant,
+    pub aux: &'a FoldAux<'a>,
+}
+
+impl FoldCtx<'_> {
+    /// Suffix of a fold marker: folds made to save tokens or by `--since` say so.
+    pub(crate) fn fold_word(self) -> &'static str {
+        match self.mode {
+            FileMode::Ladder(plan) if plan.note => " folded",
+            _ => "",
+        }
+    }
+
+    /// Records a name declared at the top level of the file during a survey pass.
+    pub(crate) fn declare(self, name: &str) {
+        if let Some(survey) = self.aux.survey {
+            survey.borrow_mut().decls.insert(name.to_owned());
+        }
+    }
 }
 
 pub(crate) struct FoldedFile {
     pub language: Lang,
     pub blocks: Vec<PackedBlock>,
     pub found_symbols: BTreeSet<String>,
+    /// Items a noted ladder plan folded or windowed in this render.
+    pub folded_items: usize,
 }
 
-/// Parse and emit either the full file, targeted full symbols + folded siblings, or all folded items.
-pub(crate) fn pack_file(
+/// A source file parsed once and rendered as often as the ladder needs.
+pub(crate) struct Parsed {
+    pub language: Lang,
+    tree: Option<Tree>,
+}
+
+impl Parsed {
+    /// True when the file has a grammar, so items can be folded individually.
+    pub(crate) fn has_tree(&self) -> bool {
+        self.tree.is_some()
+    }
+
+    pub(crate) fn tree_ref(&self) -> Option<&Tree> {
+        self.tree.as_ref()
+    }
+}
+
+/// Parses `source` unless `mode` emits the file verbatim or the language has no grammar.
+pub(crate) fn parse_source(
     display_path: &str,
     path: &Path,
     source: &str,
     mode: FileMode<'_>,
     deadline: Instant,
-) -> io::Result<FoldedFile> {
+) -> io::Result<Parsed> {
     check_deadline(deadline)?;
     let language = Lang::from_path(path);
-    if matches!(mode, FileMode::FullFile) {
+    let tree = match language.ts_language() {
+        Some(ts_lang) if !matches!(mode, FileMode::FullFile) => Some(parse_with_deadline(
+            display_path,
+            source,
+            &ts_lang,
+            deadline,
+        )?),
+        _ => None,
+    };
+    Ok(Parsed { language, tree })
+}
+
+/// Renders a parsed file under `ctx.mode`.
+pub(crate) fn render_parsed(parsed: &Parsed, ctx: FoldCtx<'_>) -> io::Result<FoldedFile> {
+    check_deadline(ctx.deadline)?;
+    let (language, source, display_path) = (parsed.language, ctx.src, ctx.display_path);
+    if matches!(ctx.mode, FileMode::FullFile) {
         let block = if source.is_empty() {
             format!("// {display_path} (empty)")
         } else {
@@ -130,10 +198,11 @@ pub(crate) fn pack_file(
             language,
             blocks: vec![PackedBlock::target(block)],
             found_symbols: BTreeSet::new(),
+            folded_items: 0,
         });
     }
-    let Some(ts_lang) = language.ts_language() else {
-        if let FileMode::TargetSymbols(syms) = mode
+    let Some(tree) = &parsed.tree else {
+        if let FileMode::TargetSymbols(syms) = ctx.mode
             && !syms.is_empty()
         {
             return Err(io::Error::new(
@@ -144,15 +213,6 @@ pub(crate) fn pack_file(
         return Ok(fallback_fold(display_path, language, source));
     };
 
-    let tree = parse_with_deadline(display_path, source, &ts_lang, deadline)?;
-    check_deadline(deadline)?;
-
-    let ctx = FoldCtx {
-        src: source,
-        display_path,
-        mode,
-        deadline,
-    };
     let mut blocks = Vec::new();
     let mut found_symbols = BTreeSet::new();
     match language {
@@ -161,16 +221,18 @@ pub(crate) fn pack_file(
             fold_js::fold_tree(tree.root_node(), ctx, &mut blocks, &mut found_symbols)?
         }
         Lang::Python => fold_py::fold_tree(tree.root_node(), ctx, &mut blocks, &mut found_symbols)?,
-        Lang::Unsupported => unreachable!(),
+        Lang::Unsupported => {}
     }
 
-    if blocks.is_empty() && !source.trim().is_empty() {
+    // A file whose only output would be omission markers shows its first lines instead.
+    if blocks.iter().all(|b| b.is_marker) && !source.trim().is_empty() {
         return Ok(fallback_fold(display_path, language, source));
     }
     Ok(FoldedFile {
         language,
         blocks,
         found_symbols,
+        folded_items: ctx.aux.folded.get(),
     })
 }
 
@@ -289,6 +351,7 @@ fn fallback_fold(display_path: &str, language: Lang, source: &str) -> FoldedFile
             language,
             blocks: Vec::new(),
             found_symbols: BTreeSet::new(),
+            folded_items: 0,
         };
     }
     let kept: Vec<&str> = all_lines
@@ -305,6 +368,7 @@ fn fallback_fold(display_path: &str, language: Lang, source: &str) -> FoldedFile
         language,
         blocks: vec![PackedBlock::folded(block)],
         found_symbols: BTreeSet::new(),
+        folded_items: 0,
     }
 }
 

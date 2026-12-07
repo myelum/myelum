@@ -34,7 +34,7 @@ pub(super) fn create_cache_db(
     conn.execute_batch(
         "PRAGMA foreign_keys = ON;\
          PRAGMA journal_mode = WAL;\
-         PRAGMA synchronous = FULL;\
+         PRAGMA synchronous = NORMAL;\
          PRAGMA wal_autocheckpoint = 1000;",
     )
     .map_err(|_| DomainError::new(ErrorCode::IoError, "failed setting cache PRAGMAs"))?;

@@ -224,6 +224,12 @@ pub fn run_pipeline(data: &[i32]) -> i64 {
     let adjusted = caller_internal_body_token + 10;
     adjusted
 }
+
+/// Unrelated helper in the same caller file that should stay folded.
+pub fn other_caller_helper(x: i64) -> i64 {
+    let hidden_other_caller_token = x * 2;
+    hidden_other_caller_token + 1
+}
 "#,
     );
 
@@ -260,11 +266,13 @@ pub fn run_pipeline(data: &[i32]) -> i64 {
     assert!(text.contains("pub fn helper_after(x: usize) -> usize { /* ..."));
     assert!(!text.contains("secret_body_marker_after"));
 
-    // Caller folded to 1-line signature with file:line header.
-    assert!(text.contains("// src/caller.rs:4"));
+    // Caller preserves call-site lines referencing `compute_target` while folding non-calling siblings.
+    assert!(text.contains("// src/caller.rs:3-8"));
     assert!(text.contains("/// Runs a pipeline over input batches."));
-    assert!(text.contains("pub fn run_pipeline(data: &[i32]) -> i64 { /* ..."));
-    assert!(!text.contains("caller_internal_body_token"));
+    assert!(text.contains("let caller_internal_body_token = compute_target(data, 3);"));
+    assert!(text.contains("// src/caller.rs:11"));
+    assert!(text.contains("pub fn other_caller_helper(x: i64) -> i64 { /* ..."));
+    assert!(!text.contains("hidden_other_caller_token"));
 }
 
 #[test]
