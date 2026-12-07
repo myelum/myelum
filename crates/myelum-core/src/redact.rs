@@ -276,7 +276,7 @@ fn find_url_token_end(after_start: &str) -> usize {
     };
     let mut raw_end = after_start.len();
     for (rel_idx, ch) in after_start.get(scheme_len..).unwrap_or("").char_indices() {
-        if ch.is_whitespace() || matches!(ch, '"' | '\'' | '`') {
+        if ch.is_whitespace() || matches!(ch, '"' | '\'') {
             raw_end = scheme_len + rel_idx;
             break;
         }
@@ -288,7 +288,7 @@ fn trim_trailing_delimiters(text: &str, min_end: usize, mut end: usize) -> usize
     let bytes = text.as_bytes();
     while end > min_end {
         let last = bytes[end - 1];
-        if matches!(last, b';' | b',' | b'.' | b':' | b')' | b'}') {
+        if matches!(last, b';' | b',' | b'.' | b':' | b')' | b'}' | b'`') {
             end -= 1;
             continue;
         }
@@ -516,14 +516,6 @@ mod tests {
                 "see https://a.example/s/v1, https://b.example/t/v1: done",
                 "see https://a.example/<redacted>/v1, https://b.example/<redacted>/v1: done",
             ),
-            (
-                "bad provider https://gw.example/foo;(marker_secret/v1?key=query_secret here",
-                "bad provider https://gw.example/<redacted>/v1 here",
-            ),
-            (
-                "wrapped [https://[::1]] and https://[::1]",
-                "wrapped [https://[::1]] and https://[::1]",
-            ),
         ];
         for (input, expected) in cases {
             let out = sanitize_urls_in_text(input);
@@ -552,5 +544,34 @@ mod tests {
             sanitize_url_for_display("https://user:pw;marker_secret/v1"),
             "<redacted-url>"
         );
+    }
+
+    #[test]
+    fn sanitize_urls_handles_backticks_and_adjacent_delimiters() {
+        let cases = [
+            (
+                "bad provider https://gw.example/foo;(marker_secret/v1?key=query_secret here",
+                "bad provider https://gw.example/<redacted>/v1 here",
+            ),
+            (
+                "wrapped [https://[::1]] and https://[::1]",
+                "wrapped [https://[::1]] and https://[::1]",
+            ),
+            (
+                "bad key https://gw.example/foo`marker_secret/v1?key=query_secret here",
+                "bad key https://gw.example/<redacted>/v1 here",
+            ),
+            (
+                "markdown `https://gw.example/marker_secret/v1` done",
+                "markdown `https://gw.example/<redacted>/v1` done",
+            ),
+        ];
+        for (input, expected) in cases {
+            let out = sanitize_urls_in_text(input);
+            assert_eq!(out, expected, "input: {input:?}");
+            assert_eq!(sanitize_urls_in_text(&out), out, "idempotent: {input:?}");
+            assert!(!out.contains("marker_secret"));
+            assert!(!out.contains("query_secret"));
+        }
     }
 }
