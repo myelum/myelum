@@ -186,6 +186,8 @@ Stronger guarantees when you need them:
 
 **36% to 46% fewer prompt tokens across 8 tested models** in an isolated A/B, with identical system rules in both arms (0% system-prompt confound). Claude API cost fell **29% to 40%**, with equal quality scores on Sonnet and Opus (39.15/40 in both arms).
 
+As for myelum's own overhead, memory, Lens, `hook match` and `--offline hook preflight` run locally with zero cloud calls ($0.00 API cost), while optional Reflex reranking with your own key typically processes about 3K tokens per call (under $0.001 on small routing models).
+
 | Claude model (medium) | Score, raw -> myelum (/40) | Prompt tokens | API cost | Wall time |
 | --- | --- | ---: | ---: | --- |
 | Sonnet 5.5 | 39.15 -> 39.15 | -45.89% | -40.27% | 37.3s -> 49.7s |
