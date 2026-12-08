@@ -301,7 +301,7 @@ fn full_block(ctx: FoldCtx<'_>, span: &LeafSpan<'_>, indent: &str, style: SigSty
     PackedBlock::folded(text)
         .covering(span.start_line, span.end_line, 0)
         .exact()
-        .numbered(ctx.aux.numbered)
+        .numbered(ctx.aux.numbered, ctx.display_path)
 }
 
 fn is_public(src: &str, span: &LeafSpan<'_>, style: SigStyle) -> bool {

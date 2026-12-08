@@ -94,7 +94,7 @@ pub(crate) fn window_range(
         return PackedBlock::folded(text)
             .covering(first_line, last_line, 0)
             .exact()
-            .numbered(ctx.aux.numbered);
+            .numbered(ctx.aux.numbered, ctx.display_path);
     }
     let span = LeafSpan {
         id: start_byte,
@@ -171,8 +171,7 @@ fn window_block(
             raw.to_owned()
         }
     };
-    let mut gutter = Gutter::default();
-    gutter.push(None);
+    let mut gutter = Gutter::after_header(ctx.display_path);
     let mut line = first;
     while line <= last {
         out.push('\n');

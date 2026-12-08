@@ -17,6 +17,11 @@ pub(crate) fn whole_file_prefix_units(count: usize) -> usize {
     (1..=count).fold(0, |acc, line| acc.saturating_add(prefix_units(line)))
 }
 
+/// Text lines a location header naming `path` spans: a Unix path may itself hold newlines.
+pub(crate) fn header_lines(path: &str) -> usize {
+    path.bytes().filter(|&b| b == b'\n').count() + 1
+}
+
 /// Source line copied by each `\n`-separated line of a block's text: `Some(n)` for a copy of
 /// source line `n`, `None` for headers, folded signatures and markers (and past the last entry).
 /// A block without any numbered line emits its text unchanged.
@@ -33,12 +38,21 @@ impl Gutter {
         self.lines.push(number);
     }
 
-    /// A one-line header followed by source lines `first..=last` copied in order.
-    pub(crate) fn verbatim(text: &str, first: usize, last: usize) -> Self {
-        let body = text.split_inclusive('\n').count().saturating_sub(1);
-        let span = last.saturating_sub(first).saturating_add(1);
+    /// A gutter already past the unnumbered location header naming `path`.
+    pub(crate) fn after_header(path: &str) -> Self {
         let mut gutter = Self::default();
-        gutter.push(None);
+        for _ in 0..header_lines(path) {
+            gutter.push(None);
+        }
+        gutter
+    }
+
+    /// The header naming `path` followed by source lines `first..=last` copied in order.
+    fn verbatim(path: &str, text: &str, first: usize, last: usize) -> Self {
+        let mut gutter = Self::after_header(path);
+        let total = text.split_inclusive('\n').count();
+        let body = total.saturating_sub(gutter.lines.len());
+        let span = last.saturating_sub(first).saturating_add(1);
         for offset in 0..body.min(span) {
             gutter.push(Some(first.saturating_add(offset)));
         }
@@ -82,7 +96,7 @@ pub(crate) struct PackedBlock {
     pub last_line: usize,
     /// Source lines inside `first_line..=last_line` not reproduced verbatim (folded or elided).
     pub hidden_lines: usize,
-    /// Every line after the one-line location header is a verbatim source line, in order.
+    /// Every line after the location header is a verbatim source line, in order.
     pub verbatim: bool,
     /// Line numbers to emit; empty unless `--line-numbers` asked for them.
     pub gutter: Gutter,
@@ -135,10 +149,10 @@ impl PackedBlock {
         self
     }
 
-    /// Numbers the body of a verbatim block when `on`.
-    pub(crate) fn numbered(mut self, on: bool) -> Self {
+    /// Numbers the body of a verbatim block, headed by the location of `path`, when `on`.
+    pub(crate) fn numbered(mut self, on: bool, path: &str) -> Self {
         if on && self.verbatim && self.first_line > 0 {
-            self.gutter = Gutter::verbatim(&self.text, self.first_line, self.last_line);
+            self.gutter = Gutter::verbatim(path, &self.text, self.first_line, self.last_line);
         }
         self
     }
@@ -210,21 +224,32 @@ mod tests {
         let block = PackedBlock::verbatim("// a:98-101\nx\n\ny\nz".to_owned(), 98, 101);
         assert_eq!(block.render(), block.text);
         assert_eq!(block.units(), block.text.len());
-        let numbered = block.clone().numbered(true);
+        let numbered = block.clone().numbered(true, "a");
         assert_eq!(
             numbered.render(),
             "// a:98-101\n98: x\n99: \n100: y\n101: z"
         );
         assert_eq!(numbered.units(), numbered.render().len());
-        assert_eq!(block.clone().numbered(false).render(), block.text);
+        assert_eq!(block.clone().numbered(false, "a").render(), block.text);
         // Folded signatures and markers are never numbered, whatever the flag says.
         let folded = PackedBlock::folded("// a:3\nfn f();".to_owned()).covering(3, 3, 0);
-        assert_eq!(folded.clone().numbered(true).render(), folded.text);
+        assert_eq!(folded.clone().numbered(true, "a").render(), folded.text);
+    }
+
+    #[test]
+    fn every_line_of_a_header_naming_a_path_with_newlines_stays_bare() {
+        let path = "a\nb\nc";
+        assert_eq!(header_lines("a"), 1);
+        assert_eq!(header_lines(path), 3);
+        let text = format!("// {path}:4-5\nx\ny");
+        let block = PackedBlock::verbatim(text, 4, 5).numbered(true, path);
+        assert_eq!(block.render(), "// a\nb\nc:4-5\n4: x\n5: y");
+        assert_eq!(block.units(), block.render().len());
     }
 
     #[test]
     fn a_trailing_newline_never_gets_a_number_of_its_own() {
-        let block = PackedBlock::verbatim("// a:1-3\nx\n".to_owned(), 1, 3).numbered(true);
+        let block = PackedBlock::verbatim("// a:1-3\nx\n".to_owned(), 1, 3).numbered(true, "a");
         assert_eq!(block.render(), "// a:1-3\n1: x\n");
         assert_eq!(block.units(), block.render().len());
     }
@@ -232,7 +257,8 @@ mod tests {
     #[test]
     fn composed_children_keep_their_numbers_at_their_new_offsets() {
         let plain = PackedBlock::folded("  // a:2\n  fn f() {}".to_owned());
-        let body = PackedBlock::verbatim("  // a:7-8\n  x\n  y".to_owned(), 7, 8).numbered(true);
+        let body =
+            PackedBlock::verbatim("  // a:7-8\n  x\n  y".to_owned(), 7, 8).numbered(true, "a");
         let mut out = "// a:1\nimpl A {\n".to_owned();
         let gutter = append_children(&mut out, &[plain.clone(), body, plain]);
         out.push('}');

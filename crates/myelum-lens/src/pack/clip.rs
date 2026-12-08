@@ -5,6 +5,7 @@
 //! closes with an explicit marker. The marker carries kept vs total line provenance and an exact
 //! `read` command for the rest when it fits; otherwise it degrades to a shorter form.
 
+use super::block::header_lines;
 use super::fold::PackedBlock;
 use super::hint::ReadPages;
 use super::lexical::CleanCuts;
@@ -58,10 +59,17 @@ pub(crate) fn clip_block(
     };
     let lines: Vec<&str> = block.text.lines().collect();
     let total = lines.len();
-    if total <= 1 || avail == 0 {
+    // A path holding newlines spreads the location header over several lines. Only a numbered
+    // pack accounts for that, so output without `--line-numbers` stays what it always was.
+    let header = if pages.is_numbered() {
+        header_lines(path)
+    } else {
+        1
+    };
+    if total <= header || avail == 0 {
         return dropped;
     }
-    let body_total = total - 1;
+    let body_total = total - header;
     let prov = (block.first_line > 0).then(|| Provenance {
         path,
         pages,
@@ -85,7 +93,7 @@ pub(crate) fn clip_block(
         &[Tier::Counts, Tier::Bare]
     };
     // Syntax analysis reads the unprefixed lines; only `prefix_len` prices the line numbers.
-    let cuts = CleanCuts::analyze(&lines, language);
+    let cuts = CleanCuts::analyze(&without_header_tails(&block.text, path, header), language);
     // Each tier keeps the longest syntax-clean prefix its marker leaves room for, and only counts
     // when it still has a marker at that final cut (the lines the cut drops pay for any longer
     // `read` page). The most informative tier wins unless it keeps no body line while a shorter
@@ -94,21 +102,22 @@ pub(crate) fn clip_block(
         .iter()
         .filter_map(|&tier| {
             let k = longest_prefix(tier, cp, &prefix_len, avail, body_total, prov.as_ref())?;
-            let cut = cuts.cut_within(k);
+            // The analysis never goes below one line; the header is kept whole.
+            let cut = cuts.cut_within(k).max(header);
             Some((
                 cut,
-                marker_text(tier, cp, cut - 1, body_total, prov.as_ref())?,
+                marker_text(tier, cp, cut - header, body_total, prov.as_ref())?,
             ))
         })
         .collect();
     let Some((cut, marker)) = fits
         .iter()
-        .find(|(cut, _)| *cut >= 2)
+        .find(|(cut, _)| *cut > header)
         .or_else(|| fits.first())
     else {
         return dropped;
     };
-    let (cut, kept) = (*cut, cut - 1);
+    let (cut, kept) = (*cut, cut - header);
     let mut text = block.gutter.join(lines[..cut].iter().copied());
     text.push('\n');
     text.push_str(marker);
@@ -122,7 +131,27 @@ pub(crate) fn clip_block(
     Clipped { text, lost_lines }
 }
 
-/// Largest line count `k` (header included, at least one line dropped) whose prefix plus a
+/// The block's lines as syntax analysis reads them. A location header naming a path that holds
+/// newlines spans `height` lines; all but its first are blanked here, so the whole header reads as
+/// trivia, like a one-line header, and no cut ends on one (nested item headers included).
+fn without_header_tails<'a>(text: &'a str, path: &str, height: usize) -> Vec<&'a str> {
+    let mut lines: Vec<&str> = text.lines().collect();
+    if height > 1 {
+        let (mut row, mut seen) = (0, 0);
+        for (at, _) in text.match_indices(path) {
+            row += text[seen..at].matches('\n').count();
+            seen = at;
+            if text[..at].ends_with("// ") || text[..at].ends_with("# ") {
+                for tail in lines.iter_mut().take(row + height).skip(row + 1) {
+                    *tail = "";
+                }
+            }
+        }
+    }
+    lines
+}
+
+/// Largest line count `k` (whole header included, at least one line dropped) whose prefix plus a
 /// `tier` marker fits in `avail`. Both grow with `k`, so the first miss ends the scan; a tier
 /// with no marker for `k` (no `read` page can return the rest) is skipped altogether.
 fn longest_prefix(
@@ -134,8 +163,10 @@ fn longest_prefix(
     prov: Option<&Provenance<'_>>,
 ) -> Option<usize> {
     let mut best = None;
-    for k in 1..prefix_len.len() {
-        let marker = marker_text(tier, cp, k - 1, body_total, prov)?;
+    // Lines before the body: the location header.
+    let header = prefix_len.len() - body_total;
+    for k in header..prefix_len.len() {
+        let marker = marker_text(tier, cp, k - header, body_total, prov)?;
         if prefix_len[k - 1]
             .saturating_add(1)
             .saturating_add(marker.len())
@@ -291,7 +322,7 @@ mod tests {
     #[test]
     fn numbered_blocks_price_their_prefixes_and_cut_only_where_plain_ones_do() {
         let plain = rust_block();
-        let numbered = rust_block().numbered(true);
+        let numbered = rust_block().numbered(true, "src/lib.rs");
         assert_eq!(numbered.units(), plain.text.len() + 24 * "10: ".len());
         let avail = plain.text.find("    Clone,").unwrap_or(0) + 110 + 8 * "10: ".len();
         let clipped = clip(&numbered, avail, "rust", "src/lib.rs");

@@ -80,7 +80,7 @@ impl<'a> OmitRun<'a> {
                 ))
                 .covering(first, last, 0)
                 .exact()
-                .numbered(ctx.aux.numbered),
+                .numbered(ctx.aux.numbered, ctx.display_path),
                 KeepPolicy::KeptWindow => window_range(
                     ctx,
                     self.first_byte,

@@ -154,7 +154,7 @@ fn emit_full(span_node: Node<'_>, trivia: &Trivia, ctx: FoldCtx<'_>, indent: &st
         indent,
         "#",
     );
-    PackedBlock::verbatim(text, start_line, end_line).numbered(ctx.aux.numbered)
+    PackedBlock::verbatim(text, start_line, end_line).numbered(ctx.aux.numbered, ctx.display_path)
 }
 
 fn fold_fn(

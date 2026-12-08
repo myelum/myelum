@@ -171,7 +171,7 @@ pub(crate) fn render_parsed(parsed: &Parsed, ctx: FoldCtx<'_>) -> io::Result<Fol
             let total_lines = source.lines().count().max(1);
             let text =
                 format_full_block(display_path, 1, total_lines, source.trim_end_matches('\n'));
-            PackedBlock::verbatim(text, 1, total_lines).numbered(ctx.aux.numbered)
+            PackedBlock::verbatim(text, 1, total_lines).numbered(ctx.aux.numbered, display_path)
         };
         return Ok(FoldedFile {
             language,
@@ -357,8 +357,7 @@ fn fallback_fold(ctx: FoldCtx<'_>, language: Lang) -> FoldedFile {
         .count();
     let hidden = (total - shown).saturating_add(cut_lines);
     // The header and the trailing `more lines` marker stay unnumbered.
-    let mut gutter = Gutter::default();
-    gutter.push(None);
+    let mut gutter = Gutter::after_header(display_path);
     for line in 1..=shown {
         gutter.push(ctx.aux.numbered.then_some(line));
     }

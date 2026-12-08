@@ -252,24 +252,211 @@ fn crlf_sources_keep_their_terminators_behind_the_prefixes() {
     );
 }
 
+/// A legal Unix path holding a newline, so every location header naming it spans two lines.
+#[cfg(unix)]
+const SPLIT_RS: &str = "src/two\nlines.rs";
+
+/// Numbers in `text` in order, each checked against `source`; no header line may carry one.
+#[cfg(unix)]
+fn split_path_numbers(source: &str, text: &str) -> Vec<usize> {
+    text.lines()
+        .filter_map(|line| {
+            let (number, rest) = split_number(line)?;
+            assert!(!is_split_header(rest), "numbered header: {text}");
+            let expected = source.lines().nth(number - 1).map(str::trim);
+            assert_eq!(Some(rest.trim()), expected, "line {number} in:\n{text}");
+            Some(number)
+        })
+        .collect()
+}
+
+/// Either line of a two-line location header naming a `src/two\nlines.*` file.
+#[cfg(unix)]
+fn is_split_header(line: &str) -> bool {
+    let line = line.trim_start();
+    line.ends_with(" src/two") || line.starts_with("lines.")
+}
+
 #[cfg(unix)]
 #[test]
-fn a_path_that_would_break_the_header_is_left_unnumbered_rather_than_misnumbered() {
+fn a_path_holding_a_newline_numbers_source_lines_under_its_whole_header() {
     let dir = tempfile::tempdir().unwrap();
-    write_file(dir.path(), "src/two\nlines.rs", &rust_long());
+    let source = rust_long();
+    write_file(dir.path(), SPLIT_RS, &source);
     let whole = Req {
-        targets: &["src/two\nlines.rs"],
+        targets: &[SPLIT_RS],
+        ..Req::default()
+    };
+    let symbol = Req {
+        targets: &["src/two\nlines.rs:long_rust"],
         ..Req::default()
     };
     let window = Req {
-        callers: &["src/two\nlines.rs"],
+        callers: &[SPLIT_RS],
         call_sites: &["src/two\nlines.rs:20"],
         ..Req::default()
     };
-    for req in [whole, window] {
-        let off = pack(dir.path(), &req, 2500, false).text;
-        assert!(off.contains("let step_20 = seed + 20;"), "{off}");
-        assert_eq!(pack(dir.path(), &req, 2500, true).text, off);
+    for (req, header_end) in [(&whole, "1-42"), (&symbol, "1-42"), (&window, "1-42")] {
+        let off = pack(dir.path(), req, 2500, false).text;
+        let on = pack(dir.path(), req, 2500, true).text;
+        let header = format!("// {SPLIT_RS}:{header_end}\n1: pub fn long_rust(");
+        assert!(on.starts_with(&header), "{on}");
+        assert_eq!(strip_numbers(&on), off, "only prefixes may differ");
+        let numbers = split_path_numbers(&source, &on);
+        assert!(numbers.contains(&1) && numbers.contains(&20), "{on}");
+        let shown = off.lines().filter(|l| l.contains("let step_")).count();
+        assert!(numbers.len() > shown, "{on}");
+    }
+    let on = pack(dir.path(), &whole, 2500, true).text;
+    assert_eq!(
+        split_path_numbers(&source, &on),
+        (1..=42).collect::<Vec<_>>()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn clipping_under_a_two_line_header_keeps_it_whole_and_counts_only_source_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = rust_long();
+    write_file(dir.path(), SPLIT_RS, &source);
+    let req = Req {
+        targets: &["src/two\nlines.rs:long_rust"],
+        ..Req::default()
+    };
+    let header = format!("// {SPLIT_RS}:1-42\n");
+    let (mut deepest, mut counted, mut expanded, mut empty_body) = (0, 0, 0, 0);
+    for budget in 1..=420u32 {
+        let on = pack(dir.path(), &req, budget, true);
+        assert_within_budget(&on, budget);
+        let content = &on.targets[0].content;
+        if content.is_empty() || !content.contains("// [clipped") {
+            continue;
+        }
+        let rest = content
+            .strip_prefix(&header)
+            .unwrap_or_else(|| panic!("budget {budget} broke the header:\n{content}"));
+        let (body, marker) = match rest.split_once("// [clipped") {
+            Some((body, marker)) => (body, marker),
+            None => panic!("budget {budget}: {content}"),
+        };
+        // Everything between the header and the marker is numbered source, from line 1 on.
+        let numbers = split_path_numbers(&source, body);
+        let kept = numbers.len();
+        assert_eq!(numbers, (1..=kept).collect::<Vec<_>>(), "{content}");
+        assert_eq!(body.lines().count(), kept, "{content}");
+        if marker.contains("kept ") {
+            assert!(
+                marker.contains(&format!("kept {kept}/42 lines")),
+                "budget {budget}: {content}"
+            );
+            counted += 1;
+        }
+        if marker.contains("expand: ") {
+            assert!(
+                marker.contains(&format!("--from {} --to 42", kept + 1)),
+                "budget {budget}: {content}"
+            );
+            expanded += 1;
+        }
+        empty_body += usize::from(kept == 0);
+        deepest = deepest.max(kept);
+    }
+    assert!(
+        deepest > 20 && counted > 0,
+        "{deepest} {counted} {expanded}"
+    );
+    assert!(empty_body > 0, "the header-only floor was never reached");
+
+    // Without the flag the clip stays byte for byte what v1.3.0 printed, header split and
+    // miscounted lines included; changing that is a decision of its own. Both budgets are too
+    // small for the marker that would carry the temporary root.
+    for (budget, v130) in [
+        (
+            15,
+            "// src/two\n// [clipped]\n\n// [truncated; budget_tokens=15]\n",
+        ),
+        (
+            32,
+            "// src/two\nlines.rs:1-42\npub fn long_rust(seed: u64) -> u64 {\n// [clipped: kept 2/43 lines]\n\n// [truncated; budget_tokens=32]\n",
+        ),
+    ] {
+        assert_eq!(pack(dir.path(), &req, budget, false).text, v130);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn clipped_containers_never_end_inside_or_right_after_a_nested_two_line_header() {
+    let body = |n: usize| format!("        let value_{n} = {n};\n");
+    let rust = format!(
+        "pub struct W;\n\nimpl W {{\n    pub fn a(&self) {{\n{}    }}\n\n    pub fn b(&self) {{\n{}    }}\n}}\n",
+        (1..=16).map(body).collect::<String>(),
+        (17..=32).map(body).collect::<String>(),
+    );
+    let method = |name: &str| {
+        let lines: String = (1..=16)
+            .map(|n| format!("        {name}_{n} = {n}\n"))
+            .collect();
+        format!("    def {name}(self):\n{lines}")
+    };
+    let python = format!("class W:\n{}\n{}", method("a"), method("b"));
+    let ts_method = |name: &str| {
+        let lines: String = (1..=16)
+            .map(|n| format!("    const {name}{n} = {n};\n"))
+            .collect();
+        format!("  {name}(): void {{\n{lines}  }}\n")
+    };
+    let ts = format!(
+        "export class W {{\n{}\n{}}}\n",
+        ts_method("a"),
+        ts_method("b")
+    );
+    // `late` is the first statement of the second method, past its nested header.
+    for (ext, source, a, b, late) in [
+        ("rs", rust, "W::a", "W::b", "value_17 "),
+        ("py", python, "W::a", "W::b", "b_1 "),
+        ("ts", ts, "W::a", "W::b", "b1 "),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = format!("src/two\nlines.{ext}");
+        write_file(dir.path(), &path, &source);
+        let (a, b) = (format!("{path}:{a}"), format!("{path}:{b}"));
+        let targets = [a.as_str(), b.as_str()];
+        let req = Req {
+            targets: &targets,
+            ..Req::default()
+        };
+        let full = pack(dir.path(), &req, 5000, true).text;
+        assert_eq!(
+            strip_numbers(&full),
+            pack(dir.path(), &req, 5000, false).text
+        );
+        assert!(full.matches("src/two\n").count() >= 3, "{full}");
+        split_path_numbers(&source, &full);
+
+        let mut past_second_header = 0;
+        for budget in 1..=(full.len() / 4) as u32 {
+            let on = pack(dir.path(), &req, budget, true);
+            assert_within_budget(&on, budget);
+            let content = &on.targets[0].content;
+            split_path_numbers(&source, content);
+            for (idx, _) in content.match_indices("[clipped") {
+                let kept: Vec<&str> = content[..idx].lines().collect();
+                // The last kept line, just above the marker line.
+                let last = kept.iter().rev().nth(1).copied().unwrap_or("");
+                let header_only = kept.len() == 3;
+                assert!(
+                    header_only || !is_split_header(last),
+                    "{ext} budget {budget} ends on a header:\n{content}"
+                );
+                past_second_header += usize::from(content[..idx].contains(late));
+            }
+        }
+        assert!(
+            past_second_header > 0,
+            "{ext}: sweep never clipped past the second header:\n{full}"
+        );
     }
 }
 

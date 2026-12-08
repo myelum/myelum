@@ -44,9 +44,6 @@ impl SourceFile {
         let source = read_source(canon, deadline)?;
         let parsed = parse_source(display, canon, &source, FileMode::FoldAll, deadline)?;
         let lines = Arc::new(LineIndex::new(&source));
-        // Location headers are one line each; a path that breaks them would shift every number,
-        // so such a file stays unnumbered rather than being numbered wrongly.
-        let line_numbers = line_numbers && !display.contains('\n');
         Ok(Self {
             display: display.to_owned(),
             source,
