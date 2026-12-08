@@ -2,9 +2,9 @@
 
 use super::elide::{LeafSpan, emit_leaf};
 use super::fold::{
-    FoldCtx, PackedBlock, SigStyle, Trivia, byte_slice, check_deadline, collapse_signature_for,
-    extract_body_safety_comments, format_indented_full_block, hidden_by, hidden_in, join_enclosing,
-    line_count, match_target_symbol, node_slice, within_depth,
+    FoldCtx, Gutter, PackedBlock, SigStyle, Trivia, append_children, byte_slice, check_deadline,
+    collapse_signature_for, extract_body_safety_comments, format_indented_full_block, hidden_by,
+    hidden_in, join_enclosing, line_count, match_target_symbol, node_slice, within_depth,
 };
 use super::omit::{OmitKind, OmitRun};
 use std::{collections::BTreeSet, fmt::Write as _, io};
@@ -154,7 +154,7 @@ fn emit_full(span_node: Node<'_>, trivia: &Trivia, ctx: FoldCtx<'_>, indent: &st
         indent,
         "#",
     );
-    PackedBlock::verbatim(text, start_line, end_line)
+    PackedBlock::verbatim(text, start_line, end_line).numbered(ctx.aux.numbered)
 }
 
 fn fold_fn(
@@ -236,6 +236,7 @@ fn fold_class(
     } else {
         hidden_in(&inner)
     };
+    let mut gutter = Gutter::default();
     if inner.is_empty() {
         let _ = write!(
             out,
@@ -245,17 +246,13 @@ fn fold_class(
         );
     } else {
         let _ = writeln!(out, "{indent}{header}");
-        for (idx, block) in inner.iter().enumerate() {
-            if idx > 0 {
-                out.push('\n');
-            }
-            out.push_str(&block.text);
-        }
+        gutter = append_children(&mut out, &inner);
+        out.pop();
     }
     let block = if has_target {
         PackedBlock::target(out)
     } else {
         PackedBlock::folded(out)
     };
-    Ok(block.covering(first, last, hidden))
+    Ok(block.covering(first, last, hidden).with_gutter(gutter))
 }

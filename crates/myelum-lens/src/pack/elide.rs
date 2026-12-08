@@ -143,6 +143,8 @@ pub(crate) struct FoldAux<'a> {
     /// 1-based lines that must stay visible (call sites, changed lines).
     pub keep_lines: &'a BTreeSet<usize>,
     pub survey: Option<&'a RefCell<Survey>>,
+    /// `--line-numbers`: copied source lines carry their numbers.
+    pub numbered: bool,
     /// Leaves this render folded or windowed under a ladder plan.
     pub folded: Cell<usize>,
 }
@@ -153,6 +155,7 @@ impl<'a> FoldAux<'a> {
             lines,
             keep_lines,
             survey: None,
+            numbered: false,
             folded: Cell::new(0),
         }
     }
@@ -241,9 +244,9 @@ pub(crate) fn emit_leaf(
         .range(span.start_line..=span.end_line)
         .next()
         .is_some();
-    let full = full_text(ctx, span, indent, style);
+    let full = full_block(ctx, span, indent, style);
     // A budget fold that saves next to nothing keeps the item whole.
-    let fold_pays = !plan.note || units(&full) > units(&folded) + MIN_FOLD_GAIN;
+    let fold_pays = !plan.note || full.units() > units(&folded) + MIN_FOLD_GAIN;
     let window = match window_text(ctx, span, indent, style, has_keep) {
         Window::Fold if !fold_pays => Window::Full,
         other => other,
@@ -252,7 +255,7 @@ pub(crate) fn emit_leaf(
         let fold_units = if fold_pays {
             units(&folded)
         } else {
-            units(&full)
+            full.units()
         };
         survey.borrow_mut().leaves.push(LeafInfo {
             id: span.id,
@@ -260,29 +263,23 @@ pub(crate) fn emit_leaf(
             is_test: span.is_test,
             is_pub: is_public(ctx.src, span, style),
             has_keep,
-            full_units: units(&full),
+            full_units: full.units(),
             window_units: match &window {
-                Window::Text(text, _) => units(text),
-                Window::Full => units(&full),
+                Window::Text(block) => block.units(),
+                Window::Full => full.units(),
                 Window::Fold => fold_units,
             },
             fold_units,
         });
     }
     let block = match (plan.state(span.id, has_keep), window) {
-        (LeafState::Full, _) | (LeafState::Window, Window::Full) => {
-            return PackedBlock::folded(full).covering(first, last, 0).exact();
-        }
-        (LeafState::Window, Window::Text(text, hidden)) => {
-            PackedBlock::folded(text).covering(first, last, hidden)
-        }
+        (LeafState::Full, _) | (LeafState::Window, Window::Full) => return full,
+        (LeafState::Window, Window::Text(block)) => block,
         (LeafState::Fold, _) | (LeafState::Window, Window::Fold) if fold_pays => {
             let hidden = hidden_by(&folded, first, last);
             PackedBlock::folded(folded).covering(first, last, hidden)
         }
-        (LeafState::Fold, _) | (LeafState::Window, Window::Fold) => {
-            return PackedBlock::folded(full).covering(first, last, 0).exact();
-        }
+        (LeafState::Fold, _) | (LeafState::Window, Window::Fold) => return full,
     };
     if plan.note {
         ctx.aux.folded.set(ctx.aux.folded.get() + 1);
@@ -290,8 +287,8 @@ pub(crate) fn emit_leaf(
     block
 }
 
-fn full_text(ctx: FoldCtx<'_>, span: &LeafSpan<'_>, indent: &str, style: SigStyle) -> String {
-    format_indented_full_block(
+fn full_block(ctx: FoldCtx<'_>, span: &LeafSpan<'_>, indent: &str, style: SigStyle) -> PackedBlock {
+    let text = format_indented_full_block(
         ctx.src,
         span.start_byte,
         span.end_byte,
@@ -300,7 +297,11 @@ fn full_text(ctx: FoldCtx<'_>, span: &LeafSpan<'_>, indent: &str, style: SigStyl
         span.end_line,
         indent,
         comment_prefix(style),
-    )
+    );
+    PackedBlock::folded(text)
+        .covering(span.start_line, span.end_line, 0)
+        .exact()
+        .numbered(ctx.aux.numbered)
 }
 
 fn is_public(src: &str, span: &LeafSpan<'_>, style: SigStyle) -> bool {

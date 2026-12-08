@@ -1,6 +1,7 @@
 //! Progressive AST degradation ladder and call-site reference discovery for `engram-lens pack`.
 
 use super::TargetPlan;
+use super::block::whole_file_prefix_units;
 use super::budget::{PackedSection, blocks_units};
 use super::elide::{FoldAux, KeepPolicy, LadderPlan, LeafInfo, LeafState, LineIndex, Survey};
 use super::fold::{
@@ -10,6 +11,7 @@ use super::fold::{
 use super::hint::ReadPages;
 use super::read_source;
 use super::refs::{collect_text_references, collect_tree_references, is_ident_kind};
+use super::tokens::units;
 use myelum_core::HintRoot;
 use std::{
     cell::RefCell,
@@ -27,6 +29,7 @@ pub(crate) struct SourceFile {
     parsed: Parsed,
     lines: Arc<LineIndex>,
     hint_root: HintRoot,
+    line_numbers: bool,
     deadline: Instant,
 }
 
@@ -35,19 +38,34 @@ impl SourceFile {
         display: &str,
         canon: &Path,
         hint_root: HintRoot,
+        line_numbers: bool,
         deadline: Instant,
     ) -> io::Result<Self> {
         let source = read_source(canon, deadline)?;
         let parsed = parse_source(display, canon, &source, FileMode::FoldAll, deadline)?;
         let lines = Arc::new(LineIndex::new(&source));
+        // Location headers are one line each; a path that breaks them would shift every number,
+        // so such a file stays unnumbered rather than being numbered wrongly.
+        let line_numbers = line_numbers && !display.contains('\n');
         Ok(Self {
             display: display.to_owned(),
             source,
             parsed,
             lines,
             hint_root,
+            line_numbers,
             deadline,
         })
+    }
+
+    /// Budget units of the whole file as emitted, line-number prefixes included.
+    pub(crate) fn emitted_units(&self) -> usize {
+        let prefixes = if self.line_numbers {
+            whole_file_prefix_units(self.lines.line_count())
+        } else {
+            0
+        };
+        units(&self.source).saturating_add(prefixes)
     }
 
     /// Top-level declared symbol names in this file (used to infer caller search symbols).
@@ -235,6 +253,7 @@ impl SourceFile {
     ) -> io::Result<FoldedFile> {
         let mut aux = FoldAux::new(&self.lines, keep_lines);
         aux.survey = survey;
+        aux.numbered = self.line_numbers;
         let ctx = FoldCtx {
             src: &self.source,
             display_path: &self.display,
@@ -256,7 +275,8 @@ impl SourceFile {
             symbol_only: false,
             budget_degraded: false,
             keep_lines: Vec::new(),
-            pages: ReadPages::with_root(Arc::clone(&self.lines), self.hint_root.clone()),
+            pages: ReadPages::with_root(Arc::clone(&self.lines), self.hint_root.clone())
+                .numbered(self.line_numbers),
         }
     }
 

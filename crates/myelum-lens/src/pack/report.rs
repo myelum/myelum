@@ -68,6 +68,9 @@ pub struct SectionReport {
     /// First `read` page of the whole file that returns every line it names in full (`None`
     /// for an empty file or a first line longer than any `read` byte ceiling).
     pub read_page: Option<ReadPage>,
+    /// Bytes the `--line-numbers` prefixes add to the whole file (0 when off), on top of
+    /// `raw_bytes` when estimating what showing it in full would cost.
+    pub line_number_bytes: usize,
     /// The section's emitted text.
     pub content: String,
 }
@@ -200,6 +203,7 @@ mod tests {
             omitted_lines: 7,
             expand_hint: Some("engram-lens pack --target 'src/a \"b\".rs:run'".to_owned()),
             read_page: None,
+            line_number_bytes: 0,
             content: "x".to_owned(),
         };
         let caller = SectionReport {

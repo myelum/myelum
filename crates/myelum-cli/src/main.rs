@@ -14,6 +14,7 @@ mod context_build;
 mod context_diag;
 mod context_format;
 mod context_hints;
+mod context_impact;
 mod context_ledger;
 mod context_pack;
 mod dispatch;

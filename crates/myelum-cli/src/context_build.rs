@@ -159,6 +159,7 @@ fn build_prelude(
             call_sites: &[],
             since: None,
             skeleton: true,
+            line_numbers: false,
         };
         skeletons.cap = inputs.budget / 4;
         skeleton_report = request.pack(skeletons.cap)?;
@@ -222,6 +223,7 @@ fn build_tail(
         call_sites: &call_sites,
         since: params.since,
         skeleton: false,
+        line_numbers: params.line_numbers,
     };
     let code_report = request.pack(code_budget)?;
     let mut spare = code_budget.saturating_sub(estimate_tokens(&code_report.text));
@@ -315,6 +317,7 @@ fn context_hints(
             impact_error_code,
             impact_failed_codes: &impact_failed_codes,
             since: params.since,
+            line_numbers: params.line_numbers,
             clipped_files: &clipped_files,
             lens_target_hints: &code.target_hints,
             read_pages: &read_pages,
@@ -476,6 +479,7 @@ mod tests {
             skeletons: &[],
             budget_tokens: 4000,
             since: None,
+            line_numbers: false,
             boot: &boot_err,
             impact: Some(&impact_partial),
             elapsed_ms: 1,

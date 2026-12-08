@@ -58,6 +58,10 @@ pub struct PackArgs {
     /// Optional workspace root directory; rejects traversal and symlink escapes outside it.
     #[arg(long, value_name = "DIR")]
     pub root: Option<PathBuf>,
+    /// Prefix copied source lines with their 1-based line number (`N: `, as `read` prints it).
+    /// Headers, folded signatures, markers and skeletons stay unnumbered.
+    #[arg(long = "line-numbers")]
+    pub line_numbers: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

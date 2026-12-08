@@ -17,11 +17,9 @@ use engram::contract::{BootArgs, OperationV1, RequestBudget};
 use myelum_core::{check_cwd_and_pwd_sentinel, check_no_egress_sentinel, scrub_home_paths};
 use serde_json::{Value, json};
 
-use crate::context::{
-    ContextBuildParams, dispatch_impact_batched, dispatch_on, impact_paths_for,
-    open_gated_ro_dispatcher,
-};
+use crate::context::{ContextBuildParams, dispatch_on, impact_paths_for, open_gated_ro_dispatcher};
 use crate::context_build::{build_context_from_memory, validate_context_inputs};
+use crate::context_impact::dispatch_impact_batched;
 use crate::dispatch::{RuntimeContext, emit_cli_error};
 use crate::preflight_reflex::{
     ReflexStageOutput, ReflexStageRequest, local_fallback_route, run_reflex_stage,
@@ -241,6 +239,7 @@ fn attach_packed_section(
             skeletons: &[],
             budget_tokens,
             since: args.since.as_deref(),
+            line_numbers: false,
             boot: &payload["boot"],
             impact: payload.get("impact").filter(|v| !v.is_null()),
             elapsed_ms,

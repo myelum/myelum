@@ -27,6 +27,7 @@ pub(super) struct PackRequest<'a> {
     pub call_sites: &'a [CallSiteLines],
     pub since: Option<&'a str>,
     pub skeleton: bool,
+    pub line_numbers: bool,
 }
 
 /// Packed text plus single-pass completeness metadata from `pack_in_process_detailed`.
@@ -81,7 +82,16 @@ impl PackRequest<'_> {
         } else {
             String::new()
         };
-        let full_tokens = full.raw_tokens.max(estimate_tokens(full.text.trim_end()));
+        let prefix_bytes: usize = full
+            .targets
+            .iter()
+            .chain(&full.callers)
+            .map(|s| s.line_number_bytes)
+            .sum();
+        let full_tokens = full
+            .raw_tokens
+            .saturating_add(prefix_bytes.div_ceil(4))
+            .max(estimate_tokens(full.text.trim_end()));
         Ok(PackReport {
             full_tokens,
             read_pages: read_pages(&full),
@@ -111,6 +121,7 @@ impl PackRequest<'_> {
             budget_tokens: u32::try_from(capped).unwrap_or(u32::MAX),
             format: PackFormat::Text,
             root: Some(self.explicit_root.unwrap_or(self.root).to_path_buf()),
+            line_numbers: self.line_numbers,
         };
         pack_in_process_detailed(&args, Instant::now() + PACK_DEADLINE).map_err(|e| {
             format!(
@@ -151,29 +162,19 @@ fn from_detailed(detailed: LensPackReport) -> PackReport {
         emitted
     } else {
         // Upper bound for budget suggestion without running a second unbounded pack pass.
-        let target_need: usize = detailed
+        let need: usize = detailed
             .targets
             .iter()
+            .chain(&detailed.callers)
             .map(|s| {
                 if s.budget_degraded {
-                    s.raw_tokens.saturating_add(16)
+                    whole_tokens(s).saturating_add(16)
                 } else {
                     s.emitted_tokens
                 }
             })
             .sum();
-        let caller_need: usize = detailed
-            .callers
-            .iter()
-            .map(|s| {
-                if s.budget_degraded {
-                    s.raw_tokens.saturating_add(16)
-                } else {
-                    s.emitted_tokens
-                }
-            })
-            .sum();
-        target_need.saturating_add(caller_need).max(emitted)
+        need.max(emitted)
     };
     PackReport {
         read_pages: read_pages(&detailed),
@@ -186,6 +187,13 @@ fn from_detailed(detailed: LensPackReport) -> PackReport {
         raw_tokens: u64::try_from(detailed.raw_tokens).unwrap_or(u64::MAX),
         full_tokens,
     }
+}
+
+/// Tokens of one section's file shown whole, line-number prefixes included when they are on.
+fn whole_tokens(section: &SectionReport) -> usize {
+    section
+        .raw_tokens
+        .saturating_add(section.line_number_bytes.div_ceil(4))
 }
 
 fn read_pages(report: &LensPackReport) -> BTreeMap<String, ReadPage> {

@@ -46,9 +46,9 @@ pub(crate) fn clip_block(
     path: &str,
     pages: &ReadPages,
 ) -> Clipped {
-    if block.text.len() <= avail {
+    if block.units() <= avail {
         return Clipped {
-            text: block.text.clone(),
+            text: block.render().into_owned(),
             lost_lines: 0,
         };
     }
@@ -75,6 +75,7 @@ pub(crate) fn clip_block(
     for (idx, line) in lines.iter().enumerate() {
         acc = acc
             .saturating_add(line.len())
+            .saturating_add(block.gutter.line_units(idx))
             .saturating_add(usize::from(idx > 0));
         prefix_len.push(acc);
     }
@@ -83,6 +84,7 @@ pub(crate) fn clip_block(
     } else {
         &[Tier::Counts, Tier::Bare]
     };
+    // Syntax analysis reads the unprefixed lines; only `prefix_len` prices the line numbers.
     let cuts = CleanCuts::analyze(&lines, language);
     // Each tier keeps the longest syntax-clean prefix its marker leaves room for, and only counts
     // when it still has a marker at that final cut (the lines the cut drops pay for any longer
@@ -107,7 +109,7 @@ pub(crate) fn clip_block(
         return dropped;
     };
     let (cut, kept) = (*cut, cut - 1);
-    let mut text = lines[..cut].join("\n");
+    let mut text = block.gutter.join(lines[..cut].iter().copied());
     text.push('\n');
     text.push_str(marker);
     let lost_lines = match &prov {
@@ -284,6 +286,39 @@ mod tests {
         );
         assert!(clipped.text.len() <= avail);
         assert_eq!(clipped.lost_lines, 21);
+    }
+
+    #[test]
+    fn numbered_blocks_price_their_prefixes_and_cut_only_where_plain_ones_do() {
+        let plain = rust_block();
+        let numbered = rust_block().numbered(true);
+        assert_eq!(numbered.units(), plain.text.len() + 24 * "10: ".len());
+        let avail = plain.text.find("    Clone,").unwrap_or(0) + 110 + 8 * "10: ".len();
+        let clipped = clip(&numbered, avail, "rust", "src/lib.rs");
+        assert_eq!(
+            clipped.text,
+            "// src/lib.rs:10-33\n10: pub fn first() -> u32 {\n11:     1\n12: }\n// [clipped: kept 3/24 lines of src/lib.rs:10-33; expand: engram-lens read src/lib.rs --from 13 --to 33]"
+        );
+        assert_eq!(clipped.lost_lines, 21);
+
+        // Every cut of the numbered block is a clean boundary of the unprefixed lines.
+        let lines: Vec<&str> = plain.text.lines().collect();
+        let cuts = CleanCuts::analyze(&lines, "rust");
+        let mut seen = 0usize;
+        for avail in 0..numbered.units() {
+            let out = clip(&numbered, avail, "rust", "src/lib.rs");
+            assert!(out.text.len() <= avail, "{avail}: {}", out.text);
+            if !out.text.is_empty() {
+                let cut = out.text.lines().count() - 1;
+                assert_eq!(cuts.cut_within(cut), cut, "{avail}: {}", out.text);
+                seen = seen.max(cut);
+            }
+        }
+        assert!(seen > 14, "sweep never reached the last function: {seen}");
+        // A block that fits only without its prefixes is clipped, never emitted oversized.
+        let tight = clip(&numbered, plain.text.len(), "rust", "src/lib.rs");
+        assert!(tight.text.len() <= plain.text.len(), "{}", tight.text);
+        assert!(tight.text.contains("[clipped"), "{}", tight.text);
     }
 
     #[test]

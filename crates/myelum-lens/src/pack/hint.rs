@@ -6,6 +6,7 @@
 //! is offered only when its budget fits under the `--budget-tokens` ceiling; past that, and for
 //! every line range, the hint is one `read` page that returns each line it names in full.
 
+use super::block::{prefix_units, whole_file_prefix_units};
 use super::elide::LineIndex;
 use super::fold::PackedBlock;
 use super::tokens::tokens_for;
@@ -96,11 +97,13 @@ impl ReadPage {
     }
 }
 
-/// Line layout of one source file, so a `read` hint never promises lines its page cuts off.
+/// Line layout of one source file, so a `read` hint never promises lines its page cuts off, and
+/// the options a `pack` hint must repeat.
 #[derive(Clone)]
 pub(crate) struct ReadPages {
     index: Arc<LineIndex>,
     hint_root: HintRoot,
+    line_numbers: bool,
 }
 
 impl ReadPages {
@@ -110,7 +113,26 @@ impl ReadPages {
     }
 
     pub(crate) fn with_root(index: Arc<LineIndex>, hint_root: HintRoot) -> Self {
-        Self { index, hint_root }
+        Self {
+            index,
+            hint_root,
+            line_numbers: false,
+        }
+    }
+
+    /// Repeats `--line-numbers` on `pack` hints (`read` always numbers its lines).
+    pub(crate) fn numbered(mut self, line_numbers: bool) -> Self {
+        self.line_numbers = line_numbers;
+        self
+    }
+
+    /// Bytes the line-number prefixes add to the whole file (0 when off).
+    pub(crate) fn prefix_units(&self) -> usize {
+        if self.line_numbers {
+            whole_file_prefix_units(self.index.line_count())
+        } else {
+            0
+        }
     }
 
     pub(crate) fn hint_root(&self) -> &HintRoot {
@@ -162,8 +184,7 @@ impl ReadPages {
 
     /// Bytes `read` prints for `line`: its `N: ` prefix plus the raw line and terminator.
     fn output_bytes(&self, line: usize) -> usize {
-        let digits = line.checked_ilog10().map_or(1, |d| d as usize + 1);
-        digits + 2 + self.index.span(line)
+        prefix_units(line) + self.index.span(line)
     }
 }
 
@@ -189,7 +210,10 @@ pub(crate) fn pack_hint(
         return None;
     }
     required_budget(needed_units)
-        .and_then(|budget| pack_command(path, expand, budget, pages.hint_root().as_explicit()))
+        .and_then(|budget| {
+            let root = pages.hint_root().as_explicit();
+            pack_command(path, expand, budget, root, pages.line_numbers)
+        })
         .or_else(|| {
             let (from, to) = expand.read_span();
             pages.hint(path, from, to)
@@ -201,6 +225,7 @@ fn pack_command(
     expand: Expand<'_>,
     budget: usize,
     root: Option<&str>,
+    line_numbers: bool,
 ) -> Option<String> {
     let mut out = format!("{PROGRAM} pack");
     if let Some(dir) = root {
@@ -232,16 +257,25 @@ fn pack_command(
         }
     }
     let _ = write!(out, " --budget-tokens {budget}");
+    if line_numbers {
+        out.push_str(" --line-numbers");
+    }
     Some(out)
 }
 
 /// Byte length of the longest hint `pack_hint` can produce for `path` and `expand`.
-pub(crate) fn pack_hint_upper_len(path: &str, expand: Expand<'_>, root: &HintRoot) -> usize {
+pub(crate) fn pack_hint_upper_len(
+    path: &str,
+    expand: Expand<'_>,
+    root: &HintRoot,
+    line_numbers: bool,
+) -> usize {
     if root.is_suppressed() {
         return 0;
     }
     let explicit = root.as_explicit();
-    let pack = pack_command(path, expand, MAX_BUDGET_TOKENS, explicit).map_or(0, |h| h.len());
+    let pack = pack_command(path, expand, MAX_BUDGET_TOKENS, explicit, line_numbers)
+        .map_or(0, |h| h.len());
     let read = ReadPage {
         from: MAX_READ_LINE,
         to: MAX_READ_LINE,
@@ -390,7 +424,7 @@ mod tests {
             pack_hint("big.txt", symbols, 5_000_000, &pages).as_deref(),
             Some("engram-lens read big.txt --from 40 --to 90")
         );
-        let upper = pack_hint_upper_len("big.txt", Expand::WholeFile, &HintRoot::Local);
+        let upper = pack_hint_upper_len("big.txt", Expand::WholeFile, &HintRoot::Local, false);
         assert!(upper >= whole.map_or(0, |h| h.len()));
         assert!(
             upper
@@ -412,7 +446,7 @@ mod tests {
             Some("engram-lens read '/tmp/my repo/src/foo.rs' --from 1 --to 100")
         );
         assert!(
-            pack_hint_upper_len("src/foo.rs", Expand::WholeFile, &explicit)
+            pack_hint_upper_len("src/foo.rs", Expand::WholeFile, &explicit, false)
                 >= pack_hint("src/foo.rs", Expand::WholeFile, 4000, &rooted)
                     .unwrap()
                     .len()
@@ -427,8 +461,49 @@ mod tests {
         );
         assert_eq!(suppressed.hint("src/foo.rs", 1, 10), None);
         assert_eq!(
-            pack_hint_upper_len("src/foo.rs", Expand::WholeFile, &HintRoot::Suppressed),
+            pack_hint_upper_len("src/foo.rs", Expand::WholeFile, &HintRoot::Suppressed, true),
             0
         );
+    }
+
+    #[test]
+    fn numbered_pack_hints_repeat_the_flag_and_stay_under_their_upper_bound() {
+        let index = Arc::new(LineIndex::new(&"x\n".repeat(1200)));
+        let syms = vec!["Engine::start".to_owned(), "run".to_owned()];
+        let lines = [3usize, 99_999];
+        for root in [
+            HintRoot::Local,
+            HintRoot::Explicit("/tmp/my repo".to_owned()),
+        ] {
+            let pages = ReadPages::with_root(Arc::clone(&index), root.clone()).numbered(true);
+            for expand in [
+                Expand::WholeFile,
+                Expand::Symbols(&syms, &[]),
+                Expand::Caller(&lines),
+                Expand::Caller(&[]),
+            ] {
+                let upper = pack_hint_upper_len("src/a b.rs", expand, &root, true);
+                // The largest budget a pack hint can name.
+                for needed in [0, 4_000, 3_500_000] {
+                    let hint = pack_hint("src/a b.rs", expand, needed, &pages).unwrap();
+                    assert!(hint.ends_with(" --line-numbers"), "{hint}");
+                    assert!(upper >= hint.len(), "{upper} < {}: {hint}", hint.len());
+                }
+                assert!(upper >= pack_hint_upper_len("src/a b.rs", expand, &root, false));
+            }
+            // When the `pack` form is the longest, the bound grows by exactly the flag.
+            let many: Vec<String> = (0..12).map(|i| format!("symbol_{i}")).collect();
+            let expand = Expand::Symbols(&many, &[]);
+            assert_eq!(
+                pack_hint_upper_len("src/a b.rs", expand, &root, true),
+                pack_hint_upper_len("src/a b.rs", expand, &root, false) + " --line-numbers".len()
+            );
+            // `read` prints line numbers already.
+            let read = pack_hint("src/a b.rs", Expand::WholeFile, 5_000_000, &pages).unwrap();
+            assert!(read.starts_with("engram-lens read "), "{read}");
+            assert!(!read.contains("--line-numbers"), "{read}");
+        }
+        assert_eq!(short_lines(1200).prefix_units(), 0);
+        assert_eq!(short_lines(10).numbered(true).prefix_units(), 9 * 3 + 4);
     }
 }

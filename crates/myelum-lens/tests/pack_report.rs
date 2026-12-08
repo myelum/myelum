@@ -35,6 +35,7 @@ fn args(root: &Path, targets: &[&str], callers: &[&str], budget: u32) -> PackArg
         budget_tokens: budget,
         format: PackFormat::Text,
         root: Some(root.to_path_buf()),
+        line_numbers: false,
     }
 }
 

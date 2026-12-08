@@ -2133,3 +2133,241 @@ timeout_ms = 2000
         "secret path reached online reflex server: {seen_bodies}"
     );
 }
+
+/// `text` without the `N: ` prefixes of `--line-numbers`.
+fn strip_numbers(text: &str) -> String {
+    text.split('\n')
+        .map(|line| match line.split_once(": ") {
+            Some((digits, rest)) if is_number(digits) => rest,
+            _ => line,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn is_number(raw: &str) -> bool {
+    !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn has_numbered_line(text: &str) -> bool {
+    text.lines()
+        .any(|line| line.split_once(": ").is_some_and(|(d, _)| is_number(d)))
+}
+
+fn object_keys(value: &Value) -> Vec<&str> {
+    value
+        .as_object()
+        .expect("object")
+        .keys()
+        .map(String::as_str)
+        .collect()
+}
+
+#[test]
+fn context_line_numbers_number_targets_and_call_site_windows_but_not_skeletons() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = make_data_dir(&tmp);
+    let repo = tmp.path().join("repo");
+    seed_repo_with_callers(&repo, &data_dir);
+    write_companions(&repo);
+    let request = [
+        "--path",
+        "src/core.rs",
+        "--skeleton",
+        "src/alpha.rs",
+        "--budget",
+        "4000",
+    ];
+    let off = context_json(&repo, &data_dir, &request);
+    let numbered = [&request[..], &["--line-numbers"]].concat();
+    let on = context_json(&repo, &data_dir, &numbered);
+    assert_ledger_reconciles(&on, 4000);
+    assert_eq!(on["schema"], "myelum.context.v1");
+    assert_eq!(object_keys(&on), object_keys(&off), "{on}");
+    for section in ["packed_code", "code_skeletons"] {
+        assert_eq!(
+            object_keys(&on["budget_ledger"]["sections"][section]),
+            object_keys(&off["budget_ledger"]["sections"][section]),
+        );
+    }
+
+    let code = section_of(str_at(&on, "text"), "Packed Code");
+    for line in [
+        "1: pub fn compute_price(units: u64, rate: u64) -> u64 {",
+        "1: use crate::core::compute_price;",
+        "3: pub fn checkout(units: u64) -> u64 {",
+        "15:     let billed = compute_price(units, near_before_1);",
+        "28: }",
+    ] {
+        assert!(code.lines().any(|l| l == line), "missing {line:?}:\n{code}");
+    }
+    assert!(
+        code.lines()
+            .any(|l| l.trim_start() == "/* ... 9 lines folded */")
+            || code
+                .lines()
+                .any(|l| l.trim_start() == "/* ... 8 lines folded */"),
+        "{code}"
+    );
+    let off_code = section_of(str_at(&off, "text"), "Packed Code");
+    assert!(!has_numbered_line(off_code), "{off_code}");
+    assert_eq!(strip_numbers(code), off_code);
+    // The skeleton prelude is signature-only and stays byte-identical.
+    assert_eq!(on["prelude"], off["prelude"]);
+    assert!(str_at(&on, "prelude").contains("alpha_entry"), "{on}");
+
+    let plain = run_myelum(
+        &repo,
+        &data_dir,
+        &[&["context"][..], &numbered[..]].concat(),
+    );
+    assert!(plain.status.success());
+    assert_eq!(String::from_utf8_lossy(&plain.stdout), str_at(&on, "text"));
+
+    // `myelum pack` and `myelum lens pack` forward the flag to the packer.
+    for prefix in [&["pack"][..], &["lens", "pack"][..]] {
+        let args = [prefix, &["--target", "src/core.rs", "--line-numbers"]].concat();
+        let out = run_myelum(&repo, &data_dir, &args);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(stdout.contains("\n1: pub fn compute_price("), "{stdout}");
+    }
+}
+
+#[test]
+fn context_line_numbers_budgets_hold_and_rerun_hints_keep_the_flag() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = make_data_dir(&tmp);
+    let repo = tmp.path().join("repo");
+    seed_repo_with_callers(&repo, &data_dir);
+    write_big_target(&repo);
+
+    for budget in [4_u64, 8, 16, 33, 48, 64, 100, 150, 200, 350, 700, 1200] {
+        let raw = budget.to_string();
+        for path in ["src/big.rs", "src/core.rs"] {
+            let body = context_json(
+                &repo,
+                &data_dir,
+                &["--path", path, "--budget", &raw, "--line-numbers"],
+            );
+            assert_ledger_reconciles(&body, budget);
+        }
+    }
+
+    let tight = ["--path", "src/big.rs", "--budget", "500"];
+    let off = context_json(&repo, &data_dir, &tight);
+    assert!(
+        strings(&off["expand_hints"])
+            .iter()
+            .all(|h| !h.contains("--line-numbers")),
+        "{off}"
+    );
+    // Run from outside the root: hints must keep both `--root` and `--line-numbers`.
+    let root = repo.to_str().expect("utf-8 root");
+    let outside = [&tight[..], &["--root", root, "--line-numbers"]].concat();
+    let body = context_json(tmp.path(), &data_dir, &outside);
+    assert_ledger_reconciles(&body, 500);
+    assert_eq!(body["truncated"], true, "{body}");
+    let hints = strings(&body["expand_hints"]);
+    let rerun = hints
+        .iter()
+        .find(|h| h.starts_with("myelum context "))
+        .expect("rerun hint");
+    assert!(rerun.contains("--root "), "{rerun}");
+    assert!(rerun.contains(" --line-numbers"), "{rerun}");
+    for read in hints.iter().filter(|h| h.contains(" read ")) {
+        assert!(!read.contains("--line-numbers"), "{read}");
+    }
+    let args: Vec<&str> = rerun
+        .split_whitespace()
+        .skip(2)
+        .map(|w| w.trim_matches('\''))
+        .collect();
+    let expanded = context_json(tmp.path(), &data_dir, &args);
+    assert!(
+        strings(&expanded["degraded_targets"]).is_empty(),
+        "{expanded}"
+    );
+    assert!(
+        str_at(&expanded, "text").contains("\n1: pub fn stage_0("),
+        "{expanded}"
+    );
+}
+
+#[test]
+fn context_line_numbers_size_reruns_for_prefixes_and_keep_the_flag_in_lens_hints() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = make_data_dir(&tmp);
+    let repo = tmp.path().join("repo");
+    seed_repo_with_callers(&repo, &data_dir);
+    // Prefixes nearly double this file, so a raw-size estimate would suggest too small a rerun.
+    fs::write(repo.join("src/dense.py"), "x = 1\n".repeat(900)).expect("write dense.py");
+    for budget in ["20", "300"] {
+        let body = context_json(
+            &repo,
+            &data_dir,
+            &[
+                "--path",
+                "src/dense.py",
+                "--budget",
+                budget,
+                "--line-numbers",
+            ],
+        );
+        let hints = strings(&body["expand_hints"]);
+        let rerun = hints
+            .iter()
+            .find(|h| h.starts_with("myelum context "))
+            .expect("rerun hint");
+        let args: Vec<&str> = rerun.split_whitespace().skip(2).collect();
+        let expanded = context_json(&repo, &data_dir, &args);
+        assert!(
+            strings(&expanded["degraded_targets"]).is_empty(),
+            "{budget} -> {rerun}: {expanded}"
+        );
+        assert!(
+            str_at(&expanded, "text").contains("\n900: x = 1"),
+            "{rerun}"
+        );
+    }
+
+    // `--since` folds unchanged functions: the packer's own hint must repeat the flag.
+    write_big_target(&repo);
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "add big"]);
+    let edited = fs::read_to_string(repo.join("src/big.rs"))
+        .expect("read big.rs")
+        .replace("saturating_add(7)", "saturating_add(700)");
+    fs::write(repo.join("src/big.rs"), edited).expect("edit big.rs");
+    let since = context_json(
+        &repo,
+        &data_dir,
+        &[
+            "--path",
+            "src/big.rs",
+            "--since",
+            "HEAD",
+            "--budget",
+            "4000",
+            "--line-numbers",
+        ],
+    );
+    assert!(
+        str_at(&since, "text").contains("let shifted = doubled.saturating_add(700);"),
+        "{since}"
+    );
+    let hints = strings(&since["expand_hints"]);
+    let lens: Vec<&&str> = hints
+        .iter()
+        .filter(|h| h.starts_with("engram-lens pack "))
+        .collect();
+    assert!(!lens.is_empty(), "{since}");
+    assert!(
+        lens.iter().all(|h| h.ends_with(" --line-numbers")),
+        "{hints:?}"
+    );
+}

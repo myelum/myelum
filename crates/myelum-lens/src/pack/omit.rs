@@ -79,19 +79,17 @@ impl<'a> OmitRun<'a> {
                     comment_prefix(style),
                 ))
                 .covering(first, last, 0)
-                .exact(),
-                KeepPolicy::KeptWindow => {
-                    let (text, hidden) = window_range(
-                        ctx,
-                        self.first_byte,
-                        self.last_byte,
-                        first,
-                        last,
-                        indent,
-                        style,
-                    );
-                    PackedBlock::folded(text).covering(first, last, hidden)
-                }
+                .exact()
+                .numbered(ctx.aux.numbered),
+                KeepPolicy::KeptWindow => window_range(
+                    ctx,
+                    self.first_byte,
+                    self.last_byte,
+                    first,
+                    last,
+                    indent,
+                    style,
+                ),
                 KeepPolicy::AllFull => unreachable!("kept_policy only returns KeptFull/KeptWindow"),
             };
             blocks.push(block);

@@ -7,6 +7,7 @@ use super::fold::{PackedBlock, clip_utf8};
 use super::hint::{Expand, ReadPages, pack_hint};
 use super::report::{PackReport, SectionCompleteness, SectionReport};
 use super::tokens::{UNITS_PER_TOKEN, tokens_for, units};
+use std::borrow::Cow;
 
 /// Upper bound on top-level `expand_hints` entries.
 const MAX_EXPAND_HINTS: usize = 16;
@@ -43,7 +44,8 @@ impl PackedSection {
     }
 
     fn whole_file_hint(&self) -> Option<String> {
-        self.hint(Expand::WholeFile, self.raw_bytes)
+        let needed = self.raw_bytes.saturating_add(self.pages.prefix_units());
+        self.hint(Expand::WholeFile, needed)
     }
 
     fn hint(&self, expand: Expand<'_>, needed_units: usize) -> Option<String> {
@@ -89,7 +91,7 @@ pub(crate) fn blocks_units(blocks: &[PackedBlock]) -> usize {
         if idx > 0 {
             total = total.saturating_add(2);
         }
-        total = total.saturating_add(units(&block.text));
+        total = total.saturating_add(block.units());
     }
     total
 }
@@ -195,7 +197,7 @@ fn place_targets(targets: &[PackedSection], ledger: &mut Ledger) -> (Vec<Vec<Slo
                 if block.is_target != want_target {
                     continue;
                 }
-                if ledger.take(units(&block.text)) {
+                if ledger.take(block.units()) {
                     slots[s_idx][b_idx] = Slot::Kept;
                     continue;
                 }
@@ -226,7 +228,7 @@ fn place_callers(
         .map(|section| {
             let mut row: Vec<Slot> = section.blocks.iter().map(|_| Slot::Dropped).collect();
             for (slot, block) in row.iter_mut().zip(&section.blocks) {
-                if overflow || !ledger.take(units(&block.text)) {
+                if overflow || !ledger.take(block.units()) {
                     overflow = true;
                     break;
                 }
@@ -324,17 +326,17 @@ fn finish(
 
 /// Builds the report of one section from its assembly slots.
 fn section_report(section: PackedSection, slots: &[Slot], is_caller: bool) -> SectionReport {
-    let mut parts: Vec<&str> = Vec::with_capacity(slots.len());
+    let mut parts: Vec<Cow<'_, str>> = Vec::with_capacity(slots.len());
     let mut omitted_lines = 0usize;
     let mut cut = false;
     for (block, slot) in section.blocks.iter().zip(slots) {
         let lost = match slot {
             Slot::Kept => {
-                parts.push(&block.text);
+                parts.push(block.render());
                 block.hidden_lines
             }
             Slot::Clipped { text, lost_lines } => {
-                parts.push(text);
+                parts.push(Cow::Borrowed(text.as_str()));
                 cut = true;
                 *lost_lines
             }
@@ -384,6 +386,7 @@ fn section_report(section: PackedSection, slots: &[Slot], is_caller: bool) -> Se
         omitted_lines,
         expand_hint,
         read_page: section.pages.page(1, usize::MAX),
+        line_number_bytes: section.pages.prefix_units(),
         content,
         path: section.display,
         language: section.language,

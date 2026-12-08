@@ -4,6 +4,7 @@
 //! and caller files to exact 1-line tree-sitter signatures under a strict token budget.
 
 mod args;
+mod block;
 mod budget;
 mod clip;
 mod elide;
@@ -122,10 +123,17 @@ pub(crate) fn run_report(args: &PackArgs, deadline: Instant) -> io::Result<PackR
         .filter_map(|name| name.rsplit("::").next().map(str::to_owned))
         .collect();
     let infer_names = names.is_empty() && !callers.is_empty();
+    // A skeleton is signatures only, so there is nothing to number.
+    let numbered = args.line_numbers && !args.skeleton;
     let mut target_files = Vec::new();
     for plan in targets {
-        let file =
-            ladder::SourceFile::load(&plan.display, &plan.canon, hint_root.clone(), deadline)?;
+        let file = ladder::SourceFile::load(
+            &plan.display,
+            &plan.canon,
+            hint_root.clone(),
+            numbered,
+            deadline,
+        )?;
         if infer_names {
             names.extend(file.names());
         }
@@ -138,8 +146,13 @@ pub(crate) fn run_report(args: &PackArgs, deadline: Instant) -> io::Result<PackR
     let caller_sections = callers
         .iter()
         .map(|plan| {
-            let file =
-                ladder::SourceFile::load(&plan.display, &plan.canon, hint_root.clone(), deadline)?;
+            let file = ladder::SourceFile::load(
+                &plan.display,
+                &plan.canon,
+                hint_root.clone(),
+                numbered,
+                deadline,
+            )?;
             let mut lines = sites.remove(&plan.canon).unwrap_or_default();
             file.add_reference_lines(&names, &mut lines)?;
             file.caller(&lines)
@@ -170,7 +183,7 @@ pub(crate) fn run_report(args: &PackArgs, deadline: Instant) -> io::Result<PackR
                 } else {
                     Expand::WholeFile
                 };
-                pack_hint_upper_len(&plan.display, expand, &hint_root)
+                pack_hint_upper_len(&plan.display, expand, &hint_root, numbered)
             })
             .chain(
                 caller_sections
@@ -191,7 +204,7 @@ pub(crate) fn run_report(args: &PackArgs, deadline: Instant) -> io::Result<PackR
     let count = target_files.len();
     let raw_estimates: Vec<usize> = target_files
         .iter()
-        .map(|(_, file, _)| tokens::units(&file.source).saturating_add(64))
+        .map(|(_, file, _)| file.emitted_units().saturating_add(64))
         .collect();
     let mut remaining_raw: usize = raw_estimates.iter().copied().sum();
     for (index, ((plan, file, changes), raw_est)) in

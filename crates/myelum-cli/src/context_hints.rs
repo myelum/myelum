@@ -38,6 +38,8 @@ pub(super) struct HintInput<'a> {
     /// Error codes from `impact.data.failed` entries on partial batch failure.
     pub impact_failed_codes: &'a [String],
     pub since: Option<&'a str>,
+    /// `--line-numbers` was on, so a rerun must repeat it.
+    pub line_numbers: bool,
     /// Files whose packed content was degraded or omitted.
     pub clipped_files: &'a [String],
     /// Exact lens expand hints for folded/degraded targets (e.g. `--since` folded bodies).
@@ -233,6 +235,9 @@ fn rerun_command(input: &HintInput<'_>, hint_root: Option<&str>, budget: usize) 
             .map(|p| format!("--skeleton {}", quote_path(p))),
     );
     parts.push(format!("--budget {budget}"));
+    if input.line_numbers {
+        parts.push("--line-numbers".to_owned());
+    }
     Some(parts.join(" "))
 }
 
@@ -310,6 +315,7 @@ mod tests {
                 impact_error_code: None,
                 impact_failed_codes: &[],
                 since: None,
+                line_numbers: false,
                 clipped_files: &[],
                 lens_target_hints: &[],
                 read_pages: &empty_pages,
@@ -339,6 +345,7 @@ mod tests {
                 impact_error_code: None,
                 impact_failed_codes: &[],
                 since: None,
+                line_numbers: false,
                 clipped_files: &[],
                 lens_target_hints: &[],
                 read_pages: &empty_pages,
@@ -402,6 +409,7 @@ mod tests {
                 impact_error_code: Some("unregistered_root"),
                 impact_failed_codes: &[],
                 since: None,
+                line_numbers: false,
                 clipped_files: &[],
                 lens_target_hints: &[],
                 read_pages: &empty_pages,
@@ -428,6 +436,40 @@ mod tests {
     }
 
     #[test]
+    fn rerun_command_repeats_line_numbers_root_and_since() {
+        let empty_set = BTreeSet::new();
+        let empty_pages = BTreeMap::new();
+        let specs = vec!["src/core.rs".to_owned()];
+        let input = |line_numbers| HintInput {
+            specs: &specs,
+            companions: &empty_set,
+            impact_paths: &specs,
+            hint_root: &HintRoot::Local,
+            blast_recoverable: false,
+            boot_error_code: None,
+            impact_error_code: None,
+            impact_failed_codes: &[],
+            since: Some("HEAD~1"),
+            line_numbers,
+            clipped_files: &[],
+            lens_target_hints: &[],
+            read_pages: &empty_pages,
+            code_full_tokens: 0,
+            skeleton_full_tokens: 0,
+        };
+        assert_eq!(
+            rerun_command(&input(true), Some("/tmp/my repo"), 900).as_deref(),
+            Some(
+                "myelum context --root '/tmp/my repo' --path src/core.rs --since 'HEAD~1' --budget 900 --line-numbers"
+            )
+        );
+        assert_eq!(
+            rerun_command(&input(false), None, 900).as_deref(),
+            Some("myelum context --path src/core.rs --since 'HEAD~1' --budget 900")
+        );
+    }
+
+    #[test]
     fn secret_since_revision_suppresses_rerun_hint() {
         let empty_set = BTreeSet::new();
         let empty_pages = BTreeMap::new();
@@ -444,6 +486,7 @@ mod tests {
                     impact_error_code: None,
                     impact_failed_codes: &[],
                     since: Some(":/ghp_0123456789abcdef0123456789abcdef0123"),
+                    line_numbers: true,
                     clipped_files: &[],
                     lens_target_hints: &[],
                     read_pages: &empty_pages,

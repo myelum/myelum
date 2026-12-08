@@ -2,8 +2,9 @@
 
 use super::elide::{LeafSpan, emit_leaf};
 use super::fold::{
-    FoldCtx, PackedBlock, SigStyle, Trivia, byte_slice, check_deadline, format_indented_full_block,
-    hidden_by, hidden_in, join_enclosing, match_target_symbol, node_slice, within_depth,
+    FoldCtx, Gutter, PackedBlock, SigStyle, Trivia, append_children, byte_slice, check_deadline,
+    format_indented_full_block, hidden_by, hidden_in, join_enclosing, match_target_symbol,
+    node_slice, within_depth,
 };
 use super::omit::{OmitKind, OmitRun};
 use super::rust_items::{
@@ -212,7 +213,7 @@ fn emit_full_item(node: Node<'_>, trivia: &Trivia, ctx: FoldCtx<'_>, indent: &st
         indent,
         "//",
     );
-    PackedBlock::verbatim(text, start_line, end_line)
+    PackedBlock::verbatim(text, start_line, end_line).numbered(ctx.aux.numbered)
 }
 
 fn fold_container(
@@ -251,13 +252,12 @@ fn fold_container(
         inner = targets.into_iter().chain(siblings).collect();
     }
     let hidden = hidden_in(&inner);
+    let mut gutter = Gutter::default();
     if inner.is_empty() {
         let _ = write!(out, "{indent}{header} {{}}");
     } else {
         let _ = writeln!(out, "{indent}{header} {{");
-        for block in inner {
-            let _ = writeln!(out, "{}", block.text);
-        }
+        gutter = append_children(&mut out, &inner);
         let _ = write!(out, "{indent}}}");
     }
     let block = if has_target {
@@ -265,7 +265,9 @@ fn fold_container(
     } else {
         PackedBlock::folded(out)
     };
-    Ok(Some(block.covering(first, last, hidden)))
+    Ok(Some(
+        block.covering(first, last, hidden).with_gutter(gutter),
+    ))
 }
 
 fn fold_mod_item(

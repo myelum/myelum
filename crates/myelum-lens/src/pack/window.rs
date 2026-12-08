@@ -2,7 +2,7 @@
 //! Every hidden run is replaced by a visible `... N lines folded` marker.
 
 use super::elide::{LeafSpan, comment_prefix};
-use super::fold::FoldCtx;
+use super::fold::{FoldCtx, Gutter, PackedBlock};
 use super::sig::{SigStyle, byte_slice, format_indented_full_block, line_range};
 use std::fmt::Write as _;
 
@@ -12,8 +12,8 @@ pub(crate) const CONTEXT_LINES: usize = 2;
 const MIN_ELIDED_RUN: usize = 3;
 
 pub(crate) enum Window {
-    /// Head, kept lines with context, and markers for the hidden runs (with their line count).
-    Text(String, usize),
+    /// Head, kept lines with context, and markers for the hidden runs.
+    Text(PackedBlock),
     /// Nothing would be hidden: the item is short enough to show whole.
     Full,
     /// No kept line lies inside the body: the plain fold says as much in one line.
@@ -57,15 +57,11 @@ pub(crate) fn window_text(
     if kept.iter().all(|k| *k) {
         return Window::Full;
     }
-    Window::Text(
-        render_window(ctx, span, indent, style, &kept),
-        hidden_count(&kept),
-    )
+    Window::Text(window_block(ctx, span, indent, style, &kept))
 }
 
 /// Renders a raw line range (`first_line..=last_line`) windowed around any `ctx.aux.keep_lines`
-/// within +-`CONTEXT_LINES`, or in full when nothing would be hidden. Also returns the number of
-/// hidden source lines.
+/// within +-`CONTEXT_LINES`, or in full when nothing would be hidden.
 pub(crate) fn window_range(
     ctx: FoldCtx<'_>,
     start_byte: usize,
@@ -74,7 +70,7 @@ pub(crate) fn window_range(
     last_line: usize,
     indent: &str,
     style: SigStyle,
-) -> (String, usize) {
+) -> PackedBlock {
     let mut kept = vec![false; last_line.saturating_sub(first_line) + 1];
     for &line in ctx.aux.keep_lines.range(first_line..=last_line) {
         let lo = line.saturating_sub(CONTEXT_LINES).max(first_line);
@@ -95,7 +91,10 @@ pub(crate) fn window_range(
             indent,
             comment_prefix(style),
         );
-        return (text, 0);
+        return PackedBlock::folded(text)
+            .covering(first_line, last_line, 0)
+            .exact()
+            .numbered(ctx.aux.numbered);
     }
     let span = LeafSpan {
         id: start_byte,
@@ -107,10 +106,7 @@ pub(crate) fn window_range(
         name: None,
         is_test: false,
     };
-    (
-        render_window(ctx, &span, indent, style, &kept),
-        hidden_count(&kept),
-    )
+    window_block(ctx, &span, indent, style, &kept)
 }
 
 fn hidden_count(kept: &[bool]) -> usize {
@@ -134,13 +130,14 @@ fn bridge_short_gaps(kept: &mut [bool]) {
     }
 }
 
-fn render_window(
+/// Renders the kept lines of `span`, each hidden run replaced by an unnumbered marker.
+fn window_block(
     ctx: FoldCtx<'_>,
     span: &LeafSpan<'_>,
     indent: &str,
     style: SigStyle,
     kept: &[bool],
-) -> String {
+) -> PackedBlock {
     let src = ctx.src;
     let lines = ctx.aux.lines;
     let (first, last) = (span.start_line, span.end_line);
@@ -174,14 +171,18 @@ fn render_window(
             raw.to_owned()
         }
     };
+    let mut gutter = Gutter::default();
+    gutter.push(None);
     let mut line = first;
     while line <= last {
         out.push('\n');
         if kept[line - first] {
             out.push_str(&rebase(line, line_text(line)));
+            gutter.push(ctx.aux.numbered.then_some(line));
             line += 1;
             continue;
         }
+        gutter.push(None);
         let run_start = line;
         while line <= last && !kept[line - first] {
             line += 1;
@@ -197,7 +198,9 @@ fn render_window(
             SigStyle::Rust | SigStyle::Js => write!(out, "{pad}/* ... {hidden} lines folded */"),
         };
     }
-    out
+    PackedBlock::folded(out)
+        .covering(first, last, hidden_count(kept))
+        .with_gutter(gutter)
 }
 
 #[cfg(test)]

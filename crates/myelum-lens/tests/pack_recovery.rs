@@ -21,6 +21,7 @@ fn pack(root: &Path, target: &str, budget: u32) -> engram_lens::PackReport {
         budget_tokens: budget,
         format: PackFormat::Text,
         root: Some(root.to_path_buf()),
+        line_numbers: false,
     };
     pack_in_process_detailed(&args, Instant::now() + Duration::from_secs(60)).unwrap()
 }
