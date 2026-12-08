@@ -1,0 +1,156 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 608" width="1040" height="608" role="img" aria-labelledby="t d">
+<title id="t">How myelum shrinks what a coding agent has to read</title>
+<desc id="d">Without myelum, full caller files, long CI logs and prose rules are pasted into the prompt. With myelum, one local Rust binary supplies Memory (pinned invariants, blast-radius callers, session handoffs), Lens (tree-sitter context packing and CI log slicing) and optional Reflex (routing and reranking) inside a token budget. Measured on v1.3.0: 36 to 46 percent fewer prompt tokens, 29 to 40 percent lower Claude API cost, 0.78 ms hook match, 8.4 ms context, and no bytes sent by myelum in offline mode.</desc>
+<style>text{font-family:Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif;fill:#1f2328}.h{font-size:20px;font-weight:700}.s{font-size:14px}.m{font-size:14px;fill:#59636e}.b{font-size:15px;font-weight:600}.card{font-size:17px;font-weight:700}.code{font-family:'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;font-size:12.5px;fill:#59636e}.tag{font-size:12.5px;font-weight:600;fill:#59636e}.num{font-size:29px;font-weight:700;letter-spacing:-0.3px}.lab{font-size:14px;font-weight:600}.sub{font-size:12.5px;fill:#59636e}</style>
+<rect x="0" y="0" width="1040" height="608" rx="12" fill="#ffffff"/>
+<rect x="16" y="16" width="300" height="448" rx="12" fill="#f6f8fa" stroke="#d1d9e0" stroke-width="1"/>
+<text x="36" y="50" class="h">Without myelum</text>
+<text x="36" y="73" class="m">Raw context, pasted whole</text>
+<rect x="36" y="90" width="260" height="44" rx="8" fill="#ffffff" stroke="#d1d9e0" stroke-width="1"/>
+<rect x="50" y="100" width="18" height="24" rx="3" fill="none" stroke="#9aa4af" stroke-width="1.5"/>
+<path d="M54 106h10" fill="none" stroke="#9aa4af" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M54 112h8" fill="none" stroke="#9aa4af" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M54 118h10" fill="none" stroke="#9aa4af" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="80" y="117" class="b">Full caller files</text>
+<rect x="36" y="144" width="260" height="44" rx="8" fill="#ffffff" stroke="#d1d9e0" stroke-width="1"/>
+<rect x="50" y="154" width="18" height="24" rx="3" fill="none" stroke="#9aa4af" stroke-width="1.5"/>
+<path d="M54 160h10" fill="none" stroke="#9aa4af" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M54 166h8" fill="none" stroke="#9aa4af" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M54 172h10" fill="none" stroke="#9aa4af" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="80" y="171" class="b">500-line CI logs</text>
+<rect x="36" y="198" width="260" height="44" rx="8" fill="#ffffff" stroke="#d1d9e0" stroke-width="1"/>
+<rect x="50" y="208" width="18" height="24" rx="3" fill="none" stroke="#9aa4af" stroke-width="1.5"/>
+<path d="M54 214h10" fill="none" stroke="#9aa4af" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M54 220h8" fill="none" stroke="#9aa4af" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M54 226h10" fill="none" stroke="#9aa4af" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="80" y="225" class="b">40 KB of prose rules</text>
+<path d="M166 252v18" fill="none" stroke="#9aa4af" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M160 265l6 7l6 -7" fill="none" stroke="#9aa4af" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="36" y="280" width="260" height="104" rx="8" fill="#ffffff" stroke="#d1d9e0" stroke-width="1"/>
+<text x="50" y="301" class="tag">Prompt window</text>
+<rect x="50" y="310.0" width="34" height="4.5" rx="2" fill="#c9d1d9"/>
+<rect x="89" y="310.0" width="39" height="4.5" rx="2" fill="#c9d1d9"/>
+<rect x="133" y="310.0" width="18" height="4.5" rx="2" fill="#c9d1d9"/>
+<rect x="156" y="310.0" width="20" height="4.5" rx="2" fill="#c9d1d9"/>
+<rect x="181" y="310.0" width="17" height="4.5" rx="2" fill="#c9d1d9"/>
+<rect x="203" y="310.0" width="27" height="4.5" rx="2" fill="#9aa4af"/>
+<rect x="235" y="310.0" width="41" height="4.5" rx="2" fill="#c9d1d9"/>
+<rect x="50" y="318.6" width="29" height="4.5" rx="2" fill="#9aa4af"/>
+<rect x="84" y="318.6" width="41" height="4.5" rx="2" fill="#9aa4af"/>
+<rect x="130" y="318.6" width="50" height="4.5" rx="2" fill="#9aa4af"/>
+<rect x="185" y="318.6" width="28" height="4.5" rx="2" fill="#c9d1d9"/>
+<rect x="218" y="318.6" width="51" height="4.5" rx="2" fill="#c9d1d9"/>
+<rect x="50" y="327.2" width="50" height="4.5" rx="2" fill="#c9d1d9"/>
+<rect x="105" y="327.2" width="17" height="4.5" rx="2" fill="#c9d1d9"/>
+<rect x="127" y="327.2" width="16" height="4.5" rx="2" fill="#c9d1d9"/>
+<rect x="148" y="327.2" width="22" height="4.5" rx="2" fill="#9aa4af"/>
+<rect x="175" y="327.2" width="23" height="4.5" rx="2" fill="#c9d1d9"/>
+<rect x="203" y="327.2" width="50" height="4.5" rx="2" fill="#c9d1d9"/>
+<rect x="258" y="327.2" width="24" height="4.5" rx="2" fill="#9aa4af"/>
+<rect x="50" y="335.8" width="51" height="4.5" rx="2" fill="#c9d1d9"/>
+<rect x="106" y="335.8" width="26" height="4.5" rx="2" fill="#c9d1d9"/>
+<rect x="137" y="335.8" width="49" height="4.5" rx="2" fill="#c9d1d9"/>
+<rect x="191" y="335.8" width="50" height="4.5" rx="2" fill="#9aa4af"/>
+<rect x="246" y="335.8" width="27" height="4.5" rx="2" fill="#c9d1d9"/>
+<rect x="50" y="344.4" width="48" height="4.5" rx="2" fill="#c9d1d9"/>
+<rect x="103" y="344.4" width="34" height="4.5" rx="2" fill="#c9d1d9"/>
+<rect x="142" y="344.4" width="43" height="4.5" rx="2" fill="#c9d1d9"/>
+<rect x="190" y="344.4" width="29" height="4.5" rx="2" fill="#c9d1d9"/>
+<rect x="224" y="344.4" width="58" height="4.5" rx="2" fill="#c9d1d9"/>
+<rect x="50" y="353.0" width="19" height="4.5" rx="2" fill="#c9d1d9"/>
+<rect x="74" y="353.0" width="47" height="4.5" rx="2" fill="#c9d1d9"/>
+<rect x="126" y="353.0" width="35" height="4.5" rx="2" fill="#c9d1d9"/>
+<rect x="166" y="353.0" width="32" height="4.5" rx="2" fill="#c9d1d9"/>
+<rect x="203" y="353.0" width="18" height="4.5" rx="2" fill="#9aa4af"/>
+<rect x="226" y="353.0" width="40" height="4.5" rx="2" fill="#9aa4af"/>
+<rect x="50" y="361.6" width="35" height="4.5" rx="2" fill="#9aa4af"/>
+<rect x="90" y="361.6" width="45" height="4.5" rx="2" fill="#c9d1d9"/>
+<rect x="140" y="361.6" width="56" height="4.5" rx="2" fill="#9aa4af"/>
+<rect x="201" y="361.6" width="49" height="4.5" rx="2" fill="#c9d1d9"/>
+<rect x="255" y="361.6" width="27" height="4.5" rx="2" fill="#c9d1d9"/>
+<rect x="50" y="370.2" width="36" height="4.5" rx="2" fill="#c9d1d9"/>
+<rect x="91" y="370.2" width="51" height="4.5" rx="2" fill="#c9d1d9"/>
+<rect x="147" y="370.2" width="18" height="4.5" rx="2" fill="#c9d1d9"/>
+<rect x="170" y="370.2" width="31" height="4.5" rx="2" fill="#c9d1d9"/>
+<rect x="206" y="370.2" width="56" height="4.5" rx="2" fill="#9aa4af"/>
+<rect x="267" y="370.2" width="15" height="4.5" rx="2" fill="#c9d1d9"/>
+<path d="M38 396l9 9M47 396l-9 9" fill="none" stroke="#cf222e" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="58" y="405" class="s">Noisy context</text>
+<path d="M38 418l9 9M47 418l-9 9" fill="none" stroke="#cf222e" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="58" y="427" class="s">High token burn</text>
+<path d="M38 440l9 9M47 440l-9 9" fill="none" stroke="#cf222e" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="58" y="449" class="s">Invariants lost across sessions</text>
+<rect x="332" y="16" width="692" height="448" rx="12" fill="#f6f8fa" stroke="#1f6fd6" stroke-width="1.5"/>
+<text x="352" y="50" class="h">With myelum</text>
+<text x="352" y="73" class="m">One local Rust binary. Boot, hooks, context: under 10 ms median.</text>
+<rect x="352" y="90" width="476" height="100" rx="10" fill="#ffffff" stroke="#d1d9e0" stroke-width="1"/>
+<rect x="364" y="104" width="5" height="72" rx="2.5" fill="#1f6fd6"/>
+<text x="382" y="121" class="card">Memory</text>
+<text x="466" y="121" class="code">engram.db + cache.db</text>
+<text x="812" y="121" class="tag" text-anchor="end">read-only boot ~3.7 ms</text>
+<text x="382" y="150" class="s">Pinned invariants and decisions</text>
+<text x="382" y="173" class="s">Blast-radius callers, session handoffs</text>
+<rect x="352" y="199" width="476" height="100" rx="10" fill="#ffffff" stroke="#d1d9e0" stroke-width="1"/>
+<rect x="364" y="213" width="5" height="72" rx="2.5" fill="#00875f"/>
+<text x="382" y="230" class="card">Lens</text>
+<text x="466" y="230" class="code">tree-sitter pack + ci-slice</text>
+<text x="812" y="230" class="tag" text-anchor="end">0 HTTP, 0 ML</text>
+<text x="382" y="259" class="s">Target kept full if it fits, rest as signatures</text>
+<text x="382" y="282" class="s">Slices CI logs. --line-numbers is opt-in</text>
+<rect x="352" y="308" width="476" height="100" rx="10" fill="#ffffff" stroke="#bc4c00" stroke-width="1.4" stroke-dasharray="6 4"/>
+<rect x="364" y="322" width="5" height="72" rx="2.5" fill="#bc4c00"/>
+<text x="382" y="339" class="card">Reflex</text>
+<text x="466" y="339" class="code">decide</text>
+<text x="812" y="339" class="tag" text-anchor="end">optional</text>
+<text x="382" y="368" class="s">Routes and reranks with your key or a local model</text>
+<text x="382" y="391" class="s">Blocked by .engram/no-egress, or compile it out</text>
+<path d="M832 166h19" fill="none" stroke="#1f6fd6" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M846 160l7 6l-7 6" fill="none" stroke="#1f6fd6" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M832 249h19" fill="none" stroke="#00875f" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M846 243l7 6l-7 6" fill="none" stroke="#00875f" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="860" y="90" width="144" height="318" rx="10" fill="#ffffff" stroke="#d1d9e0" stroke-width="1"/>
+<text x="932" y="117" class="card" text-anchor="middle">Prompt</text>
+<text x="932" y="136" class="tag" text-anchor="middle">within budget</text>
+<rect x="872" y="148" width="120" height="34" rx="6" fill="#f6f8fa" stroke="#d1d9e0" stroke-width="1"/>
+<rect x="872" y="148" width="5" height="34" rx="2.5" fill="#1f6fd6"/>
+<text x="886" y="169" class="s">invariants</text>
+<rect x="872" y="188" width="120" height="34" rx="6" fill="#f6f8fa" stroke="#d1d9e0" stroke-width="1"/>
+<rect x="872" y="188" width="5" height="34" rx="2.5" fill="#1f6fd6"/>
+<text x="886" y="209" class="s">callers</text>
+<rect x="872" y="228" width="120" height="130" rx="6" fill="#f6f8fa" stroke="#d1d9e0" stroke-width="1"/>
+<rect x="872" y="228" width="5" height="130" rx="2.5" fill="#00875f"/>
+<text x="886" y="249" class="s">packed code</text>
+<rect x="886" y="260" width="82" height="4.5" rx="2" fill="#9aa4af"/>
+<rect x="898" y="271" width="62" height="4.5" rx="2" fill="#9aa4af"/>
+<rect x="898" y="282" width="74" height="4.5" rx="2" fill="#9aa4af"/>
+<rect x="886" y="293" width="24" height="4.5" rx="2" fill="#9aa4af"/>
+<rect x="886" y="312" width="90" height="4.5" rx="2" fill="#c9d1d9"/>
+<rect x="886" y="324" width="70" height="4.5" rx="2" fill="#c9d1d9"/>
+<rect x="886" y="336" width="82" height="4.5" rx="2" fill="#c9d1d9"/>
+<rect x="872" y="364" width="120" height="34" rx="6" fill="#f6f8fa" stroke="#d1d9e0" stroke-width="1"/>
+<rect x="872" y="364" width="5" height="34" rx="2.5" fill="#00875f"/>
+<text x="886" y="385" class="s">CI slice</text>
+<path d="M354 434l4 4l7 -9" fill="none" stroke="#00875f" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="374" y="439" class="s">Fits a token budget you set</text>
+<path d="M610 434l4 4l7 -9" fill="none" stroke="#00875f" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="630" y="439" class="s">Invariants persist</text>
+<path d="M822 434l4 4l7 -9" fill="none" stroke="#00875f" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="842" y="439" class="s">Works with no network</text>
+<rect x="16" y="478" width="243" height="96" rx="10" fill="#f6f8fa" stroke="#d1d9e0" stroke-width="1"/>
+<text x="34" y="516" class="num">36% to 46%</text>
+<text x="34" y="540" class="lab">fewer prompt tokens</text>
+<text x="34" y="560" class="sub">8 models, A/B on 4 tasks</text>
+<rect x="271" y="478" width="243" height="96" rx="10" fill="#f6f8fa" stroke="#d1d9e0" stroke-width="1"/>
+<text x="289" y="516" class="num">29% to 40%</text>
+<text x="289" y="540" class="lab">lower Claude API cost</text>
+<text x="289" y="560" class="sub">Sonnet, Opus, Haiku</text>
+<rect x="526" y="478" width="243" height="96" rx="10" fill="#f6f8fa" stroke="#d1d9e0" stroke-width="1"/>
+<text x="544" y="516" class="num">0.78 / 8.4 ms</text>
+<text x="544" y="540" class="lab">hook match / context</text>
+<text x="544" y="560" class="sub">median CLI latency, offline</text>
+<rect x="781" y="478" width="243" height="96" rx="10" fill="#f6f8fa" stroke="#d1d9e0" stroke-width="1"/>
+<text x="799" y="516" class="num">0 bytes</text>
+<text x="799" y="540" class="lab">sent by myelum offline</text>
+<text x="799" y="560" class="sub">--offline or no-egress file</text>
+<text x="520" y="596" class="sub" text-anchor="middle">v1.3.0, see docs/BENCHMARKS.md. Single-turn A/B with the same system rules in both arms. Wall time rose on 7 of 8 models.</text>
+</svg>
