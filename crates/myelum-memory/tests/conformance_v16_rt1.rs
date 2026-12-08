@@ -66,10 +66,21 @@ fn reopen_read_only(paths: &ProjectPaths) -> AppDispatcher {
     AppDispatcher::open(paths.clone(), Capabilities::read_only(), clock).unwrap()
 }
 
+/// Runs `recall` with a bounded retry only on interactive `L2_SERVICE_DEADLINE` cutoffs
+/// (`skipped.discoveryLimit > 0`) so 16-file debug-build validation does not flake on loaded CI
+/// runners; `busy` lock tests and real assertion failures are never retried.
 fn recall(app: &mut AppDispatcher, args: Value) -> Value {
-    let (resp, rc) = run_json(app, json!({ "v": 1, "op": "recall", "args": args }));
-    assert_eq!(rc, 0, "{resp}");
-    resp["data"].clone()
+    let mut attempts = 0_u32;
+    loop {
+        let (resp, rc) = run_json(app, json!({ "v": 1, "op": "recall", "args": args.clone() }));
+        assert_eq!(rc, 0, "{resp}");
+        let data = resp["data"].clone();
+        let deadline_cut = data["skipped"]["discoveryLimit"].as_u64().unwrap_or(0) > 0;
+        attempts += 1;
+        if !deadline_cut || attempts >= 8 {
+            return data;
+        }
+    }
 }
 
 fn sole_item(data: &Value) -> &Value {
