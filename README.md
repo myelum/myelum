@@ -96,7 +96,7 @@ Download the latest release from [GitHub Releases](https://github.com/myelum/mye
 **Linux (x86_64):**
 
 ```sh
-VER="1.2.1"
+VER="1.3.1"
 BASE="https://github.com/myelum/myelum/releases/download/v${VER}"
 curl -fsSLO "${BASE}/myelum-${VER}-x86_64-unknown-linux-gnu.tar.gz"
 curl -fsSLO "${BASE}/SHA256SUMS.txt"
@@ -109,7 +109,7 @@ install -m 755 myelum ~/.local/bin/myelum
 **Linux (ARM64 / aarch64):**
 
 ```sh
-VER="1.2.1"
+VER="1.3.1"
 BASE="https://github.com/myelum/myelum/releases/download/v${VER}"
 curl -fsSLO "${BASE}/myelum-${VER}-aarch64-unknown-linux-gnu.tar.gz"
 curl -fsSLO "${BASE}/SHA256SUMS.txt"
@@ -122,7 +122,7 @@ install -m 755 myelum ~/.local/bin/myelum
 **Windows (x86_64 MSVC, PowerShell):**
 
 ```powershell
-$ver = "1.3.0"
+$ver = "1.3.1"
 $asset = "myelum-$ver-x86_64-pc-windows-msvc.zip"
 $base = "https://github.com/myelum/myelum/releases/download/v$ver"
 Invoke-WebRequest "$base/$asset" -OutFile $asset
@@ -173,8 +173,8 @@ ln -sf ~/.local/bin/myelum ~/.local/bin/decide
 Want your coding agent (Claude Code, Codex, OpenCode, Antigravity, or Pi) to set up `myelum` for you cleanly? Paste this prompt directly into your agent:
 
 ```text
-Install and verify myelum v1.2.1 on this machine and initialize it for the current repository:
-1. Detect OS and CPU architecture. Download the matching myelum v1.2.1 release archive and SHA256SUMS.txt from https://github.com/myelum/myelum/releases/tag/v1.2.1 (or build from source with `cargo install --path crates/myelum-cli --locked` if no pre-built binary matches). Verify the SHA-256 checksum before extracting.
+Install and verify myelum v1.3.1 on this machine and initialize it for the current repository:
+1. Detect OS and CPU architecture. Download the matching myelum v1.3.1 release archive and SHA256SUMS.txt from https://github.com/myelum/myelum/releases/tag/v1.3.1 (or build from source with `cargo install --path crates/myelum-cli --locked` if no pre-built binary matches). Verify the SHA-256 checksum before extracting.
 2. Install `myelum` into `~/.local/bin/myelum` (ensure `~/.local/bin` is on PATH) and create multi-call symlinks `engram`, `engram-lens`, and `decide` pointing to `myelum`.
 3. Run `myelum --version` and `myelum doctor --explain-egress` to verify health and zero-egress status.
 4. Initialize user config at `~/.config/myelum/myelum.toml` with `myelum config init --path ~/.config/myelum/myelum.toml` only if no user config exists yet (never overwrite existing config). Do NOT create or trust any project-local `./myelum.toml` without showing me its sensitive keys and asking first.
