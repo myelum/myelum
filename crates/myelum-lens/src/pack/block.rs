@@ -22,27 +22,44 @@ pub(crate) fn header_lines(path: &str) -> usize {
     path.bytes().filter(|&b| b == b'\n').count() + 1
 }
 
-/// Source line copied by each `\n`-separated line of a block's text: `Some(n)` for a copy of
-/// source line `n`, `None` for headers, folded signatures and markers (and past the last entry).
-/// A block without any numbered line emits its text unchanged.
+/// What one `\n`-separated line of a block's text is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LineKind {
+    /// A copy of this source line.
+    Source(usize),
+    /// A further line of a location header naming a path that holds newlines.
+    HeaderTail,
+    /// A header's first line, a folded signature, a marker or anything else.
+    Other,
+}
+
+/// The kind of each line of a block's text, recorded as the block is rendered; lines past the last
+/// entry are [`LineKind::Other`]. A block without any source line emits its text unchanged.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Gutter {
-    lines: Vec<Option<usize>>,
+    lines: Vec<LineKind>,
     units: usize,
 }
 
 impl Gutter {
     /// Records the source line of the next text line.
     pub(crate) fn push(&mut self, number: Option<usize>) {
-        self.units = self.units.saturating_add(number.map_or(0, prefix_units));
-        self.lines.push(number);
+        self.push_kind(number.map_or(LineKind::Other, LineKind::Source));
+    }
+
+    fn push_kind(&mut self, kind: LineKind) {
+        if let LineKind::Source(number) = kind {
+            self.units = self.units.saturating_add(prefix_units(number));
+        }
+        self.lines.push(kind);
     }
 
     /// A gutter already past the unnumbered location header naming `path`.
     pub(crate) fn after_header(path: &str) -> Self {
         let mut gutter = Self::default();
-        for _ in 0..header_lines(path) {
-            gutter.push(None);
+        gutter.push_kind(LineKind::Other);
+        for _ in 1..header_lines(path) {
+            gutter.push_kind(LineKind::HeaderTail);
         }
         gutter
     }
@@ -59,8 +76,20 @@ impl Gutter {
         gutter
     }
 
+    fn kind(&self, idx: usize) -> LineKind {
+        self.lines.get(idx).copied().unwrap_or(LineKind::Other)
+    }
+
     fn number(&self, idx: usize) -> Option<usize> {
-        self.lines.get(idx).copied().flatten()
+        match self.kind(idx) {
+            LineKind::Source(number) => Some(number),
+            LineKind::HeaderTail | LineKind::Other => None,
+        }
+    }
+
+    /// Whether text line `idx` continues a location header that spans several lines.
+    pub(crate) fn is_header_tail(&self, idx: usize) -> bool {
+        self.kind(idx) == LineKind::HeaderTail
     }
 
     /// Prefix bytes of text line `idx`.
@@ -186,20 +215,24 @@ impl PackedBlock {
     }
 }
 
-/// Appends each child to `out` on its own lines (`out` is empty or ends with a newline) and
-/// returns the gutter of the composed text.
-pub(crate) fn append_children(out: &mut String, children: &[PackedBlock]) -> Gutter {
-    let mut gutter = Gutter::default();
+/// Appends each child to `out` on its own lines and returns the gutter of the composed text.
+/// `out` already holds the container's header and opening line (ending with a newline), and every
+/// child starts with a header of its own, all of them naming `path`.
+pub(crate) fn append_children(out: &mut String, children: &[PackedBlock], path: &str) -> Gutter {
+    let header = Gutter::after_header(path);
+    let mut gutter = header.clone();
     let mut at = out.matches('\n').count();
     for child in children {
+        while gutter.lines.len() < at {
+            gutter.push(None);
+        }
         let height = child.text.matches('\n').count() + 1;
-        if child.gutter.units > 0 {
-            while gutter.lines.len() < at {
-                gutter.push(None);
-            }
-            for idx in 0..height {
-                gutter.push(child.gutter.number(idx));
-            }
+        for idx in 0..height {
+            gutter.push_kind(if header.is_header_tail(idx) {
+                LineKind::HeaderTail
+            } else {
+                child.gutter.kind(idx)
+            });
         }
         at += height;
         out.push_str(&child.text);
@@ -248,6 +281,44 @@ mod tests {
     }
 
     #[test]
+    fn header_tails_are_recorded_through_nested_containers_and_never_read_from_text() {
+        let path = "a\nb";
+        let tails = |g: &Gutter, text: &str| -> Vec<usize> {
+            let lines = text.split('\n').count();
+            (0..lines).filter(|&idx| g.is_header_tail(idx)).collect()
+        };
+        // A folded child carries no gutter; source text spelling the header is not a header.
+        let folded = PackedBlock::folded("// a\nb:2\nfn f();".to_owned());
+        let full = PackedBlock::verbatim("// a\nb:3-4\n// a\nb".to_owned(), 3, 4);
+        let full = full.numbered(true, path);
+        assert_eq!(tails(&full.gutter, &full.text), [1]);
+
+        let mut inner = "// a\nb:2\nimpl B {\n".to_owned();
+        let gutter = append_children(&mut inner, &[folded, full], path);
+        inner.push('}');
+        let nested = PackedBlock::folded(inner).with_gutter(gutter);
+        let mut outer = "// a\nb:1\nmod m {\n".to_owned();
+        let gutter = append_children(&mut outer, std::slice::from_ref(&nested), path);
+        outer.push('}');
+        let block = PackedBlock::folded(outer).with_gutter(gutter);
+        assert_eq!(tails(&block.gutter, &block.text), [1, 4, 7, 10]);
+        assert_eq!(
+            block.render(),
+            "// a\nb:1\nmod m {\n// a\nb:2\nimpl B {\n// a\nb:2\nfn f();\n// a\nb:3-4\n3: // a\n4: b\n}\n}"
+        );
+        assert_eq!(block.units(), block.render().len());
+    }
+
+    #[test]
+    fn carriage_returns_of_a_path_and_its_source_are_emitted_and_priced() {
+        let path = "a\r\nb";
+        let text = format!("// {path}:1-2\nx\r\ny\r");
+        let block = PackedBlock::verbatim(text, 1, 2).numbered(true, path);
+        assert_eq!(block.render(), "// a\r\nb:1-2\n1: x\r\n2: y\r");
+        assert_eq!(block.units(), block.render().len());
+    }
+
+    #[test]
     fn a_trailing_newline_never_gets_a_number_of_its_own() {
         let block = PackedBlock::verbatim("// a:1-3\nx\n".to_owned(), 1, 3).numbered(true, "a");
         assert_eq!(block.render(), "// a:1-3\n1: x\n");
@@ -260,7 +331,7 @@ mod tests {
         let body =
             PackedBlock::verbatim("  // a:7-8\n  x\n  y".to_owned(), 7, 8).numbered(true, "a");
         let mut out = "// a:1\nimpl A {\n".to_owned();
-        let gutter = append_children(&mut out, &[plain.clone(), body, plain]);
+        let gutter = append_children(&mut out, &[plain.clone(), body, plain], "a");
         out.push('}');
         let block = PackedBlock::folded(out).with_gutter(gutter);
         assert_eq!(

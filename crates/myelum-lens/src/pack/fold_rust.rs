@@ -252,12 +252,12 @@ fn fold_container(
         inner = targets.into_iter().chain(siblings).collect();
     }
     let hidden = hidden_in(&inner);
-    let mut gutter = Gutter::default();
+    let mut gutter = Gutter::after_header(ctx.display_path);
     if inner.is_empty() {
         let _ = write!(out, "{indent}{header} {{}}");
     } else {
         let _ = writeln!(out, "{indent}{header} {{");
-        gutter = append_children(&mut out, &inner);
+        gutter = append_children(&mut out, &inner, ctx.display_path);
         let _ = write!(out, "{indent}}}");
     }
     let block = if has_target {

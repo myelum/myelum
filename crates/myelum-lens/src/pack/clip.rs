@@ -5,7 +5,7 @@
 //! closes with an explicit marker. The marker carries kept vs total line provenance and an exact
 //! `read` command for the rest when it fits; otherwise it degrades to a shorter form.
 
-use super::block::header_lines;
+use super::block::{Gutter, header_lines};
 use super::fold::PackedBlock;
 use super::hint::ReadPages;
 use super::lexical::CleanCuts;
@@ -57,15 +57,20 @@ pub(crate) fn clip_block(
         text: String::new(),
         lost_lines: block.source_lines(),
     };
-    let lines: Vec<&str> = block.text.lines().collect();
-    let total = lines.len();
-    // A path holding newlines spreads the location header over several lines. Only a numbered
-    // pack accounts for that, so output without `--line-numbers` stays what it always was.
-    let header = if pages.is_numbered() {
-        header_lines(path)
+    // A numbered pack splits on `\n` alone, as the gutter and `render` do, so every `\r` of a path
+    // or a source line is emitted and priced; and it counts every line of a header whose path
+    // holds newlines. Without `--line-numbers` both stay what they always were.
+    let numbered = pages.is_numbered();
+    let lines: Vec<&str> = if numbered {
+        let terminated = block.text.split_inclusive('\n');
+        terminated
+            .map(|line| line.strip_suffix('\n').unwrap_or(line))
+            .collect()
     } else {
-        1
+        block.text.lines().collect()
     };
+    let total = lines.len();
+    let header = if numbered { header_lines(path) } else { 1 };
     if total <= header || avail == 0 {
         return dropped;
     }
@@ -93,7 +98,11 @@ pub(crate) fn clip_block(
         &[Tier::Counts, Tier::Bare]
     };
     // Syntax analysis reads the unprefixed lines; only `prefix_len` prices the line numbers.
-    let cuts = CleanCuts::analyze(&without_header_tails(&block.text, path, header), language);
+    let cuts = if numbered {
+        CleanCuts::analyze(&analysis_lines(&lines, &block.gutter), language)
+    } else {
+        CleanCuts::analyze(&lines, language)
+    };
     // Each tier keeps the longest syntax-clean prefix its marker leaves room for, and only counts
     // when it still has a marker at that final cut (the lines the cut drops pay for any longer
     // `read` page). The most informative tier wins unless it keeps no body line while a shorter
@@ -131,24 +140,21 @@ pub(crate) fn clip_block(
     Clipped { text, lost_lines }
 }
 
-/// The block's lines as syntax analysis reads them. A location header naming a path that holds
-/// newlines spans `height` lines; all but its first are blanked here, so the whole header reads as
-/// trivia, like a one-line header, and no cut ends on one (nested item headers included).
-fn without_header_tails<'a>(text: &'a str, path: &str, height: usize) -> Vec<&'a str> {
-    let mut lines: Vec<&str> = text.lines().collect();
-    if height > 1 {
-        let (mut row, mut seen) = (0, 0);
-        for (at, _) in text.match_indices(path) {
-            row += text[seen..at].matches('\n').count();
-            seen = at;
-            if text[..at].ends_with("// ") || text[..at].ends_with("# ") {
-                for tail in lines.iter_mut().take(row + height).skip(row + 1) {
-                    *tail = "";
-                }
-            }
-        }
-    }
+/// The lines syntax analysis reads in a numbered pack: without `\r` terminators, and with the
+/// further lines of every multi-line location header blank, so a whole header reads as trivia and
+/// no cut ends on one. The gutter says which lines those are; the text is never searched.
+fn analysis_lines<'a>(lines: &[&'a str], gutter: &Gutter) -> Vec<&'a str> {
     lines
+        .iter()
+        .enumerate()
+        .map(|(idx, line)| {
+            if gutter.is_header_tail(idx) {
+                ""
+            } else {
+                line.strip_suffix('\r').unwrap_or(line)
+            }
+        })
+        .collect()
 }
 
 /// Largest line count `k` (whole header included, at least one line dropped) whose prefix plus a

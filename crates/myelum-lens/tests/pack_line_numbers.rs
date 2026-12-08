@@ -388,40 +388,38 @@ fn clipping_under_a_two_line_header_keeps_it_whole_and_counts_only_source_lines(
 #[cfg(unix)]
 #[test]
 fn clipped_containers_never_end_inside_or_right_after_a_nested_two_line_header() {
-    let body = |n: usize| format!("        let value_{n} = {n};\n");
+    // `a` and `b` are targeted; the other eight methods fold to signatures after them.
+    let methods = |open: &str, line: &str, close: &str| -> String {
+        ["a", "b", "c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8"]
+            .map(|name| {
+                let body: String = (1..=16)
+                    .map(|n| line.replace("NAME", name).replace('N', &n.to_string()))
+                    .collect();
+                format!("{}{body}{close}", open.replace("NAME", name))
+            })
+            .join("\n")
+    };
     let rust = format!(
-        "pub struct W;\n\nimpl W {{\n    pub fn a(&self) {{\n{}    }}\n\n    pub fn b(&self) {{\n{}    }}\n}}\n",
-        (1..=16).map(body).collect::<String>(),
-        (17..=32).map(body).collect::<String>(),
+        "pub struct W;\n\nimpl W {{\n{}}}\n",
+        methods(
+            "    pub fn NAME(&self) {\n",
+            "        let NAME_N = N;\n",
+            "    }\n"
+        )
     );
-    let method = |name: &str| {
-        let lines: String = (1..=16)
-            .map(|n| format!("        {name}_{n} = {n}\n"))
-            .collect();
-        format!("    def {name}(self):\n{lines}")
-    };
-    let python = format!("class W:\n{}\n{}", method("a"), method("b"));
-    let ts_method = |name: &str| {
-        let lines: String = (1..=16)
-            .map(|n| format!("    const {name}{n} = {n};\n"))
-            .collect();
-        format!("  {name}(): void {{\n{lines}  }}\n")
-    };
+    let python = format!(
+        "class W:\n{}",
+        methods("    def NAME(self):\n", "        NAME_N = N\n", "")
+    );
     let ts = format!(
-        "export class W {{\n{}\n{}}}\n",
-        ts_method("a"),
-        ts_method("b")
+        "export class W {{\n{}}}\n",
+        methods("  NAME(): void {\n", "    const NAME_N = N;\n", "  }\n")
     );
-    // `late` is the first statement of the second method, past its nested header.
-    for (ext, source, a, b, late) in [
-        ("rs", rust, "W::a", "W::b", "value_17 "),
-        ("py", python, "W::a", "W::b", "b_1 "),
-        ("ts", ts, "W::a", "W::b", "b1 "),
-    ] {
+    for (ext, source) in [("rs", rust), ("py", python), ("ts", ts)] {
         let dir = tempfile::tempdir().unwrap();
         let path = format!("src/two\nlines.{ext}");
         write_file(dir.path(), &path, &source);
-        let (a, b) = (format!("{path}:{a}"), format!("{path}:{b}"));
+        let (a, b) = (format!("{path}:W::a"), format!("{path}:W::b"));
         let targets = [a.as_str(), b.as_str()];
         let req = Req {
             targets: &targets,
@@ -450,7 +448,7 @@ fn clipped_containers_never_end_inside_or_right_after_a_nested_two_line_header()
                     header_only || !is_split_header(last),
                     "{ext} budget {budget} ends on a header:\n{content}"
                 );
-                past_second_header += usize::from(content[..idx].contains(late));
+                past_second_header += usize::from(content[..idx].contains("b_1 "));
             }
         }
         assert!(
@@ -458,6 +456,136 @@ fn clipped_containers_never_end_inside_or_right_after_a_nested_two_line_header()
             "{ext}: sweep never clipped past the second header:\n{full}"
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn source_text_spelling_a_nested_header_never_moves_a_cut_into_a_string() {
+    // The first string spells `// <this very path>` right before its closing quotes.
+    let mut source = String::from(
+        "def target():\n    first = \"\"\"\n    // src/two\nlines.py\"\"\"\n    second = \"\"\"\n",
+    );
+    for n in 1..=12 {
+        let _ = writeln!(source, "    prose line {n} of the second string");
+    }
+    source.push_str("    \"\"\"\n");
+    for n in 1..=30 {
+        let _ = writeln!(source, "    value_{n} = {n}");
+    }
+    let total = source.lines().count();
+    let dir = tempfile::tempdir().unwrap();
+    write_file(dir.path(), "src/two\nlines.py", &source);
+    let req = Req {
+        targets: &["src/two\nlines.py:target"],
+        ..Req::default()
+    };
+    let full = pack(dir.path(), &req, 5000, true).text;
+    let header = format!("// src/two\nlines.py:1-{total}\n");
+    assert!(full.starts_with(&header), "{full}");
+
+    let (mut between_strings, mut past_second) = (0, 0);
+    for budget in 1..=(full.len() / 4) as u32 {
+        let on = pack(dir.path(), &req, budget, true);
+        assert_within_budget(&on, budget);
+        let Some((kept, _)) = on.targets[0].content.split_once("# [clipped") else {
+            continue;
+        };
+        assert!(full.starts_with(kept), "budget {budget}:\n{kept}");
+        let quotes = kept.matches("\"\"\"").count();
+        assert!(
+            quotes % 2 == 0,
+            "budget {budget} cut inside a string:\n{kept}"
+        );
+        between_strings += usize::from(quotes == 2);
+        past_second += usize::from(kept.contains("value_1 = 1"));
+    }
+    assert!(
+        between_strings > 0 && past_second > 0,
+        "between {between_strings}, past {past_second}:\n{full}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn clipping_keeps_every_carriage_return_of_a_crlf_path_and_source() {
+    let path = "src/two\r\nlines.rs";
+    for source in [rust_long(), rust_long().replace('\n', "\r\n")] {
+        let dir = tempfile::tempdir().unwrap();
+        write_file(dir.path(), path, &source);
+        let req = Req {
+            targets: &["src/two\r\nlines.rs:long_rust"],
+            ..Req::default()
+        };
+        let full = pack(dir.path(), &req, 5000, true).text;
+        let header = format!("// {path}:1-42\n");
+        assert!(full.starts_with(&header), "{full:?}");
+        assert_eq!(
+            full.matches('\r').count(),
+            source.matches('\r').count().min(41) + 1,
+            "{full:?}"
+        );
+
+        let (mut deepest, mut counted) = (0, 0);
+        for budget in 1..=(full.len() / 4) as u32 {
+            let on = pack(dir.path(), &req, budget, true);
+            assert_within_budget(&on, budget);
+            let content = &on.targets[0].content;
+            let Some((kept, marker)) = content.split_once("// [clipped") else {
+                continue;
+            };
+            // What is kept is byte for byte the start of the unclipped pack.
+            assert!(full.starts_with(kept), "budget {budget}: {kept:?}");
+            assert!(kept.starts_with(&header), "budget {budget}: {kept:?}");
+            let lines = kept.matches('\n').count() - header.matches('\n').count();
+            if marker.contains("kept ") {
+                assert!(
+                    marker.contains(&format!("kept {lines}/42 lines")),
+                    "budget {budget}: {content:?}"
+                );
+                counted += 1;
+            }
+            deepest = deepest.max(lines);
+        }
+        assert!(deepest > 20 && counted > 0, "{deepest} {counted}");
+    }
+}
+
+#[test]
+fn numbered_clips_of_crlf_sources_never_end_on_a_backslash_continued_line() {
+    let mut source = String::from("def target():\r\n    first = 1\r\n    text = \"alpha \\\r\n");
+    for n in 1..=12 {
+        let _ = write!(source, "continued part {n} of one string \\\r\n");
+    }
+    source.push_str("omega\"\r\n");
+    for n in 1..=30 {
+        let _ = write!(source, "    value_{n} = {n}\r\n");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    write_file(dir.path(), "src/cont.py", &source);
+    let req = Req {
+        targets: &["src/cont.py:target"],
+        ..Req::default()
+    };
+    let full = pack(dir.path(), &req, 5000, true).text;
+    let (mut before_string, mut past_string) = (0, 0);
+    for budget in 1..=(full.len() / 4) as u32 {
+        let on = pack(dir.path(), &req, budget, true);
+        assert_within_budget(&on, budget);
+        let Some((kept, _)) = on.targets[0].content.split_once("# [clipped") else {
+            continue;
+        };
+        assert!(full.starts_with(kept), "budget {budget}: {kept:?}");
+        assert!(
+            !kept.ends_with("\\\r\n"),
+            "budget {budget} cut inside a continued string:\n{kept}"
+        );
+        before_string += usize::from(kept.ends_with("first = 1\r\n"));
+        past_string += usize::from(kept.contains("value_1 = 1"));
+    }
+    assert!(
+        before_string > 0 && past_string > 0,
+        "before {before_string}, past {past_string}:\n{full}"
+    );
 }
 
 #[test]
