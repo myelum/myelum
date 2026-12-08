@@ -52,6 +52,32 @@ fn run_cli(root: &Path, data_dir: &Path, args: &[&str]) -> (Value, i32) {
     (val, rc)
 }
 
+/// Runs an interactive `outline`/`recall` CLI query with a bounded retry on cold-cache
+/// `L2_SERVICE_DEADLINE` deferrals (`skipped.busy` / `skipped.discoveryLimit`), matching
+/// `conformance_source_l2.rs`: a wrong result or error still fails immediately.
+fn run_cli_interactive(root: &Path, data_dir: &Path, args: &[&str]) -> (Value, i32) {
+    let mut attempts = 0_u32;
+    loop {
+        let (val, rc) = run_cli(root, data_dir, args);
+        if rc != 0 {
+            return (val, rc);
+        }
+        let items_empty = val["data"]["items"]
+            .as_array()
+            .is_some_and(std::vec::Vec::is_empty);
+        let deferred = items_empty
+            && (val["data"]["skipped"]["busy"].as_u64().unwrap_or(0) > 0
+                || val["data"]["skipped"]["discoveryLimit"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    > 0);
+        attempts += 1;
+        if !deferred || attempts >= 8 {
+            return (val, rc);
+        }
+    }
+}
+
 fn init_ok(root: &Path, data_dir: &Path) {
     let (val, rc) = run_cli(root, data_dir, &["init"]);
     assert_eq!(rc, 0, "init must succeed: {val}");
@@ -134,7 +160,7 @@ fn nested_worktree_does_not_bind_to_parent_root() {
 
     // An explicit init joins the shared ledger and binds the worktree's own files.
     init_ok(&nested, &data);
-    let (val, rc) = run_cli(&nested, &data, &["outline", "--path", "src/lib.rs"]);
+    let (val, rc) = run_cli_interactive(&nested, &data, &["outline", "--path", "src/lib.rs"]);
     assert_eq!(rc, 0, "{val}");
     assert!(
         item_names(&val).contains(&"nested_only_marker".to_owned()),
@@ -249,7 +275,7 @@ fn non_git_root_with_nested_folder_still_resolves() {
     fs::write(root.join("a/b/inner.rs"), NESTED_FN).unwrap();
     init_ok(&root, &data);
 
-    let (val, rc) = run_cli(&root.join("a/b"), &data, &["outline", "a/b/inner.rs"]);
+    let (val, rc) = run_cli_interactive(&root.join("a/b"), &data, &["outline", "a/b/inner.rs"]);
     assert_eq!(rc, 0, "{val}");
     assert_eq!(item_names(&val), vec!["nested_only_marker".to_owned()]);
 
