@@ -4,6 +4,7 @@
 //! Uses bounded iterative traversal (depth <= 256), rejects error recovery trees, strips
 //! bodies/expression initializers/comments/string literals, and screens all extracted text.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::time::Instant;
 
@@ -40,6 +41,10 @@ pub fn extract_symbols(
     extract_symbols_with_deadline(lang, source, None)
 }
 
+thread_local! {
+    static TS_PARSER: RefCell<(Parser, Option<SourceLanguage>)> = RefCell::new((Parser::new(), None));
+}
+
 /// Deadline-aware symbol extraction returning `FileSkipReason::Raced` if `deadline` elapses.
 pub fn extract_symbols_with_deadline(
     lang: SourceLanguage,
@@ -49,13 +54,21 @@ pub fn extract_symbols_with_deadline(
     if deadline.is_some_and(|d| Instant::now() >= d) {
         return Err(FileSkipReason::Raced);
     }
-    let mut parser = Parser::new();
-    parser
-        .set_language(&tree_sitter_language(lang))
-        .map_err(|_| FileSkipReason::ParseError)?;
-    let tree = parser
-        .parse(source, None)
-        .ok_or(FileSkipReason::ParseError)?;
+    let tree = TS_PARSER.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        guard.0.reset();
+        if guard.1 != Some(lang) {
+            guard
+                .0
+                .set_language(&tree_sitter_language(lang))
+                .map_err(|_| FileSkipReason::ParseError)?;
+            guard.1 = Some(lang);
+        }
+        guard
+            .0
+            .parse(source, None)
+            .ok_or(FileSkipReason::ParseError)
+    })?;
     if deadline.is_some_and(|d| Instant::now() >= d) {
         return Err(FileSkipReason::Raced);
     }
@@ -110,6 +123,7 @@ fn walk_iterative(
     out: &mut Vec<ExtractedSymbol>,
 ) -> Result<(), FileSkipReason> {
     let mut stack: Vec<WalkStep<'_>> = vec![WalkStep::Enter(root, 0)];
+    let mut cursor = root.walk();
     let mut steps = 0usize;
     while let Some(step) = stack.pop() {
         steps += 1;
@@ -128,25 +142,15 @@ fn walk_iterative(
                 if pushed {
                     stack.push(WalkStep::PopScope);
                 }
-                let count = node.child_count();
-                push_children_rev(node, count, depth + 1, &mut stack);
+                let start = stack.len();
+                for child in node.children(&mut cursor) {
+                    stack.push(WalkStep::Enter(child, depth + 1));
+                }
+                stack[start..].reverse();
             }
         }
     }
     Ok(())
-}
-
-fn push_children_rev<'a>(
-    node: Node<'a>,
-    count: u32,
-    next_depth: usize,
-    stack: &mut Vec<WalkStep<'a>>,
-) {
-    for i in (0..count).rev() {
-        if let Some(child) = node.child(i) {
-            stack.push(WalkStep::Enter(child, next_depth));
-        }
-    }
 }
 
 fn process_ast_node(

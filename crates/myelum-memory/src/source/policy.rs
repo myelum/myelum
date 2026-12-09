@@ -10,6 +10,8 @@ use crate::contract::detect_secret;
 
 /// Maximum cached directory policy entries per operation before resetting cache memory.
 const MAX_CACHED_DIR_ENTRIES: usize = 16_384;
+/// Maximum allowed `.gitignore` / `info/exclude` file size (256 KiB); larger files fail closed.
+pub(crate) const MAX_IGNORE_FILE_BYTES: u64 = 262_144;
 
 /// Supported compiled-in source languages (`ARCHITECTURE.md:156`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,6 +79,14 @@ pub fn language_for_path(path: &str) -> Option<SourceLanguage> {
     }
 }
 
+/// Returns true if a directory component matches a non-overridable exclusion (ASCII case-insensitive).
+#[must_use]
+pub(crate) fn is_excluded_dir_name(name: &str) -> bool {
+    EXCLUDED_DIRS
+        .iter()
+        .any(|excluded| name.eq_ignore_ascii_case(excluded))
+}
+
 /// Returns true if any component or filename falls under non-overridable exclusions.
 #[must_use]
 pub fn is_excluded_relative_path(rel_path: &str) -> bool {
@@ -85,7 +95,7 @@ pub fn is_excluded_relative_path(rel_path: &str) -> bool {
         return true;
     }
     for dir in &parts[..parts.len().saturating_sub(1)] {
-        if EXCLUDED_DIRS.contains(dir) {
+        if is_excluded_dir_name(dir) {
             return true;
         }
     }
@@ -452,7 +462,7 @@ fn load_optional_gitignore(base_dir: &Path, ignore_file: &Path) -> Result<Option
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(()),
     };
-    if is_reparse_or_symlink(&meta) || !meta.is_file() || meta.len() > 262_144 {
+    if is_reparse_or_symlink(&meta) || !meta.is_file() || meta.len() > MAX_IGNORE_FILE_BYTES {
         return Err(());
     }
     let content = read_nofollow_text(ignore_file)?;
@@ -466,10 +476,10 @@ fn load_optional_gitignore(base_dir: &Path, ignore_file: &Path) -> Result<Option
 }
 
 fn read_nofollow_text(path: &Path) -> Result<String, ()> {
+    use std::io::Read;
     #[cfg(unix)]
     {
         use rustix::fs::{FileType, Mode, OFlags, fstat, open};
-        use std::io::Read;
         let fd = open(
             path,
             OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
@@ -477,19 +487,36 @@ fn read_nofollow_text(path: &Path) -> Result<String, ()> {
         )
         .map_err(|_| ())?;
         let st = fstat(&fd).map_err(|_| ())?;
-        if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile
+            || u64::try_from(st.st_size).map_or(true, |sz| sz > MAX_IGNORE_FILE_BYTES)
+        {
             return Err(());
         }
         let mut buf = String::new();
         std::fs::File::from(fd)
-            .take(262_145)
+            .take(MAX_IGNORE_FILE_BYTES + 1)
             .read_to_string(&mut buf)
             .map_err(|_| ())?;
+        if (buf.len() as u64) > MAX_IGNORE_FILE_BYTES {
+            return Err(());
+        }
         Ok(buf)
     }
     #[cfg(not(unix))]
     {
-        std::fs::read_to_string(path).map_err(|_| ())
+        let file = std::fs::File::open(path).map_err(|_| ())?;
+        let meta = file.metadata().map_err(|_| ())?;
+        if !meta.is_file() || meta.len() > MAX_IGNORE_FILE_BYTES {
+            return Err(());
+        }
+        let mut buf = String::new();
+        file.take(MAX_IGNORE_FILE_BYTES + 1)
+            .read_to_string(&mut buf)
+            .map_err(|_| ())?;
+        if (buf.len() as u64) > MAX_IGNORE_FILE_BYTES {
+            return Err(());
+        }
+        Ok(buf)
     }
 }
 
@@ -635,6 +662,45 @@ mod tests {
         assert!(
             cache.is_ignored("future_dir/secret.rs"),
             "RepoIgnoreCache must not cache NotFound when dir + .gitignore appear mid-sweep"
+        );
+    }
+
+    #[test]
+    fn inv_mem_12_read_nofollow_text_rejects_oversized_ignore_file() {
+        let tmp = TempDir::new().unwrap();
+        let big = tmp.path().join(".gitignore");
+        fs::write(&big, vec![b'a'; 262_145]).unwrap();
+        assert!(
+            read_nofollow_text(&big).is_err(),
+            "INV-MEM-12: ignore file >256 KiB must return Err instead of silently truncating"
+        );
+    }
+
+    #[test]
+    fn inv_mem_12_excluded_dirs_match_case_insensitively() {
+        for path in [
+            "TARGET/foo.rs",
+            "Node_Modules/pkg/index.js",
+            ".GIT/hooks/pre.rs",
+            "src/Build/gen.rs",
+            "VENDOR/lib.rs",
+        ] {
+            assert!(
+                is_excluded_relative_path(path),
+                "INV-MEM-12: case-variant excluded dir must be excluded: {path}"
+            );
+        }
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("repo");
+        fs::create_dir_all(root.join("TARGET")).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("TARGET/hidden.rs"), "pub fn h() {}\n").unwrap();
+        fs::write(root.join("src/ok.rs"), "pub fn ok() {}\n").unwrap();
+        let walked = crate::source::walk::walk_worktree_files(&root, None);
+        assert_eq!(
+            walked.files,
+            vec!["src/ok.rs".to_owned()],
+            "INV-MEM-12: walker must prune uppercase TARGET/ directory"
         );
     }
 }
