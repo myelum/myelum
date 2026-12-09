@@ -181,10 +181,8 @@ pub(crate) fn predicate_canonical(p: &Predicate) -> CanonicalValue {
 }
 
 fn insert_optional_rev_fields(map: &mut BTreeMap<String, CanonicalValue>, m: &MemoryRevPreimage) {
-    if !m.scope_paths.is_empty() {
-        let mut scopes = normalize_scope_paths(&m.scope_paths);
-        scopes.sort();
-        scopes.dedup();
+    let scopes = normalize_scope_paths(&m.scope_paths);
+    if !scopes.is_empty() {
         map.insert(
             "scopePaths".to_owned(),
             CanonicalValue::Array(scopes.into_iter().map(CanonicalValue::String).collect()),
@@ -745,5 +743,16 @@ mod tests {
                 ))
             );
         }
+    }
+
+    #[test]
+    fn inv_mem_5_hash_memory_rev_is_idempotent_under_scope_path_normalization() {
+        let text_hash = hash_memory_text("scope normalization");
+        let mut raw = sample_v15_preimage(text_hash);
+        raw.scope_paths = vec!["/".to_owned(), "///".to_owned()];
+        let mut normalized = raw.clone();
+        normalized.scope_paths = normalize_scope_paths(&raw.scope_paths);
+        assert!(normalized.scope_paths.is_empty());
+        assert_eq!(hash_memory_rev(&raw), hash_memory_rev(&normalized));
     }
 }

@@ -23,6 +23,9 @@ use crate::contract::DomainError;
 use crate::store::ledger::LedgerStore;
 use crate::store::ledger_init::sidecar_path;
 use crate::store::migrations::{run_quick_check, verify_ledger_with};
+use crate::store::sidecar_restore::{
+    RestoreVerifyOutcome, keep_sidecars, keep_sidecars_until, restore_sidecars_and_quick_check,
+};
 use crate::store::sqlite_deadline::DeadlineProgressGuard;
 use crate::store::{ProjectPaths, open_private_file_create, verify_private_path};
 
@@ -274,6 +277,14 @@ fn settled_mark(db: &Path) -> Option<(StampProbe, LedgerMark)> {
     None
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreVerifyState {
+    NotRun,
+    Unchanged,
+    Verified(Option<LedgerMark>),
+    Failed,
+}
+
 /// What an open learned about the ledger's integrity, kept for the close-time re-stamp.
 #[derive(Debug)]
 pub(crate) struct QuickCheckSession {
@@ -288,6 +299,8 @@ pub(crate) struct QuickCheckSession {
     closing_version: Option<i64>,
     /// Optional monotonic close deadline; when expired, close skips re-stamping instead of waiting.
     close_deadline: Option<Instant>,
+    /// Fused close-time restore + `quick_check(1)` result captured under `engram.db.close.lock`.
+    pre_verify: PreVerifyState,
     pub(crate) suspect: bool,
 }
 
@@ -308,6 +321,7 @@ impl QuickCheckSession {
             opened_version: None,
             closing_version: None,
             close_deadline,
+            pre_verify: PreVerifyState::NotRun,
             suspect: false,
         };
         verify_ledger_with(conn, None, |conn| session.integrity(conn, policy))?;
@@ -357,6 +371,51 @@ impl QuickCheckSession {
             self.closing_version = data_version(conn);
         }
     }
+
+    pub(crate) fn needs_close_verify(&self) -> bool {
+        self.writable
+            && !self.suspect
+            && self.verified_at.is_some()
+            && self.opened_version.is_some()
+            && self.closing_version == self.opened_version
+            && !thread::panicking()
+            && self
+                .close_deadline
+                .is_none_or(|limit| Instant::now() < limit)
+    }
+
+    pub(crate) fn restore_and_verify_under_lock(&mut self, db: &Path, limit: Option<Instant>) {
+        let Some(verified_at) = self.verified_at else {
+            return;
+        };
+        if let (Some(mark), Some(stamp)) = (LedgerMark::capture(db), read_stamp(db))
+            && stamp.covers(&mark)
+            && stamp.verified_at >= verified_at
+        {
+            match limit {
+                Some(l) => {
+                    keep_sidecars_until(db, l.min(Instant::now() + Duration::from_millis(250)));
+                }
+                None => {
+                    keep_sidecars(db);
+                }
+            }
+            self.pre_verify = PreVerifyState::Unchanged;
+            return;
+        }
+        let wait = self.close_deadline.map_or(CLOSE_VERIFY_TIMEOUT, |l| {
+            l.saturating_duration_since(Instant::now())
+                .min(CLOSE_VERIFY_TIMEOUT)
+        });
+        match restore_sidecars_and_quick_check(db, wait, limit) {
+            RestoreVerifyOutcome::Verified => {
+                self.pre_verify = PreVerifyState::Verified(LedgerMark::capture(db));
+            }
+            RestoreVerifyOutcome::Unverified => {
+                self.pre_verify = PreVerifyState::Failed;
+            }
+        }
+    }
 }
 
 impl Drop for QuickCheckSession {
@@ -370,6 +429,26 @@ impl Drop for QuickCheckSession {
             self.opened_version.is_some() && self.closing_version == self.opened_version;
         if !self.writable || self.suspect || !unchanged || thread::panicking() {
             return;
+        }
+        match self.pre_verify {
+            PreVerifyState::Unchanged => return,
+            PreVerifyState::Failed | PreVerifyState::Verified(None) => {
+                return remove_stamp(&self.db);
+            }
+            PreVerifyState::Verified(Some(verified_mark)) => {
+                if self.close_deadline.is_some_and(|l| Instant::now() >= l) {
+                    return remove_stamp(&self.db);
+                }
+                if let Some((probe, mark)) = settled_mark(&self.db)
+                    && mark == verified_mark
+                {
+                    probe.publish(&self.db, mark, verified_at);
+                } else {
+                    remove_stamp(&self.db);
+                }
+                return;
+            }
+            PreVerifyState::NotRun => {}
         }
         // Nothing to do when the stamp already vouches for these exact files.
         if let (Some(mark), Some(stamp)) = (LedgerMark::capture(&self.db), read_stamp(&self.db))

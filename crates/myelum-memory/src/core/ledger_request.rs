@@ -290,16 +290,14 @@ fn memory_put_canonical(c: &ChangeOp) -> CanonicalValue {
             CanonicalValue::String(verification_status.as_str().to_owned()),
         ),
     ]);
-    if !scope_paths.is_empty()
-        && let CanonicalValue::Object(map) = &mut obj
-    {
-        let scopes = normalize_scope_paths(scope_paths);
-        map.insert(
-            "scopePaths".to_owned(),
-            CanonicalValue::Array(scopes.into_iter().map(CanonicalValue::String).collect()),
-        );
-    }
     if let CanonicalValue::Object(map) = &mut obj {
+        let scopes = normalize_scope_paths(scope_paths);
+        if !scopes.is_empty() {
+            map.insert(
+                "scopePaths".to_owned(),
+                CanonicalValue::Array(scopes.into_iter().map(CanonicalValue::String).collect()),
+            );
+        }
         insert_put_v16_keys(map, c);
     }
     obj

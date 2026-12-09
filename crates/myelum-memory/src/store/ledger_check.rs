@@ -1,119 +1,25 @@
-//! Operator `status` and `check` (full SQLite integrity, external-content FTS5 check,
-//! bucket existence & partition checks, blocked-story verification, and hash chain recomputation).
+//! Operator `check` (full SQLite integrity, external-content FTS5 check, deduplicated radix
+//! bucket checks, active/archived disjointness, blocked-story projection, and hash chain).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::contract::{DomainError, ErrorCode, StatusData};
-use crate::core::activity::{StatusHealthInput, compute_status_health};
+use crate::contract::{DomainError, ErrorCode};
 use crate::core::ledger::{
     SnapshotPreimage, TicketRevPreimage, bucket_index, hash_edge_bucket, hash_id_rev_bucket,
     hash_memory_rev, hash_memory_text, hash_set_root, hash_snapshot, hash_ticket_rev,
 };
 use crate::core::tickets::validate_ticket_graph;
-use crate::store::activity_read::load_claim_activity_counts_tx;
-use crate::store::file_size_or_zero;
-use crate::store::handoff_store::{count_open_handoffs_tx, latest_handoff_at_tx};
-use crate::store::ledger::{
-    LedgerStore, SnapshotHeader, decode_snapshot_header_row, load_current_epoch_tx,
-    load_head_snapshot_tx,
-};
+use crate::store::ledger::{LedgerStore, SnapshotHeader, decode_snapshot_header_row};
 use crate::store::ledger_boot::load_blocked_stories;
 use crate::store::ledger_commit::preimage_from_stored;
-use crate::store::ledger_init::sidecar_path;
 use crate::store::ledger_sets::{
     IdSetKind, blob_to_hash, load_edge_set, load_id_set_map, load_memory_rev, load_ticket_rev,
     unpack_buckets,
 };
 
 impl LedgerStore {
-    /// Operator `status`: sizes, HEAD, entity counts, active claims, and registered roots.
-    pub fn status(&self, now_secs: i64) -> Result<StatusData, DomainError> {
-        self.status_with_baseline(now_secs, None)
-    }
-
-    /// Operator `status` enriched with optional live worktree baseline for L2 `cacheStale`.
-    pub fn status_with_baseline(
-        &self,
-        now_secs: i64,
-        live_baseline: Option<&str>,
-    ) -> Result<StatusData, DomainError> {
-        let head = load_head_snapshot_tx(&self.conn)?;
-        let (active_map, _) =
-            load_id_set_map(&self.conn, IdSetKind::ActiveMemory, &head.active_memory_set)?;
-        let (archived_map, _) = load_id_set_map(
-            &self.conn,
-            IdSetKind::ArchivedMemory,
-            &head.archived_memory_set,
-        )?;
-        let (ticket_map, _) = load_id_set_map(&self.conn, IdSetKind::Ticket, &head.ticket_set)?;
-        let (edges, _) = load_edge_set(&self.conn, &head.edge_set)?;
-
-        let snapshots: i64 = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM snapshots", [], |r| r.get(0))
-            .map_err(|_| DomainError::new(ErrorCode::Corrupt, "failed counting snapshots"))?;
-        let epoch = load_current_epoch_tx(&self.conn)?;
-        let active_claims: i64 = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM claim_heads WHERE epoch = ?1 AND expires_at > ?2",
-                params![epoch, now_secs],
-                |r| r.get(0),
-            )
-            .map_err(|_| DomainError::new(ErrorCode::Corrupt, "failed counting active claims"))?;
-
-        let open_handoffs = count_open_handoffs_tx(&self.conn, epoch)?;
-        let active_memories = active_map.len() as u64;
-        let (pinned_memories, pinned_tokens) =
-            crate::store::status_v16::measure_pinned_budget_tx(&self.conn, &active_map)?;
-        let latest_handoff_at = latest_handoff_at_tx(&self.conn)?;
-        let claim_counts = load_claim_activity_counts_tx(&self.conn)?;
-        let (queue, settings) = crate::store::status_v16::load_v16_status_tx(&self.conn, now_secs)?;
-        let health = compute_status_health(StatusHealthInput {
-            active_memories,
-            pinned_memories,
-            pinned_tokens,
-            open_handoffs,
-            latest_handoff_at,
-            claims: claim_counts,
-            queue,
-        });
-        let (indexed_files, cache_stale) = crate::store::status_v16::probe_cache_readiness(
-            &self.paths,
-            &self.project_id,
-            live_baseline,
-        );
-        let roots = list_registered_roots(&self.conn)?;
-        let ledger_wal = sidecar_path(&self.paths.ledger_db, "-wal");
-        let cache_wal = sidecar_path(&self.paths.cache_db, "-wal");
-
-        Ok(StatusData {
-            project_id: self.project_id.clone(),
-            root_id: self.paths.root_id.clone(),
-            head: hex::encode(head.hash),
-            head_seq: head.seq,
-            snapshots: u64::try_from(snapshots).unwrap_or(0),
-            active_memories,
-            archived_memories: archived_map.len() as u64,
-            tickets: ticket_map.len() as u64,
-            edges: edges.len() as u64,
-            active_claims: u64::try_from(active_claims).unwrap_or(0),
-            open_handoffs,
-            registered_roots: roots.len() as u64,
-            ledger_bytes: file_size_or_zero(&self.paths.ledger_db),
-            ledger_wal_bytes: file_size_or_zero(&ledger_wal),
-            cache_bytes: file_size_or_zero(&self.paths.cache_db),
-            cache_wal_bytes: file_size_or_zero(&cache_wal),
-            indexed_files,
-            cache_stale,
-            roots,
-            health,
-            settings,
-        })
-    }
-
     /// Operator `check`: full logical, structural, FTS5 content, DAG projection, and hash check.
     pub fn deep_check(&self) -> Result<u64, DomainError> {
         deep_check_conn(&self.conn, &self.project_id)
@@ -193,24 +99,9 @@ fn deep_check_inner(
     verify_id_sets(conn)?;
     verify_edge_sets(conn)?;
     let snaps = verify_snapshot_chain(conn, project_id)?;
+    verify_memory_set_invariants(conn, &snaps)?;
     verify_blocked_projections(conn, &snaps)?;
     Ok(snaps.len() as u64)
-}
-
-fn list_registered_roots(conn: &Connection) -> Result<BTreeMap<String, String>, DomainError> {
-    let mut roots = BTreeMap::new();
-    let mut stmt = conn
-        .prepare("SELECT root_id, root_path FROM roots ORDER BY root_id ASC")
-        .map_err(|_| DomainError::new(ErrorCode::Corrupt, "failed listing roots"))?;
-    let rows = stmt
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-        .map_err(|_| DomainError::new(ErrorCode::Corrupt, "failed querying roots"))?;
-    for row in rows {
-        let (id, path) =
-            row.map_err(|_| DomainError::new(ErrorCode::Corrupt, "root decode failed"))?;
-        roots.insert(id, path);
-    }
-    Ok(roots)
 }
 
 fn verify_revision_hashes(conn: &Connection) -> Result<(), DomainError> {
@@ -340,6 +231,8 @@ fn verify_one_id_set_family(
 
     let exists_sql = format!("SELECT 1 FROM {buckets_tbl} WHERE bucket_hash = ?1");
     let member_sql = format!("SELECT logical_id, rev FROM {members_tbl} WHERE bucket_hash = ?1");
+    let mut verified_with_idx: HashSet<(u8, [u8; 32])> = HashSet::new();
+    let mut verified_any: HashSet<[u8; 32]> = HashSet::new();
     for (rh, bb) in roots {
         let buckets = unpack_buckets(&bb)?;
         if hash_set_root(set_tag, &buckets).as_slice() != rh.as_slice() {
@@ -349,17 +242,21 @@ fn verify_one_id_set_family(
             ));
         }
         for (idx, bhash) in buckets.iter().enumerate() {
-            verify_one_id_bucket(
-                conn,
-                &exists_sql,
-                &member_sql,
-                bucket_tag,
-                Some(idx as u8),
-                bhash,
-            )?;
+            let bucket_idx = idx as u8;
+            if verified_with_idx.insert((bucket_idx, *bhash)) {
+                verify_one_id_bucket(
+                    conn,
+                    &exists_sql,
+                    &member_sql,
+                    bucket_tag,
+                    Some(bucket_idx),
+                    bhash,
+                )?;
+                verified_any.insert(*bhash);
+            }
         }
     }
-    // Also independently verify every stored bucket row, even if unreferenced by a root.
+    // Also independently verify any stored bucket row not already checked via a root.
     let mut bstmt = conn
         .prepare(&format!("SELECT bucket_hash FROM {buckets_tbl}"))
         .map_err(|_| DomainError::new(ErrorCode::Corrupt, "check: bucket table scan failed"))?;
@@ -370,7 +267,9 @@ fn verify_one_id_set_family(
         .map_err(|_| DomainError::new(ErrorCode::Corrupt, "check: bucket hash decode failed"))?;
     for raw_bh in all_buckets {
         let bh = blob_to_hash(&raw_bh)?;
-        verify_one_id_bucket(conn, &exists_sql, &member_sql, bucket_tag, None, &bh)?;
+        if verified_any.insert(bh) {
+            verify_one_id_bucket(conn, &exists_sql, &member_sql, bucket_tag, None, &bh)?;
+        }
     }
     Ok(())
 }
@@ -429,6 +328,8 @@ fn verify_edge_sets(conn: &Connection) -> Result<(), DomainError> {
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| DomainError::new(ErrorCode::Corrupt, "check: edge root decode failed"))?;
 
+    let mut verified_with_idx: HashSet<(u8, [u8; 32])> = HashSet::new();
+    let mut verified_any: HashSet<[u8; 32]> = HashSet::new();
     for (rh, bb) in roots {
         let buckets = unpack_buckets(&bb)?;
         if hash_set_root("engram.v1.set.edge", &buckets).as_slice() != rh.as_slice() {
@@ -438,7 +339,11 @@ fn verify_edge_sets(conn: &Connection) -> Result<(), DomainError> {
             ));
         }
         for (idx, bhash) in buckets.iter().enumerate() {
-            verify_one_edge_bucket(conn, Some(idx as u8), bhash)?;
+            let bucket_idx = idx as u8;
+            if verified_with_idx.insert((bucket_idx, *bhash)) {
+                verify_one_edge_bucket(conn, Some(bucket_idx), bhash)?;
+                verified_any.insert(*bhash);
+            }
         }
     }
     let mut bstmt = conn
@@ -451,7 +356,9 @@ fn verify_edge_sets(conn: &Connection) -> Result<(), DomainError> {
         .map_err(|_| DomainError::new(ErrorCode::Corrupt, "check: edge bucket decode failed"))?;
     for raw_bh in all_buckets {
         let bh = blob_to_hash(&raw_bh)?;
-        verify_one_edge_bucket(conn, None, &bh)?;
+        if verified_any.insert(bh) {
+            verify_one_edge_bucket(conn, None, &bh)?;
+        }
     }
     Ok(())
 }
@@ -560,6 +467,63 @@ fn verify_snapshot_chain(
     Ok(snaps)
 }
 
+fn verify_memory_set_invariants(
+    conn: &Connection,
+    snaps: &[SnapshotHeader],
+) -> Result<(), DomainError> {
+    let mut rev_archived: HashMap<[u8; 32], bool> = HashMap::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT rev, archived FROM memory_rev")
+            .map_err(|_| {
+                DomainError::new(ErrorCode::Corrupt, "check: memory_rev flag scan failed")
+            })?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, bool>(1)?)))
+            .map_err(|_| {
+                DomainError::new(ErrorCode::Corrupt, "check: memory_rev flag query failed")
+            })?;
+        for row in rows {
+            let (raw_rev, archived) =
+                row.map_err(|_| DomainError::new(ErrorCode::Corrupt, "check: rev flag decode"))?;
+            rev_archived.insert(blob_to_hash(&raw_rev)?, archived);
+        }
+    }
+    let mut checked_pairs: HashSet<([u8; 32], [u8; 32])> = HashSet::new();
+    for snap in snaps {
+        if !checked_pairs.insert((snap.active_memory_set, snap.archived_memory_set)) {
+            continue;
+        }
+        let (active_map, _) =
+            load_id_set_map(conn, IdSetKind::ActiveMemory, &snap.active_memory_set)?;
+        let (archived_map, _) =
+            load_id_set_map(conn, IdSetKind::ArchivedMemory, &snap.archived_memory_set)?;
+        for (id, rev) in &active_map {
+            if archived_map.contains_key(id) {
+                return Err(DomainError::new(
+                    ErrorCode::Corrupt,
+                    "memory id appears in both active and archived sets",
+                ));
+            }
+            if rev_archived.get(rev) != Some(&false) {
+                return Err(DomainError::new(
+                    ErrorCode::Corrupt,
+                    "active_memory_set references archived or missing memory_rev",
+                ));
+            }
+        }
+        for rev in archived_map.values() {
+            if rev_archived.get(rev) != Some(&true) {
+                return Err(DomainError::new(
+                    ErrorCode::Corrupt,
+                    "archived_memory_set references active or missing memory_rev",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn verify_blocked_projections(
     conn: &Connection,
     snaps: &[SnapshotHeader],
@@ -588,4 +552,181 @@ fn verify_blocked_projections(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "unit regression tests for INV-MEM-3 deep_check memory set invariants"
+)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+    use crate::contract::{MemoryKind, OutcomeCounts, VerificationStatus};
+    use crate::core::ledger::MemoryRevPreimage;
+    use crate::store::ledger::load_head_snapshot_tx;
+    use crate::store::ledger_sets::{
+        insert_memory_rev, intern_memory_text, persist_id_set_updates,
+    };
+    use crate::store::{build_project_paths, compute_project_key, compute_root_id};
+
+    fn make_ledger() -> (tempfile::TempDir, LedgerStore) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("repo");
+        fs::create_dir_all(&root).unwrap();
+        let canon = fs::canonicalize(&root).unwrap();
+        let paths = build_project_paths(
+            tmp.path().join("data"),
+            compute_project_key(None, &canon),
+            compute_root_id(&canon),
+            canon,
+        );
+        LedgerStore::init_or_register_root(&paths, 1_795_700_000).unwrap();
+        let store = LedgerStore::open(paths).unwrap();
+        (tmp, store)
+    }
+
+    fn seed_memory_rev(tx: &rusqlite::Transaction<'_>, id: &str, archived: bool) -> [u8; 32] {
+        let (text_id, text_hash) = intern_memory_text(tx, "inv-mem-3 test body").unwrap();
+        let pre = MemoryRevPreimage {
+            id: id.to_owned(),
+            kind: MemoryKind::Decision,
+            text_hash,
+            story: None,
+            archived,
+            pinned: false,
+            last_touch: 1_795_700_000,
+            origin: "admin".to_owned(),
+            verification_status: VerificationStatus::Unverified,
+            evidence: None,
+            supersedes: Vec::new(),
+            contradicts: Vec::new(),
+            scope_paths: Vec::new(),
+            title: None,
+            extra_evidence: Vec::new(),
+            draft: false,
+            expires_at: None,
+            session: None,
+            outcomes: OutcomeCounts::default(),
+            predicate: None,
+        };
+        insert_memory_rev(tx, &pre, text_id).unwrap()
+    }
+
+    fn append_forged_snapshot(
+        store: &mut LedgerStore,
+        active: &BTreeMap<String, [u8; 32]>,
+        archived: &BTreeMap<String, [u8; 32]>,
+    ) {
+        let project_id = store.project_id().to_owned();
+        store
+            .run_write_tx(
+                || 1_795_700_100,
+                |tx, now| {
+                    let head = load_head_snapshot_tx(tx)?;
+                    let (_, active_buckets) =
+                        load_id_set_map(tx, IdSetKind::ActiveMemory, &head.active_memory_set)?;
+                    let (_, archived_buckets) =
+                        load_id_set_map(tx, IdSetKind::ArchivedMemory, &head.archived_memory_set)?;
+                    let active_touched: BTreeSet<u8> =
+                        active.keys().map(|id| bucket_index(id)).collect();
+                    let archived_touched: BTreeSet<u8> =
+                        archived.keys().map(|id| bucket_index(id)).collect();
+                    let active_root = persist_id_set_updates(
+                        tx,
+                        IdSetKind::ActiveMemory,
+                        &active_buckets,
+                        active,
+                        &active_touched,
+                    )?;
+                    let archived_root = persist_id_set_updates(
+                        tx,
+                        IdSetKind::ArchivedMemory,
+                        &archived_buckets,
+                        archived,
+                        &archived_touched,
+                    )?;
+                    let changes_digest = [0u8; 32];
+                    let snap_hash = hash_snapshot(&SnapshotPreimage {
+                        project_id: project_id.clone(),
+                        seq: head.seq + 1,
+                        parent: Some(head.hash),
+                        restored_from: None,
+                        active_memory_set: active_root,
+                        archived_memory_set: archived_root,
+                        ticket_set: head.ticket_set,
+                        edge_set: head.edge_set,
+                        changes_digest,
+                        message: "forged".to_owned(),
+                        actor: "admin".to_owned(),
+                        at: now,
+                    });
+                    tx.execute(
+                        "INSERT INTO snapshots (
+                            hash, seq, parent, restored_from, at, actor, message,
+                            active_memory_set, archived_memory_set, ticket_set, edge_set, changes_digest
+                         ) VALUES (?1, ?2, ?3, NULL, ?4, 'admin', 'forged', ?5, ?6, ?7, ?8, ?9)",
+                        params![
+                            snap_hash.as_slice(),
+                            head.seq + 1,
+                            head.hash.as_slice(),
+                            now,
+                            active_root.as_slice(),
+                            archived_root.as_slice(),
+                            head.ticket_set.as_slice(),
+                            head.edge_set.as_slice(),
+                            changes_digest.as_slice()
+                        ],
+                    )
+                    .unwrap();
+                    Ok(())
+                },
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn inv_mem_3_deep_check_rejects_overlapping_active_and_archived_sets() {
+        let (_tmp, mut store) = make_ledger();
+        let (active_rev, archived_rev) = store
+            .run_write_tx(
+                || 1_795_700_050,
+                |tx, _| {
+                    Ok((
+                        seed_memory_rev(tx, "M-OVERLAP", false),
+                        seed_memory_rev(tx, "M-OVERLAP", true),
+                    ))
+                },
+            )
+            .unwrap();
+        let active = BTreeMap::from([("M-OVERLAP".to_owned(), active_rev)]);
+        let archived = BTreeMap::from([("M-OVERLAP".to_owned(), archived_rev)]);
+        append_forged_snapshot(&mut store, &active, &archived);
+
+        let err = store
+            .deep_check()
+            .expect_err("deep_check must reject memory present in both active and archived sets");
+        assert_eq!(err.code, ErrorCode::Corrupt);
+    }
+
+    #[test]
+    fn inv_mem_3_deep_check_rejects_archived_rev_inside_active_set() {
+        let (_tmp, mut store) = make_ledger();
+        let archived_rev = store
+            .run_write_tx(
+                || 1_795_700_050,
+                |tx, _| Ok(seed_memory_rev(tx, "M-WRONG", true)),
+            )
+            .unwrap();
+        let active = BTreeMap::from([("M-WRONG".to_owned(), archived_rev)]);
+        let archived = BTreeMap::new();
+        append_forged_snapshot(&mut store, &active, &archived);
+
+        let err = store
+            .deep_check()
+            .expect_err("deep_check must reject archived=true rev in active_memory_set");
+        assert_eq!(err.code, ErrorCode::Corrupt);
+    }
 }

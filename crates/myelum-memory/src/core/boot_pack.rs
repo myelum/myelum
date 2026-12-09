@@ -16,6 +16,11 @@ const HOT_EMPTY_MARKER: &str = ",\"hot\":[],\"ready\":[";
 const HOT_OPEN_PREFIX: &str = ",\"hot\":[";
 const PREFIX_TAIL: &str = "\":[";
 const SUFFIX_HEAD: &str = "],\"";
+/// Shortest possible serialized `BootHotItem`: `{"id":"","kind":"file","text":"","heat":0}` (42 B).
+const MIN_HOT_ITEM_BYTES: usize = 42;
+/// Provable cl100k lower bound for `bridge_tokens (>=1) + mid_tokens (>=11) + close_tokens (>=1)`
+/// of any `BootHotItem` (6 disjoint alpha/num chunks + 5 punct runs + 2 boundary joins).
+const MIN_HOT_ITEM_TOKEN_DELTA: usize = 13;
 
 struct CachedHotItem {
     json: String,
@@ -152,6 +157,16 @@ impl IncrementalHot {
         Ok(Some(st))
     }
 
+    fn cannot_fit_any_more(&self, budget: EffectiveBudget) -> bool {
+        let sep_byte = usize::from(self.hot_count > 0);
+        self.cur_bytes.saturating_add(MIN_HOT_ITEM_BYTES + sep_byte) > budget.bytes
+            || self
+                .cur_mid_tokens
+                .saturating_add(self.suffix_tokens)
+                .saturating_add(MIN_HOT_ITEM_TOKEN_DELTA)
+                > budget.tokens
+    }
+
     fn try_accept(
         &mut self,
         json_len: usize,
@@ -235,17 +250,34 @@ pub(crate) fn pack_ordinary_hot(
 
     let mut accepted = Vec::new();
     for (idx, item) in ordinary.iter().enumerate() {
-        let mut entry = match cache.take_entry(idx) {
-            Some(existing) => existing,
-            None => {
-                let json = serde_json::to_string(item).map_err(|_| {
-                    DomainError::new(ErrorCode::InternalError, "boot item encode failed")
-                })?;
-                CachedHotItem { json, split: None }
+        if inc.cannot_fit_any_more(st.budget) {
+            st.truncated = true;
+            if early_exit_on_truncate {
+                return Ok(());
             }
+            break;
+        }
+        let sep_byte = usize::from(inc.hot_count > 0);
+        let min_item_bytes = MIN_HOT_ITEM_BYTES
+            .saturating_add(item.id.len())
+            .saturating_add(item.text.len())
+            .saturating_add(sep_byte);
+        let mut entry = if let Some(existing) = cache.take_entry(idx) {
+            existing
+        } else if inc.cur_bytes.saturating_add(min_item_bytes) > st.budget.bytes {
+            st.truncated = true;
+            if early_exit_on_truncate {
+                return Ok(());
+            }
+            continue;
+        } else {
+            let json = serde_json::to_string(item).map_err(|_| {
+                DomainError::new(ErrorCode::InternalError, "boot item encode failed")
+            })?;
+            CachedHotItem { json, split: None }
         };
         let json_len = entry.json.len();
-        let added_bytes = json_len + usize::from(inc.hot_count > 0);
+        let added_bytes = json_len + sep_byte;
         if inc.cur_bytes.saturating_add(added_bytes) > st.budget.bytes {
             st.truncated = true;
             if early_exit_on_truncate {
@@ -492,5 +524,48 @@ mod tests {
             "token-rejected candidates leaked into cache ({} bytes)",
             cache.retained_bytes()
         );
+    }
+
+    #[test]
+    fn min_hot_item_floor_constants_are_sound_lower_bounds() {
+        for kind in [
+            MemoryKind::Invariant,
+            MemoryKind::Decision,
+            MemoryKind::Blocker,
+            MemoryKind::Finding,
+            MemoryKind::File,
+            MemoryKind::DeadEnd,
+        ] {
+            let item = BootHotItem {
+                id: String::new(),
+                kind,
+                text: String::new(),
+                heat: 0,
+                path: None,
+                title: None,
+                pinned: false,
+                origin: None,
+                verification_status: None,
+                contradicted_by: Vec::new(),
+                legacy_text: None,
+            };
+            let json = serde_json::to_string(&item).unwrap();
+            assert!(
+                json.len() >= MIN_HOT_ITEM_BYTES,
+                "kind {kind:?} serialized to {} bytes < floor {}",
+                json.len(),
+                MIN_HOT_ITEM_BYTES
+            );
+            let (mid_tokens, tail_start) = cl100k::split_json_object_tokens(&json).unwrap();
+            let tail = &json[tail_start..];
+            let bridge = cl100k::count_joined(PREFIX_TAIL, "{\"");
+            let close = cl100k::count_joined(tail, SUFFIX_HEAD);
+            assert!(
+                bridge + mid_tokens + close >= MIN_HOT_ITEM_TOKEN_DELTA,
+                "kind {kind:?} token delta {} < floor {}",
+                bridge + mid_tokens + close,
+                MIN_HOT_ITEM_TOKEN_DELTA
+            );
+        }
     }
 }

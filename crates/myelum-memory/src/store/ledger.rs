@@ -349,7 +349,15 @@ impl LedgerStore {
 impl Drop for LedgerStore {
     fn drop(&mut self) {
         self.quick_check.note_close(&self.conn);
-        if self.conn.close_now() == WritableCloseOutcome::LeakedConnection {
+        let outcome = if self.quick_check.needs_close_verify() {
+            let qc = &mut self.quick_check;
+            self.conn.close_now_with_restore(|db, limit| {
+                qc.restore_and_verify_under_lock(db, limit);
+            })
+        } else {
+            self.conn.close_now()
+        };
+        if outcome == WritableCloseOutcome::LeakedConnection {
             self.quick_check.suspect = true;
             if let Some(lock) = self.lock.take() {
                 std::mem::forget(lock);

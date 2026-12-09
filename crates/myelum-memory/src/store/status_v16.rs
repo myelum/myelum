@@ -6,18 +6,121 @@ use std::collections::BTreeMap;
 use rusqlite::{Connection, params};
 
 use crate::contract::{
-    BootHotItem, DomainError, MemoryKind, Settings, VerificationStatus, count_tokens,
+    BootHotItem, DomainError, ErrorCode, MemoryKind, Settings, StatusData, VerificationStatus,
+    count_tokens,
 };
-use crate::core::activity::ReviewQueueCounts;
+use crate::core::activity::{ReviewQueueCounts, StatusHealthInput, compute_status_health};
 use crate::core::boot::BootCandidate;
 use crate::core::boot_rank::hot_row;
 use crate::core::heat::PIN_HEAT;
-use crate::store::ProjectPaths;
+use crate::store::activity_read::load_claim_activity_counts_tx;
 use crate::store::cache::WorktreeCache;
-use crate::store::ledger::load_head_snapshot_tx;
-use crate::store::ledger_sets::{IdSetKind, load_id_set_map, load_memory_rev};
-use crate::store::map_sqlite_read_err;
+use crate::store::handoff_store::{count_open_handoffs_tx, latest_handoff_at_tx};
+use crate::store::ledger::{LedgerStore, load_current_epoch_tx, load_head_snapshot_tx};
+use crate::store::ledger_init::sidecar_path;
+use crate::store::ledger_sets::{IdSetKind, load_edge_set, load_id_set_map, load_memory_rev};
 use crate::store::settings_store::load_settings_tx;
+use crate::store::{ProjectPaths, file_size_or_zero, map_sqlite_read_err};
+
+impl LedgerStore {
+    /// Operator `status`: sizes, HEAD, entity counts, active claims, and registered roots.
+    pub fn status(&self, now_secs: i64) -> Result<StatusData, DomainError> {
+        self.status_with_baseline(now_secs, None)
+    }
+
+    /// Operator `status` enriched with optional live worktree baseline for L2 `cacheStale`.
+    pub fn status_with_baseline(
+        &self,
+        now_secs: i64,
+        live_baseline: Option<&str>,
+    ) -> Result<StatusData, DomainError> {
+        let head = load_head_snapshot_tx(&self.conn)?;
+        let (active_map, _) =
+            load_id_set_map(&self.conn, IdSetKind::ActiveMemory, &head.active_memory_set)?;
+        let (archived_map, _) = load_id_set_map(
+            &self.conn,
+            IdSetKind::ArchivedMemory,
+            &head.archived_memory_set,
+        )?;
+        let (ticket_map, _) = load_id_set_map(&self.conn, IdSetKind::Ticket, &head.ticket_set)?;
+        let (edges, _) = load_edge_set(&self.conn, &head.edge_set)?;
+
+        let snapshots: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM snapshots", [], |r| r.get(0))
+            .map_err(|_| DomainError::new(ErrorCode::Corrupt, "failed counting snapshots"))?;
+        let epoch = load_current_epoch_tx(&self.conn)?;
+        let active_claims: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM claim_heads WHERE epoch = ?1 AND expires_at > ?2",
+                params![epoch, now_secs],
+                |r| r.get(0),
+            )
+            .map_err(|_| DomainError::new(ErrorCode::Corrupt, "failed counting active claims"))?;
+
+        let open_handoffs = count_open_handoffs_tx(&self.conn, epoch)?;
+        let active_memories = active_map.len() as u64;
+        let (pinned_memories, pinned_tokens) = measure_pinned_budget_tx(&self.conn, &active_map)?;
+        let latest_handoff_at = latest_handoff_at_tx(&self.conn)?;
+        let claim_counts = load_claim_activity_counts_tx(&self.conn)?;
+        let (queue, settings) = load_v16_status_tx(&self.conn, now_secs)?;
+        let health = compute_status_health(StatusHealthInput {
+            active_memories,
+            pinned_memories,
+            pinned_tokens,
+            open_handoffs,
+            latest_handoff_at,
+            claims: claim_counts,
+            queue,
+        });
+        let (indexed_files, cache_stale) =
+            probe_cache_readiness(&self.paths, &self.project_id, live_baseline);
+        let roots = list_registered_roots(&self.conn)?;
+        let ledger_wal = sidecar_path(&self.paths.ledger_db, "-wal");
+        let cache_wal = sidecar_path(&self.paths.cache_db, "-wal");
+
+        Ok(StatusData {
+            project_id: self.project_id.clone(),
+            root_id: self.paths.root_id.clone(),
+            head: hex::encode(head.hash),
+            head_seq: head.seq,
+            snapshots: u64::try_from(snapshots).unwrap_or(0),
+            active_memories,
+            archived_memories: archived_map.len() as u64,
+            tickets: ticket_map.len() as u64,
+            edges: edges.len() as u64,
+            active_claims: u64::try_from(active_claims).unwrap_or(0),
+            open_handoffs,
+            registered_roots: roots.len() as u64,
+            ledger_bytes: file_size_or_zero(&self.paths.ledger_db),
+            ledger_wal_bytes: file_size_or_zero(&ledger_wal),
+            cache_bytes: file_size_or_zero(&self.paths.cache_db),
+            cache_wal_bytes: file_size_or_zero(&cache_wal),
+            indexed_files,
+            cache_stale,
+            roots,
+            health,
+            settings,
+        })
+    }
+}
+
+fn list_registered_roots(conn: &Connection) -> Result<BTreeMap<String, String>, DomainError> {
+    let mut roots = BTreeMap::new();
+    let mut stmt = conn
+        .prepare("SELECT root_id, root_path FROM roots ORDER BY root_id ASC")
+        .map_err(|_| DomainError::new(ErrorCode::Corrupt, "failed listing roots"))?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .map_err(|_| DomainError::new(ErrorCode::Corrupt, "failed querying roots"))?;
+    for row in rows {
+        let (id, path) =
+            row.map_err(|_| DomainError::new(ErrorCode::Corrupt, "root decode failed"))?;
+        roots.insert(id, path);
+    }
+    Ok(roots)
+}
 
 /// Counts HEAD's active drafts and disputed memories and loads the effective settings.
 /// Expiry is judged at `as_of` with boot's rule (`expiresAt <= asOf`).

@@ -52,9 +52,20 @@ pub fn parse_strict_json(bytes: &[u8]) -> Result<CanonicalValue, StrictJsonError
     let text = std::str::from_utf8(bytes)
         .map_err(|_| StrictJsonError::Syntax("invalid UTF-8".to_owned()))?;
     let mut de = serde_json::Deserializer::from_str(text);
-    let seed = StrictSeed { depth: 0 };
-    let value = seed.deserialize(&mut de).map_err(classify_serde_error)?;
-    de.end().map_err(classify_serde_error)?;
+    let mut strict_err = None;
+    let seed = StrictSeed {
+        depth: 0,
+        error: &mut strict_err,
+    };
+    let value = match seed.deserialize(&mut de) {
+        Ok(value) => value,
+        Err(_) => {
+            return Err(strict_err
+                .unwrap_or_else(|| StrictJsonError::Syntax("invalid JSON syntax".to_owned())));
+        }
+    };
+    de.end()
+        .map_err(|_| StrictJsonError::Syntax("invalid JSON syntax".to_owned()))?;
     Ok(value)
 }
 
@@ -143,50 +154,31 @@ fn write_canonical_string(s: &str, out: &mut String) {
     out.push('"');
 }
 
-const ERR_DEPTH_MARKER: &str = "__ENGRAM_DEPTH__";
-const ERR_DUP_MARKER: &str = "__ENGRAM_DUP__:";
-const ERR_NUM_MARKER: &str = "__ENGRAM_NUM__";
-
-fn classify_serde_error(err: serde_json::Error) -> StrictJsonError {
-    let msg = err.to_string();
-    if msg.contains(ERR_DEPTH_MARKER) {
-        return StrictJsonError::DepthExceeded;
-    }
-    if let Some(idx) = msg.find(ERR_DUP_MARKER) {
-        let rest = &msg[idx + ERR_DUP_MARKER.len()..];
-        let key = rest
-            .split(" at line ")
-            .next()
-            .unwrap_or("unknown")
-            .to_owned();
-        return StrictJsonError::DuplicateKey(key);
-    }
-    if msg.contains(ERR_NUM_MARKER) {
-        return StrictJsonError::InvalidNumber;
-    }
-    StrictJsonError::Syntax("invalid JSON syntax".to_owned())
-}
-
-struct StrictSeed {
+struct StrictSeed<'a> {
     depth: usize,
+    error: &'a mut Option<StrictJsonError>,
 }
 
-impl<'de> DeserializeSeed<'de> for StrictSeed {
+impl<'de> DeserializeSeed<'de> for StrictSeed<'_> {
     type Value = CanonicalValue;
 
     fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
-        deserializer.deserialize_any(StrictVisitor { depth: self.depth })
+        deserializer.deserialize_any(StrictVisitor {
+            depth: self.depth,
+            error: self.error,
+        })
     }
 }
 
-struct StrictVisitor {
+struct StrictVisitor<'a> {
     depth: usize,
+    error: &'a mut Option<StrictJsonError>,
 }
 
-impl<'de> Visitor<'de> for StrictVisitor {
+impl<'de> Visitor<'de> for StrictVisitor<'_> {
     type Value = CanonicalValue;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -203,20 +195,23 @@ impl<'de> Visitor<'de> for StrictVisitor {
 
     fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
         if !(MIN_SAFE_INT..=MAX_SAFE_INT).contains(&v) {
-            return Err(E::custom(ERR_NUM_MARKER));
+            *self.error = Some(StrictJsonError::InvalidNumber);
+            return Err(E::custom("invalid number"));
         }
         Ok(CanonicalValue::Int(v))
     }
 
     fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
         let Ok(n) = i64::try_from(v) else {
-            return Err(E::custom(ERR_NUM_MARKER));
+            *self.error = Some(StrictJsonError::InvalidNumber);
+            return Err(E::custom("invalid number"));
         };
         self.visit_i64(n)
     }
 
     fn visit_f64<E: de::Error>(self, _v: f64) -> Result<Self::Value, E> {
-        Err(E::custom(ERR_NUM_MARKER))
+        *self.error = Some(StrictJsonError::InvalidNumber);
+        Err(E::custom("invalid number"))
     }
 
     fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
@@ -230,10 +225,14 @@ impl<'de> Visitor<'de> for StrictVisitor {
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
         let next_depth = self.depth + 1;
         if next_depth > MAX_JSON_DEPTH {
-            return Err(de::Error::custom(ERR_DEPTH_MARKER));
+            *self.error = Some(StrictJsonError::DepthExceeded);
+            return Err(de::Error::custom("depth exceeded"));
         }
         let mut items = Vec::new();
-        while let Some(elem) = seq.next_element_seed(StrictSeed { depth: next_depth })? {
+        while let Some(elem) = seq.next_element_seed(StrictSeed {
+            depth: next_depth,
+            error: self.error,
+        })? {
             items.push(elem);
         }
         Ok(CanonicalValue::Array(items))
@@ -242,14 +241,19 @@ impl<'de> Visitor<'de> for StrictVisitor {
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         let next_depth = self.depth + 1;
         if next_depth > MAX_JSON_DEPTH {
-            return Err(de::Error::custom(ERR_DEPTH_MARKER));
+            *self.error = Some(StrictJsonError::DepthExceeded);
+            return Err(de::Error::custom("depth exceeded"));
         }
         let mut out = BTreeMap::new();
         while let Some(key) = map.next_key::<String>()? {
             if out.contains_key(&key) {
-                return Err(de::Error::custom(format!("{ERR_DUP_MARKER}{key}")));
+                *self.error = Some(StrictJsonError::DuplicateKey(key));
+                return Err(de::Error::custom("duplicate key"));
             }
-            let val = map.next_value_seed(StrictSeed { depth: next_depth })?;
+            let val = map.next_value_seed(StrictSeed {
+                depth: next_depth,
+                error: self.error,
+            })?;
             out.insert(key, val);
         }
         Ok(CanonicalValue::Object(out))
@@ -278,6 +282,28 @@ mod tests {
 
         let err2 = parse_strict_json(br#"{"a":{"b":1,"c":[{"x":1,"x":2}]}}"#).unwrap_err();
         assert_eq!(err2, StrictJsonError::DuplicateKey("x".to_owned()));
+    }
+
+    #[test]
+    fn inv_mem_4_duplicate_keys_with_sentinel_and_location_text_preserve_exact_key() {
+        let err =
+            parse_strict_json(br#"{"a__ENGRAM_DEPTH__":1,"a__ENGRAM_DEPTH__":2}"#).unwrap_err();
+        assert_eq!(
+            err,
+            StrictJsonError::DuplicateKey("a__ENGRAM_DEPTH__".to_owned())
+        );
+
+        let err2 = parse_strict_json(br#"{"foo at line 1":1,"foo at line 1":2}"#).unwrap_err();
+        assert_eq!(
+            err2,
+            StrictJsonError::DuplicateKey("foo at line 1".to_owned())
+        );
+
+        let err3 = parse_strict_json(br#"{"__ENGRAM_NUM__":1,"__ENGRAM_NUM__":2}"#).unwrap_err();
+        assert_eq!(
+            err3,
+            StrictJsonError::DuplicateKey("__ENGRAM_NUM__".to_owned())
+        );
     }
 
     #[test]

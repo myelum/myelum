@@ -291,7 +291,7 @@ pub const fn kind_decay_params(kind: MemoryKind) -> (u64, u16) {
 /// Floors UTC seconds to the start of the UTC minute.
 #[must_use]
 pub const fn floor_to_minute_secs(utc_secs: i64) -> i64 {
-    utc_secs.div_euclid(60) * 60
+    utc_secs.div_euclid(60).saturating_mul(60)
 }
 
 /// Computes deterministic integer heat (`0..=1000`) for one active memory entry at `as_of_secs`.
@@ -479,5 +479,15 @@ mod tests {
             let expected = (1_000_000.0_f64 * 2.0_f64.powf(-(r as f64) / 256.0)).round() as u64;
             assert_eq!(val, expected, "mismatch at table index {r}");
         }
+    }
+
+    #[test]
+    fn inv_mem_13_floor_to_minute_secs_handles_i64_min_without_overflow() {
+        assert_eq!(floor_to_minute_secs(i64::MIN), i64::MIN);
+        assert_eq!(floor_to_minute_secs(i64::MIN + 7), i64::MIN);
+        assert_eq!(floor_to_minute_secs(i64::MIN + 8), i64::MIN + 8);
+        assert_eq!(floor_to_minute_secs(-1), -60);
+        assert_eq!(floor_to_minute_secs(59), 0);
+        assert_eq!(floor_to_minute_secs(60), 60);
     }
 }
