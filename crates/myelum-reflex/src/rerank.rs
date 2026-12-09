@@ -12,11 +12,20 @@ use crate::envelope::{is_protected_memory, replace_hot_items, validate_engram_en
 use crate::param_profiles::{
     DECIDE_RERANK_MODEL_ENV, DEFAULT_RERANK_FALLBACK_MODEL, resolve_env_model_with,
 };
-use crate::types::{DecisionRequest, DecisionResponse, Question};
-use crate::workflows::{WorkflowOptions, truncate_chars_owned};
+use crate::types::{Answer, DecisionRequest, DecisionResponse, Question};
 
 /// Maximum characters included per memory snippet when reranking.
 pub const MAX_MEMORY_SNIPPET_CHARS: usize = 500;
+
+/// Optional routing and execution overrides for `rerank_engram`.
+#[derive(Debug, Clone, Default)]
+pub struct WorkflowOptions {
+    pub provider: Option<Provider>,
+    pub model: Option<String>,
+    pub timeout_ms: Option<u64>,
+    pub dry_run: bool,
+    pub offline: bool,
+}
 
 const RELEVANCE_RUBRIC: [&str; 4] = [
     "0: irrelevant to the task",
@@ -134,13 +143,11 @@ pub fn rerank_engram(
     {
         return Ok(build_rerank_fallback(
             boot_json,
-            FallbackContext {
-                pinned_count: protected.len(),
-                candidates_count: candidates.len(),
-                resp: None,
-                offline: true,
-                error,
-            },
+            protected.len(),
+            candidates.len(),
+            None,
+            true,
+            Some(error),
         ));
     }
     if candidates.is_empty() {
@@ -174,20 +181,18 @@ pub fn rerank_engram(
     };
     let out = client.decide_with_failover_deadline(&req, &primary_model, fb_model, deadline);
     if !out.response.ok {
-        let error = out
+        let err = out
             .response
             .error
             .clone()
             .unwrap_or_else(|| "rerank decision failed".to_owned());
         return Ok(build_rerank_fallback(
             boot_json,
-            FallbackContext {
-                pinned_count: protected.len(),
-                candidates_count: candidates.len(),
-                resp: Some(&out.response),
-                offline: out.response.offline,
-                error,
-            },
+            protected.len(),
+            candidates.len(),
+            Some(&out.response),
+            out.response.offline,
+            Some(err),
         ));
     }
     select_and_pack_rerank(
@@ -233,8 +238,7 @@ fn format_memory_line(idx: usize, mem_id: &str, kind: &str, item: &Value) -> Str
     let title = item
         .get("title")
         .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
+        .map_or("", str::trim);
     let raw_text = item.get("text").and_then(Value::as_str).unwrap_or("");
     let collapsed = raw_text.split_whitespace().collect::<Vec<_>>().join(" ");
     let (snippet, was_cut) = truncate_chars_owned(&collapsed, MAX_MEMORY_SNIPPET_CHARS);
@@ -261,8 +265,7 @@ fn build_rerank_request(
         let mem_id = item
             .get("id")
             .and_then(Value::as_str)
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("idx-{idx}"));
+            .map_or_else(|| format!("idx-{idx}"), str::to_owned);
         let kind = item.get("kind").and_then(Value::as_str).unwrap_or("note");
         lines.push(format_memory_line(idx, &mem_id, kind, item));
         questions.insert(
@@ -281,7 +284,6 @@ fn build_rerank_request(
     DecisionRequest {
         text: lines.join("\n"),
         questions,
-        media_paths: Vec::new(),
         provider: opts.provider,
         model: opts.model.clone(),
         timeout_ms: opts.timeout_ms,
@@ -292,42 +294,44 @@ fn compact_byte_len(val: &Value) -> usize {
     serde_json::to_vec(val).map(|b| b.len()).unwrap_or(0)
 }
 
-fn round_four(val: f64) -> f64 {
-    (val * 10_000.0).round() / 10_000.0
+fn truncate_chars_owned(text: &str, max_chars: usize) -> (String, bool) {
+    match text.char_indices().nth(max_chars) {
+        Some((idx, _)) => (text[..idx].to_owned(), true),
+        None => (text.to_owned(), false),
+    }
 }
 
-struct FallbackContext<'a> {
+fn build_rerank_fallback(
+    boot_json: &Value,
     pinned_count: usize,
     candidates_count: usize,
-    resp: Option<&'a DecisionResponse>,
+    resp: Option<&DecisionResponse>,
     offline: bool,
-    error: String,
-}
-
-fn build_rerank_fallback(boot_json: &Value, ctx: FallbackContext<'_>) -> RerankResult {
-    let total = ctx.pinned_count + ctx.candidates_count;
+    error: Option<String>,
+) -> RerankResult {
+    let total = pinned_count + candidates_count;
     let bytes_total = compact_byte_len(boot_json);
     RerankResult::Filtered {
         ok: true,
         packet: boot_json.clone(),
         stats: RerankStats {
             total_hot: total,
-            pinned: ctx.pinned_count,
-            candidates: ctx.candidates_count,
+            pinned: pinned_count,
+            candidates: candidates_count,
             kept: total,
-            kept_candidates: ctx.candidates_count,
+            kept_candidates: candidates_count,
             dropped: 0,
             bytes_before: bytes_total,
             bytes_after: bytes_total,
             est_tokens_saved: 0,
-            latency_ms: ctx.resp.map_or(0, |r| r.latency_ms),
-            cost_usd: ctx.resp.map_or(Some(0.0), |r| r.cost_usd),
-            input_tokens: ctx.resp.map_or(Some(0), |r| r.input_tokens),
-            provider: ctx.resp.map(|r| r.provider),
-            model: ctx.resp.map(|r| r.model.clone()),
-            fallback_used: true,
-            offline: ctx.offline,
-            error: Some(ctx.error),
+            latency_ms: resp.map_or(0, |r| r.latency_ms),
+            cost_usd: resp.map_or(Some(0.0), |r| r.cost_usd),
+            input_tokens: resp.map_or(Some(0), |r| r.input_tokens),
+            provider: resp.map(|r| r.provider),
+            model: resp.map(|r| r.model.clone()),
+            fallback_used: error.is_some(),
+            offline,
+            error,
             kept_scores: None,
             dropped_scores: None,
         },
@@ -335,19 +339,8 @@ fn build_rerank_fallback(boot_json: &Value, ctx: FallbackContext<'_>) -> RerankR
 }
 
 fn empty_rerank_result(boot_json: &Value, pinned_count: usize) -> RerankResult {
-    let mut res = build_rerank_fallback(
-        boot_json,
-        FallbackContext {
-            pinned_count,
-            candidates_count: 0,
-            resp: None,
-            offline: false,
-            error: String::new(),
-        },
-    );
+    let mut res = build_rerank_fallback(boot_json, pinned_count, 0, None, false, None);
     if let RerankResult::Filtered { ref mut stats, .. } = res {
-        stats.fallback_used = false;
-        stats.error = None;
         stats.kept_scores = Some(Vec::new());
         stats.dropped_scores = Some(Vec::new());
     }
@@ -369,18 +362,16 @@ fn select_and_pack_rerank(
         let Some(score) = resp
             .answers
             .get(&qid)
-            .and_then(|ans| ans.as_score())
+            .and_then(Answer::as_score)
             .filter(|s| s.is_finite())
         else {
             return Ok(build_rerank_fallback(
                 boot_json,
-                FallbackContext {
-                    pinned_count: pinned.len(),
-                    candidates_count: candidates.len(),
-                    resp: Some(resp),
-                    offline: false,
-                    error: format!("incomplete rerank response: missing answer {qid}"),
-                },
+                pinned.len(),
+                candidates.len(),
+                Some(resp),
+                false,
+                Some(format!("incomplete rerank response: missing answer {qid}")),
             ));
         };
         let heat = item.get("heat").and_then(Value::as_f64).unwrap_or(0.0);
@@ -424,7 +415,7 @@ fn select_and_pack_rerank(
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned(),
-        score: round_four(row.0),
+        score: (row.0 * 10_000.0).round() / 10_000.0,
     };
 
     Ok(RerankResult::Filtered {

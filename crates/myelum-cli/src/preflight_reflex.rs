@@ -1,4 +1,4 @@
-//! Reflex batch-preflight stage and secret-safe path screening for `myelum preflight`.
+//! Reflex memory-rerank stage and secret-safe input screening for `myelum preflight`.
 
 use std::path::Path;
 #[cfg(feature = "reflex")]
@@ -14,6 +14,11 @@ use crate::dispatch::RuntimeContext;
 #[cfg(feature = "reflex")]
 use crate::reflex_bridge::build_reflex_client;
 
+#[cfg(feature = "reflex")]
+const DEFAULT_PREFLIGHT_TOP_K: usize = 12;
+#[cfg(feature = "reflex")]
+const DEFAULT_PREFLIGHT_MIN_SCORE: f64 = 1.5;
+
 pub(crate) struct ReflexStageOutput {
     pub route: Value,
     pub filtered_boot: Option<Value>,
@@ -27,7 +32,6 @@ pub(crate) struct ReflexStageRequest<'a> {
     pub brief: &'a str,
     pub role: Option<&'a str>,
     pub context: Option<&'a str>,
-    pub tier: Option<&'a str>,
     pub paths: &'a [String],
     pub target_root: &'a Path,
     pub ctx: &'a RuntimeContext,
@@ -46,7 +50,7 @@ pub(crate) fn run_reflex_stage(req: &ReflexStageRequest<'_>) -> ReflexStageOutpu
     if req.boot_value.get("ok").and_then(Value::as_bool) != Some(true) {
         return local_fallback_route(
             req.effective_offline,
-            "boot packet unavailable; skipped reflex batch-preflight",
+            "boot packet unavailable; skipped reflex rerank",
         );
     }
     if has_secret_input(req) {
@@ -57,91 +61,74 @@ pub(crate) fn run_reflex_stage(req: &ReflexStageRequest<'_>) -> ReflexStageOutpu
         );
     }
 
-    let opts = match build_batch_opts(req) {
-        Ok(o) => o,
-        Err(err) => return reflex_error_output(req.effective_offline, &err, 0),
-    };
     let client = match build_reflex_client(&req.ctx.loaded.config.reflex, req.effective_offline) {
         Ok(c) => c,
         Err(err) => return reflex_error_output(req.effective_offline, &err, 0),
     };
 
-    let brief_text = if req.brief.trim().is_empty() {
+    let task = if req.brief.trim().is_empty() {
         "session preflight"
     } else {
         req.brief
     };
-    let result = engram_reflex::batch_preflight(&client, req.boot_value, brief_text, &opts);
+    let opts = engram_reflex::WorkflowOptions {
+        provider: None,
+        model: None,
+        timeout_ms: Some(req.timeout_ms),
+        dry_run: false,
+        offline: req.effective_offline,
+    };
+    let result = engram_reflex::rerank_engram(
+        &client,
+        req.boot_value,
+        task,
+        DEFAULT_PREFLIGHT_TOP_K,
+        DEFAULT_PREFLIGHT_MIN_SCORE,
+        &opts,
+    );
     let dialed = client.sockets_dialed();
     match result {
-        Ok(res) => reflex_stage_from_batch(res, req.effective_offline, dialed),
+        Ok(res) => reflex_stage_from_rerank(res, req.effective_offline, dialed),
         Err(err) => reflex_error_output(req.effective_offline, &err, dialed),
     }
 }
 
 #[cfg(feature = "reflex")]
-pub(crate) fn reflex_stage_from_batch(
-    res: engram_reflex::BatchPreflightResult,
+pub(crate) fn reflex_stage_from_rerank(
+    res: engram_reflex::RerankResult,
     effective_offline: bool,
     client_sockets_dialed: u64,
 ) -> ReflexStageOutput {
-    let filtered_boot = res.rerank.boot.is_object().then(|| res.rerank.boot.clone());
-    let sockets_dialed = u64::from(res.http_requests).max(client_sockets_dialed);
-    let offline = effective_offline || res.offline;
+    let filtered_boot = res.packet().filter(|v| v.is_object()).cloned();
+    let offline = match &res {
+        engram_reflex::RerankResult::Filtered { stats, .. } => effective_offline || stats.offline,
+        engram_reflex::RerankResult::DryRun { .. } => effective_offline,
+    };
     let val = serde_json::to_value(&res).unwrap_or_else(|_| json!({ "ok": false }));
     ReflexStageOutput {
         route: val,
         filtered_boot,
-        sockets_dialed,
+        sockets_dialed: client_sockets_dialed,
         offline,
     }
 }
 
 #[cfg(feature = "reflex")]
-fn build_batch_opts(
-    req: &ReflexStageRequest<'_>,
-) -> Result<engram_reflex::BatchPreflightOptions, String> {
-    let requested_tier = match req.tier {
-        Some(raw) => Some(engram_reflex::Tier::from_str(raw)?),
-        None => None,
-    };
-    Ok(engram_reflex::BatchPreflightOptions {
-        role: req.role.map(str::to_owned),
-        context: req.context.map(str::to_owned),
-        paths: screen_reflex_paths(req.target_root, req.paths),
-        requested_tier,
-        manifest_path: None,
-        playbooks_dir: None,
-        roles_path: None,
-        max_playbooks: None,
-        min_score: None,
-        min_hot: None,
-        top_k: None,
-        model: None,
-        timeout_ms: Some(req.timeout_ms),
-        offline: req.effective_offline,
-    })
-}
-
-#[cfg(feature = "reflex")]
 fn has_secret_input(req: &ReflexStageRequest<'_>) -> bool {
-    myelum_core::detect_secret(req.brief).is_some()
+    if myelum_core::detect_secret(req.brief).is_some()
         || req
             .role
             .is_some_and(|r| myelum_core::detect_secret(r).is_some())
         || req
             .context
             .is_some_and(|c| myelum_core::detect_secret(c).is_some())
-}
-
-#[cfg(feature = "reflex")]
-fn screen_reflex_paths(target_root: &Path, raw_paths: &[String]) -> Vec<String> {
-    let canon_root = target_root.canonicalize().ok();
-    raw_paths
+    {
+        return true;
+    }
+    let canon_root = req.target_root.canonicalize().ok();
+    req.paths
         .iter()
-        .filter(|raw| !path_triggers_secret(target_root, canon_root.as_deref(), raw))
-        .cloned()
-        .collect()
+        .any(|raw| path_triggers_secret(req.target_root, canon_root.as_deref(), raw))
 }
 
 #[cfg(feature = "reflex")]

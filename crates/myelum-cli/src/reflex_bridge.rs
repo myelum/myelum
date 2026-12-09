@@ -58,7 +58,7 @@ pub fn reflex_status_json(ctx: &RuntimeContext) -> Value {
                     if cfg.default_text_provider == engram_reflex::Provider::OpenAiCompatible {
                         cfg.default_text_model.as_str()
                     } else {
-                        engram_reflex::DEFAULT_EXTRACT_MODEL
+                        engram_reflex::DEFAULT_RERANK_MODEL
                     },
                 );
             let base_url =

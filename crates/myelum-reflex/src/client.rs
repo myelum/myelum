@@ -6,18 +6,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::client_http::{
-    AttemptOutcome, ChatCall, DecisionCallMeta, ExecuteErr, build_provider_call, error_attempt,
-    offline_attempt, resolve_optional_api_key_for_url, resolve_validated_target_url,
-    send_chat_parsed, send_decision_call,
+    AttemptOutcome, DecisionCallMeta, ExecuteErr, build_provider_call, error_attempt,
+    is_retryable_status, offline_attempt, resolve_optional_api_key_for_url,
+    resolve_validated_target_url, send_decision_call,
 };
-pub(crate) use crate::client_http::{ChatHttpOutcome, is_retryable_status};
 use crate::config::{Config, OPENAI_COMPAT_DEFAULT_BASE_URL, Provider};
-use crate::egress::{check_cwd_and_pwd_sentinel_with, check_no_egress_sentinel};
+use crate::egress::check_cwd_and_pwd_sentinel_with;
 use crate::openai_compat::derive_openai_compat_chat_url;
 use crate::param_profiles::derive_chat_completions_url;
-use crate::secret::{SecretString, expand_tilde_path};
+use crate::secret::SecretString;
 use crate::types::{DecisionRequest, DecisionResponse, normalize_questions};
-use crate::wire::{WireInput, build_input_content};
+use crate::wire::build_input_content;
 
 /// OpenRouter & Gemini Direct Decisions API endpoints.
 pub const OPENROUTER_URL: &str = "https://openrouter.ai/api/alpha/decisions";
@@ -34,7 +33,6 @@ pub struct FailoverDecision {
 
 struct ExecuteSpec<'a> {
     req: &'a DecisionRequest,
-    prebuilt_content: Option<WireInput>,
     provider: Provider,
     model: &'a str,
     deadline: Option<Instant>,
@@ -215,14 +213,9 @@ impl Client {
         self.sockets_dialed.load(Ordering::Relaxed)
     }
 
-    /// Select `(provider, model)` using multimodal auto-routing and explicit overrides.
+    /// Select `(provider, model)` using configured defaults and explicit overrides.
     pub fn resolve_route(&self, req: &DecisionRequest) -> (Provider, String) {
-        let has_media = !req.media_paths.is_empty();
-        let provider = req.provider.unwrap_or(if has_media {
-            self.config.default_multimodal_provider
-        } else {
-            self.config.default_text_provider
-        });
+        let provider = req.provider.unwrap_or(self.config.default_text_provider);
         if let Some(model) = &req.model {
             return (provider, model.clone());
         }
@@ -236,20 +229,7 @@ impl Client {
     pub fn decide(&self, req: &DecisionRequest) -> DecisionResponse {
         let dl = Instant::now()
             + Duration::from_millis(req.timeout_ms.unwrap_or(self.config.timeout_ms));
-        self.decide_attempt_with_content(req, None, Some(dl))
-            .response
-    }
-
-    /// Evaluate a `DecisionRequest` with pre-encoded `WireInput` content (eliminating
-    /// double media read/encode TOCTOU) and return exact transport dial tracking.
-    pub(crate) fn decide_with_content(
-        &self,
-        req: &DecisionRequest,
-        content: WireInput,
-    ) -> AttemptOutcome {
-        let dl = Instant::now()
-            + Duration::from_millis(req.timeout_ms.unwrap_or(self.config.timeout_ms));
-        self.decide_attempt_with_content(req, Some(content), Some(dl))
+        self.decide_attempt(req, Some(dl)).response
     }
 
     /// Evaluate a `DecisionRequest` with automatic failover bounded by a single shared deadline.
@@ -264,7 +244,7 @@ impl Client {
         if primary_req.model.is_none() {
             primary_req.model = Some(primary_model.to_owned());
         }
-        let primary = self.decide_attempt_with_content(&primary_req, None, Some(deadline));
+        let primary = self.decide_attempt(&primary_req, Some(deadline));
         let primary_attempts = u8::from(primary.dialed);
         let retryable = is_retryable_status(primary.http_status) || primary.transport_retryable;
         let can_failover = !primary.response.ok
@@ -284,7 +264,7 @@ impl Client {
 
         let mut fallback_req = req.clone();
         fallback_req.model = Some(fallback_model.to_owned());
-        let mut fallback = self.decide_attempt_with_content(&fallback_req, None, Some(deadline));
+        let mut fallback = self.decide_attempt(&fallback_req, Some(deadline));
         let total_attempts = primary_attempts.saturating_add(u8::from(fallback.dialed));
         let failover_used = fallback.response.ok;
         if !failover_used && let Some(primary_err) = &primary.response.error {
@@ -315,73 +295,25 @@ impl Client {
             .response
     }
 
-    fn validated_target_url(&self, provider: Provider, chat_mode: bool) -> Result<String, String> {
+    fn validated_target_url(&self, provider: Provider) -> Result<String, String> {
         resolve_validated_target_url(
             provider,
             &self.openrouter_url,
             &self.gemini_url,
             &self.openai_compat_chat_url(),
             self.allow_custom_endpoints,
-            chat_mode,
         )
     }
 
-    /// Send a raw JSON body to `/chat/completions`, running `parser` while any loaded credential
-    /// stays in scope so HTTP-200 parse errors are scrubbed before returning.
-    pub(crate) fn post_chat_parsed<T, F>(
-        &self,
-        provider: Provider,
-        body: &[u8],
-        deadline: Instant,
-        parser: F,
-    ) -> Result<ChatHttpOutcome<T>, (bool, String)>
-    where
-        F: FnOnce(&[u8]) -> Result<T, String>,
-    {
-        if let Some(reason) = self.effective_offline_reason() {
-            return Err((false, reason));
-        }
-        if deadline.saturating_duration_since(Instant::now()).is_zero() {
-            return Err((true, "request timed out: deadline exhausted".to_owned()));
-        }
-        let url = self
-            .validated_target_url(provider, true)
-            .map_err(|e| (false, e))?;
-        let api_key =
-            resolve_optional_api_key_for_url(&self.api_key_overrides, &self.config, provider, &url)
-                .map_err(|e| (false, e))?;
-        let call = ChatCall {
-            url: &url,
-            api_key: api_key.as_ref(),
-            body,
-            deadline,
-            sockets_dialed: &self.sockets_dialed,
-        };
-        send_chat_parsed(&self.agent, &call, parser)
-    }
-
-    fn decide_attempt_with_content(
-        &self,
-        req: &DecisionRequest,
-        prebuilt_content: Option<WireInput>,
-        deadline: Option<Instant>,
-    ) -> AttemptOutcome {
+    fn decide_attempt(&self, req: &DecisionRequest, deadline: Option<Instant>) -> AttemptOutcome {
         let started = Instant::now();
         let (provider, model) = self.resolve_route(req);
         if let Some(reason) = self.effective_offline_reason() {
             return offline_attempt(provider, model, started, reason);
         }
-        for media_path in &req.media_paths {
-            if let Some(reason) =
-                check_no_egress_sentinel(&expand_tilde_path(media_path)).offline_reason()
-            {
-                return offline_attempt(provider, model, started, reason);
-            }
-        }
         let mut loaded_secrets: Vec<SecretString> = Vec::new();
         let spec = ExecuteSpec {
             req,
-            prebuilt_content,
             provider,
             model: &model,
             deadline,
@@ -408,13 +340,8 @@ impl Client {
             message,
         };
         let questions = normalize_questions(&spec.req.questions).map_err(pre_err)?;
-        let content = match spec.prebuilt_content {
-            Some(c) => c,
-            None => build_input_content(spec.req).map_err(pre_err)?,
-        };
-        let target_url = self
-            .validated_target_url(spec.provider, false)
-            .map_err(pre_err)?;
+        let content = build_input_content(spec.req).map_err(pre_err)?;
+        let target_url = self.validated_target_url(spec.provider).map_err(pre_err)?;
         let api_key = resolve_optional_api_key_for_url(
             &self.api_key_overrides,
             &self.config,

@@ -585,14 +585,26 @@ fn prop_airgapped_build_blocks_lens_http_and_decide() {
         };
         let out = run_myelum(tmp.path(), &data_dir, &args);
         prop_assert_eq!(out.status.code(), Some(2));
-        let err: Value = serde_json::from_slice(&out.stderr).expect("stderr json");
-        prop_assert_eq!(err["ok"].as_bool(), Some(false));
         prop_assert!(
-            err["error"].as_str().unwrap_or("").contains("air-gapped"),
-            "unexpected error: {err}"
+            !out.status.success(),
+            "removed lens http subcommand must fail closed"
         );
         Ok(())
     });
+
+    // Also verify air-gapped `decide` / `rerank` fails closed with JSON error & zero sockets.
+    let decide_out = run_myelum(
+        tmp.path(),
+        &data_dir,
+        &["rerank", "--task", "test", "--boot-json", "-"],
+    );
+    assert_eq!(decide_out.status.code(), Some(2));
+    let err: Value = serde_json::from_slice(&decide_out.stderr).expect("decide stderr json");
+    assert_eq!(err["ok"].as_bool(), Some(false));
+    assert!(
+        err["error"].as_str().unwrap_or("").contains("air-gapped"),
+        "unexpected air-gapped decide error: {err}"
+    );
 
     stop.store(true, Ordering::Relaxed);
     let _ = srv.join();

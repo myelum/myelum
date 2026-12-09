@@ -1,7 +1,6 @@
 //! Core wire types for Decisions API requests, questions, and normalized responses.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -295,7 +294,6 @@ pub fn normalize_questions(
 pub struct DecisionRequest {
     pub questions: BTreeMap<String, Question>,
     pub text: String,
-    pub media_paths: Vec<PathBuf>,
     pub provider: Option<Provider>,
     pub model: Option<String>,
     pub timeout_ms: Option<u64>,

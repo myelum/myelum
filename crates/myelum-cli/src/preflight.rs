@@ -25,7 +25,7 @@ use crate::preflight_reflex::{
     ReflexStageOutput, ReflexStageRequest, local_fallback_route, run_reflex_stage,
 };
 #[cfg(all(test, feature = "reflex"))]
-use crate::preflight_reflex::{reflex_error_output, reflex_stage_from_batch};
+use crate::preflight_reflex::{reflex_error_output, reflex_stage_from_rerank};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -206,7 +206,6 @@ fn run_memory_and_reflex(
             brief: &args.brief,
             role: args.role.as_deref(),
             context: args.context.as_deref(),
-            tier: args.tier.as_deref(),
             paths: &args.paths,
             target_root,
             ctx,
@@ -365,13 +364,10 @@ fn build_preflight_envelope(
 #[cfg(all(test, feature = "reflex"))]
 mod tests {
     use super::*;
-    use engram_reflex::{
-        BATCH_PREFLIGHT_SCHEMA, BatchPreflightResult, BatchRerankSection, BatchRerankStats,
-        BatchRouteSection, RouteBackend, Tier,
-    };
+    use engram_reflex::{Provider, RerankResult, RerankStats};
 
     #[test]
-    fn envelope_propagates_rerank_boot_http_requests_and_offline() {
+    fn envelope_propagates_rerank_boot_sockets_and_offline() {
         let raw_boot = json!({
             "v": 1,
             "ok": true,
@@ -383,58 +379,50 @@ mod tests {
             "data": { "hot": [{ "id": "A" }] }
         });
 
-        let sample = BatchPreflightResult {
-            ok: true,
-            schema: BATCH_PREFLIGHT_SCHEMA.to_owned(),
-            backend: RouteBackend::OpenrouterDecisions,
+        let sample_stats = RerankStats {
+            total_hot: 2,
+            pinned: 1,
+            candidates: 1,
+            kept: 1,
+            kept_candidates: 0,
+            dropped: 1,
+            bytes_before: 100,
+            bytes_after: 50,
+            est_tokens_saved: 12,
+            latency_ms: 42,
+            cost_usd: None,
+            input_tokens: None,
+            provider: Some(Provider::OpenRouter),
             model: Some("perplexity/pplx-decider-v1.3:free".to_owned()),
             fallback_used: false,
             offline: false,
-            latency_ms: 42,
-            http_requests: 0,
-            rerank: BatchRerankSection {
-                boot: filtered.clone(),
-                stats: BatchRerankStats {
-                    total_hot: 2,
-                    pinned: 1,
-                    candidates: 1,
-                    kept: 1,
-                    kept_candidates: 0,
-                    dropped: 1,
-                    bytes_before: 100,
-                    bytes_after: 50,
-                    est_tokens_saved: 12,
-                    fallback_used: false,
-                    kept_scores: None,
-                    dropped_scores: None,
-                },
-            },
-            route: BatchRouteSection {
-                top_playbooks: Vec::new(),
-                playbook_scores: Vec::new(),
-                min_tier: Tier::Medium,
-                floor_applied: false,
-                mcp_profile: "none".to_owned(),
-                risk_flags: Vec::new(),
-            },
             error: None,
+            kept_scores: None,
+            dropped_scores: None,
+        };
+        let sample = RerankResult::Filtered {
+            ok: true,
+            packet: filtered.clone(),
+            stats: sample_stats.clone(),
         };
 
-        // Case 1: `!res.offline` with `http_requests == 0` must report `sockets_dialed == 0`,
-        // and top-level `boot` must be `res.rerank.boot` (filtered).
-        let stage0 = reflex_stage_from_batch(sample.clone(), false, 0);
+        // Case 1: `!stats.offline` with 0 sockets dialed keeps filtered boot packet.
+        let stage0 = reflex_stage_from_rerank(sample, false, 0);
         let env0 = build_preflight_envelope(raw_boot.clone(), None, stage0, false, true, 10);
         assert_eq!(env0["ok"], true);
         assert_eq!(env0["boot"], filtered);
         assert_eq!(env0["sockets_dialed"], 0);
         assert_eq!(env0["offline"], false);
 
-        // Case 2: `http_requests == 1` reports `sockets_dialed == 1`, and `res.offline == true`
-        // propagates into top-level `offline == true`.
-        let mut sample1 = sample;
-        sample1.http_requests = 1;
-        sample1.offline = true;
-        let stage1 = reflex_stage_from_batch(sample1, false, 1);
+        // Case 2: sockets_dialed == 1 and stats.offline == true propagate to top-level envelope.
+        let mut offline_stats = sample_stats;
+        offline_stats.offline = true;
+        let sample1 = RerankResult::Filtered {
+            ok: true,
+            packet: filtered,
+            stats: offline_stats,
+        };
+        let stage1 = reflex_stage_from_rerank(sample1, false, 1);
         let env1 = build_preflight_envelope(raw_boot.clone(), None, stage1, false, true, 10);
         assert_eq!(env1["sockets_dialed"], 1);
         assert_eq!(env1["offline"], true);

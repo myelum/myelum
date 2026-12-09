@@ -1,19 +1,16 @@
-//! OpenAI-compatible `/v1/chat/completions` backend for Decisions (`yes_no`, `choice`,
-//! `score`, and multi-question batches) and structured JSON extraction.
+//! OpenAI-compatible `/v1/chat/completions` backend for text Decisions (`yes_no`, `choice`,
+//! `score`, and multi-question batches).
 
 use std::collections::BTreeMap;
+use std::fmt;
 
-use serde_json::{Map, Value, json};
+use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde_json::{Map, Number, Value, json};
 
-use crate::cli_v21::{parse_json_no_duplicate_keys, parse_json_slice_no_duplicate_keys};
 use crate::config::{OPENAI_COMPAT_DEFAULT_BASE_URL, Provider};
 use crate::egress::parse_http_url;
-use crate::media::ContentBlock;
 pub use crate::param_profiles::is_no_temperature_model;
 use crate::param_profiles::{ModelParamProfile, ReasoningPolicy};
-pub(crate) use crate::param_profiles::{
-    build_extract_chat_payload, resolve_route_dispatch, route_backend_for,
-};
 use crate::types::{Answer, AnswerValue, DecisionResponse, Question};
 use crate::wire::WireInput;
 
@@ -22,13 +19,6 @@ const MEMORY_SCORE_RUBRIC: [&str; 4] = [
     "1: tangential background",
     "2: directly relevant context or constraint",
     "3: critical invariant, bug, or requirement for the task",
-];
-
-const PLAYBOOK_SCORE_RUBRIC: [&str; 4] = [
-    "0: irrelevant to this task brief",
-    "1: tangential or unnecessary for this brief",
-    "2: directly helpful playbook for this brief",
-    "3: essential playbook directly matching this brief's core risk or workflow",
 ];
 
 const DECISION_MAX_TOKENS_MIN: usize = 256;
@@ -47,7 +37,6 @@ If yes is true, prob must be >= 0.5.\n\
 - score: {\"id\": \"<exact string id>\", \"score\": <float within [0, max_level]>}.\n\
 Standard score rubrics (referenced by \"rubric\" in questions):\n\
 - memory_relevance: [\"0: irrelevant to the task\", \"1: tangential background\", \"2: directly relevant context or constraint\", \"3: critical invariant, bug, or requirement for the task\"]\n\
-- playbook_relevance: [\"0: irrelevant to this task brief\", \"1: tangential or unnecessary for this brief\", \"2: directly helpful playbook for this brief\", \"3: essential playbook directly matching this brief's core risk or workflow\"]\n\
 Return the exact string \"id\" for every question; include exactly one entry per question id.";
 
 /// Derive `<base_url>/chat/completions` for an OpenAI-compatible server.
@@ -69,8 +58,7 @@ pub(crate) fn build_decision_chat_payload(
     questions: &BTreeMap<String, Question>,
     target_url: &str,
 ) -> Result<Vec<u8>, String> {
-    let input_text = extract_text_input(content)?;
-    let user_prompt = render_decision_user_prompt(&input_text, questions);
+    let user_prompt = render_decision_user_prompt(content.as_str(), questions);
     let mut body = Map::new();
     body.insert("model".to_owned(), Value::String(model.trim().to_owned()));
     body.insert(
@@ -90,7 +78,8 @@ pub(crate) fn build_decision_chat_payload(
         .saturating_add(DECISION_TOKENS_OVERHEAD)
         .clamp(DECISION_MAX_TOKENS_MIN, DECISION_MAX_TOKENS_MAX);
     body.insert("max_tokens".to_owned(), json!(max_tokens));
-    apply_model_params(&mut body, model, is_openrouter_target(target_url));
+    let is_openrouter = parse_http_url(target_url).is_ok_and(|p| p.is_trusted_openrouter());
+    apply_model_params(&mut body, model, is_openrouter);
     serde_json::to_vec(&Value::Object(body))
         .map_err(|err| format!("failed to serialize openai-compatible decision request: {err}"))
 }
@@ -128,7 +117,7 @@ pub(crate) fn parse_decision_chat_response(
         })?;
 
     let stripped = strip_markdown_json_fence(raw_content);
-    let parsed: Value = parse_json_no_duplicate_keys(stripped)
+    let parsed: Value = parse_json_slice_no_duplicate_keys(stripped.as_bytes())
         .map_err(|_| "openai-compatible response content is not valid JSON".to_owned())?;
     let raw_answers = parsed
         .as_object()
@@ -172,80 +161,35 @@ pub(crate) fn parse_decision_chat_response(
     })
 }
 
-fn is_openrouter_target(target_url: &str) -> bool {
-    parse_http_url(target_url)
-        .map(|parsed| parsed.is_trusted_openrouter())
-        .unwrap_or(false)
-}
-
 fn apply_model_params(body: &mut Map<String, Value>, model: &str, is_openrouter: bool) {
     if is_openrouter {
         let profile = ModelParamProfile::for_model(model);
         if profile.reasoning == ReasoningPolicy::Disable {
             body.insert("reasoning".to_owned(), json!({ "enabled": false }));
         }
-        let mut provider = Map::new();
-        provider.insert("sort".to_owned(), Value::String("latency".to_owned()));
-        provider.insert(
-            "data_collection".to_owned(),
-            Value::String("deny".to_owned()),
-        );
+        let mut provider = json!({ "sort": "latency", "data_collection": "deny" });
         if profile.strict_zdr {
-            provider.insert("zdr".to_owned(), Value::Bool(true));
+            provider["zdr"] = Value::Bool(true);
         }
-        body.insert("provider".to_owned(), Value::Object(provider));
+        body.insert("provider".to_owned(), provider);
     } else if !is_no_temperature_model(model) {
         body.insert("temperature".to_owned(), json!(0));
     }
 }
 
-fn extract_text_input(content: &WireInput) -> Result<String, String> {
-    match content {
-        WireInput::Text(text) => Ok(text.clone()),
-        WireInput::Blocks(blocks) => {
-            let mut parts = Vec::new();
-            for block in blocks {
-                match block {
-                    ContentBlock::Text { text } => parts.push(text.as_str()),
-                    _ => {
-                        return Err(
-                            "openai-compatible decision backend supports text inputs only"
-                                .to_owned(),
-                        );
-                    }
-                }
-            }
-            if parts.is_empty() {
-                return Err("input cannot be empty".to_owned());
-            }
-            Ok(parts.join("\n"))
-        }
-    }
-}
-
-fn matches_static_rubric(criteria: &[String], expected: &[&str]) -> bool {
-    criteria.len() == expected.len()
+fn is_memory_rubric(criteria: &[String]) -> bool {
+    criteria.len() == MEMORY_SCORE_RUBRIC.len()
         && criteria
             .iter()
-            .zip(expected.iter())
-            .all(|(actual, exp)| actual == exp)
-}
-
-fn static_rubric_name(criteria: &[String]) -> Option<&'static str> {
-    if matches_static_rubric(criteria, &MEMORY_SCORE_RUBRIC) {
-        Some("memory_relevance")
-    } else if matches_static_rubric(criteria, &PLAYBOOK_SCORE_RUBRIC) {
-        Some("playbook_relevance")
-    } else {
-        None
-    }
+            .zip(MEMORY_SCORE_RUBRIC)
+            .all(|(a, e)| a == e)
 }
 
 fn render_decision_user_prompt(input_text: &str, questions: &BTreeMap<String, Question>) -> String {
     let mut custom_counts: BTreeMap<&[String], usize> = BTreeMap::new();
     for spec in questions.values() {
         if let Question::Score { criteria, .. } = spec
-            && static_rubric_name(criteria).is_none()
+            && !is_memory_rubric(criteria)
         {
             *custom_counts.entry(criteria.as_slice()).or_insert(0) += 1;
         }
@@ -285,21 +229,13 @@ fn render_decision_user_prompt(input_text: &str, questions: &BTreeMap<String, Qu
                 criteria,
             } => {
                 let range = [0, criteria.len().saturating_sub(1)];
-                if let Some(rubric) = static_rubric_name(criteria) {
-                    json!({
-                        "id": qid, "kind": "score",
-                        "prompt": instructions, "range": range, "rubric": rubric,
-                    })
-                } else if let Some(rubric) = hoisted_custom.get(criteria.as_slice()) {
-                    json!({
-                        "id": qid, "kind": "score",
-                        "prompt": instructions, "range": range, "rubric": rubric,
-                    })
+                let rubric = is_memory_rubric(criteria)
+                    .then_some("memory_relevance")
+                    .or_else(|| hoisted_custom.get(criteria.as_slice()).map(String::as_str));
+                if let Some(rubric) = rubric {
+                    json!({ "id": qid, "kind": "score", "prompt": instructions, "range": range, "rubric": rubric })
                 } else {
-                    json!({
-                        "id": qid, "kind": "score",
-                        "prompt": instructions, "range": range, "levels": criteria,
-                    })
+                    json!({ "id": qid, "kind": "score", "prompt": instructions, "range": range, "levels": criteria })
                 }
             }
         })
@@ -350,32 +286,36 @@ fn parse_typed_answer(spec: &Question, obj: &Map<String, Value>) -> Result<Answe
     }
 }
 
+fn parse_prob(obj: &Map<String, Value>, label: &str) -> Result<f64, String> {
+    let prob = obj
+        .get("prob")
+        .and_then(Value::as_f64)
+        .ok_or_else(|| format!("{label} answer missing numeric 'prob' field"))?;
+    if !prob.is_finite() || !(0.0..=1.0).contains(&prob) {
+        return Err(format!(
+            "{label} answer 'prob' outside finite 0.0..=1.0 range"
+        ));
+    }
+    Ok(prob)
+}
+
 fn parse_noul_answer(obj: &Map<String, Value>) -> Result<Answer, String> {
     let yes = obj
         .get("yes")
         .and_then(Value::as_bool)
         .ok_or_else(|| "yes_no answer missing boolean 'yes' field".to_owned())?;
-    let prob = obj
-        .get("prob")
-        .and_then(Value::as_f64)
-        .ok_or_else(|| "yes_no answer missing numeric 'prob' field".to_owned())?;
-    if !prob.is_finite() || !(0.0..=1.0).contains(&prob) {
-        return Err("yes_no answer 'prob' outside finite 0.0..=1.0 range".to_owned());
-    }
+    let prob = parse_prob(obj, "yes_no")?;
     if yes && prob < 0.5 {
         return Err("yes_no answer inconsistent: yes=true with prob < 0.5".to_owned());
     }
-    let p_true = if yes {
+    let p_true = if yes || prob <= 0.5 {
         prob
-    } else if prob > 0.5 {
-        (1.0 - prob).clamp(0.0, 1.0)
     } else {
-        prob
+        (1.0 - prob).clamp(0.0, 1.0)
     };
     let p_false = (1.0 - p_true).clamp(0.0, 1.0);
-    let mut probabilities = BTreeMap::new();
-    probabilities.insert("true".to_owned(), p_true);
-    probabilities.insert("false".to_owned(), p_false);
+    let probabilities =
+        BTreeMap::from([("true".to_owned(), p_true), ("false".to_owned(), p_false)]);
     Ok(Answer {
         kind: "noul".to_owned(),
         value: AnswerValue::Bool(yes),
@@ -396,15 +336,8 @@ fn parse_choice_answer(
     if !criteria.contains_key(choice) {
         return Err("choice answer is not a valid option".to_owned());
     }
-    let prob = obj
-        .get("prob")
-        .and_then(Value::as_f64)
-        .ok_or_else(|| "choice answer missing numeric 'prob' field".to_owned())?;
-    if !prob.is_finite() || !(0.0..=1.0).contains(&prob) {
-        return Err("choice answer 'prob' outside finite 0.0..=1.0 range".to_owned());
-    }
-    let mut probabilities = BTreeMap::new();
-    probabilities.insert(choice.to_owned(), prob);
+    let prob = parse_prob(obj, "choice")?;
+    let probabilities = BTreeMap::from([(choice.to_owned(), prob)]);
     Ok(Answer {
         kind: "choice".to_owned(),
         value: AnswerValue::Text(choice.to_owned()),
@@ -437,4 +370,75 @@ fn parse_score_answer(criteria: &[String], obj: &Map<String, Value>) -> Result<A
         confidence: 1.0,
         legend: Some(legend),
     })
+}
+
+fn parse_json_slice_no_duplicate_keys(raw: &[u8]) -> Result<Value, String> {
+    serde_json::from_slice::<StrictValue>(raw)
+        .map(|v| v.0)
+        .map_err(|err| err.to_string())
+}
+
+struct StrictValue(Value);
+
+impl<'de> Deserialize<'de> for StrictValue {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(StrictValueVisitor).map(Self)
+    }
+}
+
+struct StrictValueVisitor;
+
+impl<'de> Visitor<'de> for StrictValueVisitor {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("any valid JSON value without duplicate object keys")
+    }
+
+    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+        Ok(Value::Bool(v))
+    }
+
+    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+        Ok(Value::Number(v.into()))
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+        Ok(Value::Number(v.into()))
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Value, E> {
+        Number::from_f64(v)
+            .map(Value::Number)
+            .ok_or_else(|| E::custom("non-finite JSON number"))
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+        Ok(Value::String(v.to_owned()))
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let mut out = Vec::new();
+        while let Some(elem) = seq.next_element::<StrictValue>()? {
+            out.push(elem.0);
+        }
+        Ok(Value::Array(out))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Value, A::Error> {
+        let mut map = Map::new();
+        while let Some((key, val)) = access.next_entry::<String, StrictValue>()? {
+            if map.contains_key(&key) {
+                return Err(serde::de::Error::custom(format!(
+                    "duplicate JSON key {key:?}"
+                )));
+            }
+            map.insert(key, val.0);
+        }
+        Ok(Value::Object(map))
+    }
 }

@@ -2,29 +2,21 @@
 //!
 //! 100% offline, zero-ML, zero-network: streams input incrementally with bounded memory
 //! and deadline enforcement, strips ANSI/progress noise, short-circuits only unambiguous
-//! clean logs or complete single-error Cargo JSON diagnostics, and emits a bounded `ir.v1`
-//! envelope or plain text window.
+//! clean or empty logs, and emits a bounded `ir.v1` envelope or plain text window.
 
 mod ansi;
-mod cargo_json;
 mod detect;
 mod envelope;
 mod green;
 mod hints;
 mod io_stream;
-mod json_parse;
 mod noise;
-mod overflow;
-mod overflow_stream;
 mod retain;
 mod scanner;
-mod two_part;
 
-use crate::{capture::Limits, read::open_regular};
-use cargo_json::CargoFinal;
+use crate::read::{Limits, open_regular};
 use clap::{Args, ValueEnum};
-use envelope::{build_window, clip_retained_line, render_bounded_json, render_text};
-use hints::merge_hints;
+use envelope::{build_window, render_bounded_json, render_text};
 pub(crate) use io_stream::write_stdout_with_deadline;
 use io_stream::{scan_file, scan_stdin};
 use scanner::Scanner;
@@ -157,7 +149,6 @@ pub(crate) struct ScanOutput {
     pub completed_clean: bool,
     pub unexplained_lines: usize,
     pub input_sha256: String,
-    pub cargo_final: CargoFinal,
     pub plain_hints: FailureHints,
     pub anchors: Vec<Anchor>,
     pub retained: (Vec<RetainedLine>, bool),
@@ -218,97 +209,33 @@ fn assemble_result(
     max_bytes: usize,
 ) -> (SliceResult, Vec<RetainedLine>) {
     let input_truncated = scan.stream_capped || scan.line_capped;
-    let mut cargo_field_clipped = false;
+    let clean_ok = !input_truncated
+        && !scan.malformed_escape
+        && !scan.stripped_control
+        && !scan.cr_segments_clipped
+        && !scan.plain_field_clipped;
     let (mut stage0_resolved, outcome, failure, anchors, window_lines, extra_trunc) =
-        match scan.cargo_final {
-            CargoFinal::ResolvedClean => no_failure(true, Outcome::Clean, Vec::new(), false),
-            CargoFinal::ResolvedError {
-                failure,
-                rendered_lines,
-                anchor_line,
-                anchor_text,
-            } => {
-                // P2-1: apply the same 1 KiB retained-line cap consistently to resolved Cargo windows.
-                let mut resolved_clipped = false;
-                let lines = rendered_lines
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, text)| {
-                        let (clipped_text, was_clipped) = clip_retained_line(text);
-                        resolved_clipped |= was_clipped;
-                        RetainedLine {
-                            line_no: anchor_line,
-                            seg_idx: i,
-                            text: clipped_text,
-                            priority: if i == 0 { 3 } else { 0 },
-                        }
-                    })
-                    .collect();
-                let anchor = Anchor {
-                    kind: "cargo_json_error",
-                    line: anchor_line,
-                    text: anchor_text,
-                };
-                (
-                    !resolved_clipped,
-                    Outcome::Failure,
-                    failure,
-                    vec![anchor],
-                    lines,
-                    resolved_clipped,
-                )
-            }
-            CargoFinal::Unresolved {
-                has_failure,
-                fallback_failure,
-                rendered_truncated,
-                field_clipped,
-            } => {
-                cargo_field_clipped = field_clipped;
-                let (lines, overflowed) = merge_mixed_lines(
-                    scan.retained.0,
-                    scan.unknown_tail,
-                    scan.retained.1 || scan.retained_line_clipped || rendered_truncated,
-                );
-                let outcome = if has_failure || !scan.anchors.is_empty() {
-                    Outcome::Failure
-                } else {
-                    Outcome::Unknown
-                };
-                let hints = merge_hints(fallback_failure, scan.plain_hints);
-                (false, outcome, hints, scan.anchors, lines, overflowed)
-            }
-            CargoFinal::NotCargo => {
-                let clean_ok = !input_truncated
-                    && !scan.malformed_escape
-                    && !scan.stripped_control
-                    && !scan.cr_segments_clipped
-                    && !scan.plain_field_clipped;
-                if scan.non_ws_lines == 0 && clean_ok {
-                    no_failure(true, Outcome::Empty, Vec::new(), false)
-                } else if !scan.anchors.is_empty() {
-                    (
-                        false,
-                        Outcome::Failure,
-                        scan.plain_hints,
-                        scan.anchors,
-                        scan.retained.0,
-                        scan.retained.1 || scan.retained_line_clipped,
-                    )
-                } else if scan.completed_clean && scan.unexplained_lines == 0 && clean_ok {
-                    no_failure(true, Outcome::Clean, scan.green_tail, false)
-                } else {
-                    let clipped =
-                        scan.non_ws_lines > scan.unknown_tail.len() || scan.retained_line_clipped;
-                    no_failure(false, Outcome::Unknown, scan.unknown_tail, clipped)
-                }
-            }
+        if scan.non_ws_lines == 0 && clean_ok {
+            no_failure(true, Outcome::Empty, Vec::new(), false)
+        } else if !scan.anchors.is_empty() {
+            (
+                false,
+                Outcome::Failure,
+                scan.plain_hints,
+                scan.anchors,
+                scan.retained.0,
+                scan.retained.1 || scan.retained_line_clipped,
+            )
+        } else if scan.completed_clean && scan.unexplained_lines == 0 && clean_ok {
+            no_failure(true, Outcome::Clean, scan.green_tail, false)
+        } else {
+            let clipped = scan.non_ws_lines > scan.unknown_tail.len() || scan.retained_line_clipped;
+            no_failure(false, Outcome::Unknown, scan.unknown_tail, clipped)
         };
 
-    let any_field_clipped = scan.plain_field_clipped || cargo_field_clipped;
     let (window, win_trunc) = build_window(&window_lines, max_lines, max_bytes);
     if stage0_resolved
-        && (extra_trunc || win_trunc || scan.cr_segments_clipped || any_field_clipped)
+        && (extra_trunc || win_trunc || scan.cr_segments_clipped || scan.plain_field_clipped)
     {
         stage0_resolved = false;
     }
@@ -340,7 +267,7 @@ fn assemble_result(
     if extra_trunc || win_trunc || scan.cr_segments_clipped {
         stats.add_reason("window");
     }
-    if any_field_clipped {
+    if scan.plain_field_clipped {
         stats.add_reason("field");
     }
     let result = SliceResult {
@@ -352,41 +279,6 @@ fn assemble_result(
         window,
     };
     (result, window_lines)
-}
-
-fn merge_mixed_lines(
-    retained: Vec<RetainedLine>,
-    unknown: Vec<RetainedLine>,
-    already_overflowed: bool,
-) -> (Vec<RetainedLine>, bool) {
-    if unknown.is_empty() {
-        return (retained, already_overflowed);
-    }
-    if retained.is_empty() {
-        return (unknown, already_overflowed);
-    }
-    let mut combined: Vec<RetainedLine> = retained.into_iter().filter(|l| l.line_no > 0).collect();
-    for mut u in unknown {
-        if !combined
-            .iter()
-            .any(|r| r.line_no == u.line_no && r.seg_idx == u.seg_idx && r.text == u.text)
-        {
-            u.priority = u.priority.max(1);
-            combined.push(u);
-        }
-    }
-    combined.sort_by_key(|l| (l.line_no, l.seg_idx));
-    let capped = combined.len() > 520;
-    if capped {
-        combined.sort_by(|a, b| {
-            b.priority
-                .cmp(&a.priority)
-                .then_with(|| (a.line_no, a.seg_idx).cmp(&(b.line_no, b.seg_idx)))
-        });
-        combined.truncate(520);
-        combined.sort_by_key(|l| (l.line_no, l.seg_idx));
-    }
-    (combined, already_overflowed || capped)
 }
 
 type OutcomeTuple = (
@@ -496,34 +388,23 @@ mod tests {
     }
 
     #[test]
-    fn p0_3_and_p1_1_and_p1_2_cargo_json_invariants() {
-        let lone = "{\"reason\":\"compiler-artifact\",\"package_id\":\"a\"}\n";
-        let r = slice_mem(lone.as_bytes(), 250, 24_000);
-        assert!(!r.stage0_resolved && r.outcome != Outcome::Clean);
+    fn oversized_line_caps_at_16k_and_never_resolves_clean_or_empty() {
+        let mut spaces_only = vec![b' '; 20_000];
+        spaces_only.push(b'\n');
+        let res_sp = slice_mem(&spaces_only, DEFAULT_SLICE_LINES, DEFAULT_SLICE_BYTES);
+        assert!(!res_sp.stage0_resolved);
+        assert_eq!(res_sp.outcome, Outcome::Unknown);
+        assert!(res_sp.stats.truncated);
+        assert!(res_sp.stats.truncation_reasons.contains(&"line"));
 
-        let ice = "{\"reason\":\"compiler-message\",\"message\":{\"level\":\"ice\",\"message\":\"internal compiler error\",\"spans\":[],\"rendered\":\"error: internal compiler error\\n\"}}\n";
-        let r = slice_mem(ice.as_bytes(), 250, 24_000);
-        assert_eq!(r.outcome, Outcome::Failure);
-
-        let unknown = "{\"reason\":\"build-finished\",\"success\":true}\n{\"error\":\"bad\"}\n";
-        let r = slice_mem(unknown.as_bytes(), 250, 24_000);
-        assert!(!r.stage0_resolved && r.outcome != Outcome::Clean);
-
-        let fail_bf = "warning: note\n{\"reason\":\"build-finished\",\"success\":false}\n";
-        let r = slice_mem(fail_bf.as_bytes(), 250, 24_000);
-        assert!(!r.stage0_resolved && r.outcome == Outcome::Failure);
-
-        let summary_first = concat!(
-            "{\"reason\":\"compiler-message\",\"message\":{\"level\":\"error\",\"message\":\"aborting due to 1 previous error\",\"code\":null,\"spans\":[],\"rendered\":\"error: aborting due to 1 previous error\\n\"}}\n",
-            "{\"reason\":\"compiler-message\",\"message\":{\"level\":\"error\",\"message\":\"mismatched types\",\"code\":{\"code\":\"E0308\"},\"spans\":[{\"file_name\":\"src/lib.rs\",\"line_start\":10,\"is_primary\":true}],\"rendered\":\"error[E0308]: mismatched types\\n10 | fn helper() {}\\n\"}}\n",
-            "{\"reason\":\"build-finished\",\"success\":false}\n"
-        );
-        let r = slice_mem(summary_first.as_bytes(), 250, 24_000);
-        assert!(r.stage0_resolved);
-        assert_eq!(r.failure.error_code.as_deref(), Some("E0308"));
-        assert_eq!(r.failure.primary_file.as_deref(), Some("src/lib.rs"));
-        assert_eq!(r.failure.line_number, Some(10));
-        assert_eq!(r.failure.failing_test, None);
+        let mut after_clean = b"Finished `dev` profile in 0.1s\n".to_vec();
+        after_clean.extend_from_slice(&vec![b'x'; 20_000]);
+        after_clean.extend_from_slice(b" tail\n");
+        let res_ac = slice_mem(&after_clean, DEFAULT_SLICE_LINES, DEFAULT_SLICE_BYTES);
+        assert!(!res_ac.stage0_resolved);
+        assert_ne!(res_ac.outcome, Outcome::Clean);
+        assert!(res_ac.stats.truncated);
+        assert!(res_ac.stats.truncation_reasons.contains(&"line"));
     }
 
     #[test]
@@ -598,7 +479,6 @@ mod tests {
                     Just("  --> src/lib.rs:42:5".to_owned()),
                     Just("warning: unused variable".to_owned()),
                     Just("\x1b[31mFAIL [ 0.1s ] crate::t\x1b[0m".to_owned()),
-                    Just("{\"reason\":\"compiler-artifact\"}".to_owned()),
                     "[a-zA-Z0-9 _:./-]{0,64}",
                 ],
                 0..40,

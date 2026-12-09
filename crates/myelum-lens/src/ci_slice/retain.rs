@@ -2,7 +2,7 @@
 
 use super::{
     Anchor, FailureHints, HARD_MAX_SLICE_LINES, RetainedLine,
-    envelope::{clip_anchor_text, clip_retained_line, push_ring, push_ring_clipped_str},
+    envelope::{clip_anchor_text, clip_retained_line, push_ring_clipped_str},
     hints::HintExtractor,
 };
 use std::collections::VecDeque;
@@ -114,41 +114,6 @@ impl RetainState {
             priority: 3,
         });
         self.post_context_left = CONTEXT_AFTER;
-    }
-
-    pub(crate) fn record_failure_json(
-        &mut self,
-        line_no: usize,
-        rendered_lines: Vec<String>,
-        anchor_text: &str,
-        priority: u8,
-    ) {
-        self.completed_clean = false;
-        self.push_anchor("cargo_json_error", line_no, anchor_text);
-        for (i, rline) in rendered_lines.into_iter().enumerate() {
-            let capped = self.cap_retained(rline);
-            self.push_retained(RetainedLine {
-                line_no,
-                seg_idx: i,
-                text: capped,
-                priority: if i == 0 { priority } else { 0 },
-            });
-        }
-    }
-
-    pub(crate) fn record_malformed_json(&mut self, line_no: usize, raw_text: String) {
-        self.completed_clean = false;
-        self.unexplained_lines += 1;
-        let text = self.cap_retained(raw_text);
-        let item = RetainedLine {
-            line_no,
-            seg_idx: 0,
-            text,
-            priority: 2,
-        };
-        self.push_retained(item.clone());
-        push_ring(&mut self.unknown_tail, item.clone(), HARD_MAX_SLICE_LINES);
-        push_ring(&mut self.pre_context, item, CONTEXT_BEFORE);
     }
 
     pub(crate) fn record_green(&mut self, line_no: usize, seg_idx: usize, text: &str) {

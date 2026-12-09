@@ -283,24 +283,11 @@ fn maybe_run_hook_reflex(
         .reflex
         .timeout_ms
         .unwrap_or(ctx.loaded.config.preflight_timeout_ms);
-    let paths = match resolved_target {
-        Some(path) => vec![myelum_core::scrub_home_paths(&path.to_string_lossy())],
-        None => Vec::new(),
-    };
-    let opts = engram_reflex::BatchPreflightOptions {
-        role: None,
-        context: None,
-        paths,
-        requested_tier: None,
-        manifest_path: None,
-        playbooks_dir: None,
-        roles_path: None,
-        max_playbooks: None,
-        min_score: None,
-        min_hot: None,
-        top_k: None,
+    let opts = engram_reflex::WorkflowOptions {
+        provider: None,
         model: None,
         timeout_ms: Some(timeout_ms),
+        dry_run: false,
         offline: false,
     };
     let brief = if input.prompt.trim().is_empty() {
@@ -308,16 +295,21 @@ fn maybe_run_hook_reflex(
     } else {
         input.prompt.as_str()
     };
-    match engram_reflex::batch_preflight(&client, boot, brief, &opts) {
+    match engram_reflex::rerank_engram(&client, boot, brief, 12, 1.5, &opts) {
         Ok(res) => {
-            let chosen = if res.rerank.boot.is_object() {
-                res.rerank.boot
-            } else {
-                boot.clone()
+            let dialed = client.sockets_dialed();
+            let offline = match &res {
+                engram_reflex::RerankResult::Filtered { stats, .. } => stats.offline,
+                engram_reflex::RerankResult::DryRun { .. } => false,
             };
-            (chosen, u64::from(res.http_requests), res.offline)
+            let chosen = res
+                .packet()
+                .filter(|v| v.is_object())
+                .cloned()
+                .unwrap_or_else(|| boot.clone());
+            (chosen, dialed, offline)
         }
-        Err(_) => (boot.clone(), 0, true),
+        Err(_) => (boot.clone(), client.sockets_dialed(), true),
     }
 }
 

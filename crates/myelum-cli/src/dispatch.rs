@@ -11,8 +11,7 @@ use serde_json::json;
 #[cfg(feature = "reflex")]
 use crate::cli_args::has_offline_flag;
 use crate::cli_args::{
-    extract_anchor_root, has_enable_visual_flag, is_help_or_version_only, parse_top_flags,
-    requests_visual_command, resolve_lens_subcommand,
+    extract_anchor_root, is_help_or_version_only, parse_top_flags, resolve_lens_subcommand,
 };
 use crate::{context, doctor, hook, preflight, telemetry_report, trust};
 
@@ -136,19 +135,14 @@ pub fn run_engram_compat(args: Vec<OsString>) -> ExitCode {
     engram::transport::cli::run_cli_from_args(args)
 }
 
-/// Compat entrypoint for `argv[0] = engram-lens` enforcing `MyelumConfig` offline + trust policy.
+/// Compat entrypoint for `argv[0] = engram-lens` enforcing `MyelumConfig` trust policy.
 pub fn run_lens_compat(args: Vec<OsString>) -> ExitCode {
     let subargs = args.get(1..).unwrap_or(&[]);
     if is_help_or_version_only(subargs) {
         return engram_lens::run_cli_from_args(args);
     }
-    let ctx = match load_compat_context(None) {
-        Ok(c) => c,
-        Err(err) => return emit_cli_error(&err),
-    };
-    let resolved = resolve_lens_subcommand(subargs);
-    if let Some(code) = check_lens_http_policy(resolved, &ctx) {
-        return code;
+    if let Err(err) = load_compat_context(None) {
+        return emit_cli_error(&err);
     }
     engram_lens::run_cli_from_args(args)
 }
@@ -202,13 +196,11 @@ fn dispatch_subcommand(subcmd: &str, subargs: &[OsString], ctx: &RuntimeContext)
         | "handoff-save" | "ticket" | "activity" | "preflight-diff" | "telemetry" | "admin"
         | "mcp" => run_memory_direct(subcmd, subargs),
 
-        "lens" => run_lens_subcommand(subargs, ctx),
-        "pack" | "ci-slice" => run_lens_direct(subcmd, subargs),
+        "lens" => run_lens_subcommand(subargs),
+        "pack" | "ci-slice" | "read" => run_lens_direct(subcmd, subargs),
 
         "decide" => run_reflex_subcommand(subargs, ctx),
-        "route" | "rerank" | "rerank-engram" | "extract" | "batch-preflight" | "visual-check" => {
-            run_reflex_direct(subcmd, subargs, ctx)
-        }
+        "rerank" | "rerank-engram" => run_reflex_direct(subcmd, subargs, ctx),
 
         other => emit_cli_error(&format!(
             "unknown myelum subcommand '{other}'; run `myelum --help` for usage"
@@ -231,61 +223,17 @@ fn run_memory_direct(subcmd: &str, subargs: &[OsString]) -> ExitCode {
     engram::transport::cli::run_cli_from_args(argv)
 }
 
-fn emit_lens_offline_error(ctx: &RuntimeContext) -> ExitCode {
-    let reasons = ctx.offline_reasons();
-    let detail = if reasons.is_empty() {
-        "offline mode active".to_owned()
-    } else {
-        reasons.join("; ")
-    };
-    emit_cli_error(&format!(
-        "lens http-probe blocked by zero-egress offline mode ({detail})"
-    ))
-}
-
-fn check_lens_http_policy(
-    resolved: Option<(usize, &str)>,
-    ctx: &RuntimeContext,
-) -> Option<ExitCode> {
-    if !matches!(resolved.map(|(_, cmd)| cmd), Some("http" | "http-probe")) {
-        return None;
-    }
-    if ctx.effective_offline() {
-        return Some(emit_lens_offline_error(ctx));
-    }
-    if !cfg!(feature = "reflex") {
-        return Some(emit_cli_error(
-            "lens http-probe is disabled in this air-gapped myelum build; rebuild with --features reflex",
-        ));
-    }
-    None
-}
-
-fn run_lens_subcommand(subargs: &[OsString], ctx: &RuntimeContext) -> ExitCode {
+fn run_lens_subcommand(subargs: &[OsString]) -> ExitCode {
     let resolved = resolve_lens_subcommand(subargs);
-    if let Some(code) = check_lens_http_policy(resolved, ctx) {
-        return code;
-    }
 
     let mut argv = Vec::with_capacity(subargs.len() + 1);
     argv.push(OsString::from("engram-lens"));
     for (idx, arg) in subargs.iter().enumerate() {
         if let Some((subcmd_idx, subcmd)) = resolved
             && idx == subcmd_idx
+            && subcmd == "log"
         {
-            let mapped = match subcmd {
-                "log" => "ci-slice",
-                "http" => "http-probe",
-                "pdf" => "pdf-text",
-                "cargo" => "run-check",
-                "fs" => "files",
-                _ => "",
-            };
-            argv.push(if mapped.is_empty() {
-                arg.clone()
-            } else {
-                OsString::from(mapped)
-            });
+            argv.push(OsString::from("ci-slice"));
         } else {
             argv.push(arg.clone());
         }
@@ -324,13 +272,6 @@ fn run_reflex_subcommand(subargs: &[OsString], ctx: &RuntimeContext) -> ExitCode
             "reflex is disabled (--no-reflex, MYELUM_NO_REFLEX, or reflex.enabled = false in myelum.toml)",
         );
     }
-    let effective_visual = ctx.effective_visual_enabled() || has_enable_visual_flag(subargs);
-    if requests_visual_command(subargs) && !effective_visual {
-        return emit_cli_error(
-            "visual-check / multimodal media is strictly opt-in; pass --enable-visual or set [visual] enabled = true in myelum.toml",
-        );
-    }
-
     #[cfg(feature = "reflex")]
     {
         let mut argv = Vec::with_capacity(subargs.len() + 2);
@@ -339,16 +280,12 @@ fn run_reflex_subcommand(subargs: &[OsString], ctx: &RuntimeContext) -> ExitCode
             argv.push(OsString::from("--offline"));
         }
         argv.extend(subargs.iter().cloned());
-        engram_reflex::run_cli_from_args_with_policy(
-            argv,
-            Some(&ctx.loaded.config.reflex),
-            effective_visual,
-        )
+        engram_reflex::run_cli_from_args_with_overrides(argv, Some(&ctx.loaded.config.reflex))
     }
 
     #[cfg(not(feature = "reflex"))]
     {
-        let _ = (subargs, effective_visual);
+        let _ = subargs;
         emit_cli_error("reflex feature is disabled in this air-gapped myelum build")
     }
 }
@@ -391,10 +328,10 @@ MEMORY COMMANDS (myelum-memory / engram):
   ticket, activity, preflight-diff, telemetry, admin, mcp, memory <...>
 
 LENS COMMANDS (myelum-lens / engram-lens):
-  pack, ci-slice, lens <read|log|http|pdf|cargo|fs|pack|ci-slice|...>
+  pack, ci-slice, read, lens <read|log|pack|ci-slice>
 
 REFLEX COMMANDS (myelum-reflex / decide; optional 'reflex' feature):
-  route, rerank, extract, batch-preflight, visual-check, decide <...>
+  rerank, rerank-engram, decide <rerank-engram>
 
 MULTI-CALL COMPATIBILITY:
   Symlinking `engram`, `engram-lens`, or `decide` to `myelum` enforces identical myelum.toml policy.

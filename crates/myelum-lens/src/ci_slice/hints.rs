@@ -2,7 +2,7 @@
 
 use super::{FailureHints, detect::EXCEPTIONS, envelope::truncate_utf8};
 
-pub(crate) const MAX_HINT_FIELD_BYTES: usize = 256;
+const MAX_HINT_FIELD_BYTES: usize = 256;
 
 /// Incrementally extracts `failure.v1` hints from lines inside failure anchor scopes.
 #[derive(Default)]
@@ -42,16 +42,7 @@ impl HintExtractor {
     }
 }
 
-pub(crate) fn merge_hints(primary: FailureHints, fallback: FailureHints) -> FailureHints {
-    FailureHints {
-        error_code: primary.error_code.or(fallback.error_code),
-        primary_file: primary.primary_file.or(fallback.primary_file),
-        line_number: primary.line_number.or(fallback.line_number),
-        failing_test: primary.failing_test.or(fallback.failing_test),
-    }
-}
-
-pub(crate) fn cap_field(value: String) -> (String, bool) {
+fn cap_field(value: String) -> (String, bool) {
     let (capped, clipped) = truncate_utf8(&value, MAX_HINT_FIELD_BYTES);
     (capped.to_owned(), clipped)
 }
