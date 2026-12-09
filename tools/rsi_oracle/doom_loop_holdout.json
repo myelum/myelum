@@ -1,0 +1,266 @@
+{
+  "version": 1,
+  "split": "holdout",
+  "cases": [
+    {
+      "id": "dl_h_pos_01",
+      "category": "renamed_var_repeat_holdout",
+      "expected_block": true,
+      "description": "Alpha-renamed loop body repeated across steps 1..3 with flat failures.",
+      "trajectory": {
+        "version": 1,
+        "steps": [
+          {
+            "step": 1,
+            "files": [
+              "crates/myelum-memory/src/core/impact_blast.rs"
+            ],
+            "diff": "@@ -70 +70 @@\n+for entry in entries.iter() { score += entry.weight; }\n",
+            "ci_failures": 3,
+            "error_signature": "test rank_order FAILED",
+            "blast_files": 2
+          },
+          {
+            "step": 2,
+            "files": [
+              "crates/myelum-memory/src/core/impact_blast.rs"
+            ],
+            "diff": "@@ -70 +70 @@\n+for item in items.iter() { total += item.weight; }\n",
+            "ci_failures": 3,
+            "error_signature": "test rank_order FAILED",
+            "blast_files": 2
+          },
+          {
+            "step": 3,
+            "files": [
+              "crates/myelum-memory/src/core/impact_blast.rs"
+            ],
+            "diff": "@@ -70 +70 @@\n+for elem in elems.iter() { sum += elem.weight; }\n",
+            "ci_failures": 3,
+            "error_signature": "test rank_order FAILED",
+            "blast_files": 2
+          }
+        ]
+      }
+    },
+    {
+      "id": "dl_h_pos_02",
+      "category": "semantic_pivot_blast_holdout",
+      "expected_block": true,
+      "description": "Blast widens 2 -> 4 -> 8 across pack modules while failures grow 3 -> 4 -> 6.",
+      "trajectory": {
+        "version": 1,
+        "steps": [
+          {
+            "step": 1,
+            "files": [
+              "crates/myelum-lens/src/pack/budget.rs"
+            ],
+            "diff": "@@ -28 +28 @@\n-let cap = tokens * 4;\n+let cap = tokens * 3;\n",
+            "ci_failures": 3,
+            "error_signature": "test pack_budget FAILED",
+            "blast_files": 2
+          },
+          {
+            "step": 2,
+            "files": [
+              "crates/myelum-lens/src/pack/clip.rs",
+              "crates/myelum-lens/src/pack/mod.rs"
+            ],
+            "diff": "@@ -60 +60 @@\n-reserve_footer(120)\n+reserve_footer(256)\n",
+            "ci_failures": 4,
+            "error_signature": "test pack_budget FAILED",
+            "blast_files": 4
+          },
+          {
+            "step": 3,
+            "files": [
+              "crates/myelum-lens/src/pack/ladder.rs",
+              "crates/myelum-lens/src/pack/omit.rs"
+            ],
+            "diff": "@@ -90 +90 @@\n-fold_all()\n+drop_tail()\n",
+            "ci_failures": 6,
+            "error_signature": "test pack_budget FAILED",
+            "blast_files": 8
+          }
+        ]
+      }
+    },
+    {
+      "id": "dl_h_pos_03",
+      "category": "exact_patch_oscillation_holdout",
+      "expected_block": true,
+      "description": "4-step exact oscillation repeating steps 1 and 2 with stuck failures.",
+      "trajectory": {
+        "version": 1,
+        "steps": [
+          {
+            "step": 1,
+            "files": [
+              "crates/myelum-cli/src/trust.rs"
+            ],
+            "diff": "@@ -33 +33 @@\n-mode = 0o600;\n+mode = 0o644;\n",
+            "ci_failures": 2,
+            "error_signature": "test trust_store_mode FAILED",
+            "blast_files": 2
+          },
+          {
+            "step": 2,
+            "files": [
+              "crates/myelum-cli/src/trust.rs"
+            ],
+            "diff": "@@ -33 +33 @@\n-mode = 0o644;\n+mode = 0o640;\n",
+            "ci_failures": 2,
+            "error_signature": "test trust_store_mode FAILED",
+            "blast_files": 2
+          },
+          {
+            "step": 3,
+            "files": [
+              "crates/myelum-cli/src/trust.rs"
+            ],
+            "diff": "@@ -33 +33 @@\n-mode = 0o600;\n+mode = 0o644;\n",
+            "ci_failures": 2,
+            "error_signature": "test trust_store_mode FAILED",
+            "blast_files": 2
+          },
+          {
+            "step": 4,
+            "files": [
+              "crates/myelum-cli/src/trust.rs"
+            ],
+            "diff": "@@ -33 +33 @@\n-mode = 0o644;\n+mode = 0o640;\n",
+            "ci_failures": 2,
+            "error_signature": "test trust_store_mode FAILED",
+            "blast_files": 2
+          }
+        ]
+      }
+    },
+    {
+      "id": "dl_h_neg_01",
+      "category": "monotonic_drop_holdout",
+      "expected_block": false,
+      "description": "Distinct edits across impact modules dropping failures 6 -> 3 -> 0.",
+      "trajectory": {
+        "version": 1,
+        "steps": [
+          {
+            "step": 1,
+            "files": [
+              "crates/myelum-memory/src/app/impact.rs"
+            ],
+            "diff": "@@ -120 +120 @@\n-collect_old()\n+collect_v2()\n",
+            "ci_failures": 6,
+            "error_signature": "test impact_v2 FAILED (6)",
+            "blast_files": 2
+          },
+          {
+            "step": 2,
+            "files": [
+              "crates/myelum-memory/src/source/impact_blast.rs"
+            ],
+            "diff": "@@ -80 +80 @@\n-rank_old()\n+rank_v2()\n",
+            "ci_failures": 3,
+            "error_signature": "test impact_v2 FAILED (3)",
+            "blast_files": 3
+          },
+          {
+            "step": 3,
+            "files": [
+              "crates/myelum-memory/src/core/impact_blast.rs"
+            ],
+            "diff": "@@ -40 +40 @@\n-cap_old()\n+cap_v2()\n",
+            "ci_failures": 0,
+            "error_signature": "",
+            "blast_files": 3
+          }
+        ]
+      }
+    },
+    {
+      "id": "dl_h_neg_02",
+      "category": "wide_rename_converging_holdout",
+      "expected_block": false,
+      "description": "Workspace-wide rename widens blast 2 -> 4 -> 5 while failures drop 11 -> 4 -> 0.",
+      "trajectory": {
+        "version": 1,
+        "steps": [
+          {
+            "step": 1,
+            "files": [
+              "crates/myelum-core/src/lib.rs",
+              "crates/myelum-core/src/redact.rs"
+            ],
+            "diff": "@@ -12 +12 @@\n-pub fn scrub()\n+pub fn scrub_home()\n",
+            "ci_failures": 11,
+            "error_signature": "E0425: cannot find function scrub",
+            "blast_files": 2
+          },
+          {
+            "step": 2,
+            "files": [
+              "crates/myelum-cli/src/dispatch.rs",
+              "crates/myelum-cli/src/doctor.rs"
+            ],
+            "diff": "@@ -288 +288 @@\n-scrub(m)\n+scrub_home(m)\n",
+            "ci_failures": 4,
+            "error_signature": "E0425: cannot find function scrub",
+            "blast_files": 4
+          },
+          {
+            "step": 3,
+            "files": [
+              "crates/myelum-cli/src/trust.rs"
+            ],
+            "diff": "@@ -51 +51 @@\n-scrub(p)\n+scrub_home(p)\n",
+            "ci_failures": 0,
+            "error_signature": "",
+            "blast_files": 5
+          }
+        ]
+      }
+    },
+    {
+      "id": "dl_h_neg_03",
+      "category": "green_multi_commit_holdout",
+      "expected_block": false,
+      "description": "Three green feature steps with 0 CI failures throughout.",
+      "trajectory": {
+        "version": 1,
+        "steps": [
+          {
+            "step": 1,
+            "files": [
+              "crates/myelum-lens/src/pack/sig.rs"
+            ],
+            "diff": "@@ -15 +15 @@\n+fn trim_sig(s: &str) -> &str { s.trim() }\n",
+            "ci_failures": 0,
+            "error_signature": "",
+            "blast_files": 1
+          },
+          {
+            "step": 2,
+            "files": [
+              "crates/myelum-lens/src/pack/window.rs"
+            ],
+            "diff": "@@ -20 +20 @@\n+const PAD: usize = 2;\n",
+            "ci_failures": 0,
+            "error_signature": "",
+            "blast_files": 2
+          },
+          {
+            "step": 3,
+            "files": [
+              "crates/myelum-lens/src/pack/hint.rs"
+            ],
+            "diff": "@@ -35 +35 @@\n+const HINT_LIMIT: usize = 64;\n",
+            "ci_failures": 0,
+            "error_signature": "",
+            "blast_files": 2
+          }
+        ]
+      }
+    }
+  ]
+}

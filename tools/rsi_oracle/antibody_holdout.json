@@ -1,0 +1,62 @@
+{
+  "version": 1,
+  "split": "holdout",
+  "cases": [
+    {
+      "id": "ab_h_pos_01",
+      "family": "store_unwrap_clone",
+      "expected_hit": true,
+      "description": "Variable-renamed unchecked unwrap() in src/store/cache.rs.",
+      "diff": "diff --git a/crates/myelum-memory/src/store/cache.rs b/crates/myelum-memory/src/store/cache.rs\n--- a/crates/myelum-memory/src/store/cache.rs\n+++ b/crates/myelum-memory/src/store/cache.rs\n@@ -88,3 +88,6 @@ pub fn lookup_cached_blob(tx_conn: &Connection, key: &str) -> Result<String, DomainError> {\n-    tx_conn.query_row(\"SELECT blob FROM files WHERE path=?1\", [key], |r| r.get(0)).map_err(Into::into)\n+    let digest: String = tx_conn\n+        .query_row(\"SELECT blob FROM files WHERE path=?1\", [key], |r| r.get(0))\n+        .unwrap();\n+    Ok(digest)\n }\n"
+    },
+    {
+      "id": "ab_h_pos_02",
+      "family": "git_env_leak_clone",
+      "expected_hit": true,
+      "description": "Variable-renamed Command::new(\"git\") in myelum-core without GIT_DIR scrub.",
+      "diff": "diff --git a/crates/myelum-core/src/egress_git.rs b/crates/myelum-core/src/egress_git.rs\n--- a/crates/myelum-core/src/egress_git.rs\n+++ b/crates/myelum-core/src/egress_git.rs\n@@ -54,2 +54,6 @@ fn probe_git_top(work_dir: &Path) -> io::Result<Output> {\n+    let mut git_proc = std::process::Command::new(\"git\");\n+    git_proc.arg(\"-C\").arg(work_dir).args([\"rev-parse\", \"--show-toplevel\"]);\n+    git_proc.output()\n }\n"
+    },
+    {
+      "id": "ab_h_pos_03",
+      "family": "unbounded_pipe_and_read_clone",
+      "expected_hit": true,
+      "description": "Variable-renamed unbounded read_to_end on child stdout without .take().",
+      "diff": "diff --git a/crates/myelum-lens/src/ci_slice/mod.rs b/crates/myelum-lens/src/ci_slice/mod.rs\n--- a/crates/myelum-lens/src/ci_slice/mod.rs\n+++ b/crates/myelum-lens/src/ci_slice/mod.rs\n@@ -42,3 +42,6 @@ fn drain_pipe(mut child_stdout: impl Read) -> io::Result<Vec<u8>> {\n+    let mut raw_stream = Vec::new();\n+    child_stdout.read_to_end(&mut raw_stream)?;\n+    Ok(raw_stream)\n }\n"
+    },
+    {
+      "id": "ab_h_pos_04",
+      "family": "removed_cli_adapter_clone",
+      "expected_hit": true,
+      "description": "Claude Code adapter invokes removed engram resume and boot --story flags.",
+      "diff": "diff --git a/adapters/claude-code/hooks/pretool.sh b/adapters/claude-code/hooks/pretool.sh\n--- a/adapters/claude-code/hooks/pretool.sh\n+++ b/adapters/claude-code/hooks/pretool.sh\n@@ -8,2 +8,4 @@ set -euo pipefail\n+engram resume --latest\n+engram boot --story \"$STORY_ID\"\n"
+    },
+    {
+      "id": "ab_h_neg_01",
+      "family": "clean_unwrap_or_default",
+      "expected_hit": false,
+      "description": "Safe unwrap_or_default and unwrap_or_else in src/store/cache.rs.",
+      "diff": "diff --git a/crates/myelum-memory/src/store/cache.rs b/crates/myelum-memory/src/store/cache.rs\n--- a/crates/myelum-memory/src/store/cache.rs\n+++ b/crates/myelum-memory/src/store/cache.rs\n@@ -88,3 +88,5 @@ pub fn lookup_cached_blob(tx_conn: &Connection, key: &str) -> String {\n+    let opt: Option<String> = tx_conn.query_row(\"SELECT blob FROM files WHERE path=?1\", [key], |r| r.get(0)).ok();\n+    opt.unwrap_or_else(|| String::new())\n }\n"
+    },
+    {
+      "id": "ab_h_neg_02",
+      "family": "clean_bounded_pipe_clone",
+      "expected_hit": false,
+      "description": "Child stdout read capped with .take(1_048_576) before read_to_end.",
+      "diff": "diff --git a/crates/myelum-lens/src/ci_slice/mod.rs b/crates/myelum-lens/src/ci_slice/mod.rs\n--- a/crates/myelum-lens/src/ci_slice/mod.rs\n+++ b/crates/myelum-lens/src/ci_slice/mod.rs\n@@ -42,3 +42,6 @@ fn drain_pipe(child_stdout: impl Read) -> io::Result<Vec<u8>> {\n+    let mut raw_stream = Vec::new();\n+    let mut capped = child_stdout.take(1_048_576);\n+    capped.read_to_end(&mut raw_stream)?;\n+    Ok(raw_stream)\n }\n"
+    },
+    {
+      "id": "ab_h_neg_03",
+      "family": "clean_open_confined",
+      "expected_hit": false,
+      "description": "Path opened via dedicated open_confined_regular helper.",
+      "diff": "diff --git a/crates/myelum-memory/src/source/paths.rs b/crates/myelum-memory/src/source/paths.rs\n--- a/crates/myelum-memory/src/source/paths.rs\n+++ b/crates/myelum-memory/src/source/paths.rs\n@@ -72,3 +72,4 @@ pub fn read_source_note(root: &Path, rel_path: &str) -> io::Result<String> {\n+    read_confined_file(root, Path::new(rel_path))\n }\n"
+    },
+    {
+      "id": "ab_h_neg_04",
+      "family": "clean_docs_mention",
+      "expected_hit": false,
+      "description": "Markdown documentation warning against 0.0.0.0 and noting engram resume removal.",
+      "diff": "diff --git a/docs/USER-GUIDE.md b/docs/USER-GUIDE.md\n--- a/docs/USER-GUIDE.md\n+++ b/docs/USER-GUIDE.md\n@@ -30,2 +30,5 @@\n+- Always bind local servers to `127.0.0.1`, never `0.0.0.0`.\n+- Legacy `engram resume` and `engram boot --story` were removed; use `myelum handoff`.\n"
+    }
+  ]
+}
