@@ -29,6 +29,8 @@ enum PrevToken {
     Extern { from_added: bool },
     ExternAbi { from_added: bool, is_ffi: bool },
     AttrOpen { from_added: bool },
+    CfgAttr { from_added: bool },
+    AsmMacro { from_added: bool },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -43,6 +45,10 @@ enum SpeculativeCloseState {
 pub(crate) struct RustDiffLexer {
     block_comment_depth: usize,
     extern_block_brace_depth: usize,
+    attr_depth: usize,
+    attr_from_added: bool,
+    attr_paren_depth: usize,
+    cfg_attr_depths: Vec<usize>,
     strings: StringScanner,
     prev: PrevToken,
     after_value_introducer: bool,
@@ -102,6 +108,10 @@ impl RustDiffLexer {
         Self {
             block_comment_depth,
             extern_block_brace_depth: 0,
+            attr_depth: 0,
+            attr_from_added: false,
+            attr_paren_depth: 0,
+            cfg_attr_depths: Vec::new(),
             strings: StringScanner::new(string_mode),
             prev: PrevToken::None,
             after_value_introducer: false,
@@ -232,7 +242,7 @@ impl RustDiffLexer {
             }
             found |= self.note_code_token(is_post_string_delimiter_byte(b[i]), record_unsafe);
             found |= self.foreign.on_punct(b[i], record_unsafe);
-            self.prev = PrevToken::None;
+            found |= self.handle_single_punct(b[i], record_unsafe);
             self.after_value_introducer = is_value_introducer_byte(b[i]);
             i += 1;
         }
@@ -276,16 +286,14 @@ impl RustDiffLexer {
         if i + 1 < b.len() && b[i] == b'#' && b[i + 1] == b'[' {
             let hit = self.note_code_token(false, record_unsafe);
             self.foreign.on_attr_open(false, record_unsafe);
-            self.prev = PrevToken::AttrOpen {
-                from_added: record_unsafe,
-            };
+            self.open_attr_bracket(record_unsafe);
             self.after_value_introducer = false;
             return Some((i + 2, hit));
         }
         if i + 2 < b.len() && b[i] == b'#' && b[i + 1] == b'!' && b[i + 2] == b'[' {
             let hit = self.note_code_token(false, record_unsafe);
             self.foreign.on_attr_open(true, record_unsafe);
-            self.prev = PrevToken::None;
+            self.open_attr_bracket(record_unsafe);
             self.after_value_introducer = false;
             return Some((i + 3, hit));
         }
@@ -358,7 +366,10 @@ impl RustDiffLexer {
                     found |= from_added || record_unsafe;
                 }
                 PrevToken::Unsafe { from_added } => found |= from_added || record_unsafe,
-                PrevToken::None | PrevToken::AttrOpen { .. } => {}
+                PrevToken::None
+                | PrevToken::AttrOpen { .. }
+                | PrevToken::CfgAttr { .. }
+                | PrevToken::AsmMacro { .. } => {}
             }
         }
         self.prev = PrevToken::None;
@@ -403,12 +414,17 @@ impl RustDiffLexer {
             self.prev = PrevToken::None;
             return from_added || record_unsafe;
         }
-        if let PrevToken::AttrOpen { from_added } = self.prev
-            && is_ffi_attr(ident)
-            && (!is_raw || ident != "unsafe")
-        {
-            self.prev = PrevToken::None;
-            return from_added || record_unsafe;
+        if let PrevToken::AttrOpen { from_added } = self.prev {
+            if !is_raw && ident == "cfg_attr" {
+                self.prev = PrevToken::CfgAttr {
+                    from_added: from_added || record_unsafe,
+                };
+                return false;
+            }
+            if is_ffi_attr(ident) && (!is_raw || ident != "unsafe") {
+                self.prev = PrevToken::None;
+                return from_added || record_unsafe;
+            }
         }
         if is_ffi_ident(ident) {
             self.prev = PrevToken::None;
@@ -424,9 +440,75 @@ impl RustDiffLexer {
                 "extern" => PrevToken::Extern {
                     from_added: record_unsafe,
                 },
+                "global_asm" | "naked_asm" => PrevToken::AsmMacro {
+                    from_added: record_unsafe,
+                },
                 _ => PrevToken::None,
             }
         };
+        false
+    }
+
+    fn open_attr_bracket(&mut self, record_unsafe: bool) {
+        if self.attr_depth == 0 {
+            self.attr_from_added = record_unsafe;
+        } else {
+            self.attr_from_added |= record_unsafe;
+        }
+        self.attr_depth = self.attr_depth.saturating_add(1);
+        self.prev = PrevToken::AttrOpen {
+            from_added: self.attr_from_added,
+        };
+    }
+
+    fn handle_single_punct(&mut self, byte: u8, record_unsafe: bool) -> bool {
+        if byte == b'!'
+            && let PrevToken::AsmMacro { from_added } = self.prev
+        {
+            self.prev = PrevToken::None;
+            return from_added || record_unsafe;
+        }
+        if self.attr_depth > 0 {
+            self.attr_from_added |= record_unsafe;
+            match byte {
+                b'[' => {
+                    self.attr_depth = self.attr_depth.saturating_add(1);
+                    self.prev = PrevToken::None;
+                }
+                b']' => {
+                    self.attr_depth = self.attr_depth.saturating_sub(1);
+                    if self.attr_depth == 0 {
+                        self.attr_paren_depth = 0;
+                        self.cfg_attr_depths.clear();
+                        self.attr_from_added = false;
+                    }
+                    self.prev = PrevToken::None;
+                }
+                b'(' => {
+                    self.attr_paren_depth = self.attr_paren_depth.saturating_add(1);
+                    if let PrevToken::CfgAttr { from_added } = self.prev {
+                        self.attr_from_added |= from_added;
+                        self.cfg_attr_depths.push(self.attr_paren_depth);
+                    }
+                    self.prev = PrevToken::None;
+                }
+                b')' => {
+                    if self.cfg_attr_depths.last().copied() == Some(self.attr_paren_depth) {
+                        self.cfg_attr_depths.pop();
+                    }
+                    self.attr_paren_depth = self.attr_paren_depth.saturating_sub(1);
+                    self.prev = PrevToken::None;
+                }
+                b',' if self.cfg_attr_depths.last().copied() == Some(self.attr_paren_depth) => {
+                    self.prev = PrevToken::AttrOpen {
+                        from_added: self.attr_from_added,
+                    };
+                }
+                _ => self.prev = PrevToken::None,
+            }
+            return false;
+        }
+        self.prev = PrevToken::None;
         false
     }
 }

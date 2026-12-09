@@ -8,11 +8,12 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use engram_lens::CallSiteLines;
+use myelum_core::{REDACTED_SECRET_LABEL, detect_secret, sanitize_urls_in_text, scrub_home_paths};
 use serde_json::Value;
 
 use crate::context_diag::{
     append_impact_diagnostics, boot_error_note, fit_blast_lines, is_budget_error_code,
-    is_truncated_packet, packet_error, try_push_line,
+    is_truncated_packet, packet_error, safe_diag_path, try_push_line,
 };
 use crate::context_ledger::Section;
 
@@ -137,17 +138,17 @@ pub(super) fn format_blast_summary(
 
 /// Returns true when a display cap left out callers or co-changed files.
 fn append_blast_item_lines(item: &Value, lines: &mut Vec<String>) -> bool {
-    let path = item.get("path").and_then(Value::as_str).unwrap_or("?");
+    let path = safe_diag_path(item.get("path").and_then(Value::as_str).unwrap_or("?"));
     let callers: Vec<&Value> = array_at(Some(item), "/callers").collect();
     let co_changed: Vec<String> = array_at(Some(item), "/coChanged")
         .filter_map(|c| c.get("path").and_then(Value::as_str))
-        .map(str::to_owned)
+        .map(safe_diag_path)
         .collect();
     let mut line = format!("- {path}: direct_callers={}", callers.len());
     if let Some(status) = item.get("cacheStatus").and_then(Value::as_str)
         && status != "fresh"
     {
-        let _ = write!(line, " index={status}");
+        let _ = write!(line, " index={}", safe_blast_text(status));
     }
     if !co_changed.is_empty() {
         let _ = write!(
@@ -177,11 +178,11 @@ fn capped_list(items: &[String], cap: usize) -> String {
 
 /// `path:line(symbol)`, dropping whichever parts the index did not record.
 fn caller_ref(caller: &Value) -> String {
-    let mut out = caller
-        .get("path")
-        .and_then(Value::as_str)
-        .unwrap_or("?")
-        .to_owned();
+    let raw_path = caller.get("path").and_then(Value::as_str).unwrap_or("?");
+    if detect_secret(raw_path).is_some() {
+        return REDACTED_SECRET_LABEL.to_owned();
+    }
+    let mut out = safe_diag_path(raw_path);
     if let Some(line) = caller.get("line").and_then(Value::as_u64)
         && line > 0
     {
@@ -189,9 +190,13 @@ fn caller_ref(caller: &Value) -> String {
     }
     let symbol = str_of(caller, "symbol");
     if !symbol.is_empty() {
-        let _ = write!(out, "({symbol})");
+        let _ = write!(out, "({})", safe_blast_text(symbol));
     }
-    out
+    if detect_secret(&out).is_some() {
+        REDACTED_SECRET_LABEL.to_owned()
+    } else {
+        out
+    }
 }
 
 /// Every distinct `(severity, command)` once, in order of first appearance.
@@ -208,9 +213,20 @@ fn append_gate_lines(impact: Option<&Value>, lines: &mut Vec<String>) {
             .get("severity")
             .and_then(Value::as_str)
             .unwrap_or("required");
-        if seen.insert((severity, cmd)) {
-            lines.push(format!("- gate({severity}): {cmd}"));
+        let safe_severity = safe_blast_text(severity);
+        let safe_cmd = safe_blast_text(cmd);
+        if seen.insert((safe_severity.clone(), safe_cmd.clone())) {
+            lines.push(format!("- gate({safe_severity}): {safe_cmd}"));
         }
+    }
+}
+
+fn safe_blast_text(raw: &str) -> String {
+    let clean = collapse_ws(raw);
+    if detect_secret(raw).is_some() || detect_secret(&clean).is_some() {
+        REDACTED_SECRET_LABEL.to_owned()
+    } else {
+        scrub_home_paths(&sanitize_urls_in_text(&clean))
     }
 }
 
@@ -231,11 +247,11 @@ pub(super) fn extract_blast_callers(
         let Some(rel) = confine_existing_file(Path::new(raw_path), canon_root) else {
             continue;
         };
-        if target_files.contains(&rel) || engram::contract::secrets::detect_secret(&rel).is_some() {
+        if target_files.contains(&rel) || detect_secret(&rel).is_some() {
             continue;
         }
         let symbol = str_of(caller, "symbol");
-        if !symbol.is_empty() {
+        if !symbol.is_empty() && detect_secret(symbol).is_none() {
             symbols.insert(symbol.to_owned());
         }
         let entry = caller_lines.entry(rel).or_default();
@@ -541,5 +557,127 @@ mod tests {
             "{}",
             sec.text
         );
+    }
+
+    #[test]
+    fn blast_radius_redacts_secrets_in_paths_callers_co_changed_and_gates() {
+        let ghp = "ghp_0123456789abcdef0123456789abcdef0123";
+        let uri = "postgres://admin:superSecretPass99@db.internal:5432/app";
+        let bearer = "Bearer 0123456789abcdefghij";
+        let openai = "OPENAI_API_KEY=\"sk-proj-secret1234567890\"";
+        let impact = json!({
+            "ok": true,
+            "data": {
+                "items": [{
+                    "path": format!("src/{ghp}.rs"),
+                    "coChanged": [{ "path": format!("src/{ghp}_peer.rs") }],
+                    "callers": [
+                        {
+                            "path": format!("src/{ghp}_caller.rs"),
+                            "line": 12,
+                            "symbol": "hidden_from_secret_file"
+                        },
+                        {
+                            "path": "src/clean_caller.rs",
+                            "line": 22,
+                            "symbol": format!("auth::{ghp}")
+                        }
+                    ],
+                    "gates": [
+                        gate("required", &format!("DATABASE_URL=\"{uri}\" cargo test")),
+                        gate("required", &format!("curl -H \"Authorization: {bearer}\" https://example.com")),
+                        gate("warning", &format!("{openai} ./check.sh")),
+                    ]
+                }]
+            }
+        });
+        let (sec, _) = format_blast_summary(Some(&impact), &[], 4000);
+        for leaked in [
+            ghp,
+            "hidden_from_secret_file",
+            "superSecretPass99",
+            "0123456789abcdefghij",
+            "sk-proj-secret1234567890",
+        ] {
+            assert!(
+                !sec.text.contains(leaked),
+                "secret '{leaked}' leaked into Blast Radius:\n{}",
+                sec.text
+            );
+        }
+        assert!(
+            sec.text.contains("<redacted:secret_blocked>"),
+            "expected explicit redaction marker:\n{}",
+            sec.text
+        );
+    }
+
+    mod proptests {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn secret_strategy() -> impl Strategy<Value = (String, String)> {
+            prop_oneof![
+                "[A-Za-z0-9]{24,40}".prop_map(|t| {
+                    let s = format!("ghp_{t}");
+                    (s.clone(), s)
+                }),
+                "[A-Za-z0-9]{24,40}".prop_map(|t| {
+                    let s = format!("sk-proj-{t}");
+                    (s.clone(), s)
+                }),
+                "[A-Z0-9]{18,24}".prop_map(|t| {
+                    let s = format!("AKIA{t}");
+                    (s.clone(), s)
+                }),
+                "[A-Za-z0-9]{16,28}".prop_map(|pass| {
+                    let uri = format!("postgres://admin:{pass}@db.internal:5432/app");
+                    (uri, pass)
+                }),
+                "[A-Za-z0-9]{20,32}".prop_map(|tok| {
+                    let val = format!("Bearer {tok}");
+                    (val, tok)
+                }),
+                "[A-Za-z0-9]{16,28}".prop_map(|val| {
+                    let assign = format!("OPENAI_API_KEY=\"{val}\"");
+                    (assign, val)
+                }),
+            ]
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(128))]
+
+            #[test]
+            fn prop_blast_radius_never_leaks_secrets(
+                (sec_path, needle_path) in secret_strategy(),
+                (sec_gate, needle_gate) in secret_strategy(),
+                (sec_sym, needle_sym) in secret_strategy(),
+                budget in 32usize..=4096,
+            ) {
+                let impact = json!({
+                    "ok": true,
+                    "data": {
+                        "items": [{
+                            "path": format!("src/{sec_path}.rs"),
+                            "coChanged": [{ "path": format!("src/co/{sec_path}.rs") }],
+                            "callers": [
+                                { "path": format!("src/{sec_path}_c.rs"), "line": 7, "symbol": "leak_me_not" },
+                                { "path": "src/ok_caller.rs", "line": 9, "symbol": format!("mod::{sec_sym}") }
+                            ],
+                            "gates": [
+                                gate("required", &format!("ENV={sec_gate} cargo test"))
+                            ]
+                        }]
+                    }
+                });
+                let (section, _) = format_blast_summary(Some(&impact), &[], budget);
+                prop_assert!(!section.text.contains(&needle_path), "path secret leaked: {}", section.text);
+                prop_assert!(!section.text.contains(&needle_gate), "gate secret leaked: {}", section.text);
+                prop_assert!(!section.text.contains(&needle_sym), "symbol secret leaked: {}", section.text);
+                prop_assert!(!section.text.contains("leak_me_not"), "secret-file symbol leaked: {}", section.text);
+                prop_assert!(section.used() <= budget);
+            }
+        }
     }
 }

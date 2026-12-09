@@ -11,7 +11,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use ignore::WalkBuilder;
 
-use crate::source::paths::{EXCLUDED_DIRS, is_excluded_relative_path, language_for_path};
+use crate::source::paths::{
+    MAX_IGNORE_FILE_BYTES, is_excluded_dir_name, is_excluded_relative_path, language_for_path,
+};
 use crate::source::policy::is_reparse_or_symlink;
 use crate::store::roots::has_git_entry;
 
@@ -90,10 +92,7 @@ pub(crate) fn build_pruned_walker(
             if entry.depth() == 0 || !entry.file_type().is_some_and(|ft| ft.is_dir()) {
                 return true;
             }
-            let excluded = entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| EXCLUDED_DIRS.contains(&name));
+            let excluded = entry.file_name().to_str().is_some_and(is_excluded_dir_name);
             if excluded {
                 return false;
             }
@@ -111,7 +110,11 @@ pub(crate) fn build_pruned_walker(
     if let Some(common) = git_common_dir {
         let exclude = common.join("info").join("exclude");
         match fs::symlink_metadata(&exclude) {
-            Ok(meta) if !is_reparse_or_symlink(&meta) && meta.is_file() => {
+            Ok(meta)
+                if !is_reparse_or_symlink(&meta)
+                    && meta.is_file()
+                    && meta.len() <= MAX_IGNORE_FILE_BYTES =>
+            {
                 walker.add_ignore(&exclude);
             }
             Err(err) if err.kind() == ErrorKind::NotFound => {}
@@ -126,7 +129,10 @@ pub(crate) fn build_pruned_walker(
 /// recording a fail-closed error so the walk never mistakes a broken ignore file for clean coverage.
 pub(crate) fn probe_dir_gitignore(dir: &Path, denied: &mut u32, io_other: &mut u32) {
     match fs::symlink_metadata(dir.join(".gitignore")) {
-        Ok(meta) if !is_reparse_or_symlink(&meta) && meta.is_file() => {}
+        Ok(meta)
+            if !is_reparse_or_symlink(&meta)
+                && meta.is_file()
+                && meta.len() <= MAX_IGNORE_FILE_BYTES => {}
         Err(err) if err.kind() == ErrorKind::NotFound => {}
         Ok(_) => *denied = denied.saturating_add(1),
         Err(err) if err.kind() == ErrorKind::PermissionDenied => *denied = denied.saturating_add(1),

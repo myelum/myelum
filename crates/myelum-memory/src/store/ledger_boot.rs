@@ -283,9 +283,9 @@ fn apply_revision_links(
     live: Vec<StoredMemoryRev>,
 ) -> Result<Vec<LiveMemory>, DomainError> {
     let position: BTreeMap<Wording, usize> = live.iter().map(wording).zip(0..).collect();
-    // Per live memory, the positions of the live memories it supersedes.
+    // Per live memory, the positions of the live memories it supersedes (raw graph so AW5b
+    // supersede cycles cancel regardless of pin status; pin authority is enforced below).
     let mut supersedes: Vec<Vec<usize>> = Vec::with_capacity(live.len());
-    let mut contradictors: BTreeMap<Wording, Vec<String>> = BTreeMap::new();
     for m in &live {
         let targets = linked_wordings(loaded, &m.id, &m.supersedes)?;
         supersedes.push(
@@ -294,13 +294,6 @@ fn apply_revision_links(
                 .filter_map(|t| position.get(t).copied())
                 .collect(),
         );
-        for target in linked_wordings(loaded, &m.id, &m.contradicts)? {
-            let ids = contradictors.entry(target).or_default();
-            // A repeated link from one memory arrives back to back, so `last` catches it.
-            if ids.len() < MAX_CONTRADICTED_BY && ids.last() != Some(&m.id) {
-                ids.push(m.id.clone());
-            }
-        }
     }
     let component = strong_components(&supersedes);
     let mut hidden = vec![false; live.len()];
@@ -308,6 +301,20 @@ fn apply_revision_links(
         for &target in targets {
             if component[source] != component[target] {
                 hidden[target] |= live[source].pinned || !live[target].pinned;
+            }
+        }
+    }
+    let mut contradictors: BTreeMap<Wording, Vec<String>> = BTreeMap::new();
+    for (idx, m) in live.iter().enumerate() {
+        let targets = linked_wordings(loaded, &m.id, &m.contradicts)?;
+        if hidden[idx] {
+            continue;
+        }
+        for target in targets {
+            let ids = contradictors.entry(target).or_default();
+            // A repeated link from one memory arrives back to back, so `last` catches it.
+            if ids.len() < MAX_CONTRADICTED_BY && ids.last() != Some(&m.id) {
+                ids.push(m.id.clone());
             }
         }
     }
@@ -428,4 +435,85 @@ pub fn load_blocked_stories(
         );
     }
     Ok(out)
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "unit regression tests for INV-MEM-6 supersession SCC and contradiction filtering"
+)]
+mod tests {
+    use super::*;
+    use crate::contract::{MemoryKind, OutcomeCounts, VerificationStatus};
+
+    fn make_rev(
+        id: &str,
+        tag: u8,
+        pinned: bool,
+        supersedes: Vec<[u8; 32]>,
+        contradicts: Vec<[u8; 32]>,
+    ) -> StoredMemoryRev {
+        StoredMemoryRev {
+            rev: [tag; 32],
+            id: id.to_owned(),
+            kind: MemoryKind::Decision,
+            text_id: i64::from(tag),
+            text_hash: [tag.wrapping_add(100); 32],
+            text: format!("body for {id}"),
+            story: None,
+            archived: false,
+            pinned,
+            last_touch: 1_795_700_000,
+            origin: "admin".to_owned(),
+            verification_status: VerificationStatus::Unverified,
+            evidence: None,
+            supersedes: supersedes.into_iter().map(hex::encode).collect(),
+            contradicts: contradicts.into_iter().map(hex::encode).collect(),
+            scope_paths: Vec::new(),
+            title: None,
+            extra_evidence: Vec::new(),
+            draft: false,
+            expires_at: None,
+            session: None,
+            outcomes: OutcomeCounts::default(),
+            predicate: None,
+        }
+    }
+
+    #[test]
+    fn inv_mem_6_supersede_cycle_cancels_even_with_pinned_member() {
+        let rev_a = make_rev("A", 1, true, vec![[2u8; 32]], vec![]);
+        let rev_b = make_rev("B", 2, false, vec![[1u8; 32]], vec![]);
+        let loaded = BTreeMap::from([(rev_a.rev, rev_a.clone()), (rev_b.rev, rev_b.clone())]);
+        let survivors = apply_revision_links(&loaded, vec![rev_a, rev_b]).unwrap();
+        let ids: Vec<&str> = survivors.iter().map(|m| m.memory.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["A", "B"],
+            "AW5b supersede cycle must cancel regardless of pin status"
+        );
+    }
+
+    #[test]
+    fn inv_mem_6_superseded_memory_never_populates_contradicted_by() {
+        let rev_a = make_rev("A", 1, false, vec![[2u8; 32]], vec![]);
+        let rev_b = make_rev("B", 2, false, vec![], vec![[3u8; 32]]);
+        let rev_c = make_rev("C", 3, false, vec![], vec![]);
+        let loaded = BTreeMap::from([
+            (rev_a.rev, rev_a.clone()),
+            (rev_b.rev, rev_b.clone()),
+            (rev_c.rev, rev_c.clone()),
+        ]);
+        let survivors = apply_revision_links(&loaded, vec![rev_a, rev_b, rev_c]).unwrap();
+        let c = survivors
+            .iter()
+            .find(|m| m.memory.id == "C")
+            .expect("C must survive");
+        assert!(
+            c.contradicted_by.is_empty(),
+            "superseded memory B must not occupy C.contradicted_by: {:?}",
+            c.contradicted_by
+        );
+    }
 }

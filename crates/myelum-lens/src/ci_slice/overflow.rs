@@ -213,6 +213,11 @@ impl OverflowTracker {
             let gha = &mut self.gha;
             let anchors = &mut self.anchors;
             self.esc.finish_segment(|ch| {
+                if seg_prefix.len() + ch.len_utf8() <= OVERFLOW_SEG_PREFIX_BYTES
+                    && (!seg_prefix.is_empty() || !ch.is_whitespace())
+                {
+                    seg_prefix.push(ch);
+                }
                 seg_clean_tail.push(ch);
                 two_part.feed_char(ch, true);
                 if let Some(text) = gha.feed_char(ch)

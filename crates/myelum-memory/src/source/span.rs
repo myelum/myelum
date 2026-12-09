@@ -24,6 +24,20 @@ pub fn span_hashes_for(content: &[u8], symbols: &mut [CachedSymbolRow]) {
     if symbols.iter().all(|s| s.is_call) {
         return;
     }
+    let body = content.strip_suffix(b"\n").unwrap_or(content);
+    if !content.is_empty() && !body.contains(&b'\r') {
+        // LF-only fast path: any line range `first..=last` is already one contiguous slice with
+        // `\n` separators intact, letting SHA-256 hash the whole span in a single update call.
+        let ranges = lf_line_ranges(body);
+        for sym in symbols {
+            sym.span_hash = if sym.is_call {
+                None
+            } else {
+                hash_lf_range(body, &ranges, sym.first_line, sym.last_line)
+            };
+        }
+        return;
+    }
     let lines = split_normalized_lines(content);
     for sym in symbols {
         sym.span_hash = if sym.is_call {
@@ -32,6 +46,33 @@ pub fn span_hashes_for(content: &[u8], symbols: &mut [CachedSymbolRow]) {
             hash_line_slice(&lines, sym.first_line, sym.last_line)
         };
     }
+}
+
+fn lf_line_ranges(body: &[u8]) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::with_capacity(body.len() / 32 + 1);
+    let mut start = 0usize;
+    for (idx, &b) in body.iter().enumerate() {
+        if b == b'\n' {
+            ranges.push((start, idx));
+            start = idx + 1;
+        }
+    }
+    ranges.push((start, body.len()));
+    ranges
+}
+
+fn hash_lf_range(body: &[u8], ranges: &[(usize, usize)], first: u32, last: u32) -> Option<String> {
+    if first == 0 || last < first {
+        return None;
+    }
+    let start_idx = usize::try_from(first).ok()?.checked_sub(1)?;
+    let end_idx = usize::try_from(last).ok()?.checked_sub(1)?;
+    let &(byte_start, _) = ranges.get(start_idx)?;
+    let &(_, byte_end) = ranges.get(end_idx)?;
+    let mut hasher = Sha256::new();
+    hasher.update(SPAN_HASH_DOMAIN);
+    hasher.update(body.get(byte_start..byte_end)?);
+    Some(hex::encode(hasher.finalize()))
 }
 
 fn split_normalized_lines(content: &[u8]) -> Vec<&[u8]> {

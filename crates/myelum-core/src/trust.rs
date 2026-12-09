@@ -17,7 +17,7 @@ use serde::Serialize;
 use crate::config::MyelumConfig;
 use crate::config_load::read_bounded_config_bytes;
 use crate::config_toml::parse_config_toml_with_keys;
-use crate::egress_fs::normalize_lexical;
+use crate::egress_fs::{normalize_lexical, resolve_fs_aware};
 use crate::redact::{expand_tilde_with_env, scrub_home_paths};
 use crate::sha256::sha256_hex;
 use crate::trust_json::{parse_trust_store_json, serialize_trust_store_json};
@@ -154,8 +154,8 @@ pub fn revoke_trusted_config(
     config_path: &Path,
     store_path: &Path,
 ) -> Result<(PathBuf, bool), String> {
-    let resolved = match fs::canonicalize(config_path) {
-        Ok(canon) => canon,
+    let (resolved, lexical_fallback) = match fs::canonicalize(config_path) {
+        Ok(canon) => (canon, None),
         Err(_) => {
             let abs = if config_path.is_absolute() {
                 config_path.to_path_buf()
@@ -164,16 +164,30 @@ pub fn revoke_trusted_config(
                     .map_err(|err| format!("failed to read cwd: {err}"))?
                     .join(config_path)
             };
-            normalize_lexical(&abs)
+            let lexical = normalize_lexical(&abs);
+            let mut hops = 0usize;
+            let mut visited = Vec::new();
+            match resolve_fs_aware(&abs, 40, &mut hops, &mut visited) {
+                Ok(fs_resolved) if fs_resolved != lexical => (fs_resolved, Some(lexical)),
+                _ => (lexical, None),
+            }
         }
     };
     let key = path_to_store_key(&resolved)?;
     let mut entries = load_trust_store(store_path)?;
-    let existed = entries.remove(&key).is_some();
+    let mut matched_path = resolved;
+    let mut existed = entries.remove(&key).is_some();
+    if !existed && let Some(fallback) = lexical_fallback {
+        let fb_key = path_to_store_key(&fallback)?;
+        if entries.remove(&fb_key).is_some() {
+            existed = true;
+            matched_path = fallback;
+        }
+    }
     if existed {
         save_trust_store_atomic(store_path, &entries)?;
     }
-    Ok((resolved, existed))
+    Ok((matched_path, existed))
 }
 
 /// Inspect trust status and sensitive keys for `config_path` without modifying `store_path`.

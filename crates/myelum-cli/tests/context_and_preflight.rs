@@ -2371,3 +2371,144 @@ fn context_line_numbers_size_reruns_for_prefixes_and_keep_the_flag_in_lens_hints
         "{hints:?}"
     );
 }
+
+#[cfg(feature = "reflex")]
+#[test]
+fn preflight_screens_secret_brief_role_and_context_before_dialing_reflex() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    use std::thread;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().expect("addr").port();
+    listener.set_nonblocking(true).expect("nonblocking");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let (hits_bg, bodies_bg, stop_bg) = (Arc::clone(&hits), Arc::clone(&bodies), Arc::clone(&stop));
+
+    let srv = thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                thread::sleep(std::time::Duration::from_millis(5));
+                continue;
+            };
+            hits_bg.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 8192];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            if let Ok(mut guard) = bodies_bg.lock() {
+                guard.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+            }
+            let body = r#"{"choices":[{"message":{"content":"{\"selected\":[]}"}}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = make_data_dir(&tmp);
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join("src")).expect("mkdir src");
+    fs::write(repo.join("src/ok.rs"), "pub fn ok() -> u32 { 1 }\n").expect("write ok.rs");
+    assert!(
+        run_myelum(&repo, &data_dir, &["admin", "init"])
+            .status
+            .success()
+    );
+    assert!(
+        run_myelum(
+            &repo,
+            &data_dir,
+            &[
+                "remember",
+                "--kind",
+                "decision",
+                "--title",
+                "Screen preflight brief",
+                "--text",
+                "Never send brief secrets to reflex",
+            ],
+        )
+        .status
+        .success()
+    );
+
+    let cfg = tmp.path().join("myelum.toml");
+    fs::write(
+        &cfg,
+        format!(
+            "offline = false\n[reflex]\nenabled = true\nprovider = \"openai-compatible\"\nbase_url = \"http://127.0.0.1:{port}/v1\"\ndecision_model = \"local-model-v1\"\napi_key_env = \"MYELUM_TEST_BRIEF_SCREEN_KEY\"\ntimeout_ms = 2000\n"
+        ),
+    )
+    .expect("write cfg");
+    let cfg_str = cfg.to_str().expect("utf8 cfg");
+
+    let secret = "ghp_0123456789abcdef0123456789abcdef0123";
+    let cases: [Vec<String>; 3] = [
+        vec![
+            "preflight".into(),
+            "--brief".into(),
+            format!("debug auth failure with {secret}"),
+        ],
+        vec![
+            "preflight".into(),
+            "--brief".into(),
+            "check auth".into(),
+            "--role".into(),
+            secret.into(),
+        ],
+        vec![
+            "preflight".into(),
+            "--brief".into(),
+            "check auth".into(),
+            "--context".into(),
+            "postgres://admin:superSecret99@db:5432/app".into(),
+        ],
+    ];
+
+    for args in &cases {
+        let out = Command::new(myelum_bin())
+            .current_dir(&repo)
+            .args(["--config", cfg_str])
+            .args(args)
+            .env("ENGRAM_DATA_DIR", &data_dir)
+            .env("HOME", &data_dir)
+            .env("MYELUM_TEST_BRIEF_SCREEN_KEY", "mock-key-123")
+            .env_remove("DECIDE_OFFLINE")
+            .env_remove("ENGRAM_RERANK_OFFLINE")
+            .env_remove("MYELUM_OFFLINE")
+            .output()
+            .expect("run preflight");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stdout.contains(secret),
+            "secret leaked to stdout: {stdout}"
+        );
+        assert!(
+            !stderr.contains(secret),
+            "secret leaked to stderr: {stderr}"
+        );
+        let parsed = parse_json(&out);
+        assert_eq!(parsed["offline"], true, "{parsed}");
+        assert_eq!(parsed["sockets_dialed"], 0, "{parsed}");
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv.join();
+
+    let seen = bodies.lock().expect("lock bodies").join("\n");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "preflight MUST NOT dial reflex when brief/role/context contains secrets; bodies:\n{seen}"
+    );
+}

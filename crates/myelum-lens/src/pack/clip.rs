@@ -57,20 +57,12 @@ pub(crate) fn clip_block(
         text: String::new(),
         lost_lines: block.source_lines(),
     };
-    // A numbered pack splits on `\n` alone, as the gutter and `render` do, so every `\r` of a path
-    // or a source line is emitted and priced; and it counts every line of a header whose path
-    // holds newlines. Without `--line-numbers` both stay what they always were.
-    let numbered = pages.is_numbered();
-    let lines: Vec<&str> = if numbered {
-        let terminated = block.text.split_inclusive('\n');
-        terminated
-            .map(|line| line.strip_suffix('\n').unwrap_or(line))
-            .collect()
-    } else {
-        block.text.lines().collect()
-    };
+    // Always split on `\n` (matching `Gutter::verbatim` and `PackedBlock::render`) and count
+    // every line of a multi-line header regardless of `--line-numbers`, so trailing blank lines
+    // inside `first..=last` are priced accurately and a multi-line header is never split.
+    let lines: Vec<&str> = block.text.split('\n').collect();
     let total = lines.len();
-    let header = if numbered { header_lines(path) } else { 1 };
+    let header = header_lines(path);
     if total <= header || avail == 0 {
         return dropped;
     }
@@ -97,12 +89,9 @@ pub(crate) fn clip_block(
     } else {
         &[Tier::Counts, Tier::Bare]
     };
-    // Syntax analysis reads the unprefixed lines; only `prefix_len` prices the line numbers.
-    let cuts = if numbered {
-        CleanCuts::analyze(&analysis_lines(&lines, &block.gutter), language)
-    } else {
-        CleanCuts::analyze(&lines, language)
-    };
+    // Syntax analysis reads the unprefixed lines with multi-line header tails blanked out
+    // even in unnumbered mode; only `prefix_len` prices the line numbers.
+    let cuts = CleanCuts::analyze(&analysis_lines(&lines, &block.gutter, header), language);
     // Each tier keeps the longest syntax-clean prefix its marker leaves room for, and only counts
     // when it still has a marker at that final cut (the lines the cut drops pay for any longer
     // `read` page). The most informative tier wins unless it keeps no body line while a shorter
@@ -140,15 +129,15 @@ pub(crate) fn clip_block(
     Clipped { text, lost_lines }
 }
 
-/// The lines syntax analysis reads in a numbered pack: without `\r` terminators, and with the
-/// further lines of every multi-line location header blank, so a whole header reads as trivia and
-/// no cut ends on one. The gutter says which lines those are; the text is never searched.
-fn analysis_lines<'a>(lines: &[&'a str], gutter: &Gutter) -> Vec<&'a str> {
+/// The lines syntax analysis reads: without `\r` terminators, and with the further lines of
+/// every multi-line location header blank (both top-level `1..header` and any nested tails
+/// tracked by the gutter), so a whole header reads as trivia and no cut ends inside one.
+fn analysis_lines<'a>(lines: &[&'a str], gutter: &Gutter, header: usize) -> Vec<&'a str> {
     lines
         .iter()
         .enumerate()
         .map(|(idx, line)| {
-            if gutter.is_header_tail(idx) {
+            if (1..header).contains(&idx) || gutter.is_header_tail(idx) {
                 ""
             } else {
                 line.strip_suffix('\r').unwrap_or(line)
@@ -158,8 +147,8 @@ fn analysis_lines<'a>(lines: &[&'a str], gutter: &Gutter) -> Vec<&'a str> {
 }
 
 /// Largest line count `k` (whole header included, at least one line dropped) whose prefix plus a
-/// `tier` marker fits in `avail`. Both grow with `k`, so the first miss ends the scan; a tier
-/// with no marker for `k` (no `read` page can return the rest) is skipped altogether.
+/// `tier` marker fits in `avail`. Total emitted length grows strictly with `k`, so binary search
+/// finds the optimum in O(log N).
 fn longest_prefix(
     tier: Tier,
     cp: &str,
@@ -168,19 +157,36 @@ fn longest_prefix(
     body_total: usize,
     prov: Option<&Provenance<'_>>,
 ) -> Option<usize> {
-    let mut best = None;
-    // Lines before the body: the location header.
     let header = prefix_len.len() - body_total;
-    for k in header..prefix_len.len() {
-        let marker = marker_text(tier, cp, k - header, body_total, prov)?;
-        if prefix_len[k - 1]
+    let max_k = prefix_len.len().checked_sub(1)?;
+    if header > max_k {
+        return None;
+    }
+    let mut lo = header;
+    let mut hi = max_k;
+    let mut best = None;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let Some(marker) = marker_text(tier, cp, mid - header, body_total, prov) else {
+            if mid == header {
+                return None;
+            }
+            hi = mid - 1;
+            continue;
+        };
+        if prefix_len[mid - 1]
             .saturating_add(1)
             .saturating_add(marker.len())
-            > avail
+            <= avail
         {
-            break;
+            best = Some(mid);
+            lo = mid + 1;
+        } else {
+            if mid == header {
+                break;
+            }
+            hi = mid - 1;
         }
-        best = Some(k);
     }
     best
 }

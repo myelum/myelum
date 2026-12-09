@@ -1077,3 +1077,281 @@ fn hook_session_end_preserves_lease_state_file_on_busy_release_failure() {
         "claim must be released on retry: {active_after_retry}"
     );
 }
+
+#[cfg(feature = "reflex")]
+#[test]
+fn hook_preflight_screens_secret_prompt_and_file_path_before_outbound_http() {
+    use std::io::Read as _;
+    use std::net::TcpListener;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = make_data_dir(&tmp);
+    let repo = init_registered_repo(&tmp, &data_dir);
+    assert!(
+        run_myelum(
+            &repo,
+            &data_dir,
+            &[
+                "remember",
+                "--kind",
+                "finding",
+                "--title",
+                "Secret screening candidate",
+                "--text",
+                "Non-pinned candidate ensures reflex would dial when online",
+            ],
+        )
+        .status
+        .success()
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1");
+    let port = listener.local_addr().expect("local_addr").port();
+    listener.set_nonblocking(true).expect("nonblocking");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let seen_bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let (hits_srv, bodies_srv, stop_srv) = (
+        Arc::clone(&hits),
+        Arc::clone(&seen_bodies),
+        Arc::clone(&stop),
+    );
+    let srv = std::thread::spawn(move || {
+        while !stop_srv.load(Ordering::Relaxed) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                continue;
+            };
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 8192];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            if let Ok(mut guard) = bodies_srv.lock() {
+                guard.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+            }
+            let body = r#"{"choices":[{"message":{"content":"{}"}}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let cfg = tmp.path().join("myelum.toml");
+    fs::write(
+        &cfg,
+        format!(
+            "[reflex]\nenabled = true\nprovider = \"openai-compatible\"\nbase_url = \"http://127.0.0.1:{port}/v1\"\ndecision_model = \"test-model\"\ntimeout_ms = 1000\n"
+        ),
+    )
+    .expect("write config");
+
+    let secret = "ghp_0123456789abcdef0123456789abcdef0123";
+    // Case 1: Secret in prompt must not dial reflex.
+    let prompt_payload = json!({
+        "session_id": "sess-secret-prompt",
+        "cwd": repo,
+        "prompt": format!("debug token {secret} in auth"),
+    })
+    .to_string();
+    let out1 = run_hook(
+        &repo,
+        &data_dir,
+        &["--config", cfg.to_str().unwrap(), "hook", "preflight"],
+        &[("OPENROUTER_API_KEY", "sk-test-local-mock")],
+        prompt_payload.as_bytes(),
+    );
+    assert!(out1.status.success());
+
+    // Case 2: Secret in file_path must not dial reflex.
+    let path_payload = json!({
+        "session_id": "sess-secret-path",
+        "cwd": repo,
+        "tool_input": { "file_path": format!("src/{secret}.rs") },
+        "prompt": "review auth module",
+    })
+    .to_string();
+    let out2 = run_hook(
+        &repo,
+        &data_dir,
+        &["--config", cfg.to_str().unwrap(), "hook", "preflight"],
+        &[("OPENROUTER_API_KEY", "sk-test-local-mock")],
+        path_payload.as_bytes(),
+    );
+    assert!(out2.status.success());
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv.join();
+
+    let all_bodies = seen_bodies.lock().expect("bodies").join("\n");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "hook preflight MUST NOT dial reflex when prompt or file_path contains a secret; bodies:\n{all_bodies}"
+    );
+    assert!(
+        !all_bodies.contains(secret),
+        "secret leaked over HTTP:\n{all_bodies}"
+    );
+}
+
+#[cfg(feature = "reflex")]
+#[test]
+fn hook_preflight_loads_target_repo_config_and_trust_from_external_cwd() {
+    use std::io::Read as _;
+    use std::net::TcpListener;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = make_data_dir(&tmp);
+    let outside_cwd = tmp.path().join("outside");
+    fs::create_dir_all(&outside_cwd).expect("mkdir outside");
+
+    // Bind a local mock server; user-level ~/.config/myelum/config.toml enables online reflex!
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1");
+    let port = listener.local_addr().expect("local_addr").port();
+    listener.set_nonblocking(true).expect("nonblocking");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let (hits_srv, stop_srv) = (Arc::clone(&hits), Arc::clone(&stop));
+    let srv = std::thread::spawn(move || {
+        while !stop_srv.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    hits_srv.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    let body = r#"{"choices":[{"message":{"content":"{}"}}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // User config enables online reflex pointing at local mock server.
+    let user_cfg_dir = data_dir.join(".config/myelum");
+    fs::create_dir_all(&user_cfg_dir).expect("mkdir user config");
+    fs::write(
+        user_cfg_dir.join("config.toml"),
+        format!(
+            "offline = false\n[reflex]\nenabled = true\nprovider = \"openai-compatible\"\nbase_url = \"http://127.0.0.1:{port}/v1\"\ndecision_model = \"test-model\"\ntimeout_ms = 1000\n"
+        ),
+    )
+    .expect("write user config");
+
+    // Prepare target repo with non-pinned memory so reflex would dial unless blocked by repo config.
+    let repo = init_registered_repo(&tmp, &data_dir);
+    assert!(
+        run_myelum(
+            &repo,
+            &data_dir,
+            &[
+                "remember",
+                "--kind",
+                "finding",
+                "--title",
+                "Repo policy candidate",
+                "--text",
+                "Target repo myelum.toml must be honored from any external CWD",
+            ],
+        )
+        .status
+        .success()
+    );
+
+    let payload = json!({
+        "session_id": "sess-target-cfg",
+        "cwd": repo,
+        "prompt": "check target repo config enforcement",
+    })
+    .to_string();
+
+    // 1. Target repo sets `offline = true`.
+    fs::write(repo.join("myelum.toml"), "offline = true\n").expect("write offline repo toml");
+    let out_off = run_hook(
+        &outside_cwd,
+        &data_dir,
+        &["hook", "preflight"],
+        &[("OPENROUTER_API_KEY", "sk-test-local-mock")],
+        payload.as_bytes(),
+    );
+    assert!(out_off.status.success());
+    let ctx_off = parse_json(&out_off)["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("additionalContext")
+        .to_owned();
+    assert!(
+        ctx_off.contains("offline=true") && ctx_off.contains("sockets_dialed=0"),
+        "target repo offline=true was ignored from external CWD:\n{ctx_off}"
+    );
+
+    // 2. Target repo sets `[reflex] enabled = false`.
+    fs::write(repo.join("myelum.toml"), "[reflex]\nenabled = false\n")
+        .expect("write reflex disabled repo toml");
+    let out_dis = run_hook(
+        &outside_cwd,
+        &data_dir,
+        &["hook", "preflight"],
+        &[("OPENROUTER_API_KEY", "sk-test-local-mock")],
+        payload.as_bytes(),
+    );
+    assert!(out_dis.status.success());
+    let ctx_dis = parse_json(&out_dis)["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("additionalContext")
+        .to_owned();
+    assert!(
+        ctx_dis.contains("offline=true") && ctx_dis.contains("sockets_dialed=0"),
+        "target repo reflex.enabled=false was ignored from external CWD:\n{ctx_dis}"
+    );
+
+    // 3. Target repo sets UNTRUSTED sensitive `base_url`: must fail closed with 0 sockets dialed!
+    fs::write(
+        repo.join("myelum.toml"),
+        format!(
+            "[reflex]\nenabled = true\nprovider = \"openai-compatible\"\nbase_url = \"http://127.0.0.1:{port}/v1\"\n"
+        ),
+    )
+    .expect("write untrusted repo toml");
+    let out_untrusted = run_hook(
+        &outside_cwd,
+        &data_dir,
+        &["hook", "preflight"],
+        &[("OPENROUTER_API_KEY", "sk-test-local-mock")],
+        payload.as_bytes(),
+    );
+    assert!(out_untrusted.status.success());
+    let ctx_untrusted = parse_json(&out_untrusted)["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("additionalContext")
+        .to_owned();
+    assert!(
+        ctx_untrusted.contains("offline=true") && ctx_untrusted.contains("sockets_dialed=0"),
+        "untrusted target repo myelum.toml MUST fail closed on egress:\n{ctx_untrusted}"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv.join();
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "hook preflight dialed network despite target repo myelum.toml policy"
+    );
+}

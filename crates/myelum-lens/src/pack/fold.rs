@@ -9,9 +9,14 @@ pub(crate) use super::sig::{
 pub(crate) use super::trivia::{Trivia, extract_body_safety_comments};
 use super::{fold_js, fold_py, fold_rust};
 use std::{
-    collections::BTreeSet, fmt::Write as _, io, ops::ControlFlow, path::Path, time::Instant,
+    cell::RefCell, collections::BTreeSet, fmt::Write as _, io, ops::ControlFlow, path::Path,
+    time::Instant,
 };
 use tree_sitter::{Language, Node, ParseOptions, ParseState, Parser, Point, Tree};
+
+thread_local! {
+    static TS_PARSER: RefCell<Parser> = RefCell::new(Parser::new());
+}
 
 const MAX_FALLBACK_LINES: usize = 24;
 const MAX_FALLBACK_LINE_BYTES: usize = 160;
@@ -54,6 +59,10 @@ impl Lang {
             Self::Python => "python",
             Self::Unsupported => "text",
         }
+    }
+
+    pub(crate) fn has_grammar(self) -> bool {
+        self.ts_language().is_some()
     }
 
     fn ts_language(self) -> Option<Language> {
@@ -119,6 +128,8 @@ pub(crate) struct FoldedFile {
     pub found_symbols: BTreeSet<String>,
     /// Items a noted ladder plan folded or windowed in this render.
     pub folded_items: usize,
+    /// True when `fallback_fold` omitted or clipped lines on an unsupported/marker-only file.
+    pub fallback_truncated: bool,
 }
 
 /// A source file parsed once and rendered as often as the ladder needs.
@@ -138,26 +149,45 @@ impl Parsed {
     }
 }
 
-/// Parses `source` unless `mode` emits the file verbatim or the language has no grammar.
-pub(crate) fn parse_source(
+/// Parses `source` for an already-classified `language` when it has a tree-sitter grammar.
+pub(crate) fn parse_source_for_lang(
     display_path: &str,
-    path: &Path,
+    language: Lang,
     source: &str,
-    mode: FileMode<'_>,
     deadline: Instant,
 ) -> io::Result<Parsed> {
     check_deadline(deadline)?;
-    let language = Lang::from_path(path);
     let tree = match language.ts_language() {
-        Some(ts_lang) if !matches!(mode, FileMode::FullFile) => Some(parse_with_deadline(
+        Some(ts_lang) => Some(parse_with_deadline(
             display_path,
             source,
             &ts_lang,
             deadline,
         )?),
-        _ => None,
+        None => None,
     };
     Ok(Parsed { language, tree })
+}
+
+/// Renders a file verbatim without invoking tree-sitter.
+pub(crate) fn render_full_file(language: Lang, ctx: FoldCtx<'_>) -> io::Result<FoldedFile> {
+    check_deadline(ctx.deadline)?;
+    let (source, display_path) = (ctx.src, ctx.display_path);
+    let block = if source.is_empty() {
+        PackedBlock::target(format!("// {display_path} (empty)"))
+    } else {
+        let total_lines = ctx.aux.lines.line_count().max(1);
+        let body = source.strip_suffix('\n').unwrap_or(source);
+        let text = format_full_block(display_path, 1, total_lines, body);
+        PackedBlock::verbatim(text, 1, total_lines).numbered(ctx.aux.numbered, display_path)
+    };
+    Ok(FoldedFile {
+        language,
+        blocks: vec![block],
+        found_symbols: BTreeSet::new(),
+        folded_items: 0,
+        fallback_truncated: false,
+    })
 }
 
 /// Renders a parsed file under `ctx.mode`.
@@ -165,20 +195,7 @@ pub(crate) fn render_parsed(parsed: &Parsed, ctx: FoldCtx<'_>) -> io::Result<Fol
     check_deadline(ctx.deadline)?;
     let (language, source, display_path) = (parsed.language, ctx.src, ctx.display_path);
     if matches!(ctx.mode, FileMode::FullFile) {
-        let block = if source.is_empty() {
-            PackedBlock::target(format!("// {display_path} (empty)"))
-        } else {
-            let total_lines = source.lines().count().max(1);
-            let text =
-                format_full_block(display_path, 1, total_lines, source.trim_end_matches('\n'));
-            PackedBlock::verbatim(text, 1, total_lines).numbered(ctx.aux.numbered, display_path)
-        };
-        return Ok(FoldedFile {
-            language,
-            blocks: vec![block],
-            found_symbols: BTreeSet::new(),
-            folded_items: 0,
-        });
+        return render_full_file(language, ctx);
     }
     let Some(tree) = &parsed.tree else {
         if let FileMode::TargetSymbols(syms) = ctx.mode
@@ -212,6 +229,7 @@ pub(crate) fn render_parsed(parsed: &Parsed, ctx: FoldCtx<'_>) -> io::Result<Fol
         blocks,
         found_symbols,
         folded_items: ctx.aux.folded.get(),
+        fallback_truncated: false,
     })
 }
 
@@ -221,31 +239,37 @@ fn parse_with_deadline(
     ts_lang: &Language,
     deadline: Instant,
 ) -> io::Result<Tree> {
-    let mut parser = Parser::new();
-    parser
-        .set_language(ts_lang)
-        .map_err(|e| io::Error::other(format!("tree-sitter language error: {e}")))?;
-    let src_bytes = source.as_bytes();
-    let mut timed_out = false;
-    let mut progress = |_state: &ParseState| {
-        if Instant::now() >= deadline {
-            timed_out = true;
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
+    TS_PARSER.with(|cell| {
+        let mut parser = cell.borrow_mut();
+        parser.reset();
+        parser
+            .set_language(ts_lang)
+            .map_err(|e| io::Error::other(format!("tree-sitter language error: {e}")))?;
+        let src_bytes = source.as_bytes();
+        let mut timed_out = false;
+        let mut ticks = 0u32;
+        let mut progress = |_state: &ParseState| {
+            let check_now = ticks == 0 || ticks.is_multiple_of(64);
+            ticks = ticks.wrapping_add(1);
+            if check_now && Instant::now() >= deadline {
+                timed_out = true;
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        };
+        let opts = ParseOptions::new().progress_callback(&mut progress);
+        let mut read_cb = |byte: usize, _pos: Point| src_bytes.get(byte..).unwrap_or(&[]);
+        let tree = parser.parse_with_options(&mut read_cb, None, Some(opts));
+        if timed_out {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "pack timed out"));
         }
-    };
-    let opts = ParseOptions::new().progress_callback(&mut progress);
-    let mut read_cb = |byte: usize, _pos: Point| src_bytes.get(byte..).unwrap_or(&[]);
-    let tree = parser.parse_with_options(&mut read_cb, None, Some(opts));
-    if timed_out {
-        return Err(io::Error::new(io::ErrorKind::TimedOut, "pack timed out"));
-    }
-    tree.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("{display_path}: failed to parse source"),
-        )
+        tree.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{display_path}: failed to parse source"),
+            )
+        })
     })
 }
 
@@ -334,6 +358,7 @@ fn fallback_fold(ctx: FoldCtx<'_>, language: Lang) -> FoldedFile {
             blocks: Vec::new(),
             found_symbols: BTreeSet::new(),
             folded_items: 0,
+            fallback_truncated: false,
         };
     }
     let kept: Vec<&str> = all_lines
@@ -370,6 +395,7 @@ fn fallback_fold(ctx: FoldCtx<'_>, language: Lang) -> FoldedFile {
         ],
         found_symbols: BTreeSet::new(),
         folded_items: 0,
+        fallback_truncated: hidden > 0,
     }
 }
 

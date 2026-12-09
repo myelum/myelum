@@ -16,17 +16,18 @@ mod json_parse;
 mod noise;
 mod overflow;
 mod overflow_stream;
+mod retain;
 mod scanner;
 mod two_part;
 
 use crate::{capture::Limits, read::open_regular};
 use cargo_json::CargoFinal;
 use clap::{Args, ValueEnum};
-use envelope::{build_window, render_bounded_json, render_text};
+use envelope::{build_window, clip_retained_line, render_bounded_json, render_text};
 use hints::merge_hints;
 pub(crate) use io_stream::write_stdout_with_deadline;
 use io_stream::{scan_file, scan_stdin};
-use scanner::{Scanner, clip_retained_line};
+use scanner::Scanner;
 use std::{
     io,
     path::{Path, PathBuf},
@@ -377,7 +378,13 @@ fn merge_mixed_lines(
     combined.sort_by_key(|l| (l.line_no, l.seg_idx));
     let capped = combined.len() > 520;
     if capped {
+        combined.sort_by(|a, b| {
+            b.priority
+                .cmp(&a.priority)
+                .then_with(|| (a.line_no, a.seg_idx).cmp(&(b.line_no, b.seg_idx)))
+        });
         combined.truncate(520);
+        combined.sort_by_key(|l| (l.line_no, l.seg_idx));
     }
     (combined, already_overflowed || capped)
 }
@@ -575,5 +582,49 @@ mod tests {
             elapsed.as_millis() < 250,
             "unexpectedly slow even in unoptimized debug build: {elapsed:?}"
         );
+    }
+
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn prop_scanner_chunk_invariance_and_budget_bounds(
+            lines in proptest::collection::vec(
+                prop_oneof![
+                    Just("   Compiling dep v0.1.0 (/w/dep)".to_owned()),
+                    Just("error[E0308]: mismatched types".to_owned()),
+                    Just("  --> src/lib.rs:42:5".to_owned()),
+                    Just("warning: unused variable".to_owned()),
+                    Just("\x1b[31mFAIL [ 0.1s ] crate::t\x1b[0m".to_owned()),
+                    Just("{\"reason\":\"compiler-artifact\"}".to_owned()),
+                    "[a-zA-Z0-9 _:./-]{0,64}",
+                ],
+                0..40,
+            ),
+            split_step in 1usize..=64,
+        ) {
+            let joined = lines.join("\n") + "\n";
+            let bytes = joined.as_bytes();
+            let whole = slice_mem(bytes, DEFAULT_SLICE_LINES, DEFAULT_SLICE_BYTES);
+
+            let deadline = Instant::now() + std::time::Duration::from_secs(10);
+            let mut scanner = Scanner::new(MAX_STREAM_BYTES);
+            for chunk in bytes.chunks(split_step) {
+                scanner.feed_chunk(chunk, deadline).expect("feed");
+            }
+            let (chunked, _) = assemble_result(
+                scanner.into_output(),
+                DEFAULT_SLICE_LINES,
+                DEFAULT_SLICE_BYTES,
+            );
+
+            prop_assert_eq!(whole.outcome, chunked.outcome);
+            prop_assert_eq!(whole.window, chunked.window);
+            prop_assert_eq!(whole.stats.input_sha256, chunked.stats.input_sha256);
+            prop_assert!(chunked.stats.kept_lines <= DEFAULT_SLICE_LINES);
+            prop_assert!(chunked.stats.kept_bytes <= DEFAULT_SLICE_BYTES);
+        }
     }
 }

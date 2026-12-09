@@ -21,6 +21,9 @@ const TRUSTED_OPENROUTER_HOSTS: [&str; 2] = ["openrouter.ai", "api.openrouter.ai
 const TRUSTED_OPENAI_COMPAT_HOSTS: [&str; 3] =
     ["api.openai.com", "openrouter.ai", "api.openrouter.ai"];
 
+/// Trusted default Gemini hosts allowed without custom-gateway opt-in.
+const TRUSTED_GEMINI_HOSTS: [&str; 1] = ["generativelanguage.googleapis.com"];
+
 /// Backward-compatible wrapper returning `Some(path)` when a sentinel is found OR
 /// when an indeterminate filesystem error forces fail-closed zero-egress.
 pub fn find_no_egress_sentinel(start_dir: &Path) -> Option<PathBuf> {
@@ -48,107 +51,15 @@ impl ParsedUrl {
     }
 }
 
-/// Structurally parse an `http://` or `https://` URL without external dependencies.
+/// Structurally parse an `http://` or `https://` URL via `myelum-core`.
 pub fn parse_http_url(raw: &str) -> Result<ParsedUrl, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || c == '#' || c == '?')
-    {
-        return Err(format!("invalid base_url: {trimmed:?}"));
-    }
-    let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
-        ("https", r)
-    } else if let Some(r) = trimmed.strip_prefix("http://") {
-        ("http", r)
-    } else {
-        return Err(format!(
-            "base_url must start with https:// or http://, got {trimmed:?}"
-        ));
-    };
-
-    let authority_end = rest.find('/').unwrap_or(rest.len());
-    let authority = &rest[..authority_end];
-    if authority.is_empty() || authority.contains('@') {
-        return Err(format!(
-            "invalid base_url authority (empty or contains userinfo): {trimmed:?}"
-        ));
-    }
-
-    let (host, port) = parse_host_port(authority, trimmed)?;
+    let parsed = myelum_core::parse_http_url(raw)?;
     Ok(ParsedUrl {
-        scheme: scheme.to_owned(),
-        host: host.to_ascii_lowercase(),
-        port,
-        normalized: trimmed.to_owned(),
+        scheme: parsed.scheme,
+        host: parsed.host,
+        port: parsed.port,
+        normalized: parsed.normalized,
     })
-}
-
-fn parse_host_port<'a>(
-    authority: &'a str,
-    full_url: &str,
-) -> Result<(&'a str, Option<u16>), String> {
-    if let Some(after_open) = authority.strip_prefix('[') {
-        let Some(close_idx) = after_open.find(']') else {
-            return Err(format!("unclosed IPv6 host in base_url: {full_url:?}"));
-        };
-        let ipv6_inner = &after_open[..close_idx];
-        if ipv6_inner.is_empty()
-            || !ipv6_inner.contains(':')
-            || !ipv6_inner
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() || b == b':')
-        {
-            return Err(format!("invalid IPv6 host in base_url: {full_url:?}"));
-        }
-        let host = &authority[..=close_idx + 1];
-        let tail = &after_open[close_idx + 1..];
-        let port = parse_optional_port(tail, full_url)?;
-        return Ok((host, port));
-    }
-
-    let (host, port_tail) = match authority.split_once(':') {
-        Some((h, p)) => (h, Some(p)),
-        None => (authority, None),
-    };
-    if host.is_empty()
-        || !host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
-        || host.starts_with('.')
-        || host.ends_with('.')
-        || host.contains("..")
-    {
-        return Err(format!("invalid host in base_url: {full_url:?}"));
-    }
-    let port = match port_tail {
-        Some(p) => Some(parse_port_str(p, full_url)?),
-        None => None,
-    };
-    Ok((host, port))
-}
-
-fn parse_optional_port(tail: &str, full_url: &str) -> Result<Option<u16>, String> {
-    if tail.is_empty() {
-        return Ok(None);
-    }
-    let Some(port_str) = tail.strip_prefix(':') else {
-        return Err(format!(
-            "unexpected characters after IPv6 host: {full_url:?}"
-        ));
-    };
-    Ok(Some(parse_port_str(port_str, full_url)?))
-}
-
-fn parse_port_str(port_str: &str, full_url: &str) -> Result<u16, String> {
-    let port: u16 = port_str
-        .parse()
-        .map_err(|_| format!("invalid port in base_url: {full_url:?}"))?;
-    if port == 0 {
-        return Err(format!("port 0 is not valid in base_url: {full_url:?}"));
-    }
-    Ok(port)
 }
 
 /// Validate a base URL using the default strict policy (HTTPS + trusted OpenRouter host only).
@@ -164,8 +75,9 @@ pub fn validate_base_url_with_policy(raw: &str, allow_custom: bool) -> Result<St
     let parsed = parse_http_url(raw)?;
     if !allow_custom {
         if !parsed.is_trusted_openrouter() {
+            let safe = myelum_core::sanitize_url_for_display(raw);
             return Err(format!(
-                "untrusted base_url {raw:?}: default policy permits only https://openrouter.ai \
+                "untrusted base_url {safe:?}: default policy permits only https://openrouter.ai \
                  (set {DECIDE_ALLOW_CUSTOM_BASE_URL_ENV}=1 or --allow-custom-base-url to opt into a custom gateway)"
             ));
         }
@@ -173,8 +85,9 @@ pub fn validate_base_url_with_policy(raw: &str, allow_custom: bool) -> Result<St
     }
 
     if parsed.scheme == "http" && !parsed.is_loopback() {
+        let safe = myelum_core::sanitize_url_for_display(raw);
         return Err(format!(
-            "plaintext http:// base_url {raw:?} is permitted only for loopback hosts \
+            "plaintext http:// base_url {safe:?} is permitted only for loopback hosts \
              (127.0.0.1, localhost, [::1]); use https:// for remote custom gateways"
         ));
     }
@@ -210,8 +123,9 @@ pub fn validate_openai_compat_base_url(raw: &str, allow_custom: bool) -> Result<
     let parsed = parse_http_url(raw)?;
     if parsed.scheme == "http" {
         if !parsed.is_loopback() {
+            let safe = myelum_core::sanitize_url_for_display(raw);
             return Err(format!(
-                "plaintext http:// base_url {raw:?} is permitted only for loopback hosts \
+                "plaintext http:// base_url {safe:?} is permitted only for loopback hosts \
                  (127.0.0.1, localhost, [::1]); use https:// for remote custom gateways"
             ));
         }
@@ -220,11 +134,45 @@ pub fn validate_openai_compat_base_url(raw: &str, allow_custom: bool) -> Result<
     if parsed.is_loopback() || is_trusted_openai_compat_host(&parsed.host) || allow_custom {
         return Ok(parsed.normalized);
     }
+    let safe = myelum_core::sanitize_url_for_display(raw);
     Err(format!(
-        "untrusted base_url {raw:?}: openai-compatible default policy permits https://api.openai.com, \
+        "untrusted base_url {safe:?}: openai-compatible default policy permits https://api.openai.com, \
          https://openrouter.ai, and strict loopback hosts (set allow_custom_base_url = true, \
          {DECIDE_ALLOW_CUSTOM_BASE_URL_ENV}=1, or --allow-custom-base-url to opt into a custom HTTPS gateway)"
     ))
+}
+
+/// Return `true` when `host` is a default trusted Gemini host.
+pub fn is_trusted_gemini_host(host: &str) -> bool {
+    TRUSTED_GEMINI_HOSTS
+        .iter()
+        .any(|trusted| host.eq_ignore_ascii_case(trusted))
+}
+
+/// Validate a base URL for `Provider::Gemini`:
+/// - Always rejects credentials (`@`), invalid schemes, malformed IPv6, and non-loopback `http://`.
+/// - Without `allow_custom`: permits only `https://generativelanguage.googleapis.com`.
+/// - With `allow_custom`: permits custom `https://` gateways and local loopback `http://`.
+pub fn validate_gemini_base_url(raw: &str, allow_custom: bool) -> Result<String, String> {
+    let parsed = parse_http_url(raw)?;
+    if !allow_custom {
+        if parsed.scheme != "https" || !is_trusted_gemini_host(&parsed.host) {
+            let safe = myelum_core::sanitize_url_for_display(raw);
+            return Err(format!(
+                "untrusted gemini base_url {safe:?}: default policy permits only https://generativelanguage.googleapis.com \
+                 (set {DECIDE_ALLOW_CUSTOM_BASE_URL_ENV}=1 or --allow-custom-base-url to opt into a custom gateway)"
+            ));
+        }
+        return Ok(parsed.normalized);
+    }
+    if parsed.scheme == "http" && !parsed.is_loopback() {
+        let safe = myelum_core::sanitize_url_for_display(raw);
+        return Err(format!(
+            "plaintext http:// base_url {safe:?} is permitted only for loopback hosts \
+             (127.0.0.1, localhost, [::1]); use https:// for remote custom gateways"
+        ));
+    }
+    Ok(parsed.normalized)
 }
 
 /// Return `true` when `host` is a local loopback address (`127.0.0.1`, `localhost`, `[::1]`).

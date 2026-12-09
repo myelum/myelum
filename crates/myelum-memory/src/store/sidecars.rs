@@ -375,6 +375,22 @@ impl SidecarConnection {
     }
     /// Closes the underlying SQLite connection immediately, returning whether it had to leak.
     pub(crate) fn close_now(&mut self) -> WritableCloseOutcome {
+        self.close_now_with_restore(|db, limit| match limit {
+            Some(limit) => {
+                keep_sidecars_until(db, limit.min(Instant::now() + Duration::from_millis(250)));
+            }
+            None => {
+                keep_sidecars(db);
+            }
+        })
+    }
+
+    /// Closes the underlying SQLite connection under `<db>.close.lock` (`LOCK_EX`), delegating
+    /// post-close WAL sidecar restoration to `restore_fn` while the exclusive fence is held.
+    pub(crate) fn close_now_with_restore<R>(&mut self, restore_fn: R) -> WritableCloseOutcome
+    where
+        R: FnOnce(&Path, Option<Instant>),
+    {
         let Some(conn) = self.conn.take() else {
             return WritableCloseOutcome::ClosedUnderLock;
         };
@@ -382,23 +398,18 @@ impl SidecarConnection {
             drop(conn);
             return WritableCloseOutcome::ClosedUnderLock;
         };
-        // Best effort: a failed restore warns once on its own and never fails the close.
         let outcome = match fence.close_deadline {
             Some(limit) => close_writable_connection(
                 conn,
                 &fence.db,
                 || lock_exclusive_until(&fence.lock_file, limit),
-                |db| {
-                    keep_sidecars_until(db, limit.min(Instant::now() + Duration::from_millis(250)));
-                },
+                |db| restore_fn(db, Some(limit)),
             ),
             None => close_writable_connection(
                 conn,
                 &fence.db,
                 || fence.lock_file.lock(),
-                |db| {
-                    keep_sidecars(db);
-                },
+                |db| restore_fn(db, None),
             ),
         };
         if outcome == WritableCloseOutcome::ClosedUnderLock {

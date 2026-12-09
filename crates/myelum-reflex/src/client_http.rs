@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use crate::config::{Config, Provider, effective_api_key_env_for_url};
 use crate::egress::{
     DECIDE_CUSTOM_API_KEY_ENV, is_custom_gateway_url, validate_base_url_with_policy,
-    validate_openai_compat_base_url,
+    validate_gemini_base_url, validate_openai_compat_base_url,
 };
 use crate::openai_compat::{
     build_decision_chat_payload, derive_openai_compat_chat_url, parse_decision_chat_response,
@@ -158,6 +158,7 @@ pub(crate) fn resolve_validated_target_url(
                 validate_base_url_with_policy(&u, allow_custom)?;
                 Ok(u)
             } else {
+                validate_gemini_base_url(gemini_url, allow_custom)?;
                 Ok(gemini_url.to_owned())
             }
         }

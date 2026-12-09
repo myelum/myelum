@@ -318,7 +318,9 @@ fn open_and_check_inner(
     // `synchronous` is per connection, never stored in the file. The cache is derived data that
     // a rebuild restores, so a writable handle runs at NORMAL: WAL commits skip their fsync.
     let pragmas = match close_lock {
-        Some(_) => "PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL;",
+        Some(_) => {
+            "PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL; PRAGMA cache_size = -16384; PRAGMA temp_store = MEMORY;"
+        }
         None => "PRAGMA foreign_keys = ON;",
     };
     let conn = match close_lock {

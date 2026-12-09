@@ -420,4 +420,67 @@ mod tests {
             assert!(packet.text.contains("truncated"), "{}", packet.text);
         }
     }
+
+    mod proptests {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn multiline_text() -> impl Strategy<Value = String> {
+            prop::collection::vec("[a-zA-Z0-9_ :;()./-]{1,40}", 0..12)
+                .prop_map(|lines| lines.join("\n"))
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(128))]
+
+            #[test]
+            fn prop_assemble_enforces_hard_budget_and_ledger_accounting(
+                pinned in multiline_text(),
+                skel in multiline_text(),
+                code in multiline_text(),
+                hot in multiline_text(),
+                blast in multiline_text(),
+                requested in 4usize..=512,
+                code_trunc in any::<bool>(),
+            ) {
+                let prelude = render_prelude(&pinned, &skel);
+                let sections = Sections {
+                    pinned: Section { text: pinned, cap: requested, ..Section::default() },
+                    skeletons: Section { text: skel, cap: requested, ..Section::default() },
+                    code: Section {
+                        text: code,
+                        cap: requested,
+                        truncated: code_trunc,
+                        budget_clipped: code_trunc,
+                    },
+                    hot: Section { text: hot, cap: requested, ..Section::default() },
+                    blast: Section { text: blast, cap: requested, ..Section::default() },
+                };
+                let packet = assemble(prelude, sections, requested);
+                let emitted = estimate_tokens(&packet.text);
+                prop_assert!(
+                    emitted <= requested,
+                    "emitted {emitted} > requested {requested}:\n{}",
+                    packet.text
+                );
+                let ledger = packet.ledger_json();
+                let reported_emitted = ledger["emitted_tokens"].as_u64().unwrap_or(u64::MAX) as usize;
+                let headroom = ledger["headroom_tokens"].as_u64().unwrap_or(u64::MAX) as usize;
+                prop_assert_eq!(reported_emitted, emitted);
+                prop_assert_eq!(reported_emitted + headroom, requested);
+                let mut sum_used = 0usize;
+                for key in ["pinned_memories", "code_skeletons", "packed_code", "hot_memories", "blast_radius"] {
+                    let sec = &ledger["sections"][key];
+                    let used = sec["used"].as_u64().unwrap_or(u64::MAX) as usize;
+                    sum_used += used;
+                }
+                let framing = ledger["sections"]["framing_overhead"]["used"].as_u64().unwrap_or(u64::MAX) as usize;
+                prop_assert!(sum_used <= reported_emitted);
+                prop_assert_eq!(sum_used + framing, reported_emitted);
+                if packet.truncated() {
+                    prop_assert!(!packet.text.is_empty(), "truncated packet must stay visibly marked");
+                }
+            }
+        }
+    }
 }

@@ -39,6 +39,34 @@ pub(crate) fn classify_git_marker(git_marker: &Path, meta: &fs::Metadata) -> Git
     GitMarkerKind::Error("unexpected .git entry type".to_owned())
 }
 
+/// Resolve parent repository root(s) referenced by a symlinked `.git` directory.
+pub(crate) fn resolve_git_symlink_dir_parent_roots(
+    worktree_dir: &Path,
+    git_symlink: &Path,
+    max_hops: usize,
+) -> Result<Vec<PathBuf>, (PathBuf, String)> {
+    let raw_target = fs::read_link(git_symlink).map_err(|err| {
+        (
+            git_symlink.to_path_buf(),
+            format!("read_link failed: {err}"),
+        )
+    })?;
+    if raw_target.as_os_str().is_empty() {
+        return Err((
+            git_symlink.to_path_buf(),
+            "malformed .git symlink (empty target)".to_owned(),
+        ));
+    }
+    let target_candidate = join_if_relative(worktree_dir, &raw_target);
+    resolve_gitdir_parent_roots(
+        worktree_dir,
+        git_symlink,
+        &target_candidate,
+        "git symlink",
+        max_hops.saturating_sub(1),
+    )
+}
+
 /// Resolve parent repository root(s) referenced by a `.git` worktree or submodule pointer file.
 pub(crate) fn resolve_git_pointer_parent_roots(
     worktree_dir: &Path,
@@ -61,13 +89,29 @@ pub(crate) fn resolve_git_pointer_parent_roots(
     }
 
     let gitdir_candidate = join_if_relative(worktree_dir, Path::new(raw_gitdir));
-    let lexical_gitdir = normalize_lexical(&gitdir_candidate);
-    let (gitdir, gitdir_visited) = verify_git_pointer_dir(&gitdir_candidate, "gitdir", max_hops)?;
+    resolve_gitdir_parent_roots(
+        worktree_dir,
+        git_file,
+        &gitdir_candidate,
+        "gitdir",
+        max_hops,
+    )
+}
+
+fn resolve_gitdir_parent_roots(
+    worktree_dir: &Path,
+    git_marker: &Path,
+    gitdir_candidate: &Path,
+    label: &str,
+    max_hops: usize,
+) -> Result<Vec<PathBuf>, (PathBuf, String)> {
+    let lexical_gitdir = normalize_lexical(gitdir_candidate);
+    let (gitdir, gitdir_visited) = verify_git_pointer_dir(gitdir_candidate, label, max_hops)?;
     let canon_worktree = fs::canonicalize(worktree_dir).ok();
     if canon_worktree.as_deref() == Some(gitdir.as_path()) {
         return Err((
-            git_file.to_path_buf(),
-            "cyclic .git pointer (gitdir targets worktree itself)".to_owned(),
+            git_marker.to_path_buf(),
+            format!("cyclic .git marker ({label} targets worktree itself)"),
         ));
     }
 
@@ -83,15 +127,32 @@ pub(crate) fn resolve_git_pointer_parent_roots(
         && canon_worktree.as_deref() == Some(common.as_path())
     {
         return Err((
-            git_file.to_path_buf(),
-            "cyclic .git pointer (commondir targets worktree itself)".to_owned(),
+            git_marker.to_path_buf(),
+            "cyclic .git marker (commondir targets worktree itself)".to_owned(),
         ));
+    }
+    if common_dir.is_none() {
+        let mut wt_roots = Vec::new();
+        let _ = collect_core_worktree_parent(&gitdir, max_hops, &mut wt_roots)?;
+        for root in wt_roots {
+            if canon_worktree
+                .as_deref()
+                .is_none_or(|cw| fs::canonicalize(&root).ok().as_deref() != Some(cw))
+            {
+                push_unique(&mut roots, root);
+            }
+        }
     }
     collect_dot_git_ancestor_roots(&lexical_gitdir, &mut roots);
     for visited in &gitdir_visited {
         collect_dot_git_ancestor_roots(visited, &mut roots);
     }
     let canonical_had_dot_git = collect_dot_git_ancestor_roots(&gitdir, &mut roots);
+    if let Some(ref common) = common_dir
+        && !collect_dot_git_ancestor_roots(common, &mut roots)
+    {
+        push_unique(&mut roots, common.clone());
+    }
     if roots.is_empty() || (common_dir.is_none() && !canonical_had_dot_git) {
         push_unique(&mut roots, gitdir);
     }

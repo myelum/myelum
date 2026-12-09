@@ -1,6 +1,7 @@
 //! Safe home-directory path redaction and tilde expansion.
 
 use std::fs;
+use std::net::Ipv6Addr;
 use std::path::{Path, PathBuf};
 
 fn resolve_home_dir<F>(env_lookup: F) -> Option<String>
@@ -121,31 +122,44 @@ fn replace_path_prefix(text: &str, prefix: &str) -> String {
     let mut rest = text;
     while let Some(idx) = rest.find(prefix) {
         out.push_str(&rest[..idx]);
+        let before_ok = out.ends_with("://")
+            || out.chars().next_back().is_none_or(|c| {
+                matches!(
+                    c,
+                    ' ' | '\t'
+                        | '\n'
+                        | '\r'
+                        | '"'
+                        | '\''
+                        | '`'
+                        | ','
+                        | ';'
+                        | ':'
+                        | '='
+                        | '('
+                        | '['
+                        | '{'
+                        | '<'
+                )
+            });
         let after = &rest[idx + prefix.len()..];
-        let at_boundary = after.chars().next().is_none_or(|c| {
-            matches!(
-                c,
-                '/' | '\\'
-                    | ':'
-                    | ' '
-                    | '\t'
-                    | '\n'
-                    | '\r'
-                    | '"'
-                    | '\''
-                    | ','
-                    | ';'
-                    | ')'
-                    | ']'
-                    | '}'
-            )
+        let at_boundary = after.chars().next().is_none_or(|c| match c {
+            '.' => after[1..]
+                .chars()
+                .next()
+                .is_none_or(|n| !n.is_alphanumeric()),
+            '/' | '\\' | ':' | ' ' | '\t' | '\n' | '\r' | '"' | '\'' | '`' | ',' | ';' | ')'
+            | ']' | '}' | '>' | '?' | '!' => true,
+            _ => false,
         });
-        if at_boundary {
+        if before_ok && at_boundary {
             out.push('~');
+            rest = after;
         } else {
-            out.push_str(prefix);
+            let step = rest[idx..].chars().next().map_or(1, char::len_utf8);
+            out.push_str(&rest[idx..idx + step]);
+            rest = &rest[idx + step..];
         }
-        rest = after;
     }
     out.push_str(rest);
     out
@@ -215,15 +229,16 @@ pub fn sanitize_url_for_display(raw: &str) -> String {
     format!("{scheme}://{host_port}/<redacted>")
 }
 
-/// Sanitize every embedded `http://` or `https://` URL token inside a diagnostic text string.
+/// Sanitize every embedded URL or credential URI token inside a diagnostic text string.
 #[must_use]
 pub fn sanitize_urls_in_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(idx) = find_next_http_scheme(rest) {
+    while let Some((idx, scheme_len)) = find_next_url_scheme(rest) {
         out.push_str(rest.get(..idx).unwrap_or(""));
+        let opened_quote = out.chars().next_back().filter(|c| *c == '"' || *c == '\'');
         let after_start = rest.get(idx..).unwrap_or("");
-        let end = find_url_token_end(after_start);
+        let end = find_url_token_end(after_start, scheme_len, opened_quote);
         let token = after_start.get(..end).unwrap_or("");
         out.push_str(&sanitize_url_for_display(token));
         rest = after_start.get(end..).unwrap_or("");
@@ -240,10 +255,7 @@ fn is_safe_host_port(host_port: &str) -> bool {
         let Some((ipv6, tail)) = after_open.split_once(']') else {
             return false;
         };
-        if ipv6.is_empty()
-            || !ipv6.contains(':')
-            || !ipv6.bytes().all(|b| b.is_ascii_hexdigit() || b == b':')
-        {
+        if ipv6.parse::<Ipv6Addr>().is_err() {
             return false;
         }
         return tail.is_empty()
@@ -265,20 +277,23 @@ fn is_safe_host_port(host_port: &str) -> bool {
     port_opt.is_none_or(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn find_url_token_end(after_start: &str) -> usize {
-    let scheme_len = if after_start
-        .get(..8)
-        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
-    {
-        8
-    } else {
-        7
-    };
+fn find_url_token_end(after_start: &str, scheme_len: usize, opened_quote: Option<char>) -> usize {
     let mut raw_end = after_start.len();
-    for (rel_idx, ch) in after_start.get(scheme_len..).unwrap_or("").char_indices() {
-        if ch.is_whitespace() || matches!(ch, '"' | '\'') {
+    let tail = after_start.get(scheme_len..).unwrap_or("");
+    for (rel_idx, ch) in tail.char_indices() {
+        if ch.is_whitespace() {
             raw_end = scheme_len + rel_idx;
             break;
+        }
+        if ch == '"' || ch == '\'' {
+            let after_quote = &tail[rel_idx + 1..];
+            let next_word = after_quote.split(char::is_whitespace).next().unwrap_or("");
+            let before_slash = next_word.split('/').next().unwrap_or("");
+            let inside_userinfo = before_slash.contains('@');
+            if !inside_userinfo && (ch == '"' || opened_quote == Some('\'')) {
+                raw_end = scheme_len + rel_idx;
+                break;
+            }
         }
     }
     trim_trailing_delimiters(after_start, scheme_len, raw_end)
@@ -314,18 +329,35 @@ fn trim_trailing_delimiters(text: &str, min_end: usize, mut end: usize) -> usize
     end
 }
 
-fn find_next_http_scheme(text: &str) -> Option<usize> {
+const REDACTED_URL_SCHEMES: [&str; 13] = [
+    "https://",
+    "http://",
+    "postgresql://",
+    "postgres://",
+    "mongodb+srv://",
+    "mongodb://",
+    "rediss://",
+    "redis://",
+    "mysql://",
+    "amqps://",
+    "amqp://",
+    "ftps://",
+    "ftp://",
+];
+
+fn find_next_url_scheme(text: &str) -> Option<(usize, usize)> {
     let bytes = text.as_bytes();
     for i in 0..bytes.len() {
-        if let Some(slice) = text.get(i..)
-            && (slice
-                .get(..8)
-                .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
-                || slice
-                    .get(..7)
-                    .is_some_and(|p| p.eq_ignore_ascii_case("http://")))
-        {
-            return Some(i);
+        let Some(slice) = text.get(i..) else {
+            continue;
+        };
+        for scheme in REDACTED_URL_SCHEMES {
+            if slice
+                .get(..scheme.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(scheme))
+            {
+                return Some((i, scheme.len()));
+            }
         }
     }
     None

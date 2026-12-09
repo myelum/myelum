@@ -24,6 +24,7 @@ enum EscState {
 pub(crate) struct EscFilter {
     state: EscState,
     esc_bytes: usize,
+    esc_buf: Vec<u8>,
     utf8_buf: [u8; 4],
     utf8_len: u8,
     utf8_exp: u8,
@@ -36,6 +37,7 @@ impl EscFilter {
     pub(crate) fn reset_segment(&mut self) {
         self.state = EscState::Normal;
         self.esc_bytes = 0;
+        self.esc_buf.clear();
         self.utf8_len = 0;
         self.utf8_exp = 0;
     }
@@ -50,12 +52,18 @@ impl EscFilter {
     }
 
     pub(crate) fn finish_segment(&mut self, mut on_char: impl FnMut(char)) {
-        self.flush_incomplete_utf8(&mut on_char);
-        if !matches!(self.state, EscState::Normal) {
+        // Replay buffered in-flight CSI/OSC payload bytes when a segment ends mid-escape
+        // so unterminated escapes (e.g. `\x1b]0;error[E0308]`) never swallow failure anchors.
+        while !matches!(self.state, EscState::Normal) {
             self.malformed_escape = true;
             self.state = EscState::Normal;
             self.esc_bytes = 0;
+            let pending = std::mem::take(&mut self.esc_buf);
+            for b in pending {
+                self.feed_byte_inner(b, &mut on_char);
+            }
         }
+        self.flush_incomplete_utf8(&mut on_char);
     }
 
     fn flush_incomplete_utf8(&mut self, on_char: &mut impl FnMut(char)) {
@@ -113,20 +121,35 @@ impl EscFilter {
         }
     }
 
+    fn replay_esc_buf(&mut self, on_char: &mut impl FnMut(char)) {
+        if self.esc_buf.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.esc_buf);
+        for b in pending {
+            self.feed_byte_inner(b, on_char);
+        }
+    }
+
     pub(crate) fn feed_byte(&mut self, b: u8, mut on_char: impl FnMut(char)) {
-        for _ in 0..2 {
+        self.feed_byte_inner(b, &mut on_char);
+    }
+
+    fn feed_byte_inner(&mut self, b: u8, on_char: &mut impl FnMut(char)) {
+        for _ in 0..3 {
             match self.state {
                 EscState::Normal => {
                     if b == 0x1b {
-                        self.flush_incomplete_utf8(&mut on_char);
+                        self.flush_incomplete_utf8(on_char);
                         self.had_ansi = true;
                         self.state = EscState::Esc;
                         self.esc_bytes = 1;
+                        self.esc_buf.clear();
                     } else if (b < 0x20 && b != b'\t') || b == 0x7f {
-                        self.flush_incomplete_utf8(&mut on_char);
+                        self.flush_incomplete_utf8(on_char);
                         self.stripped_control = true;
                     } else {
-                        self.push_utf8_byte(b, &mut on_char);
+                        self.push_utf8_byte(b, on_char);
                     }
                     return;
                 }
@@ -148,12 +171,14 @@ impl EscFilter {
                             || matches!(c, b'=' | b'>' | b'7' | b'8') =>
                         {
                             self.esc_bytes = 0;
+                            self.esc_buf.clear();
                             EscState::Normal
                         }
                         _ => {
                             self.malformed_escape = true;
                             self.state = EscState::Normal;
                             self.esc_bytes = 0;
+                            self.esc_buf.clear();
                             continue;
                         }
                     };
@@ -163,9 +188,11 @@ impl EscFilter {
                     if is_csi_final(b) {
                         self.state = EscState::Normal;
                         self.esc_bytes = 0;
+                        self.esc_buf.clear();
                         return;
                     }
                     if (0x20..=0x3f).contains(&b) && len < 62 {
+                        self.esc_buf.push(b);
                         self.state = EscState::Csi(len + 1);
                         self.esc_bytes += 1;
                         return;
@@ -173,14 +200,17 @@ impl EscFilter {
                     self.malformed_escape = true;
                     self.state = EscState::Normal;
                     self.esc_bytes = 0;
+                    self.replay_esc_buf(on_char);
                 }
                 EscState::Osc(len, prev_c2) => {
                     if b == 0x07 {
                         self.state = EscState::Normal;
                         self.esc_bytes = 0;
+                        self.esc_buf.clear();
                         return;
                     }
                     if b == 0x1b {
+                        self.esc_buf.push(b);
                         self.state = EscState::OscEsc;
                         self.esc_bytes += 1;
                         return;
@@ -190,11 +220,9 @@ impl EscFilter {
                         self.malformed_escape = true;
                         self.state = EscState::Normal;
                         self.esc_bytes = 0;
-                        if is_c1 {
-                            self.stripped_control = true;
-                            return;
-                        }
+                        self.replay_esc_buf(on_char);
                     } else {
+                        self.esc_buf.push(b);
                         self.state = EscState::Osc(len + 1, b == 0xC2);
                         self.esc_bytes += 1;
                         return;
@@ -204,13 +232,16 @@ impl EscFilter {
                     self.state = EscState::Normal;
                     self.esc_bytes = 0;
                     if b == b'\\' {
+                        self.esc_buf.clear();
                         return;
                     }
                     self.malformed_escape = true;
+                    self.replay_esc_buf(on_char);
                 }
                 EscState::Charset => {
                     self.state = EscState::Normal;
                     self.esc_bytes = 0;
+                    self.esc_buf.clear();
                     if (0x20..=0x7e).contains(&b) {
                         return;
                     }
@@ -459,6 +490,58 @@ mod tests {
         assert_eq!(
             run_gha(b"Process completed with exit code Process completed with exit code 2."),
             vec!["Process completed with exit code 2."]
+        );
+    }
+
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(128))]
+
+        #[test]
+        fn prop_esc_filter_never_swallows_error_after_unterminated_osc_or_csi(
+            osc in any::<bool>(),
+            prefix in "[0-9a-zA-Z ;:=_-]{0,80}",
+        ) {
+            let mut input = Vec::new();
+            input.extend_from_slice(if osc { b"\x1b]" } else { b"\x1b[" });
+            input.extend_from_slice(prefix.as_bytes());
+            input.extend_from_slice(b" error[E0308]: mismatched types");
+            let mut esc = EscFilter::default();
+            let mut out = String::new();
+            for &b in &input {
+                esc.feed_byte(b, |ch| out.push(ch));
+            }
+            esc.finish_segment(|ch| out.push(ch));
+            // Unless CSI terminated cleanly inside `prefix`, the trailing error must survive.
+            let csi_terminated_inside = !osc
+                && prefix.bytes().take(62).any(is_csi_final)
+                && prefix
+                    .bytes()
+                    .take_while(|&b| !is_csi_final(b))
+                    .all(|b| (0x20..=0x3f).contains(&b));
+            if !csi_terminated_inside {
+                prop_assert!(
+                    out.contains("error[E0308]: mismatched types"),
+                    "swallowed error on input={:?}, out={:?}",
+                    input,
+                    out
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn esc_filter_preserves_byte_after_unterminated_osc_esc_non_backslash() {
+        let mut esc = EscFilter::default();
+        let mut out = String::new();
+        for &b in b"\x1b]foo\x1berror[E0308]: bad" {
+            esc.feed_byte(b, |ch| out.push(ch));
+        }
+        esc.finish_segment(|ch| out.push(ch));
+        assert!(
+            out.contains("error[E0308]: bad"),
+            "dropped 'e' after OscEsc->Esc->Normal transition: out={out:?}"
         );
     }
 }

@@ -11,11 +11,11 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use crate::contract::{DomainError, ErrorCode, SkippedCounts, limits};
-pub(crate) use crate::source::policy::EXCLUDED_DIRS;
 pub use crate::source::policy::{
     IgnoreDecision, RepoIgnoreCache, SourceLanguage, is_excluded_relative_path,
     is_ignored_by_repo_policy, language_for_path,
 };
+pub(crate) use crate::source::policy::{MAX_IGNORE_FILE_BYTES, is_excluded_dir_name};
 #[cfg(not(unix))]
 use crate::store::path_fs_identity;
 #[cfg(not(unix))]

@@ -20,6 +20,8 @@ pub(crate) struct PackedSection {
     pub raw_bytes: usize,
     pub blocks: Vec<PackedBlock>,
     pub folded_items: usize,
+    /// `fallback_fold` omitted or clipped lines on an unsupported/marker-only file.
+    pub fallback_truncated: bool,
     /// A target requested only by symbol: its expand hint re-packs those symbols alone.
     pub symbol_only: bool,
     /// The degradation ladder folded or elided lines to fit the allocated budget.
@@ -255,6 +257,7 @@ fn finish(
         .iter()
         .chain(&callers)
         .fold(0usize, |acc, s| acc.saturating_add(s.folded_items));
+    let any_fallback_truncated = targets.iter().chain(&callers).any(|s| s.fallback_truncated);
     let mut hints: Vec<String> = Vec::new();
     let mut push_hint = |hint: &Option<String>| {
         if let Some(hint) = hint
@@ -313,7 +316,7 @@ fn finish(
         budget_tokens,
         raw_tokens: tokens_for(raw_bytes),
         emitted_tokens: tokens_for(units(&text)),
-        truncated: clipped_path || folded_items > 0,
+        truncated: clipped_path || folded_items > 0 || any_fallback_truncated,
         degraded_targets,
         truncated_callers,
         folded_items,
@@ -379,7 +382,7 @@ fn section_report(section: PackedSection, slots: &[Slot], is_caller: bool) -> Se
         raw_tokens: tokens_for(section.raw_bytes),
         emitted_bytes: content.len(),
         emitted_tokens: tokens_for(units(&content)),
-        truncated: cut || section.folded_items > 0,
+        truncated: cut || section.folded_items > 0 || section.fallback_truncated,
         budget_degraded,
         completeness,
         folded_items: section.folded_items,

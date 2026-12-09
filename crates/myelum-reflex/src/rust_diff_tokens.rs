@@ -250,30 +250,47 @@ pub(crate) fn match_prefixed_normal_string_open(line: &str, i: usize) -> Option<
 
 pub(crate) fn match_char_or_byte_literal(line: &str, i: usize) -> Option<usize> {
     let b = line.as_bytes();
-    let quote_pos = if b[i] == b'\'' {
-        i
+    let (quote_pos, is_byte) = if b[i] == b'\'' {
+        (i, false)
     } else if i + 1 < b.len()
         && b[i] == b'b'
         && b[i + 1] == b'\''
         && !prev_char_is_ident_continue(line, i)
     {
-        i + 1
+        (i + 1, true)
     } else {
         return None;
     };
-    if quote_pos + 2 < b.len() && b[quote_pos + 1] != b'\\' && b[quote_pos + 2] == b'\'' {
-        return Some(quote_pos + 3);
+    let next = *b.get(quote_pos + 1)?;
+    if next == b'\'' || next == b'\n' || next == b'\r' {
+        return None;
     }
-    if quote_pos + 3 < b.len() && b[quote_pos + 1] == b'\\' {
-        let mut j = quote_pos + 2;
-        while j < b.len() && j <= quote_pos + 12 {
-            if b[j] == b'\'' {
-                return Some(j + 1);
-            }
-            j += 1;
+    if next == b'\\' {
+        let after_esc = if is_byte {
+            skip_byte_literal_escape(b, quote_pos + 1)?
+        } else {
+            decode_rust_string_escape(b, quote_pos + 1)?.1
+        };
+        return (b.get(after_esc) == Some(&b'\'')).then_some(after_esc + 1);
+    }
+    if is_byte {
+        return (next <= 0x7f && b.get(quote_pos + 2) == Some(&b'\'')).then_some(quote_pos + 3);
+    }
+    let ch = line.get(quote_pos + 1..)?.chars().next()?;
+    let end = quote_pos + 1 + ch.len_utf8();
+    (b.get(end) == Some(&b'\'')).then_some(end + 1)
+}
+
+fn skip_byte_literal_escape(b: &[u8], i: usize) -> Option<usize> {
+    match *b.get(i + 1)? {
+        b'\\' | b'\'' | b'"' | b'n' | b'r' | b't' | b'0' => Some(i + 2),
+        b'x' => {
+            hex_val(*b.get(i + 2)?)?;
+            hex_val(*b.get(i + 3)?)?;
+            Some(i + 4)
         }
+        _ => None,
     }
-    None
 }
 
 /// Advance `i` across nested Rust `/* ... */` block comments, updating `depth`.

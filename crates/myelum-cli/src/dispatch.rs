@@ -2,7 +2,7 @@
 
 use std::ffi::OsString;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use myelum_core::{LoadedConfig, MyelumConfig, sanitize_urls_in_text, scrub_home_paths};
@@ -20,6 +20,7 @@ use crate::{context, doctor, hook, preflight, telemetry_report, trust};
 #[derive(Debug, Clone)]
 pub struct RuntimeContext {
     pub loaded: LoadedConfig,
+    pub explicit_config: Option<PathBuf>,
     pub cli_offline: bool,
     pub cli_no_reflex: bool,
     pub cli_enable_visual: bool,
@@ -113,6 +114,7 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
     };
     let ctx = RuntimeContext {
         loaded,
+        explicit_config: flags.config,
         cli_offline: flags.offline,
         cli_no_reflex: flags.no_reflex,
         cli_enable_visual: flags.enable_visual,
@@ -145,10 +147,8 @@ pub fn run_lens_compat(args: Vec<OsString>) -> ExitCode {
         Err(err) => return emit_cli_error(&err),
     };
     let resolved = resolve_lens_subcommand(subargs);
-    if ctx.effective_offline()
-        && matches!(resolved.map(|(_, cmd)| cmd), Some("http" | "http-probe"))
-    {
-        return emit_lens_offline_error(&ctx);
+    if let Some(code) = check_lens_http_policy(resolved, &ctx) {
+        return code;
     }
     engram_lens::run_cli_from_args(args)
 }
@@ -179,6 +179,7 @@ fn load_compat_context(anchor_root: Option<&Path>) -> Result<RuntimeContext, Str
     let loaded = MyelumConfig::load_for_root(None, &cwd, anchor_root)?;
     Ok(RuntimeContext {
         loaded,
+        explicit_config: None,
         cli_offline: false,
         cli_no_reflex: false,
         cli_enable_visual: false,
@@ -242,12 +243,28 @@ fn emit_lens_offline_error(ctx: &RuntimeContext) -> ExitCode {
     ))
 }
 
+fn check_lens_http_policy(
+    resolved: Option<(usize, &str)>,
+    ctx: &RuntimeContext,
+) -> Option<ExitCode> {
+    if !matches!(resolved.map(|(_, cmd)| cmd), Some("http" | "http-probe")) {
+        return None;
+    }
+    if ctx.effective_offline() {
+        return Some(emit_lens_offline_error(ctx));
+    }
+    if !cfg!(feature = "reflex") {
+        return Some(emit_cli_error(
+            "lens http-probe is disabled in this air-gapped myelum build; rebuild with --features reflex",
+        ));
+    }
+    None
+}
+
 fn run_lens_subcommand(subargs: &[OsString], ctx: &RuntimeContext) -> ExitCode {
     let resolved = resolve_lens_subcommand(subargs);
-    if ctx.effective_offline()
-        && matches!(resolved.map(|(_, cmd)| cmd), Some("http" | "http-probe"))
-    {
-        return emit_lens_offline_error(ctx);
+    if let Some(code) = check_lens_http_policy(resolved, ctx) {
+        return code;
     }
 
     let mut argv = Vec::with_capacity(subargs.len() + 1);

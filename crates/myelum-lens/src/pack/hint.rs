@@ -126,11 +126,6 @@ impl ReadPages {
         self
     }
 
-    /// Whether this section was packed with `--line-numbers`.
-    pub(crate) fn is_numbered(&self) -> bool {
-        self.line_numbers
-    }
-
     /// Bytes the line-number prefixes add to the whole file (0 when off).
     pub(crate) fn prefix_units(&self) -> usize {
         if self.line_numbers {

@@ -1961,3 +1961,98 @@ fn git_worktree_on_moved_symlinked_dot_git_fails_closed_until_core_worktree_set(
     assert_eq!(blocked_json["egress"]["sentinel"]["blocked"], true);
     assert_eq!(blocked_json["config"]["offline"], true);
 }
+
+#[cfg(not(feature = "reflex"))]
+#[test]
+fn airgapped_build_blocks_lens_http_and_compat_http_probe() {
+    use std::net::TcpListener;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = make_data_dir(&tmp);
+    fs::create_dir_all(tmp.path().join(".git")).expect("mkdir .git");
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().expect("local_addr").port();
+    listener.set_nonblocking(true).expect("nonblocking");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let (hits_srv, stop_srv) = (Arc::clone(&hits), Arc::clone(&stop));
+    let srv = std::thread::spawn(move || {
+        while !stop_srv.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok(_) => {
+                    hits_srv.fetch_add(1, Ordering::SeqCst);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let url = format!("http://127.0.0.1:{port}/");
+    for args in [
+        vec!["lens", "http", "--loopback", &url],
+        vec![
+            "lens",
+            "--timeout-ms",
+            "1000",
+            "http-probe",
+            "--loopback",
+            &url,
+        ],
+    ] {
+        let out = run_myelum(tmp.path(), &data_dir, &args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "air-gapped build must reject {args:?}: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let err = parse_stderr_json(&out);
+        assert_eq!(err["ok"], false, "{err}");
+        assert!(
+            err["error"].as_str().unwrap_or("").contains("air-gapped"),
+            "expected air-gapped error for {args:?}: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        let bin_dir = tmp.path().join("bin");
+        fs::create_dir_all(&bin_dir).expect("mkdir bin");
+        let compat = bin_dir.join("engram-lens");
+        std::os::unix::fs::symlink(myelum_bin(), &compat).expect("symlink engram-lens");
+        let out = Command::new(&compat)
+            .current_dir(tmp.path())
+            .args(["http-probe", "--loopback", &url])
+            .env("HOME", &data_dir)
+            .env("ENGRAM_DATA_DIR", &data_dir)
+            .env_remove("MYELUM_OFFLINE")
+            .env_remove("DECIDE_OFFLINE")
+            .env_remove("ENGRAM_RERANK_OFFLINE")
+            .output()
+            .expect("run compat engram-lens");
+        assert_eq!(out.status.code(), Some(2));
+        let err = parse_stderr_json(&out);
+        assert_eq!(err["ok"], false, "{err}");
+        assert!(
+            err["error"].as_str().unwrap_or("").contains("air-gapped"),
+            "expected air-gapped error on compat engram-lens: {err}"
+        );
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv.join();
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "air-gapped --no-default-features build MUST NOT dial network via lens http-probe"
+    );
+}

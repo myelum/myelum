@@ -8,22 +8,39 @@ use super::green::{contains_suspicious_word, is_valid_duration, is_valid_ident, 
 
 /// Returns `true` ONLY for strictly validated build/progress/passing-test noise lines.
 pub(crate) fn is_noise_line(line: &str) -> bool {
-    let t = line.trim();
-    if t.is_empty() || contains_suspicious_word(t) {
+    is_noise_line_trimmed(line.trim())
+}
+
+pub(crate) fn is_noise_line_trimmed(t: &str) -> bool {
+    let Some(&first) = t.as_bytes().first() else {
         return false;
-    }
-    is_exact_static_noise(t)
-        || is_cargo_crate_progress(t)
-        || is_nextest_starting(t)
-        || is_nextest_pass_skip(t)
-        || is_cargo_building_bar(t)
-        || is_cargo_running(t)
-        || is_cargo_doctests(t)
-        || is_libtest_running(t)
-        || is_libtest_pass_line(t)
-        || is_pytest_pass_line(t)
-        || is_bun_install(t)
-        || is_runner_or_cache_meta(t)
+    };
+    let shape_match = match first {
+        b't' => is_libtest_pass_line(t),
+        b'C' => is_cargo_crate_progress(first, t) || is_runner_or_cache_meta(t),
+        b'D' => is_cargo_crate_progress(first, t) || is_cargo_doctests(t),
+        b'P' => {
+            is_nextest_pass_skip(t) || is_cargo_crate_progress(first, t) || is_exact_static_noise(t)
+        }
+        b'S' => is_nextest_pass_skip(t) || is_nextest_starting(t) || is_exact_static_noise(t),
+        b'B' => is_cargo_building_bar(t) || is_exact_static_noise(t),
+        b'R' => {
+            is_cargo_running(t) || is_cargo_crate_progress(first, t) || is_exact_static_noise(t)
+        }
+        b'U' => {
+            is_cargo_crate_progress(first, t)
+                || is_exact_static_noise(t)
+                || is_runner_or_cache_meta(t)
+        }
+        b'L' | b'A' | b'F' => is_cargo_crate_progress(first, t),
+        b'r' => is_libtest_running(t) || is_runner_or_cache_meta(t),
+        b'b' => is_bun_install(t),
+        b'#' => is_exact_static_noise(t),
+        b'c' | b'I' | b'p' => is_runner_or_cache_meta(t),
+        _ => false,
+    } || (matches!(t.as_bytes().last(), Some(b'D' | b']'))
+        && is_pytest_pass_line(t));
+    shape_match && !contains_suspicious_word(t)
 }
 
 fn is_exact_static_noise(t: &str) -> bool {
@@ -53,25 +70,19 @@ fn is_exact_static_noise(t: &str) -> bool {
 }
 
 /// Strictly match Cargo's `Verb <crate> v<semver> [(<path_or_url>)]` or `Verb <N> crates/packages`.
-fn is_cargo_crate_progress(t: &str) -> bool {
-    const CARGO_VERBS: &[&str] = &[
-        "Compiling ",
-        "Checking ",
-        "Downloading ",
-        "Downloaded ",
-        "Locking ",
-        "Adding ",
-        "Removing ",
-        "Fresh ",
-        "Dirty ",
-        "Packaging ",
-        "Archiving ",
-        "Uploading ",
-        "Documenting ",
-        "Fetching ",
-        "Unpacking ",
-    ];
-    let Some(rest) = CARGO_VERBS.iter().find_map(|v| t.strip_prefix(v)) else {
+fn is_cargo_crate_progress(first: u8, t: &str) -> bool {
+    let verbs: &[&str] = match first {
+        b'C' => &["Compiling ", "Checking "],
+        b'D' => &["Downloading ", "Downloaded ", "Dirty ", "Documenting "],
+        b'L' => &["Locking "],
+        b'A' => &["Adding ", "Archiving "],
+        b'R' => &["Removing "],
+        b'F' => &["Fresh ", "Fetching "],
+        b'P' => &["Packaging "],
+        b'U' => &["Uploading ", "Unpacking "],
+        _ => return false,
+    };
+    let Some(rest) = verbs.iter().find_map(|v| t.strip_prefix(v)) else {
         return false;
     };
     let mut parts = rest.splitn(3, ' ');

@@ -1,6 +1,7 @@
 //! Per-worktree disposable code cache (`cache.db`): row types, metadata watermarks,
 //! verified blob-scoped symbol reads, and generation-fenced removal. `cache_open` opens it.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::path::PathBuf;
 
@@ -268,25 +269,32 @@ impl WorktreeCache {
                  FROM files WHERE path_key = ?1",
             )
             .map_err(|_| DomainError::new(ErrorCode::Corrupt, "failed preparing cached file read"))?;
-        stmt.query_row(params![path_key], |r| {
-            let fg: i64 = r.get(9)?;
-            Ok(CachedFileRow {
-                path_key: r.get(0)?,
-                display_path: r.get(1)?,
-                handle_identity: r.get(2)?,
-                size: r.get(3)?,
-                mtime_ns: r.get(4)?,
-                index_oid: r.get(5)?,
-                blob_id: r.get(6)?,
-                parser_version: r.get(7)?,
-                state: r.get(8)?,
-                file_gen: u64::try_from(fg).unwrap_or(0),
-                indexed_at: r.get(10)?,
-                payload_bytes: r.get(11)?,
-            })
-        })
-        .optional()
-        .map_err(|_| DomainError::new(ErrorCode::Corrupt, "failed reading cached file row"))
+        stmt.query_row(params![path_key], map_cached_file_row)
+            .optional()
+            .map_err(|_| DomainError::new(ErrorCode::Corrupt, "failed reading cached file row"))
+    }
+
+    /// Reads all cached file metadata rows keyed by `path_key` in a single query.
+    pub fn get_all_files(&self) -> Result<HashMap<String, CachedFileRow>, DomainError> {
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT path_key, display_path, handle_identity, size, mtime_ns, index_oid, blob_id, parser_version, state, file_gen, indexed_at, payload_bytes
+                 FROM files",
+            )
+            .map_err(|_| {
+                DomainError::new(ErrorCode::Corrupt, "failed preparing cached files scan")
+            })?;
+        let rows = stmt
+            .query_map([], map_cached_file_row)
+            .map_err(|_| DomainError::new(ErrorCode::Corrupt, "failed scanning cached files"))?;
+        let mut map = HashMap::new();
+        for row in rows {
+            let item = row
+                .map_err(|_| DomainError::new(ErrorCode::Corrupt, "failed decoding cached file"))?;
+            map.insert(item.path_key.clone(), item);
+        }
+        Ok(map)
     }
 
     /// Lists symbols for `(path_key, blob_id, parser_version)` atomically inside one deferred
@@ -438,6 +446,24 @@ pub(super) fn read_meta_conn(conn: &Connection) -> Result<CacheMeta, DomainError
 }
 
 pub use crate::store::cache_ops::build_escaped_fts_query;
+
+fn map_cached_file_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CachedFileRow> {
+    let fg: i64 = r.get(9)?;
+    Ok(CachedFileRow {
+        path_key: r.get(0)?,
+        display_path: r.get(1)?,
+        handle_identity: r.get(2)?,
+        size: r.get(3)?,
+        mtime_ns: r.get(4)?,
+        index_oid: r.get(5)?,
+        blob_id: r.get(6)?,
+        parser_version: r.get(7)?,
+        state: r.get(8)?,
+        file_gen: u64::try_from(fg).unwrap_or(0),
+        indexed_at: r.get(10)?,
+        payload_bytes: r.get(11)?,
+    })
+}
 
 /// Returns true when a rusqlite error is SQLite `BUSY` or `LOCKED`.
 #[must_use]

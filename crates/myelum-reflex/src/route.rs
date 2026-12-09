@@ -104,6 +104,9 @@ pub fn route_with_catalogs(
         .unwrap_or(MAX_SELECTED_PLAYBOOKS)
         .min(MAX_SELECTED_PLAYBOOKS);
     let min_score = opts.min_score.unwrap_or(DEFAULT_ROUTE_MIN_SCORE);
+    if !min_score.is_finite() || !(0.0..=3.0).contains(&min_score) {
+        return Err("min_score must be a finite number between 0.0 and 3.0".to_owned());
+    }
     let catalog_offline =
         playbooks.iter().any(|pb| !pb.is_egress_allowed()) || !roles.is_egress_allowed();
     let is_offline = client.is_offline()

@@ -45,24 +45,30 @@ pub struct BootHotItem {
 }
 
 impl BootHotItem {
-    /// Copies this row into the exact v1.5 wire shape, restoring any stripped title line.
+    /// Copies this row into a compact wire shape stripping optional v1.6 metadata while keeping `pinned`.
     #[must_use]
-    pub fn to_v15_shape(&self) -> Self {
+    pub fn to_compact_keeping_pin(&self) -> Self {
         Self {
             id: self.id.clone(),
             kind: self.kind,
-            text: self
-                .legacy_text
-                .clone()
-                .unwrap_or_else(|| self.text.clone()),
+            text: self.legacy_text.as_ref().unwrap_or(&self.text).clone(),
             heat: self.heat,
             path: self.path.clone(),
             title: None,
-            pinned: false,
+            pinned: self.pinned,
             origin: None,
             verification_status: None,
             contradicted_by: Vec::new(),
             legacy_text: None,
+        }
+    }
+
+    /// Copies this row into the exact v1.5 wire shape, restoring any stripped title line.
+    #[must_use]
+    pub fn to_v15_shape(&self) -> Self {
+        Self {
+            pinned: false,
+            ..self.to_compact_keeping_pin()
         }
     }
 }

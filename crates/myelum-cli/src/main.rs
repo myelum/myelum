@@ -22,6 +22,7 @@ mod doctor;
 mod hook;
 mod hook_lease;
 mod hook_match;
+mod hook_preflight;
 mod hook_state;
 mod preflight;
 mod preflight_reflex;

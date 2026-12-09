@@ -5,8 +5,8 @@ use super::block::whole_file_prefix_units;
 use super::budget::{PackedSection, blocks_units};
 use super::elide::{FoldAux, KeepPolicy, LadderPlan, LeafInfo, LeafState, LineIndex, Survey};
 use super::fold::{
-    FileMode, FoldCtx, FoldedFile, Parsed, check_deadline, hidden_in, node_slice, parse_source,
-    render_parsed,
+    FileMode, FoldCtx, FoldedFile, Lang, Parsed, check_deadline, hidden_in, node_slice,
+    parse_source_for_lang, render_full_file, render_parsed,
 };
 use super::hint::ReadPages;
 use super::read_source;
@@ -14,7 +14,7 @@ use super::refs::{collect_text_references, collect_tree_references, is_ident_kin
 use super::tokens::units;
 use myelum_core::HintRoot;
 use std::{
-    cell::RefCell,
+    cell::{OnceCell, RefCell},
     collections::{BTreeMap, BTreeSet},
     io,
     path::Path,
@@ -22,11 +22,12 @@ use std::{
     time::Instant,
 };
 
-/// A loaded, parsed source file ready for survey, call-site discovery, and ladder rendering.
+/// A loaded source file parsed lazily on demand for survey, call-site discovery, and ladder rendering.
 pub(crate) struct SourceFile {
     pub display: String,
     pub source: String,
-    parsed: Parsed,
+    language: Lang,
+    parsed: OnceCell<Parsed>,
     lines: Arc<LineIndex>,
     hint_root: HintRoot,
     line_numbers: bool,
@@ -42,17 +43,27 @@ impl SourceFile {
         deadline: Instant,
     ) -> io::Result<Self> {
         let source = read_source(canon, deadline)?;
-        let parsed = parse_source(display, canon, &source, FileMode::FoldAll, deadline)?;
+        let language = Lang::from_path(canon);
         let lines = Arc::new(LineIndex::new(&source));
         Ok(Self {
             display: display.to_owned(),
             source,
-            parsed,
+            language,
+            parsed: OnceCell::new(),
             lines,
             hint_root,
             line_numbers,
             deadline,
         })
+    }
+
+    fn parsed(&self) -> io::Result<&Parsed> {
+        if let Some(p) = self.parsed.get() {
+            return Ok(p);
+        }
+        let p = parse_source_for_lang(&self.display, self.language, &self.source, self.deadline)?;
+        let _ = self.parsed.set(p);
+        Ok(self.parsed.get().expect("parsed initialized"))
     }
 
     /// Budget units of the whole file as emitted, line-number prefixes included.
@@ -67,7 +78,13 @@ impl SourceFile {
 
     /// Top-level declared symbol names in this file (used to infer caller search symbols).
     pub(crate) fn names(&self) -> BTreeSet<String> {
-        if !self.parsed.has_tree() {
+        if !self.language.has_grammar() {
+            return BTreeSet::new();
+        }
+        let Ok(parsed) = self.parsed() else {
+            return BTreeSet::new();
+        };
+        if !parsed.has_tree() {
             return BTreeSet::new();
         }
         let empty = BTreeSet::new();
@@ -81,7 +98,7 @@ impl SourceFile {
             deadline: self.deadline,
             aux: &aux,
         };
-        let _ = render_parsed(&self.parsed, ctx);
+        let _ = render_parsed(parsed, ctx);
         survey.into_inner().decls
     }
 
@@ -95,11 +112,13 @@ impl SourceFile {
             return Ok(());
         }
         check_deadline(self.deadline)?;
-        if let Some(tree) = self.parsed.tree_ref() {
+        if self.language.has_grammar()
+            && let Some(tree) = self.parsed()?.tree_ref()
+        {
             collect_tree_references(
                 tree.root_node(),
                 &self.source,
-                self.parsed.language,
+                self.language,
                 names,
                 out,
                 self.deadline,
@@ -176,9 +195,10 @@ impl SourceFile {
             return Ok(section);
         }
 
-        // Plain whole-file target: emit verbatim when it already fits in the allocated budget.
+        // Plain whole-file target: emit verbatim when it already fits in the allocated budget
+        // without paying tree-sitter parse overhead.
         let full = self.render(FileMode::FullFile, &empty, None)?;
-        if blocks_units(&full.blocks) <= allocated_units || !self.parsed.has_tree() {
+        if blocks_units(&full.blocks) <= allocated_units || !self.language.has_grammar() {
             return Ok(self.make_section(requested_symbols, full));
         }
 
@@ -198,7 +218,7 @@ impl SourceFile {
         target_symbols: &BTreeSet<String>,
         allocated_units: usize,
     ) -> io::Result<(FoldedFile, usize)> {
-        if !self.parsed.has_tree() {
+        if !self.language.has_grammar() {
             let mode = if policy == KeepPolicy::KeptFull && keep_lines.is_empty() {
                 FileMode::FoldAll
             } else {
@@ -258,7 +278,10 @@ impl SourceFile {
             deadline: self.deadline,
             aux: &aux,
         };
-        render_parsed(&self.parsed, ctx)
+        if matches!(mode, FileMode::FullFile) {
+            return render_full_file(self.language, ctx);
+        }
+        render_parsed(self.parsed()?, ctx)
     }
 
     fn make_section(&self, symbols: Vec<String>, folded: FoldedFile) -> PackedSection {
@@ -269,6 +292,7 @@ impl SourceFile {
             raw_bytes: self.source.len(),
             blocks: folded.blocks,
             folded_items: folded.folded_items,
+            fallback_truncated: folded.fallback_truncated,
             symbol_only: false,
             budget_degraded: false,
             keep_lines: Vec::new(),
@@ -287,10 +311,10 @@ impl SourceFile {
             .filter_map(|leaf| leaf.name.clone())
             .collect();
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-        if tracked.is_empty() {
+        if tracked.is_empty() || !self.language.has_grammar() {
             return Ok(counts);
         }
-        let Some(tree) = self.parsed.tree_ref() else {
+        let Some(tree) = self.parsed()?.tree_ref() else {
             return Ok(counts);
         };
         let test_ids: BTreeSet<usize> = leaves
@@ -307,7 +331,7 @@ impl SourceFile {
             }
             let node = cursor.node();
             let skip_children = test_ids.contains(&node.start_byte());
-            if !skip_children && is_ident_kind(self.parsed.language, node.kind()) {
+            if !skip_children && is_ident_kind(self.language, node.kind()) {
                 let text = node_slice(node, &self.source).trim();
                 if tracked.contains(text) {
                     *counts.entry(text.to_owned()).or_default() += 1;

@@ -184,6 +184,25 @@ pub fn load_ticket_revs(
     Ok(out)
 }
 
+/// Bulk-loads every row in `ticket_rev` in a single query.
+pub(crate) fn load_all_ticket_revs(conn: &Connection) -> Result<Vec<StoredTicketRev>, DomainError> {
+    record_ticket_rev_select();
+    let mut stmt = conn
+        .prepare(
+            "SELECT rev, logical_id, kind, epic, title, priority, owner, acceptance, status
+             FROM ticket_rev",
+        )
+        .map_err(|e| map_sqlite_read_err(&e, "failed preparing full ticket_rev scan"))?;
+    let rows = stmt
+        .query_map([], decode_ticket_rev_row)
+        .map_err(|e| map_sqlite_read_err(&e, "failed reading all ticket_rev rows"))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| map_sqlite_read_err(&e, "ticket revision decode failed"))??);
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "test setup fails loudly")]
 mod tests {

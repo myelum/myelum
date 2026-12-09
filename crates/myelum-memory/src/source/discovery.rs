@@ -2,8 +2,8 @@
 //! pre-descent directory pruning, pre-read byte reservation, and exhaustive paged `index`
 //! enumeration (`ARCHITECTURE.md:150`).
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::time::{Duration, Instant};
 
 use crate::contract::{DomainError, SkippedCounts};
@@ -14,7 +14,7 @@ pub use crate::source::indexing::can_stat_skip_bulk_file;
 use crate::source::parser::PARSER_VERSION;
 use crate::source::paths::{
     IgnoreDecision, RepoIgnoreCache, RootHandle, is_excluded_relative_path, language_for_path,
-    metadata_mtime_ns,
+    stat_confined_regular_file,
 };
 use crate::source::refresh::refresh_deferring_restamp;
 pub use crate::source::refresh::{
@@ -35,6 +35,19 @@ pub const MAX_DISCOVERY_PROBES: usize = 64;
 pub const MAX_DISCOVERY_CHANGED_FILES: usize = 4;
 /// Maximum raw input bytes reserved/parsed per bounded discovery pass (256 KiB).
 pub const MAX_DISCOVERY_INPUT_BYTES: u64 = 256 * 1024;
+
+/// Compares two normalized `/`-separated relative paths in the exact DFS pre-order emitted by
+/// `build_pruned_walker` (`sort_by_file_name` over UTF-8 bytes per path component).
+///
+/// Unlike raw bytewise `str::cmp` (where `'.' < '/'` orders `"foo.rs"` before `"foo/bar.rs"` even
+/// though directory `"foo"` is visited before file `"foo.rs"`), component-wise comparison matches
+/// `WalkBuilder` traversal order for every finite directory tree.
+#[must_use]
+pub fn cmp_walk_path(a: &str, b: &str) -> Ordering {
+    a.split('/')
+        .map(str::as_bytes)
+        .cmp(b.split('/').map(str::as_bytes))
+}
 
 /// Summary of one bounded pre-FTS discovery pass.
 #[derive(Debug, Default)]
@@ -254,7 +267,7 @@ fn scan_walked_files(
         {
             continue;
         }
-        if !cursor.is_empty() && normalized.as_str() <= cursor {
+        if !cursor.is_empty() && cmp_walk_path(&normalized, cursor) != Ordering::Greater {
             continue;
         }
         if !visit_discovery_candidate(
@@ -299,7 +312,7 @@ fn visit_discovery_candidate(
     }
     st.probes += 1;
 
-    let Some(size_if_dirty) = probe_dirty_size(root, cache, rel_path, index_oid)? else {
+    let Some(size_if_dirty) = probe_dirty_size(root, cache, rel_path, index_oid, now_secs)? else {
         st.last_examined = rel_path.to_owned();
         return Ok(true);
     };
@@ -433,29 +446,192 @@ fn probe_dirty_size(
     cache: &WorktreeCache,
     rel_path: &str,
     index_oid: Option<&str>,
+    now_secs: i64,
 ) -> Result<Option<u64>, DomainError> {
     let cached = cache.get_file(rel_path)?;
-    let full = root.path().join(rel_path);
-    let Ok(meta) = fs::symlink_metadata(&full) else {
+    let Ok(stat) = stat_confined_regular_file(root, rel_path) else {
         return Ok(cached.is_some().then_some(0));
     };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Ok(cached.is_some().then_some(0));
-    }
     let Some(row) = cached else {
-        return Ok(Some(meta.len()));
+        return Ok(Some(stat.size));
     };
-    if row.parser_version != PARSER_VERSION || row.index_oid.as_deref() != index_oid {
-        return Ok(Some(meta.len()));
+    if row.state != "ok"
+        || row.parser_version != PARSER_VERSION
+        || row.index_oid.as_deref() != index_oid
+        || row.handle_identity != stat.handle_identity
+        || row.indexed_at <= 0
+        || row.mtime_ns <= 0
+        || stat.mtime_ns <= 0
+    {
+        return Ok(Some(stat.size));
     }
-    let mtime = metadata_mtime_ns(&meta);
-    let size = i64::try_from(meta.len()).unwrap_or(i64::MAX);
-    // Racy-git rule: a file modified in the second it was indexed can hide a same-size edit
-    // behind an unchanged (size, mtime) pair, so re-hash it (as `can_stat_skip_bulk_file` does).
-    let racy = mtime.div_euclid(1_000_000_000) >= row.indexed_at;
-    if racy || row.size != size || row.mtime_ns != mtime {
-        Ok(Some(meta.len()))
+    let size = i64::try_from(stat.size).unwrap_or(i64::MAX);
+    // Racy-git rule: a file modified in the second it was indexed (or at/after `now_secs`)
+    // can hide a same-size edit behind an unchanged (size, mtime) pair, so re-hash it
+    // (matching `can_stat_skip_bulk_file`).
+    let mtime_secs = stat.mtime_ns.div_euclid(1_000_000_000);
+    let racy = mtime_secs >= row.indexed_at || mtime_secs >= now_secs;
+    if racy || row.size != size || row.mtime_ns != stat.mtime_ns {
+        Ok(Some(stat.size))
     } else {
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "unit tests may panic on fixture setup failure"
+)]
+mod tests {
+    use std::fs;
+    use std::path::Path;
+
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::source::git::inspect_git_worktree;
+    use crate::store::cache::CacheOpenResult;
+    use crate::store::path_fs_identity;
+
+    fn open_test_env(tmp: &Path) -> (RootHandle, GitWorktreeInfo, WorktreeCache) {
+        let root_path = tmp.join("repo");
+        fs::create_dir_all(&root_path).unwrap();
+        let canonical = fs::canonicalize(&root_path).unwrap();
+        let fs_id = path_fs_identity(&canonical).unwrap();
+        let root = RootHandle::open(canonical.clone(), &fs_id).unwrap();
+        let git = inspect_git_worktree(&canonical);
+        let cache_dir = tmp.join("cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&cache_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let cache_db = cache_dir.join("cache.db");
+        let CacheOpenResult::Ready(cache) =
+            WorktreeCache::open_or_rebuild_quiesced(&cache_db, "proj-1", "root-1").unwrap()
+        else {
+            panic!("expected ready cache");
+        };
+        (root, git, cache)
+    }
+
+    #[test]
+    fn inv_mem_10_walk_watermark_does_not_skip_foo_rs_after_foo_dir() {
+        let tmp = TempDir::new().unwrap();
+        let (root, git, mut cache) = open_test_env(tmp.path());
+        fs::create_dir_all(root.path().join("foo")).unwrap();
+        for (rel, body) in [
+            ("a0.rs", "pub fn a0() {}\n"),
+            ("a1.rs", "pub fn a1() {}\n"),
+            ("a2.rs", "pub fn a2() {}\n"),
+            ("foo/bar.rs", "pub fn bar() {}\n"),
+            ("foo.rs", "pub fn foo() {}\n"),
+        ] {
+            fs::write(root.path().join(rel), body).unwrap();
+        }
+        let mut skipped = SkippedCounts::default();
+        let now = 1_800_000_000;
+        let r1 = run_bounded_discovery(&root, &git, &mut cache, now, &mut skipped).unwrap();
+        assert!(
+            r1.exhausted,
+            "pass 1 should stop at MAX_DISCOVERY_CHANGED_FILES=4"
+        );
+        assert!(cache.get_file("foo/bar.rs").unwrap().is_some());
+        assert_eq!(cache.read_meta().unwrap().discovery_cursor, "foo/bar.rs");
+
+        let _r2 = run_bounded_discovery(&root, &git, &mut cache, now + 10, &mut skipped).unwrap();
+        assert!(
+            cache.get_file("foo.rs").unwrap().is_some(),
+            "INV-MEM-10: foo.rs must NOT be skipped after cursor foo/bar.rs"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inv_mem_11_probe_dirty_size_checks_handle_identity_and_symlink_parent() {
+        let tmp = TempDir::new().unwrap();
+        let (root, git, mut cache) = open_test_env(tmp.path());
+        let file_path = root.path().join("swap.rs");
+        fs::write(&file_path, "pub fn one() {}\n").unwrap();
+        let past =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let times = fs::FileTimes::new().set_modified(past);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&file_path)
+            .unwrap()
+            .set_times(times)
+            .unwrap();
+
+        let mut skipped = SkippedCounts::default();
+        let _ = refresh_single_file(
+            &root,
+            &git,
+            &mut cache,
+            RefreshTarget {
+                rel_path: "swap.rs",
+                index_oid: None,
+                now_secs: 1_800_000_000,
+            },
+            &mut skipped,
+        )
+        .unwrap();
+
+        // Replace with a brand-new inode having IDENTICAL length and IDENTICAL mtime.
+        let staged = root.path().join("swap.rs.new");
+        fs::write(&staged, "pub fn two() {}\n").unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&staged)
+            .unwrap()
+            .set_times(times)
+            .unwrap();
+        fs::rename(&staged, &file_path).unwrap();
+
+        let dirty = probe_dirty_size(&root, &cache, "swap.rs", None, 1_800_000_010).unwrap();
+        assert!(
+            dirty.is_some(),
+            "INV-MEM-11: inode replacement with same size+mtime must be detected as dirty"
+        );
+
+        // Re-index new inode, then verify `mtime_secs >= now_secs` triggers racy dirty probe.
+        let _ = refresh_single_file(
+            &root,
+            &git,
+            &mut cache,
+            RefreshTarget {
+                rel_path: "swap.rs",
+                index_oid: None,
+                now_secs: 1_800_000_010,
+            },
+            &mut skipped,
+        )
+        .unwrap();
+        assert_eq!(
+            probe_dirty_size(&root, &cache, "swap.rs", None, 1_800_000_020).unwrap(),
+            None
+        );
+        assert!(
+            probe_dirty_size(&root, &cache, "swap.rs", None, 1_700_000_000)
+                .unwrap()
+                .is_some(),
+            "INV-MEM-11: mtime_secs >= now_secs must be treated as racy dirty"
+        );
+
+        // Symlinked parent directory escaping root must NOT be probed as a regular dirty file.
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("escape.rs"), "pub fn esc() {}\n").unwrap();
+        std::os::unix::fs::symlink(&outside, root.path().join("sym")).unwrap();
+        let sym_dirty =
+            probe_dirty_size(&root, &cache, "sym/escape.rs", None, 1_800_000_020).unwrap();
+        assert_eq!(
+            sym_dirty, None,
+            "INV-MEM-11: symlinked parent directory must fail closed (not follow symlink)"
+        );
     }
 }

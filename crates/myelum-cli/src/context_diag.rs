@@ -2,8 +2,7 @@
 
 use std::fmt::Write as _;
 
-use engram::contract::secrets::detect_secret;
-use myelum_core::scrub_home_paths;
+use myelum_core::{REDACTED_SECRET_LABEL, detect_secret, sanitize_urls_in_text, scrub_home_paths};
 use serde_json::{Value, json};
 
 use crate::context_ledger::Section;
@@ -291,30 +290,19 @@ pub(super) fn impact_failed_paths(impact: Option<&Value>) -> Vec<Value> {
 
 pub(super) fn safe_diag_path(raw: &str) -> String {
     if detect_secret(raw).is_some() {
-        "<redacted:secret_blocked>".to_owned()
+        REDACTED_SECRET_LABEL.to_owned()
     } else {
-        scrub_home_paths(raw)
+        scrub_home_paths(&sanitize_urls_in_text(raw))
     }
 }
 
 fn safe_diag_text(raw: &str) -> String {
     if detect_secret(raw).is_some() {
-        "<redacted:secret_blocked>".to_owned()
+        REDACTED_SECRET_LABEL.to_owned()
     } else {
-        raw.split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .pipe_scrub_home()
-    }
-}
-
-trait PipeScrubHome {
-    fn pipe_scrub_home(self) -> String;
-}
-
-impl PipeScrubHome for String {
-    fn pipe_scrub_home(self) -> String {
-        scrub_home_paths(&self)
+        scrub_home_paths(&sanitize_urls_in_text(
+            &raw.split_whitespace().collect::<Vec<_>>().join(" "),
+        ))
     }
 }
 

@@ -9,67 +9,20 @@ use crate::contract::{
 };
 use crate::source::cursors::{build_index_cursor, encode_fixed_envelope, validate_index_cursor};
 use crate::source::discovery::{
-    RefreshOutcome, RefreshTarget, build_cached_rows, enumerate_eligible_files_with_cache,
-    is_cached_row_unchanged, refresh_single_file,
+    RefreshOutcome, RefreshTarget, enumerate_eligible_files_with_cache, refresh_single_file,
 };
-use crate::source::git::{compute_worktree_baseline, hash_working_blob};
-use crate::source::parser::{PARSER_VERSION, extract_symbols};
+use crate::source::git::compute_worktree_baseline;
+pub use crate::source::index_batch::can_stat_skip_bulk_file;
+use crate::source::index_batch::{apply_prepared_items, prepare_batch};
 use crate::source::paths::{
-    FileSkipReason, IgnoreDecision, RepoIgnoreCache, RootHandle, language_for_path,
-    read_confined_file_with_cache, resolve_confined_spelling_with_cache,
-    stat_confined_regular_file, validate_rel_path_syntax,
+    FileSkipReason, IgnoreDecision, RepoIgnoreCache, RootHandle, stat_confined_regular_file,
 };
 use crate::source::{INDEX_PAGE_SIZE, SourceEngine};
-use crate::store::cache::{CachedFileRow, WorktreeCache};
-use crate::store::cache_ops::PendingFilePublish;
+use crate::store::cache::WorktreeCache;
 
-/// Safe non-racy stat + Git index OID fast-skip check for bulk `index` sweeps.
-///
-/// Returns `true` only when `existing` matches `(PARSER_VERSION, index_oid, size, mtime_ns,
-/// handle_identity)` against a root-confined, non-symlink regular file with exact OS path
-/// spelling, AND the file modification second is strictly older than both `row.indexed_at` and
-/// `now_secs` (Git's non-racy rule so same-second edits are never falsely skipped). Never called
-/// for explicit single-path `index --path P`.
-#[must_use]
-pub fn can_stat_skip_bulk_file(
-    root: &RootHandle,
-    rel_path: &str,
-    index_oid: Option<&str>,
-    existing: Option<&CachedFileRow>,
-    now_secs: i64,
-) -> bool {
-    let Some(row) = existing else {
-        return false;
-    };
-    if row.path_key != rel_path
-        || row.state != "ok"
-        || row.parser_version != PARSER_VERSION
-        || row.index_oid.as_deref() != index_oid
-        || row.indexed_at <= 0
-        || row.mtime_ns <= 0
-        || validate_rel_path_syntax(rel_path).is_err()
-    {
-        return false;
-    }
-    let row_mtime_secs = row.mtime_ns.div_euclid(1_000_000_000);
-    if row_mtime_secs >= row.indexed_at || row_mtime_secs >= now_secs {
-        return false;
-    }
-    let Ok(stat) = stat_confined_regular_file(root, rel_path) else {
-        return false;
-    };
-    let Ok(size) = i64::try_from(stat.size) else {
-        return false;
-    };
-    if size != row.size || stat.mtime_ns <= 0 || stat.mtime_ns != row.mtime_ns {
-        return false;
-    }
-    let mtime_secs = stat.mtime_ns.div_euclid(1_000_000_000);
-    if mtime_secs >= row.indexed_at || mtime_secs >= now_secs {
-        return false;
-    }
-    stat.handle_identity == row.handle_identity
-}
+/// Bounded batch size for `index --all` so medium repos commit in one transaction while giant
+/// repos keep peak parsed-AST RAM and disk-cap checks bounded.
+const FULL_SWEEP_BATCH_SIZE: usize = 512;
 
 impl SourceEngine {
     /// Executes `index`: preflights worst-case receipt BEFORE touching/creating `cache.db`, then
@@ -164,7 +117,7 @@ impl SourceEngine {
         let all = &enumerated.entries;
         let mut checked = 0u32;
         let mut indexed = 0u32;
-        for chunk in all.chunks(INDEX_PAGE_SIZE) {
+        for chunk in all.chunks(FULL_SWEEP_BATCH_SIZE) {
             let (c, i, _) =
                 self.index_batch(cache, chunk, now_secs, &mut ignore_cache, &mut skipped)?;
             checked = checked.saturating_add(c);
@@ -260,119 +213,28 @@ impl SourceEngine {
         ignore_cache: &mut RepoIgnoreCache,
         skipped: &mut SkippedCounts,
     ) -> Result<(u32, u32, String), DomainError> {
-        let mut checked = 0u32;
-        let mut last_path = String::new();
-        let mut pending = Vec::with_capacity(page.len());
-
-        for (rel_path, oid) in page {
-            checked = checked.saturating_add(1);
-            last_path = rel_path.clone();
-            let target = RefreshTarget {
-                rel_path,
-                index_oid: oid.as_deref(),
-                now_secs,
-            };
-            if let Some(item) = self.prepare_batch_item(cache, target, ignore_cache, skipped)? {
-                pending.push(item);
-            }
+        if page.is_empty() {
+            return Ok((0, 0, String::new()));
         }
+        let existing_map = cache.get_all_files()?;
+        let checked = u32::try_from(page.len()).unwrap_or(u32::MAX);
+        let last_path = page.last().map(|(p, _)| p.clone()).unwrap_or_default();
+
+        let prepared = prepare_batch(
+            &self.root,
+            &self.git,
+            page,
+            &existing_map,
+            now_secs,
+            ignore_cache,
+        );
+
+        let mut pending = Vec::with_capacity(page.len());
+        apply_prepared_items(prepared, cache, skipped, &mut pending)?;
 
         let outcome = cache.publish_file_symbols_batch(&pending)?;
         skipped.busy = skipped.busy.saturating_add(outcome.busy_or_raced);
         Ok((checked, outcome.published, last_path))
-    }
-
-    fn prepare_batch_item(
-        &self,
-        cache: &mut WorktreeCache,
-        target: RefreshTarget<'_>,
-        ignore_cache: &mut RepoIgnoreCache,
-        skipped: &mut SkippedCounts,
-    ) -> Result<Option<PendingFilePublish>, DomainError> {
-        let Some(lang) = language_for_path(target.rel_path) else {
-            return Ok(None);
-        };
-        let initial_existing = cache.get_file(target.rel_path)?;
-        if can_stat_skip_bulk_file(
-            &self.root,
-            target.rel_path,
-            target.index_oid,
-            initial_existing.as_ref(),
-            target.now_secs,
-        ) {
-            return Ok(None);
-        }
-
-        let resolved_key =
-            match resolve_confined_spelling_with_cache(&self.root, target.rel_path, ignore_cache) {
-                Ok(k) => k,
-                Err(reason) => {
-                    if reason != FileSkipReason::Missing {
-                        reason.record(skipped);
-                    }
-                    if let Some(ex) = initial_existing {
-                        let _ = cache.remove_file_fenced(target.rel_path, ex.file_gen)?;
-                    }
-                    return Ok(None);
-                }
-            };
-
-        let existing = if resolved_key == target.rel_path {
-            initial_existing
-        } else {
-            cache.get_file(&resolved_key)?
-        };
-        let expected_gen = existing.as_ref().map(|r| r.file_gen);
-
-        let read =
-            match read_confined_file_with_cache(&self.root, &resolved_key, true, ignore_cache) {
-                Ok(r) => r,
-                Err(reason) => {
-                    if reason != FileSkipReason::Missing {
-                        reason.record(skipped);
-                    }
-                    if let Some(fg) = expected_gen {
-                        let _ = cache.remove_file_fenced(&resolved_key, fg)?;
-                    }
-                    return Ok(None);
-                }
-            };
-        if read.path_key != resolved_key {
-            skipped.busy += 1;
-            return Ok(None);
-        }
-
-        let blob_id = hash_working_blob(self.git.blob_alg, &read.bytes);
-        if is_cached_row_unchanged(existing.as_ref(), &read, &blob_id, target.index_oid) {
-            return Ok(None);
-        }
-        let Ok(text) = std::str::from_utf8(&read.bytes) else {
-            skipped.non_utf8 += 1;
-            return Ok(None);
-        };
-        let extracted = match extract_symbols(lang, text) {
-            Ok(s) => s,
-            Err(reason) => {
-                reason.record(skipped);
-                if let Some(fg) = expected_gen {
-                    let _ = cache.remove_file_fenced(&read.path_key, fg)?;
-                }
-                return Ok(None);
-            }
-        };
-        let (file, symbols) = build_cached_rows(
-            &read,
-            &blob_id,
-            target.index_oid,
-            expected_gen,
-            target.now_secs,
-            extracted,
-        );
-        Ok(Some(PendingFilePublish {
-            expected_file_gen: expected_gen,
-            file,
-            symbols,
-        }))
     }
 }
 

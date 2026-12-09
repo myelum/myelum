@@ -23,6 +23,9 @@ use crate::contract::DomainError;
 use crate::store::ledger::LedgerStore;
 use crate::store::ledger_init::sidecar_path;
 use crate::store::migrations::{run_quick_check, verify_ledger_with};
+use crate::store::sidecar_restore::{
+    RestoreVerifyOutcome, keep_sidecars, keep_sidecars_until, restore_sidecars_and_quick_check,
+};
 use crate::store::sqlite_deadline::DeadlineProgressGuard;
 use crate::store::{ProjectPaths, open_private_file_create, verify_private_path};
 
@@ -288,6 +291,9 @@ pub(crate) struct QuickCheckSession {
     closing_version: Option<i64>,
     /// Optional monotonic close deadline; when expired, close skips re-stamping instead of waiting.
     close_deadline: Option<Instant>,
+    /// `true` once fused close-time restore + `quick_check(1)` already published or removed the
+    /// stamp while `engram.db.close.lock` was held.
+    pre_verify_handled: bool,
     pub(crate) suspect: bool,
 }
 
@@ -308,6 +314,7 @@ impl QuickCheckSession {
             opened_version: None,
             closing_version: None,
             close_deadline,
+            pre_verify_handled: false,
             suspect: false,
         };
         verify_ledger_with(conn, None, |conn| session.integrity(conn, policy))?;
@@ -357,6 +364,72 @@ impl QuickCheckSession {
             self.closing_version = data_version(conn);
         }
     }
+
+    pub(crate) fn needs_close_verify(&self) -> bool {
+        self.writable
+            && !self.suspect
+            && self.verified_at.is_some()
+            && self.opened_version.is_some()
+            && self.closing_version == self.opened_version
+            && !thread::panicking()
+            && self
+                .close_deadline
+                .is_none_or(|limit| Instant::now() < limit)
+    }
+
+    pub(crate) fn restore_and_verify_under_lock(&mut self, db: &Path, limit: Option<Instant>) {
+        self.restore_and_verify_with(db, limit, restore_sidecars_and_quick_check);
+    }
+
+    fn restore_and_verify_with<F>(&mut self, db: &Path, limit: Option<Instant>, verify_fn: F)
+    where
+        F: FnOnce(&Path, Duration, Option<Instant>) -> RestoreVerifyOutcome,
+    {
+        let Some(verified_at) = self.verified_at else {
+            return;
+        };
+        if let (Some(mark), Some(stamp)) = (LedgerMark::capture(db), read_stamp(db))
+            && stamp.covers(&mark)
+            && stamp.verified_at >= verified_at
+        {
+            restore_sidecars_only(db, limit);
+            self.pre_verify_handled = true;
+            return;
+        }
+        // Capture a settled mark BEFORE running `PRAGMA quick_check(1)` so concurrent writes or
+        // corruption occurring during verification can never be stamped as verified.
+        let Some((probe, before_mark)) = settled_mark(db) else {
+            remove_stamp(db);
+            restore_sidecars_only(db, limit);
+            self.pre_verify_handled = true;
+            return;
+        };
+        let wait = self.close_deadline.map_or(CLOSE_VERIFY_TIMEOUT, |l| {
+            l.saturating_duration_since(Instant::now())
+                .min(CLOSE_VERIFY_TIMEOUT)
+        });
+        let verified = matches!(verify_fn(db, wait, limit), RestoreVerifyOutcome::Verified);
+        if verified
+            && self.close_deadline.is_none_or(|l| Instant::now() < l)
+            && LedgerMark::capture(db) == Some(before_mark)
+        {
+            probe.publish(db, before_mark, verified_at);
+        } else {
+            remove_stamp(db);
+        }
+        self.pre_verify_handled = true;
+    }
+}
+
+fn restore_sidecars_only(db: &Path, limit: Option<Instant>) {
+    match limit {
+        Some(l) => {
+            keep_sidecars_until(db, l.min(Instant::now() + Duration::from_millis(250)));
+        }
+        None => {
+            keep_sidecars(db);
+        }
+    }
 }
 
 impl Drop for QuickCheckSession {
@@ -369,6 +442,9 @@ impl Drop for QuickCheckSession {
         let unchanged =
             self.opened_version.is_some() && self.closing_version == self.opened_version;
         if !self.writable || self.suspect || !unchanged || thread::panicking() {
+            return;
+        }
+        if self.pre_verify_handled {
             return;
         }
         // Nothing to do when the stamp already vouches for these exact files.
@@ -1030,5 +1106,63 @@ mod tests {
             !stamp_path(&paths2.ledger_db).exists(),
             "writer close must invalidate stamp when close quick_check detects corruption"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn close_verify_does_not_stamp_db_mutated_during_quick_check() {
+        let (_tmp, paths) = make_paths();
+        let db = paths.ledger_db.clone();
+        seed_stamp(&paths);
+        // Simulate a write that invalidated the previous stamp.
+        remove_stamp(&db);
+        let mut session = QuickCheckSession {
+            db: db.clone(),
+            writable: true,
+            verified_at: Some(now_secs()),
+            opened_version: Some(1),
+            closing_version: Some(1),
+            close_deadline: None,
+            pre_verify_handled: false,
+            suspect: false,
+        };
+        session.restore_and_verify_with(&db, None, |db_path, wait, limit| {
+            let outcome = restore_sidecars_and_quick_check(db_path, wait, limit);
+            assert_eq!(outcome, RestoreVerifyOutcome::Verified);
+            // Concurrent writer/corruption alters db AFTER quick_check read its snapshot.
+            corrupt_last_page(db_path);
+            outcome
+        });
+        drop(session);
+        assert!(
+            !stamp_path(&db).exists(),
+            "TOCTOU race: stamp must NOT certify bytes modified during close quick_check"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn close_verify_removes_stale_stamp_before_drop_under_lock() {
+        let (_tmp, paths) = make_paths();
+        let db = paths.ledger_db.clone();
+        seed_stamp(&paths);
+        assert!(stamp_path(&db).exists(), "seed stamp must exist");
+        let mut session = QuickCheckSession {
+            db: db.clone(),
+            writable: true,
+            verified_at: Some(now_secs().saturating_add(10)),
+            opened_version: Some(1),
+            closing_version: Some(1),
+            close_deadline: None,
+            pre_verify_handled: false,
+            suspect: false,
+        };
+        session.restore_and_verify_with(&db, None, |_, _, _| RestoreVerifyOutcome::Unverified);
+        // Must already be removed while close lock is held, NOT deferred until Drop.
+        assert!(
+            !stamp_path(&db).exists(),
+            "failed close verify must remove stale stamp immediately under lock before Drop"
+        );
+        drop(session);
     }
 }

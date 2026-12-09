@@ -14,7 +14,7 @@ use crate::config::{
 use crate::config_toml::{ParsedConfig, overlay_config, parse_config_toml_with_keys};
 use crate::egress::{
     check_cwd_and_pwd_sentinel_with, check_no_egress_sentinel, is_truthy_flag,
-    offline_env_reason_with_env, resolve_git_pointer_roots,
+    offline_env_reason_with_env, resolve_git_pointer_roots, resolve_git_symlink_roots,
 };
 use crate::egress_fs::{GitMarkerKind, classify_git_marker};
 use crate::redact::{expand_tilde_with_env, scrub_home_paths};
@@ -92,7 +92,7 @@ where
             &mut cfg,
             &mut field_sources,
             &mut offline_reasons,
-        );
+        )?;
         project_config_path
             .clone()
             .or_else(|| user_config_path.clone())
@@ -125,29 +125,28 @@ where
     })
 }
 
+fn record_project_source(field_sources: &mut BTreeMap<String, String>, key: &str, path: &Path) {
+    field_sources.insert(
+        key.to_owned(),
+        format!("project:{}", scrub_home_paths(&path.display().to_string())),
+    );
+}
+
 fn apply_ancestor_monotonic_locks(
     candidates: &[PathBuf],
     user_config_path: Option<&Path>,
     cfg: &mut MyelumConfig,
     field_sources: &mut BTreeMap<String, String>,
     offline_reasons: &mut Vec<String>,
-) {
+) -> Result<(), String> {
     for ancestor_cfg in candidates.iter().skip(1) {
         if is_same_canonical_file(ancestor_cfg, user_config_path) {
             continue;
         }
-        let Ok(parsed) = parse_file_with_keys(ancestor_cfg) else {
-            continue;
-        };
+        let parsed = parse_file_with_keys(ancestor_cfg)?;
         if parsed.config.offline {
             if !cfg.offline {
-                field_sources.insert(
-                    "offline".to_owned(),
-                    format!(
-                        "project:{}",
-                        scrub_home_paths(&ancestor_cfg.display().to_string())
-                    ),
-                );
+                record_project_source(field_sources, "offline", ancestor_cfg);
             }
             cfg.offline = true;
             offline_reasons.push(scrub_home_paths(&format!(
@@ -160,15 +159,10 @@ fn apply_ancestor_monotonic_locks(
             && cfg.reflex_enabled
         {
             cfg.reflex_enabled = false;
-            field_sources.insert(
-                "reflex.enabled".to_owned(),
-                format!(
-                    "project:{}",
-                    scrub_home_paths(&ancestor_cfg.display().to_string())
-                ),
-            );
+            record_project_source(field_sources, "reflex.enabled", ancestor_cfg);
         }
     }
+    Ok(())
 }
 
 fn apply_project_config(
@@ -356,8 +350,13 @@ fn discover_project_configs(anchor: &Path) -> Vec<PathBuf> {
         let git_marker = dir.join(".git");
         if let Ok(meta) = fs::symlink_metadata(&git_marker) {
             match classify_git_marker(&git_marker, &meta) {
-                GitMarkerKind::Dir | GitMarkerKind::SymlinkDir => {
+                GitMarkerKind::Dir => {
                     enclosing_git = Some((dir.to_path_buf(), Vec::new()));
+                    break;
+                }
+                GitMarkerKind::SymlinkDir => {
+                    let linked = resolve_git_symlink_roots(dir, &git_marker).unwrap_or_default();
+                    enclosing_git = Some((dir.to_path_buf(), linked));
                     break;
                 }
                 GitMarkerKind::PointerFile => {

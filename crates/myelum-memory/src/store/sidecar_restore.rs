@@ -15,6 +15,7 @@ use rusqlite::{Connection, ErrorCode as SqliteCode, OpenFlags, ffi};
 
 use crate::contract::{DomainError, ErrorCode};
 use crate::store::sidecars::has_missing_sidecars;
+use crate::store::sqlite_deadline::DeadlineProgressGuard;
 
 /// Total time one restore may take, across the open, every retry and the read.
 const KEEP_SIDECARS_BUDGET: Duration = Duration::from_millis(250);
@@ -148,6 +149,53 @@ fn file_label(db: &Path) -> String {
         .take(64)
         .map(|c| if plain(c) { c } else { '?' })
         .collect()
+}
+
+/// Outcome of a fused WAL sidecar restore + close-time `PRAGMA quick_check(1)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RestoreVerifyOutcome {
+    /// One read-only open both restored `-wal`/`-shm` and confirmed `PRAGMA quick_check(1) == ok`.
+    Verified,
+    /// Integrity check failed or could not verify cleanly; sidecar restore fallback was attempted.
+    Unverified,
+}
+
+/// Restores WAL sidecars AND verifies `PRAGMA quick_check(1)` in a single read-only SQLite open,
+/// eliminating a redundant open/close cycle on writable ledger close (`INV-3e66e624`).
+pub(crate) fn restore_sidecars_and_quick_check(
+    db: &Path,
+    verify_wait: Duration,
+    restore_limit: Option<Instant>,
+) -> RestoreVerifyOutcome {
+    if is_missing(db) {
+        return RestoreVerifyOutcome::Unverified;
+    }
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    if let Ok(conn) = Connection::open_with_flags(db, flags)
+        && conn.busy_timeout(verify_wait).is_ok()
+        && conn.execute_batch("PRAGMA query_only = ON;").is_ok()
+    {
+        let _progress = DeadlineProgressGuard::install(&conn, Some(Instant::now() + verify_wait));
+        if let Ok(mut stmt) = conn.prepare("PRAGMA quick_check(1)") {
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .and_then(|iter| iter.collect::<Result<Vec<_>, _>>());
+            if matches!(rows, Ok(r) if r.len() == 1 && r[0] == "ok") {
+                return RestoreVerifyOutcome::Verified;
+            }
+        }
+    }
+    if has_missing_sidecars(db) {
+        match restore_limit {
+            Some(limit) => {
+                keep_sidecars_until(db, limit.min(Instant::now() + KEEP_SIDECARS_BUDGET));
+            }
+            None => {
+                keep_sidecars(db);
+            }
+        }
+    }
+    RestoreVerifyOutcome::Unverified
 }
 
 /// Enables SQLite's `SQLITE_FCNTL_PERSIST_WAL` file control on `"main"` AND

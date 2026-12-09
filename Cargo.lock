@@ -1782,6 +1782,7 @@ dependencies = [
  "myelum-lens",
  "myelum-memory",
  "myelum-reflex",
+ "proptest",
  "serde",
  "serde_json",
  "tempfile",
@@ -1791,7 +1792,9 @@ dependencies = [
 name = "myelum-core"
 version = "1.3.1"
 dependencies = [
+ "proptest",
  "serde",
+ "sha2",
  "tempfile",
 ]
 
@@ -1799,10 +1802,15 @@ dependencies = [
 name = "myelum-lens"
 version = "0.5.0"
 dependencies = [
+ "aho-corasick",
  "clap",
  "libc",
+ "memchr",
  "myelum-core",
+ "proptest",
  "rustix",
+ "serde",
+ "serde_json",
  "signal-hook",
  "tempfile",
  "tree-sitter",
@@ -1855,6 +1863,7 @@ dependencies = [
  "base64 0.23.1",
  "clap",
  "myelum-core",
+ "proptest",
  "serde",
  "serde_json",
  "tempfile",

@@ -274,7 +274,17 @@ fn init_mandatory_pack(
     if let Some(st) = try_fit_mandatory(&data, has_optional, budget)? {
         return Ok(st);
     }
-    // v1.6 row labels can push pins over the cap; fall back to the admitted 1.5 row shape first.
+    // Strip optional v1.6 metadata first while preserving `pinned: true` for downstream tools.
+    data.hot = data
+        .hot
+        .iter()
+        .map(BootHotItem::to_compact_keeping_pin)
+        .collect();
+    if let Some(st) = try_fit_mandatory(&data, has_optional, budget)? {
+        return Ok(st);
+    }
+    // v1.6 row labels (including `pinned:true`) can push legacy pins over the cap; fall back to
+    // the admitted 1.5 row shape.
     data.hot = data.hot.iter().map(BootHotItem::to_v15_shape).collect();
     if let Some(st) = try_fit_mandatory(&data, has_optional, budget)? {
         return Ok(st);
@@ -1613,5 +1623,41 @@ mod tests {
             let want = reference_naive_pack_boot(input);
             prop_assert_eq!(got, want);
         }
+    }
+
+    #[test]
+    fn inv_xcrate_1_tight_budget_compacts_pin_metadata_while_preserving_pinned_flag() {
+        let mut pin = pin_candidate("Keep every safety guardrail intact.".to_owned());
+        pin.id = "INV-PIN-1".to_owned();
+        pin.title = Some("Very long explanatory title that exceeds a tight boot budget".to_owned());
+        pin.origin = "security-audit-team-origin-tag".to_owned();
+        pin.verification = VerificationStatus::Verified;
+
+        let mut input = base_input();
+        input.active_memories = vec![pin];
+
+        // Measure full v1.6 pin envelope (with title/origin/verificationStatus) vs compact-with-pin.
+        let full_encoded = pack_boot_envelope(input.clone()).expect("ample budget fits");
+        let full_bytes = full_encoded.len();
+        let full_tokens = count_tokens(&full_encoded);
+
+        // Tighten budget below full v1.6 pin row, while leaving plenty of headroom for
+        // `to_compact_keeping_pin()` (drops title/origin/verificationStatus, keeps `pinned: true`).
+        input.budget = EffectiveBudget {
+            tokens: full_tokens,
+            bytes: full_bytes.saturating_sub(20),
+        };
+        let compact_encoded =
+            pack_boot_envelope(input).expect("compact pin row keeping pinned:true must fit");
+        let parsed: serde_json::Value = serde_json::from_str(&compact_encoded).unwrap();
+        let hot = parsed["data"]["hot"].as_array().unwrap();
+        assert_eq!(hot.len(), 1);
+        assert_eq!(
+            hot[0]["pinned"],
+            serde_json::Value::Bool(true),
+            "tight-budget fallback must preserve pinned:true when compact row fits: {parsed}"
+        );
+        assert!(hot[0].get("origin").is_none());
+        assert!(hot[0].get("verificationStatus").is_none());
     }
 }
