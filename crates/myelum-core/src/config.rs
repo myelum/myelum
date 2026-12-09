@@ -8,7 +8,10 @@ use serde::{Deserialize, Serialize};
 
 pub use crate::config_load::find_project_config_for_anchor;
 use crate::config_load::load_config_layered;
-pub use crate::config_toml::{is_loopback_http_url, parse_config_toml, validate_reflex_base_url};
+pub use crate::config_toml::{
+    ParsedHttpUrl, is_loopback_http_url, parse_config_toml, parse_http_url,
+    validate_reflex_base_url,
+};
 use crate::trust::TrustState;
 
 /// Default response token budget (`cl100k_base`).
@@ -30,8 +33,10 @@ pub(crate) const MAX_CONFIG_BYTES: usize = 256 * 1024;
 const MAX_ENV_VAR_NAME_LEN: usize = 64;
 
 /// Secret-like prefixes rejected in `reflex.api_key_env` even if they use underscores.
-const FORBIDDEN_SECRET_PREFIXES: [&str; 11] = [
+const FORBIDDEN_SECRET_PREFIXES: [&str; 15] = [
     "sk_",
+    "rk_live_",
+    "pk_live_",
     "ghp_",
     "gho_",
     "ghu_",
@@ -40,8 +45,10 @@ const FORBIDDEN_SECRET_PREFIXES: [&str; 11] = [
     "github_pat_",
     "AIza",
     "AKIA",
+    "ASIA",
     "hf_",
     "npm_",
+    "EAACEdEose0cBA",
 ];
 
 /// Environment variable names permanently forbidden in `reflex.api_key_env`.

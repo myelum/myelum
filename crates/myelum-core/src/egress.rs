@@ -16,7 +16,7 @@ use serde::Serialize;
 use crate::egress_fs::{
     DirCompare, GitFileVisitAction, GitMarkerKind, WalkState, classify_git_marker,
     compare_directories, is_absent_error, normalize_lexical, record_trace_step, resolve_fs_aware,
-    resolve_git_pointer_parent_roots,
+    resolve_git_pointer_parent_roots, resolve_git_symlink_dir_parent_roots,
 };
 
 pub const MYELUM_OFFLINE_ENV: &str = "MYELUM_OFFLINE";
@@ -31,6 +31,13 @@ pub(crate) fn resolve_git_pointer_roots(
     git_file: &Path,
 ) -> Result<Vec<PathBuf>, (PathBuf, String)> {
     resolve_git_pointer_parent_roots(worktree_dir, git_file, MAX_SYMLINK_HOPS)
+}
+
+pub(crate) fn resolve_git_symlink_roots(
+    worktree_dir: &Path,
+    git_symlink: &Path,
+) -> Result<Vec<PathBuf>, (PathBuf, String)> {
+    resolve_git_symlink_dir_parent_roots(worktree_dir, git_symlink, MAX_SYMLINK_HOPS)
 }
 
 /// Result of checking a path's OS-resolved and lexical ancestry for `.engram/no-egress`.
@@ -253,10 +260,10 @@ fn check_no_egress_inner(
         match std::env::current_dir() {
             Ok(cwd) => cwd.join(start_path),
             Err(err) => {
-                return SentinelCheck::Indeterminate {
-                    path: start_path.to_path_buf(),
-                    reason: format!("failed to read current_dir: {err}"),
-                };
+                return SentinelCheck::indeterminate(
+                    start_path.to_path_buf(),
+                    format!("failed to read current_dir: {err}"),
+                );
             }
         }
     };
@@ -307,12 +314,7 @@ fn walk_ancestors(
         let dir_is_symlink = match fs::symlink_metadata(dir) {
             Ok(meta) => meta.file_type().is_symlink(),
             Err(err) if is_absent_error(&err) => false,
-            Err(err) => {
-                return SentinelCheck::Indeterminate {
-                    path: dir.to_path_buf(),
-                    reason: err.to_string(),
-                };
-            }
+            Err(err) => return SentinelCheck::indeterminate(dir.to_path_buf(), err.to_string()),
         };
         if let Some(triggered) = check_dir_sentinel(dir, state) {
             return triggered;
@@ -343,10 +345,7 @@ fn check_dir_sentinel(dir: &Path, state: &mut WalkState<'_>) -> Option<SentinelC
         Err(err) => {
             let reason = err.to_string();
             state.record(&sentinel, "sentinel_indeterminate", Some(&reason));
-            Some(SentinelCheck::Indeterminate {
-                path: sentinel,
-                reason,
-            })
+            Some(SentinelCheck::indeterminate(sentinel, reason))
         }
     }
 }
@@ -375,20 +374,20 @@ fn inspect_git_marker(
         }
     };
 
-    match classify_git_marker(&git_marker, &meta) {
+    let is_symlink_dir = match classify_git_marker(&git_marker, &meta) {
         GitMarkerKind::Dir => {
             state.record(&git_marker, "git_dir_boundary", None);
             return GitWalkAction::StopAtRepoRoot;
         }
         GitMarkerKind::SymlinkDir => {
-            state.record(&git_marker, "git_symlink_dir_continue", None);
-            return GitWalkAction::Continue;
+            state.record(&git_marker, "git_symlink_dir_follow", None);
+            true
         }
         GitMarkerKind::Error(reason) => {
             return GitWalkAction::Triggered(SentinelCheck::indeterminate(git_marker, reason));
         }
-        GitMarkerKind::PointerFile => {}
-    }
+        GitMarkerKind::PointerFile => false,
+    };
 
     let canon_marker = fs::canonicalize(&git_marker).unwrap_or_else(|_| git_marker.clone());
     match state.classify_git_file_visit(&canon_marker, is_direct_target) {
@@ -405,7 +404,11 @@ fn inspect_git_marker(
         GitFileVisitAction::Follow => {}
     }
 
-    let linked_roots = match resolve_git_pointer_parent_roots(dir, &git_marker, MAX_SYMLINK_HOPS) {
+    let linked_roots = match if is_symlink_dir {
+        resolve_git_symlink_dir_parent_roots(dir, &git_marker, MAX_SYMLINK_HOPS)
+    } else {
+        resolve_git_pointer_parent_roots(dir, &git_marker, MAX_SYMLINK_HOPS)
+    } {
         Ok(roots) => roots,
         Err((path, reason)) => {
             return GitWalkAction::Triggered(SentinelCheck::indeterminate(path, reason));

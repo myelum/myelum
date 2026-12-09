@@ -39,6 +39,27 @@ pub(crate) fn classify_git_marker(git_marker: &Path, meta: &fs::Metadata) -> Git
     GitMarkerKind::Error("unexpected .git entry type".to_owned())
 }
 
+/// Resolve parent repository root(s) referenced by a symlinked `.git` directory.
+pub(crate) fn resolve_git_symlink_dir_parent_roots(
+    worktree_dir: &Path,
+    git_symlink: &Path,
+    max_hops: usize,
+) -> Result<Vec<PathBuf>, (PathBuf, String)> {
+    let (target_dir, visited) = verify_git_pointer_dir(git_symlink, "git symlink", max_hops)?;
+    let canon_worktree = fs::canonicalize(worktree_dir).ok();
+    let mut roots = Vec::new();
+    let _ = collect_commondir_parent(&target_dir, &target_dir, &visited, max_hops, &mut roots)?;
+    let _ = collect_core_worktree_parent(&target_dir, max_hops, &mut roots)?;
+    for v in &visited {
+        collect_dot_git_ancestor_roots(v, &mut roots);
+    }
+    collect_dot_git_ancestor_roots(&target_dir, &mut roots);
+    if let Some(cw) = canon_worktree.as_deref() {
+        roots.retain(|r| fs::canonicalize(r).ok().as_deref() != Some(cw));
+    }
+    Ok(roots)
+}
+
 /// Resolve parent repository root(s) referenced by a `.git` worktree or submodule pointer file.
 pub(crate) fn resolve_git_pointer_parent_roots(
     worktree_dir: &Path,

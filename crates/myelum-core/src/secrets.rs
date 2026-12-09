@@ -111,15 +111,19 @@ pub fn detect_secret(input: &str) -> Option<SecretMatch> {
     if input.contains("://") && input.contains('@') && has_credential_uri(input) {
         return Some(SecretMatch::CredentialUri);
     }
-    if (input.contains('=')
-        || input.contains(':')
-        || input.contains("earer ")
-        || input.contains("EARER "))
+    if (input.contains('=') || input.contains(':') || has_ascii_bearer_marker(input))
         && has_credential_assignment(input)
     {
         return Some(SecretMatch::CredentialAssignment);
     }
     None
+}
+
+fn has_ascii_bearer_marker(input: &str) -> bool {
+    let bytes = input.as_bytes();
+    bytes
+        .windows(7)
+        .any(|w| w[..6].eq_ignore_ascii_case(b"bearer") && (w[6] == b' ' || w[6] == b'\t'))
 }
 
 /// How recovery and expand commands should qualify `--root` (or whether they must be suppressed).
@@ -287,13 +291,12 @@ fn has_credential_uri(input: &str) -> bool {
                 .split(['/', ' ', '\t', '\n', '\r', '"', '\''])
                 .next()
                 .unwrap_or("");
-            if let Some((userinfo, host)) = authority.split_once('@')
+            if let Some((userinfo, host)) = authority.rsplit_once('@')
                 && !host.is_empty()
-                && let Some((user, pass)) = userinfo.split_once(':')
-                && !user.is_empty()
+                && let Some((_user, pass)) = userinfo.split_once(':')
                 && pass.len() >= 6
                 && !is_placeholder(pass)
-                && !pass.starts_with('$')
+                && !is_env_var_ref(pass, false)
                 && !pass.starts_with('{')
                 && !pass.starts_with('<')
             {
@@ -311,9 +314,7 @@ fn has_credential_assignment(input: &str) -> bool {
         let mut start = 0;
         while let Some(pos) = lower[start..].find(key) {
             let abs = start + pos;
-            let before_ok = abs == 0
-                || !lower.as_bytes()[abs - 1].is_ascii_alphanumeric()
-                    && lower.as_bytes()[abs - 1] != b'_';
+            let before_ok = abs == 0 || !lower.as_bytes()[abs - 1].is_ascii_alphanumeric();
             let after_key = abs + key.len();
             let after_ok = after_key < lower.len()
                 && !lower.as_bytes()[after_key].is_ascii_alphanumeric()
@@ -328,14 +329,19 @@ fn has_credential_assignment(input: &str) -> bool {
             start = after_key;
         }
     }
-    // Check explicit Authorization: Bearer <token>
+    // Check explicit Authorization: Bearer <token> (case-insensitive, space or tab separator)
     let mut start = 0;
-    while let Some(pos) = lower[start..].find("bearer ") {
+    while let Some(pos) = lower[start..].find("bearer") {
         let abs = start + pos;
+        let after_kw = abs + 6;
         let before_ok = abs == 0 || !lower.as_bytes()[abs - 1].is_ascii_alphanumeric();
-        if before_ok {
-            let token = input[abs + 7..]
-                .trim_start()
+        let sep_ok = lower
+            .as_bytes()
+            .get(after_kw)
+            .is_some_and(|b| *b == b' ' || *b == b'\t');
+        if before_ok && sep_ok {
+            let token = input[after_kw + 1..]
+                .trim_start_matches([' ', '\t'])
                 .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | '}'))
                 .next()
                 .unwrap_or("");
@@ -343,7 +349,7 @@ fn has_credential_assignment(input: &str) -> bool {
                 return true;
             }
         }
-        start = abs + 7;
+        start = after_kw;
     }
     false
 }
@@ -356,8 +362,10 @@ fn extract_assigned_value(rest: &str) -> Option<(&str, bool)> {
     let val_start = after_sep.trim_start_matches([' ', '\t']);
     if let Some(q) = val_start.chars().next().filter(|c| *c == '"' || *c == '\'') {
         let inner = &val_start[1..];
-        let end = inner.find(q)?;
-        Some((&inner[..end], true))
+        let end = inner
+            .find(q)
+            .unwrap_or_else(|| inner.find(['\n', '\r']).unwrap_or(inner.len()));
+        Some((inner[..end].trim_end(), true))
     } else {
         let end = val_start
             .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ')' | '}' | ']'))
@@ -366,11 +374,34 @@ fn extract_assigned_value(rest: &str) -> Option<(&str, bool)> {
     }
 }
 
+fn is_env_var_ref(val: &str, quoted: bool) -> bool {
+    let Some(rest) = val.strip_prefix('$') else {
+        return false;
+    };
+    if (rest.starts_with('{') && rest.ends_with('}'))
+        || (rest.starts_with('(') && rest.ends_with(')'))
+    {
+        return true;
+    }
+    if rest.is_empty() {
+        return false;
+    }
+    if quoted {
+        rest.bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            && rest.as_bytes()[0].is_ascii_uppercase()
+    } else {
+        let first = rest.as_bytes()[0];
+        (first.is_ascii_alphabetic() || first == b'_')
+            && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    }
+}
+
 fn is_likely_secret_literal(val: &str, quoted: bool) -> bool {
     if is_placeholder(val) {
         return false;
     }
-    if val.starts_with('$')
+    if is_env_var_ref(val, quoted)
         || val.starts_with('{')
         || val.starts_with('<')
         || val.starts_with("env.")

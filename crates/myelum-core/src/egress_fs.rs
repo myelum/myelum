@@ -9,6 +9,7 @@ use std::path::{Component, Path, PathBuf};
 use crate::egress::SentinelTraceStep;
 pub(crate) use crate::egress_git::{
     GitMarkerKind, classify_git_marker, resolve_git_pointer_parent_roots,
+    resolve_git_symlink_dir_parent_roots,
 };
 use crate::redact::scrub_home_paths;
 

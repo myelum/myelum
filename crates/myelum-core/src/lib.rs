@@ -17,9 +17,10 @@ mod trust_json;
 
 pub use config::{
     DEFAULT_BUDGET_TOKENS, DEFAULT_PREFLIGHT_TIMEOUT_MS, DENIED_API_KEY_ENVS, LoadedConfig,
-    MyelumConfig, ProjectTrustReport, ReflexConfig, find_project_config_for_anchor,
-    is_loopback_http_url, normalize_provider_name, parse_config_toml, render_default_config_toml,
-    validate_api_key_env_name, validate_model_slug, validate_reflex_base_url,
+    MyelumConfig, ParsedHttpUrl, ProjectTrustReport, ReflexConfig, find_project_config_for_anchor,
+    is_loopback_http_url, normalize_provider_name, parse_config_toml, parse_http_url,
+    render_default_config_toml, validate_api_key_env_name, validate_model_slug,
+    validate_reflex_base_url,
 };
 pub use egress::{
     DECIDE_OFFLINE_ENV, ENGRAM_RERANK_OFFLINE_ENV, MYELUM_OFFLINE_ENV, NO_EGRESS_SENTINEL,
