@@ -71,24 +71,98 @@ fn extract_touched_crates(text: &str) -> Vec<String> {
     crates.into_iter().collect()
 }
 
+fn unquote_git_diff_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        let inner = &trimmed.as_bytes()[1..trimmed.len() - 1];
+        let mut out = Vec::with_capacity(inner.len());
+        let mut i = 0;
+        while i < inner.len() {
+            if inner[i] == b'\\' && i + 1 < inner.len() {
+                match inner[i + 1] {
+                    b'\\' | b'"' => {
+                        out.push(inner[i + 1]);
+                        i += 2;
+                    }
+                    b't' => {
+                        out.push(b'\t');
+                        i += 2;
+                    }
+                    b'n' => {
+                        out.push(b'\n');
+                        i += 2;
+                    }
+                    b'r' => {
+                        out.push(b'\r');
+                        i += 2;
+                    }
+                    b'0'..=b'3'
+                        if i + 3 < inner.len()
+                            && matches!(inner[i + 2], b'0'..=b'7')
+                            && matches!(inner[i + 3], b'0'..=b'7') =>
+                    {
+                        let val = ((inner[i + 1] - b'0') << 6)
+                            | ((inner[i + 2] - b'0') << 3)
+                            | (inner[i + 3] - b'0');
+                        out.push(val);
+                        i += 4;
+                    }
+                    other => {
+                        out.push(other);
+                        i += 2;
+                    }
+                }
+            } else {
+                out.push(inner[i]);
+                i += 1;
+            }
+        }
+        return String::from_utf8_lossy(&out).into_owned();
+    }
+    trimmed.to_owned()
+}
+
+fn extract_git_diff_rhs_token(rest: &str) -> &str {
+    let trimmed = rest.trim();
+    if trimmed.starts_with('"') {
+        // Scan past the first C-quoted path (`"a/..."`) to find the second (`"b/..."` or `b/...`).
+        let b = trimmed.as_bytes();
+        let mut i = 1;
+        while i < b.len() {
+            if b[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b[i] == b'"' {
+                return trimmed[i + 1..].trim();
+            }
+            i += 1;
+        }
+    }
+    trimmed
+        .split(" \"b/")
+        .nth(1)
+        .map(|tail| &trimmed[trimmed.len() - tail.len() - 3..])
+        .or_else(|| trimmed.split(" b/").nth(1))
+        .or_else(|| trimmed.split_whitespace().last())
+        .unwrap_or("")
+        .trim()
+}
+
 fn parse_diff_file_kind(raw_line: &str) -> Option<DiffFileKind> {
-    let raw_path = if let Some(rest) = raw_line.strip_prefix("+++ ") {
+    let raw_token = if let Some(rest) = raw_line.strip_prefix("+++ ") {
         let candidate = rest.split('\t').next().unwrap_or(rest).trim();
         if candidate == "/dev/null" {
             return None;
         }
-        candidate.strip_prefix("b/").unwrap_or(candidate)
+        candidate
     } else {
         let rest = raw_line.strip_prefix("diff --git ")?;
-        let candidate = rest
-            .split(" b/")
-            .nth(1)
-            .or_else(|| rest.split_whitespace().last())
-            .unwrap_or("")
-            .trim();
-        candidate.strip_prefix("b/").unwrap_or(candidate)
+        extract_git_diff_rhs_token(rest)
     };
-    let lower = raw_path.to_ascii_lowercase().replace('\\', "/");
+    let unquoted = unquote_git_diff_path(raw_token);
+    let stripped = unquoted.strip_prefix("b/").unwrap_or(&unquoted);
+    let lower = stripped.to_ascii_lowercase().replace('\\', "/");
     if lower == "cargo.toml" || lower.ends_with("/cargo.toml") {
         Some(DiffFileKind::CargoToml)
     } else if lower == "cargo.lock" || lower.ends_with("/cargo.lock") {
@@ -252,12 +326,14 @@ fn scan_rust_hunk(
 }
 
 fn hunk_mentions_unsafe_or_ffi(hunk_post_lines: &[(bool, &str)]) -> bool {
-    const TOKENS: [&str; 12] = [
+    const TOKENS: [&str; 14] = [
         "unsafe",
         "extern",
         "link",
         "no_mangle",
         "export_name",
+        "global_asm",
+        "naked_asm",
         "windows_sys",
         "winapi",
         "libc",

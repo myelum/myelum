@@ -118,17 +118,31 @@ pub fn is_protected_memory(item: &Value) -> bool {
 
 fn has_protected_footer_tag(text: &str) -> bool {
     for line in text.lines() {
-        let trimmed = line.trim();
-        let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
-            continue;
-        };
-        let Some((label, raw_tags)) = inner.split_once(':') else {
-            continue;
-        };
-        if !label.trim().eq_ignore_ascii_case("tags") {
+        let mut rest = line.trim();
+        if !rest.starts_with('[') || !rest.ends_with(']') {
             continue;
         }
-        if raw_tags.split(',').any(is_protected_tag) {
+        let mut found_protected = false;
+        let mut valid_footer = true;
+        while !rest.is_empty() {
+            let Some(after_open) = rest.strip_prefix('[') else {
+                valid_footer = false;
+                break;
+            };
+            let Some(close) = after_open.find(']') else {
+                valid_footer = false;
+                break;
+            };
+            let inner = &after_open[..close];
+            if let Some((label, raw_tags)) = inner.split_once(':')
+                && label.trim().eq_ignore_ascii_case("tags")
+                && raw_tags.split(',').any(is_protected_tag)
+            {
+                found_protected = true;
+            }
+            rest = after_open[close + 1..].trim_start();
+        }
+        if valid_footer && found_protected {
             return true;
         }
     }

@@ -113,6 +113,9 @@ pub fn rerank_engram(
     if task.trim().is_empty() {
         return Err("task must be a non-empty string".to_owned());
     }
+    if !min_score.is_finite() || !(0.0..=3.0).contains(&min_score) {
+        return Err("min_score must be a finite number between 0.0 and 3.0".to_owned());
+    }
     let (protected, candidates): (Vec<Value>, Vec<Value>) = validate_engram_envelope(boot_json)?
         .into_iter()
         .partition(is_protected_memory);
@@ -363,7 +366,12 @@ fn select_and_pack_rerank(
     let mut scored: Vec<(f64, f64, usize, &Value)> = Vec::with_capacity(candidates.len());
     for (idx, item) in candidates.iter().enumerate() {
         let qid = format!("m_{idx}");
-        let Some(score) = resp.answers.get(&qid).and_then(|ans| ans.as_score()) else {
+        let Some(score) = resp
+            .answers
+            .get(&qid)
+            .and_then(|ans| ans.as_score())
+            .filter(|s| s.is_finite())
+        else {
             return Ok(build_rerank_fallback(
                 boot_json,
                 FallbackContext {

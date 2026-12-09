@@ -248,34 +248,7 @@ pub(crate) fn hunk_may_contain_unambiguous_foreign(hunk_post_lines: &[(bool, &st
 /// Evaluate a mid-file Rust hunk under speculative omitted-opener `extern { ... }` states
 /// (item boundary, mid-signature parameter tail, or pre-hunk block comment close).
 pub(crate) fn scan_speculative_extern_block(hunk_post_lines: &[(bool, &str)]) -> bool {
-    let (mut paren_bal, mut paren_deficit): (isize, usize) = (0, 0);
-    let (mut block_bal, mut block_deficit): (isize, usize) = (0, 0);
-    for &(_, line) in hunk_post_lines {
-        let b = line.as_bytes();
-        let mut i = 0;
-        while i < b.len() {
-            if b[i] == b'(' {
-                paren_bal = paren_bal.saturating_add(1);
-            } else if b[i] == b')' {
-                paren_bal = paren_bal.saturating_sub(1);
-                if paren_bal < 0 {
-                    paren_deficit = paren_deficit.max(paren_bal.unsigned_abs());
-                }
-            } else if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
-                block_bal = block_bal.saturating_add(1);
-                i += 2;
-                continue;
-            } else if i + 1 < b.len() && b[i] == b'*' && b[i + 1] == b'/' {
-                block_bal = block_bal.saturating_sub(1);
-                if block_bal < 0 {
-                    block_deficit = block_deficit.max(block_bal.unsigned_abs());
-                }
-                i += 2;
-                continue;
-            }
-            i += 1;
-        }
-    }
+    let (paren_deficit, block_deficit) = scan_paren_and_block_deficits(hunk_post_lines);
     let run = |comment_depth: usize, mid_fn_parens: usize, mid_return: bool| {
         let mut lexer =
             RustDiffLexer::with_speculative_extern(comment_depth, mid_fn_parens, mid_return);
@@ -293,7 +266,104 @@ pub(crate) fn scan_speculative_extern_block(hunk_post_lines: &[(bool, &str)]) ->
     if starts_with_fn_return_tail(hunk_post_lines) && run(0, 0, true) {
         return true;
     }
-    (1..=block_deficit.min(8)).any(|d| run(d, 0, false))
+    (1..=block_deficit.min(8)).any(|d| {
+        run(d, 0, false)
+            || (paren_deficit > 0 && paren_deficit <= 8 && run(d, paren_deficit, false))
+    })
+}
+
+fn scan_paren_and_block_deficits(hunk_post_lines: &[(bool, &str)]) -> (usize, usize) {
+    use crate::rust_diff_tokens::{
+        match_char_or_byte_literal, match_raw_string_close, match_raw_string_open,
+    };
+
+    let (mut paren_bal, mut paren_deficit): (isize, usize) = (0, 0);
+    let (mut block_bal, mut block_deficit): (isize, usize) = (0, 0);
+    let mut in_block: usize = 0;
+    let mut in_normal_str = false;
+    let mut in_raw_str: Option<usize> = None;
+
+    for &(_, line) in hunk_post_lines {
+        let b = line.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            if let Some(hashes) = in_raw_str {
+                if let Some(after) = match_raw_string_close(b, i, hashes) {
+                    in_raw_str = None;
+                    i = after;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if in_normal_str {
+                if b[i] == b'\\' {
+                    i = (i + 2).min(b.len());
+                } else if b[i] == b'"' {
+                    in_normal_str = false;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if in_block > 0 {
+                if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
+                    in_block += 1;
+                    block_bal = block_bal.saturating_add(1);
+                    i += 2;
+                } else if i + 1 < b.len() && b[i] == b'*' && b[i + 1] == b'/' {
+                    in_block -= 1;
+                    block_bal = block_bal.saturating_sub(1);
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'/' {
+                break;
+            }
+            if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
+                in_block = 1;
+                block_bal = block_bal.saturating_add(1);
+                i += 2;
+                continue;
+            }
+            if i + 1 < b.len() && b[i] == b'*' && b[i + 1] == b'/' {
+                block_bal = block_bal.saturating_sub(1);
+                if block_bal < 0 {
+                    block_deficit = block_deficit.max(block_bal.unsigned_abs());
+                }
+                i += 2;
+                continue;
+            }
+            if let Some((hashes, after)) = match_raw_string_open(line, i) {
+                in_raw_str = Some(hashes);
+                i = after;
+                continue;
+            }
+            if b[i] == b'"' {
+                in_normal_str = true;
+                i += 1;
+                continue;
+            }
+            if let Some(after) = match_char_or_byte_literal(line, i) {
+                i = after;
+                continue;
+            }
+            if b[i] == b'(' {
+                paren_bal = paren_bal.saturating_add(1);
+            } else if b[i] == b')' {
+                paren_bal = paren_bal.saturating_sub(1);
+                if paren_bal < 0 {
+                    paren_deficit = paren_deficit.max(paren_bal.unsigned_abs());
+                }
+            }
+            i += 1;
+        }
+    }
+    (paren_deficit, block_deficit)
 }
 
 fn starts_with_fn_return_tail(hunk_post_lines: &[(bool, &str)]) -> bool {
