@@ -5,26 +5,20 @@
 //! on malformed stdin or unregistered roots while strictly enforcing fail-closed zero-egress.
 
 use std::ffi::OsString;
-use std::fmt::Write as _;
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use engram::contract::{BootArgs, OperationV1, RequestBudget};
 use engram::transport::cli_ops::auto_checkpoint_until;
-use myelum_core::{check_cwd_and_pwd_sentinel, check_no_egress_sentinel};
 use serde_json::{Value, json};
 
-use crate::context::{dispatch_on, open_gated_ro_dispatcher};
 use crate::dispatch::RuntimeContext;
 use crate::hook_lease::{env_non_empty, handle_lifecycle_lease};
-use crate::hook_match::{clean_text, is_valid_session_id, run_match_hook};
-#[cfg(feature = "reflex")]
-use crate::reflex_bridge::build_reflex_client;
+use crate::hook_match::{is_valid_session_id, run_match_hook};
+use crate::hook_preflight::run_hook_preflight;
 
 const MAX_STDIN_BYTES: u64 = 16 * 1024 * 1024;
-const PREFLIGHT_CONTEXT_CAP: usize = 4096;
 const AUTO_CHECKPOINT_DEADLINE: Duration = Duration::from_millis(1000);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +59,8 @@ pub(super) struct HookInput {
     pub file_path: String,
     #[cfg_attr(not(feature = "reflex"), allow(dead_code))]
     pub prompt: String,
+    #[cfg_attr(not(feature = "reflex"), allow(dead_code))]
+    pub prompt_has_secret: bool,
 }
 
 /// Entrypoint for `myelum hook <event>`. Never breaks a harness session: always emits valid
@@ -144,215 +140,6 @@ fn run_auto_checkpoint(input: &HookInput, story: Option<String>) {
     );
 }
 
-fn run_hook_preflight(input: &HookInput, ctx: &RuntimeContext) -> Option<String> {
-    let root_raw = env_non_empty("ENGRAM_ROOT")
-        .or_else(|| (!input.cwd.is_empty()).then(|| input.cwd.clone()))?;
-    let root_raw_path = PathBuf::from(&root_raw);
-    let root = root_raw_path.canonicalize().ok()?;
-    let resolved_target = resolve_preflight_target(input, &root_raw_path, &root);
-    let effective_offline = is_preflight_offline(
-        ctx,
-        input,
-        &root_raw_path,
-        &root,
-        resolved_target.as_deref(),
-    );
-
-    let mut dispatcher = open_gated_ro_dispatcher(Some(&root)).ok()?;
-    let budget = ctx.loaded.config.default_budget_tokens;
-    let boot = dispatch_on(
-        &mut dispatcher,
-        OperationV1::Boot(BootArgs::default()),
-        RequestBudget {
-            tokens: Some(budget),
-            bytes: None,
-        },
-    );
-    if boot.get("ok").and_then(Value::as_bool) != Some(true) {
-        return None;
-    }
-
-    let (effective_boot, sockets_dialed, offline_flag) = maybe_run_hook_reflex(
-        &boot,
-        input,
-        resolved_target.as_deref(),
-        ctx,
-        effective_offline,
-    );
-
-    let mut out =
-        format!("myelum preflight (offline={offline_flag} sockets_dialed={sockets_dialed}):\n");
-    for item in effective_boot
-        .pointer("/data/hot")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .take(12)
-    {
-        let id = item.get("id").and_then(Value::as_str).unwrap_or("?");
-        let kind = item.get("kind").and_then(Value::as_str).unwrap_or("note");
-        let text = item
-            .get("text")
-            .and_then(Value::as_str)
-            .map(clean_text)
-            .unwrap_or_default();
-        let line = format!("  [{kind}] {id}: {}", first_line(&text));
-        if out.len().saturating_add(line.len()).saturating_add(1) > PREFLIGHT_CONTEXT_CAP {
-            break;
-        }
-        let _ = writeln!(out, "{line}");
-    }
-    if let Some(summary) = effective_boot
-        .pointer("/data/latestHandoff/summary")
-        .and_then(Value::as_str)
-    {
-        let cleaned = clean_text(summary);
-        let clean_sum = first_line(&cleaned);
-        let line = format!("  [handoff] {clean_sum}");
-        if out.len().saturating_add(line.len()).saturating_add(1) <= PREFLIGHT_CONTEXT_CAP {
-            let _ = writeln!(out, "{line}");
-        }
-    }
-    Some(out.trim_end().to_owned())
-}
-
-fn resolve_preflight_target(
-    input: &HookInput,
-    root_raw: &Path,
-    canon_root: &Path,
-) -> Option<PathBuf> {
-    if input.file_path.is_empty() {
-        return None;
-    }
-    let raw_target = Path::new(&input.file_path);
-    if raw_target.is_absolute() {
-        return Some(raw_target.to_path_buf());
-    }
-    let base = if input.cwd.is_empty() {
-        root_raw.to_path_buf()
-    } else {
-        let cwd_path = PathBuf::from(&input.cwd);
-        if cwd_path.is_absolute() {
-            cwd_path
-        } else {
-            canon_root.join(cwd_path)
-        }
-    };
-    Some(base.join(raw_target))
-}
-
-fn is_preflight_offline(
-    ctx: &RuntimeContext,
-    input: &HookInput,
-    root_raw: &Path,
-    canon_root: &Path,
-    resolved_target: Option<&Path>,
-) -> bool {
-    if ctx.effective_offline()
-        || check_no_egress_sentinel(root_raw).is_blocked()
-        || check_no_egress_sentinel(canon_root).is_blocked()
-        || check_cwd_and_pwd_sentinel(canon_root).is_blocked()
-    {
-        return true;
-    }
-    if !input.cwd.is_empty() {
-        let cwd_path = Path::new(&input.cwd);
-        let resolved_cwd = if cwd_path.is_absolute() {
-            cwd_path.to_path_buf()
-        } else {
-            canon_root.join(cwd_path)
-        };
-        if check_no_egress_sentinel(&resolved_cwd).is_blocked() {
-            return true;
-        }
-    }
-    if let Some(target) = resolved_target {
-        if check_no_egress_sentinel(target).is_blocked() {
-            return true;
-        }
-        if let Ok(canon_target) = target.canonicalize()
-            && check_no_egress_sentinel(&canon_target).is_blocked()
-        {
-            return true;
-        }
-        let raw_fp = Path::new(&input.file_path);
-        if !raw_fp.is_absolute() && check_no_egress_sentinel(&canon_root.join(raw_fp)).is_blocked()
-        {
-            return true;
-        }
-    }
-    false
-}
-
-#[cfg(feature = "reflex")]
-fn maybe_run_hook_reflex(
-    boot: &Value,
-    input: &HookInput,
-    resolved_target: Option<&Path>,
-    ctx: &RuntimeContext,
-    effective_offline: bool,
-) -> (Value, u64, bool) {
-    if effective_offline || !ctx.effective_reflex_enabled() {
-        return (boot.clone(), 0, true);
-    }
-    let Ok(client) = build_reflex_client(&ctx.loaded.config.reflex, false) else {
-        return (boot.clone(), 0, true);
-    };
-    let timeout_ms = ctx
-        .loaded
-        .config
-        .reflex
-        .timeout_ms
-        .unwrap_or(ctx.loaded.config.preflight_timeout_ms);
-    let paths = match resolved_target {
-        Some(path) => vec![path.to_string_lossy().into_owned()],
-        None => Vec::new(),
-    };
-    let opts = engram_reflex::BatchPreflightOptions {
-        role: None,
-        context: None,
-        paths,
-        requested_tier: None,
-        manifest_path: None,
-        playbooks_dir: None,
-        roles_path: None,
-        max_playbooks: None,
-        min_score: None,
-        min_hot: None,
-        top_k: None,
-        model: None,
-        timeout_ms: Some(timeout_ms),
-        offline: false,
-    };
-    let brief = if input.prompt.trim().is_empty() {
-        "session preflight"
-    } else {
-        input.prompt.as_str()
-    };
-    match engram_reflex::batch_preflight(&client, boot, brief, &opts) {
-        Ok(res) => {
-            let chosen = if res.rerank.boot.is_object() {
-                res.rerank.boot
-            } else {
-                boot.clone()
-            };
-            (chosen, u64::from(res.http_requests), res.offline)
-        }
-        Err(_) => (boot.clone(), 0, true),
-    }
-}
-
-#[cfg(not(feature = "reflex"))]
-fn maybe_run_hook_reflex(
-    boot: &Value,
-    _input: &HookInput,
-    _resolved_target: Option<&Path>,
-    _ctx: &RuntimeContext,
-    _effective_offline: bool,
-) -> (Value, u64, bool) {
-    (boot.clone(), 0, true)
-}
-
 fn read_bounded_stdin() -> Vec<u8> {
     let mut buf = Vec::new();
     let _ = io::stdin().take(MAX_STDIN_BYTES).read_to_end(&mut buf);
@@ -378,12 +165,13 @@ fn parse_hook_input(raw: &[u8]) -> Option<HookInput> {
         .or_else(|| plain_str(val.get("file_path")))
         .or_else(|| plain_str(val.get("path")))
         .unwrap_or_default();
-    let prompt = val
+    let raw_prompt = val
         .get("prompt")
         .or_else(|| val.get("brief"))
         .and_then(Value::as_str)
-        .map(|s| s.chars().take(1024).collect())
-        .unwrap_or_default();
+        .unwrap_or("");
+    let prompt_has_secret = myelum_core::detect_secret(raw_prompt).is_some();
+    let prompt = raw_prompt.chars().take(1024).collect();
 
     Some(HookInput {
         session_id,
@@ -392,6 +180,7 @@ fn parse_hook_input(raw: &[u8]) -> Option<HookInput> {
         turn_id,
         file_path,
         prompt,
+        prompt_has_secret,
     })
 }
 
@@ -401,10 +190,6 @@ fn plain_str(val: Option<&Value>) -> Option<String> {
         return None;
     }
     Some(s.to_owned())
-}
-
-fn first_line(text: &str) -> &str {
-    text.lines().find(|l| !l.trim().is_empty()).unwrap_or("")
 }
 
 fn emit_empty() -> ExitCode {

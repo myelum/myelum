@@ -1782,6 +1782,7 @@ dependencies = [
  "myelum-lens",
  "myelum-memory",
  "myelum-reflex",
+ "proptest",
  "serde",
  "serde_json",
  "tempfile",

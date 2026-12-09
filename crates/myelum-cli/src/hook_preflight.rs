@@ -1,0 +1,337 @@
+//! Target-repo config loading, fail-closed zero-egress, secret screening, and reflex dispatch
+//! for `myelum hook preflight`.
+
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use engram::contract::{BootArgs, OperationV1, RequestBudget};
+use myelum_core::{MyelumConfig, check_cwd_and_pwd_sentinel, check_no_egress_sentinel};
+use serde_json::Value;
+
+use crate::context::{dispatch_on, open_gated_ro_dispatcher};
+use crate::dispatch::RuntimeContext;
+use crate::hook::HookInput;
+use crate::hook_lease::env_non_empty;
+use crate::hook_match::clean_text;
+#[cfg(feature = "reflex")]
+use crate::reflex_bridge::build_reflex_client;
+
+const PREFLIGHT_CONTEXT_CAP: usize = 4096;
+
+pub(super) fn run_hook_preflight(input: &HookInput, ctx: &RuntimeContext) -> Option<String> {
+    let root_raw = env_non_empty("ENGRAM_ROOT")
+        .or_else(|| (!input.cwd.is_empty()).then(|| input.cwd.clone()))?;
+    let root_raw_path = PathBuf::from(&root_raw);
+    let root = root_raw_path.canonicalize().ok()?;
+    let resolved_target = resolve_preflight_target(input, &root_raw_path, &root);
+    let (target_ctx, config_forced_offline) = resolve_hook_preflight_context(
+        input,
+        ctx,
+        &root_raw_path,
+        &root,
+        resolved_target.as_deref(),
+    );
+    let effective_offline = config_forced_offline
+        || is_preflight_offline(
+            &target_ctx,
+            input,
+            &root_raw_path,
+            &root,
+            resolved_target.as_deref(),
+        );
+
+    let mut dispatcher = open_gated_ro_dispatcher(Some(&root)).ok()?;
+    let budget = target_ctx.loaded.config.default_budget_tokens;
+    let boot = dispatch_on(
+        &mut dispatcher,
+        OperationV1::Boot(BootArgs::default()),
+        RequestBudget {
+            tokens: Some(budget),
+            bytes: None,
+        },
+    );
+    if boot.get("ok").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+
+    let (effective_boot, sockets_dialed, offline_flag) = maybe_run_hook_reflex(
+        &boot,
+        input,
+        resolved_target.as_deref(),
+        &target_ctx,
+        effective_offline,
+    );
+
+    Some(format_preflight_summary(
+        &effective_boot,
+        sockets_dialed,
+        offline_flag,
+    ))
+}
+
+fn format_preflight_summary(boot: &Value, sockets_dialed: u64, offline_flag: bool) -> String {
+    let mut out =
+        format!("myelum preflight (offline={offline_flag} sockets_dialed={sockets_dialed}):\n");
+    for item in boot
+        .pointer("/data/hot")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .take(12)
+    {
+        let id = item.get("id").and_then(Value::as_str).unwrap_or("?");
+        let kind = item.get("kind").and_then(Value::as_str).unwrap_or("note");
+        let text = item
+            .get("text")
+            .and_then(Value::as_str)
+            .map(clean_text)
+            .unwrap_or_default();
+        let line = format!("  [{kind}] {id}: {}", first_line(&text));
+        if out.len().saturating_add(line.len()).saturating_add(1) > PREFLIGHT_CONTEXT_CAP {
+            break;
+        }
+        let _ = writeln!(out, "{line}");
+    }
+    if let Some(summary) = boot
+        .pointer("/data/latestHandoff/summary")
+        .and_then(Value::as_str)
+    {
+        let cleaned = clean_text(summary);
+        let clean_sum = first_line(&cleaned);
+        let line = format!("  [handoff] {clean_sum}");
+        if out.len().saturating_add(line.len()).saturating_add(1) <= PREFLIGHT_CONTEXT_CAP {
+            let _ = writeln!(out, "{line}");
+        }
+    }
+    out.trim_end().to_owned()
+}
+
+/// Load `myelum.toml` anchored to the target repository (and monotonically check nested payload
+/// `cwd` / `file_path` anchors) so external-CWD hook invocations enforce target `offline = true`,
+/// `reflex.enabled = false`, and project trust pinning fail-closed.
+fn resolve_hook_preflight_context(
+    input: &HookInput,
+    ctx: &RuntimeContext,
+    root_raw: &Path,
+    canon_root: &Path,
+    resolved_target: Option<&Path>,
+) -> (RuntimeContext, bool) {
+    if ctx.explicit_config.is_some() {
+        return (ctx.clone(), false);
+    }
+    let process_cwd = std::env::current_dir().unwrap_or_else(|_| canon_root.to_path_buf());
+    let Ok(target_loaded) = MyelumConfig::load_for_root(None, &process_cwd, Some(root_raw)) else {
+        return (ctx.clone(), true);
+    };
+    let mut effective = RuntimeContext {
+        loaded: target_loaded,
+        explicit_config: None,
+        cli_offline: ctx.cli_offline || ctx.loaded.config.offline,
+        cli_no_reflex: ctx.cli_no_reflex || !ctx.loaded.config.reflex_enabled,
+        cli_enable_visual: ctx.cli_enable_visual,
+    };
+
+    let mut forced_offline = false;
+    let mut secondary_anchors = Vec::new();
+    if !input.cwd.is_empty() {
+        let cwd_path = Path::new(&input.cwd);
+        let resolved_cwd = if cwd_path.is_absolute() {
+            cwd_path.to_path_buf()
+        } else {
+            canon_root.join(cwd_path)
+        };
+        if resolved_cwd != root_raw && resolved_cwd.exists() {
+            secondary_anchors.push(resolved_cwd);
+        }
+    }
+    if let Some(target) = resolved_target
+        && let Some(existing_anchor) = target.ancestors().find(|p| p.exists())
+        && existing_anchor != root_raw
+        && existing_anchor != canon_root
+    {
+        secondary_anchors.push(existing_anchor.to_path_buf());
+    }
+
+    for anchor in &secondary_anchors {
+        match MyelumConfig::load_for_root(None, &process_cwd, Some(anchor)) {
+            Ok(extra) => {
+                if extra.config.offline {
+                    effective.cli_offline = true;
+                }
+                if !extra.config.reflex_enabled {
+                    effective.cli_no_reflex = true;
+                }
+            }
+            Err(_) => {
+                forced_offline = true;
+            }
+        }
+    }
+
+    (effective, forced_offline)
+}
+
+fn resolve_preflight_target(
+    input: &HookInput,
+    root_raw: &Path,
+    canon_root: &Path,
+) -> Option<PathBuf> {
+    if input.file_path.is_empty() {
+        return None;
+    }
+    let raw_target = Path::new(&input.file_path);
+    if raw_target.is_absolute() {
+        return Some(raw_target.to_path_buf());
+    }
+    let base = if input.cwd.is_empty() {
+        root_raw.to_path_buf()
+    } else {
+        let cwd_path = PathBuf::from(&input.cwd);
+        if cwd_path.is_absolute() {
+            cwd_path
+        } else {
+            canon_root.join(cwd_path)
+        }
+    };
+    Some(base.join(raw_target))
+}
+
+fn is_preflight_offline(
+    ctx: &RuntimeContext,
+    input: &HookInput,
+    root_raw: &Path,
+    canon_root: &Path,
+    resolved_target: Option<&Path>,
+) -> bool {
+    if ctx.effective_offline()
+        || check_no_egress_sentinel(root_raw).is_blocked()
+        || check_no_egress_sentinel(canon_root).is_blocked()
+        || check_cwd_and_pwd_sentinel(canon_root).is_blocked()
+    {
+        return true;
+    }
+    if !input.cwd.is_empty() {
+        let cwd_path = Path::new(&input.cwd);
+        let resolved_cwd = if cwd_path.is_absolute() {
+            cwd_path.to_path_buf()
+        } else {
+            canon_root.join(cwd_path)
+        };
+        if check_no_egress_sentinel(&resolved_cwd).is_blocked() {
+            return true;
+        }
+    }
+    if let Some(target) = resolved_target {
+        if check_no_egress_sentinel(target).is_blocked() {
+            return true;
+        }
+        if let Ok(canon_target) = target.canonicalize()
+            && check_no_egress_sentinel(&canon_target).is_blocked()
+        {
+            return true;
+        }
+        let raw_fp = Path::new(&input.file_path);
+        if !raw_fp.is_absolute() && check_no_egress_sentinel(&canon_root.join(raw_fp)).is_blocked()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(feature = "reflex")]
+fn hook_input_has_secret(input: &HookInput, resolved_target: Option<&Path>) -> bool {
+    if input.prompt_has_secret
+        || myelum_core::detect_secret(&input.prompt).is_some()
+        || myelum_core::detect_secret(&input.file_path).is_some()
+    {
+        return true;
+    }
+    if let Some(path) = resolved_target {
+        if myelum_core::detect_secret(&path.to_string_lossy()).is_some() {
+            return true;
+        }
+        if let Ok(canon) = path.canonicalize()
+            && myelum_core::detect_secret(&canon.to_string_lossy()).is_some()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(feature = "reflex")]
+fn maybe_run_hook_reflex(
+    boot: &Value,
+    input: &HookInput,
+    resolved_target: Option<&Path>,
+    ctx: &RuntimeContext,
+    effective_offline: bool,
+) -> (Value, u64, bool) {
+    if effective_offline
+        || !ctx.effective_reflex_enabled()
+        || hook_input_has_secret(input, resolved_target)
+    {
+        return (boot.clone(), 0, true);
+    }
+    let Ok(client) = build_reflex_client(&ctx.loaded.config.reflex, false) else {
+        return (boot.clone(), 0, true);
+    };
+    let timeout_ms = ctx
+        .loaded
+        .config
+        .reflex
+        .timeout_ms
+        .unwrap_or(ctx.loaded.config.preflight_timeout_ms);
+    let paths = match resolved_target {
+        Some(path) => vec![myelum_core::scrub_home_paths(&path.to_string_lossy())],
+        None => Vec::new(),
+    };
+    let opts = engram_reflex::BatchPreflightOptions {
+        role: None,
+        context: None,
+        paths,
+        requested_tier: None,
+        manifest_path: None,
+        playbooks_dir: None,
+        roles_path: None,
+        max_playbooks: None,
+        min_score: None,
+        min_hot: None,
+        top_k: None,
+        model: None,
+        timeout_ms: Some(timeout_ms),
+        offline: false,
+    };
+    let brief = if input.prompt.trim().is_empty() {
+        "session preflight"
+    } else {
+        input.prompt.as_str()
+    };
+    match engram_reflex::batch_preflight(&client, boot, brief, &opts) {
+        Ok(res) => {
+            let chosen = if res.rerank.boot.is_object() {
+                res.rerank.boot
+            } else {
+                boot.clone()
+            };
+            (chosen, u64::from(res.http_requests), res.offline)
+        }
+        Err(_) => (boot.clone(), 0, true),
+    }
+}
+
+#[cfg(not(feature = "reflex"))]
+fn maybe_run_hook_reflex(
+    boot: &Value,
+    _input: &HookInput,
+    _resolved_target: Option<&Path>,
+    _ctx: &RuntimeContext,
+    _effective_offline: bool,
+) -> (Value, u64, bool) {
+    (boot.clone(), 0, true)
+}
+
+fn first_line(text: &str) -> &str {
+    text.lines().find(|l| !l.trim().is_empty()).unwrap_or("")
+}

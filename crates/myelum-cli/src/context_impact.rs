@@ -4,12 +4,11 @@
 use std::collections::{BTreeSet, VecDeque};
 
 use engram::app::AppDispatcher;
-use engram::contract::secrets::detect_secret;
 use engram::contract::{
     ImpactArgs, MAX_BUDGET_BYTES, MAX_BUDGET_TOKENS, MAX_IMPACT_PATHS, OperationV1, RequestBudget,
     WIRE_VERSION,
 };
-use myelum_core::scrub_home_paths;
+use myelum_core::{detect_secret, scrub_home_paths};
 use serde_json::{Value, json};
 
 use crate::context::dispatch_on;

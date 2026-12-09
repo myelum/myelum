@@ -49,6 +49,13 @@ pub(crate) fn run_reflex_stage(req: &ReflexStageRequest<'_>) -> ReflexStageOutpu
             "boot packet unavailable; skipped reflex batch-preflight",
         );
     }
+    if has_secret_input(req) {
+        return reflex_error_output(
+            true,
+            "reflex blocked: preflight input failed secret screening",
+            0,
+        );
+    }
 
     let opts = match build_batch_opts(req) {
         Ok(o) => o,
@@ -114,6 +121,17 @@ fn build_batch_opts(
         timeout_ms: Some(req.timeout_ms),
         offline: req.effective_offline,
     })
+}
+
+#[cfg(feature = "reflex")]
+fn has_secret_input(req: &ReflexStageRequest<'_>) -> bool {
+    myelum_core::detect_secret(req.brief).is_some()
+        || req
+            .role
+            .is_some_and(|r| myelum_core::detect_secret(r).is_some())
+        || req
+            .context
+            .is_some_and(|c| myelum_core::detect_secret(c).is_some())
 }
 
 #[cfg(feature = "reflex")]

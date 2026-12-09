@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use engram::contract::fields::validate_relative_path;
-use engram::contract::secrets::detect_secret;
 use engram_lens::{CallSiteLines, TargetSpec, estimate_tokens};
+use myelum_core::detect_secret;
 use serde_json::{Value, json};
 
 use crate::context::{ContextBuildParams, impact_paths_for};
