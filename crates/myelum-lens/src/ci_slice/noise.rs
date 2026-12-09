@@ -8,7 +8,10 @@ use super::green::{contains_suspicious_word, is_valid_duration, is_valid_ident, 
 
 /// Returns `true` ONLY for strictly validated build/progress/passing-test noise lines.
 pub(crate) fn is_noise_line(line: &str) -> bool {
-    let t = line.trim();
+    is_noise_line_trimmed(line.trim())
+}
+
+pub(crate) fn is_noise_line_trimmed(t: &str) -> bool {
     let Some(&first) = t.as_bytes().first() else {
         return false;
     };

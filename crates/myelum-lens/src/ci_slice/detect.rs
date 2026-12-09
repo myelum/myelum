@@ -1,6 +1,6 @@
 //! Warning-prefix checks and unified failure anchor classification.
 
-use aho_corasick::AhoCorasick;
+use aho_corasick::{AhoCorasick, MatchKind};
 use std::{ops::Range, sync::OnceLock};
 
 static SUBSTRING_PREFILTER: OnceLock<AhoCorasick> = OnceLock::new();
@@ -29,7 +29,10 @@ const SUBSTRING_PREFILTER_PATTERNS: &[&str] = &[
 
 fn substring_prefilter() -> &'static AhoCorasick {
     SUBSTRING_PREFILTER.get_or_init(|| {
-        AhoCorasick::new(SUBSTRING_PREFILTER_PATTERNS).expect("static anchor prefilter")
+        AhoCorasick::builder()
+            .match_kind(MatchKind::LeftmostFirst)
+            .build(SUBSTRING_PREFILTER_PATTERNS)
+            .expect("static anchor prefilter")
     })
 }
 
@@ -87,36 +90,35 @@ pub(crate) struct AnchorMatch {
 }
 
 impl AnchorMatch {
+    fn new(
+        kind: &'static str,
+        required_prefix: Option<Range<usize>>,
+        span: Range<usize>,
+        anchor_at_end: bool,
+    ) -> Self {
+        Self {
+            kind,
+            required_prefix,
+            span,
+            anchor_at_end,
+        }
+    }
     fn single(kind: &'static str, span: Range<usize>) -> Self {
-        Self {
-            kind,
-            required_prefix: None,
-            span,
-            anchor_at_end: false,
-        }
+        Self::new(kind, None, span, false)
     }
-
-    fn two_part(kind: &'static str, required_prefix: Range<usize>, span: Range<usize>) -> Self {
-        Self {
-            kind,
-            required_prefix: Some(required_prefix),
-            span,
-            anchor_at_end: false,
-        }
+    fn two_part(kind: &'static str, req: Range<usize>, span: Range<usize>) -> Self {
+        Self::new(kind, Some(req), span, false)
     }
-
-    fn end_anchored(kind: &'static str, required_prefix: Range<usize>, span: Range<usize>) -> Self {
-        Self {
-            kind,
-            required_prefix: Some(required_prefix),
-            span,
-            anchor_at_end: true,
-        }
+    fn end_anchored(kind: &'static str, req: Range<usize>, span: Range<usize>) -> Self {
+        Self::new(kind, Some(req), span, true)
     }
 }
 
 pub(crate) fn is_warning_start(line: &str) -> bool {
-    let t = line.trim();
+    is_warning_start_trimmed(line.trim())
+}
+
+fn is_warning_start_trimmed(t: &str) -> bool {
     t.starts_with("warning:")
         || t.starts_with("warning[")
         || t.starts_with("##[warning]")
@@ -130,14 +132,14 @@ pub(crate) fn classify_anchor_bounded(line: &str, is_segment_end: bool) -> Optio
     classify_anchor_match_impl(line, None, is_segment_end, true).map(|m| m.kind)
 }
 
-/// Fast-path variant of [`classify_anchor_bounded`] when the caller already proved via
-/// [`chunk_has_anchor_substring`] that the raw backing slice contains no substring markers.
-pub(crate) fn classify_anchor_bounded_fast(
-    line: &str,
-    is_segment_end: bool,
+/// Fast-path variant for pre-trimmed ASCII complete lines when the caller already ran
+/// [`chunk_has_anchor_substring`] on the raw backing chunk.
+pub(crate) fn classify_anchor_pretrimmed_fast(
+    t_open: &str,
+    t: &str,
     may_have_sub: bool,
 ) -> Option<&'static str> {
-    classify_anchor_match_impl(line, None, is_segment_end, may_have_sub).map(|m| m.kind)
+    classify_anchor_trimmed_impl(t_open, t, None, true, may_have_sub).map(|m| m.kind)
 }
 
 /// Single authoritative failure anchor classifier with explicit left/right boundary awareness.
@@ -161,11 +163,21 @@ fn classify_anchor_match_impl(
 ) -> Option<AnchorMatch> {
     let t_open = line.trim_start();
     let t = t_open.trim_end();
+    let boundary_prev = (t_open.len() == line.len()).then_some(left_prev).flatten();
+    classify_anchor_trimmed_impl(t_open, t, boundary_prev, is_segment_end, may_have_sub)
+}
+
+fn classify_anchor_trimmed_impl(
+    t_open: &str,
+    t: &str,
+    boundary_prev: Option<char>,
+    is_segment_end: bool,
+    may_have_sub: bool,
+) -> Option<AnchorMatch> {
     let &first = t.as_bytes().first()?;
-    if matches!(first, b'w' | b'#' | b':') && is_warning_start(t) {
+    if matches!(first, b'w' | b'#' | b':') && is_warning_start_trimmed(t) {
         return None;
     }
-    let boundary_prev = (t_open.len() == line.len()).then_some(left_prev).flatten();
     let allow_prefix = boundary_prev.is_none_or(char::is_whitespace);
     let prefix_candidate = allow_prefix && is_anchor_prefix_start(first);
     let has_sub = may_have_sub && substring_prefilter().is_match(t_open);
@@ -485,10 +497,9 @@ fn has_valid_code_boundary(rest: &str, is_segment_end: bool) -> bool {
     let mut chars = rest.chars();
     match chars.next() {
         None => is_segment_end,
-        Some('.') => match chars.next() {
-            None => is_segment_end,
-            Some(c) => c.is_whitespace() || matches!(c, ')' | ']' | ',' | ';'),
-        },
+        Some('.') => chars.next().map_or(is_segment_end, |c| {
+            c.is_whitespace() || matches!(c, ')' | ']' | ',' | ';')
+        }),
         Some(c) => c.is_whitespace() || matches!(c, ')' | ']' | ',' | ';' | ':'),
     }
 }

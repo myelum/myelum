@@ -3,7 +3,10 @@
 /// Returns `true` ONLY for strictly validated overall clean completion signals.
 /// Rejects malformed durations, duplicate counts, inconsistent nextest totals, and junk suffixes.
 pub(crate) fn is_green_signal(line: &str) -> bool {
-    let t = line.trim();
+    is_green_signal_trimmed(line.trim())
+}
+
+pub(crate) fn is_green_signal_trimmed(t: &str) -> bool {
     match t.as_bytes().first().copied() {
         Some(b'E') => t == "EXIT_CODE=0",
         Some(b'F') => t
@@ -198,15 +201,26 @@ fn is_valid_dur_token(tok: &str) -> Option<char> {
     valid_num.then_some(unit)
 }
 
+const IS_WORD_BYTE: [bool; 256] = {
+    let mut t = [false; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        let u = b as u8;
+        t[b] = u.is_ascii_alphanumeric() || u == b'_';
+        b += 1;
+    }
+    t
+};
+
 pub(crate) fn contains_suspicious_word(t: &str) -> bool {
     let bytes = t.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
-        while i < bytes.len() && !bytes[i].is_ascii_alphanumeric() && bytes[i] != b'_' {
+        while i < bytes.len() && !IS_WORD_BYTE[usize::from(bytes[i])] {
             i += 1;
         }
         let start = i;
-        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+        while i < bytes.len() && IS_WORD_BYTE[usize::from(bytes[i])] {
             i += 1;
         }
         let len = i - start;

@@ -14,35 +14,6 @@ pub enum SecretMatch {
     CredentialUri,
 }
 
-const KNOWN_PREFIXES: &[&str] = &[
-    "AKIA",
-    "ASIA",
-    "ghp_",
-    "gho_",
-    "ghu_",
-    "ghs_",
-    "ghr_",
-    "github_pat_",
-    "sk_live_",
-    "rk_live_",
-    "pk_live_",
-    "sk-ant-",
-    "sk-proj-",
-    "xoxb-",
-    "xoxp-",
-    "xoxa-",
-    "xoxr-",
-    "xoxs-",
-    "AIza",
-    "npm_",
-    "glpat-",
-    "pypi-",
-    "hf_",
-    "SG.",
-    "sq0csp-",
-    "EAACEdEose0cBA",
-];
-
 const PEM_MARKERS: &[&str] = &[
     concat!("-----", "BEGIN PRIVATE KEY-----"),
     concat!("-----", "BEGIN RSA PRIVATE KEY-----"),
@@ -92,31 +63,86 @@ const PLACEHOLDER_VALUES: &[&str] = &[
 /// Placeholder emitted when a path or error text triggers secret screening.
 pub const REDACTED_SECRET_LABEL: &str = "<redacted:secret_blocked>";
 
+const MASK_UNDER: u8 = 1 << 0;
+const MASK_DASH: u8 = 1 << 1;
+const MASK_DOT: u8 = 1 << 2;
+const MASK_UPPER_AE: u8 = 1 << 3;
+const MASK_COLON: u8 = 1 << 4;
+const MASK_EQ: u8 = 1 << 5;
+const MASK_AT: u8 = 1 << 6;
+const MASK_WS: u8 = 1 << 7;
+
+const TRIGGER_MASK: [u8; 256] = {
+    let mut table = [0u8; 256];
+    table[b'_' as usize] = MASK_UNDER;
+    table[b'-' as usize] = MASK_DASH;
+    table[b'.' as usize] = MASK_DOT;
+    table[b'A' as usize] = MASK_UPPER_AE;
+    table[b'E' as usize] = MASK_UPPER_AE;
+    table[b':' as usize] = MASK_COLON;
+    table[b'=' as usize] = MASK_EQ;
+    table[b'@' as usize] = MASK_AT;
+    table[b' ' as usize] = MASK_WS;
+    table[b'\t' as usize] = MASK_WS;
+    table
+};
+
 /// Screens text before SQL persistence, hint rendering, or FTS indexing. Returns `Some` if
 /// credential-like content is detected. Never echoes the matched text.
 #[must_use]
 pub fn detect_secret(input: &str) -> Option<SecretMatch> {
-    if input.len() < 12 {
+    let len = input.len();
+    if len < 12 {
         return None;
     }
-    if input.contains(concat!("-----", "BEGIN")) && PEM_MARKERS.iter().any(|m| input.contains(m)) {
+    let bytes = input.as_bytes();
+    let mut mask = 0u8;
+    for &b in bytes {
+        mask |= TRIGGER_MASK[usize::from(b)];
+    }
+    if len >= 27
+        && (mask & MASK_DASH) != 0
+        && input.contains(concat!("-----", "BEGIN"))
+        && PEM_MARKERS.iter().any(|m| input.contains(m))
+    {
         return Some(SecretMatch::PemPrivateKey);
     }
-    if has_known_prefix(input)
-        || (input.contains("sk-") && has_openai_legacy_key(input))
-        || (input.contains("eyJ") && has_jwt(input))
+    if (len >= 19 && has_known_prefix(input, mask))
+        || (len >= 35
+            && (mask & MASK_DASH) != 0
+            && input.contains("sk-")
+            && has_openai_legacy_key(input))
+        || (len >= 50 && (mask & MASK_DOT) != 0 && input.contains("eyJ") && has_jwt(input))
     {
         return Some(SecretMatch::KnownPrefix);
     }
-    if input.contains("://") && input.contains('@') && has_credential_uri(input) {
+    if len >= 17
+        && (mask & (MASK_COLON | MASK_AT)) == (MASK_COLON | MASK_AT)
+        && input.contains("://")
+        && has_credential_uri(input)
+    {
         return Some(SecretMatch::CredentialUri);
     }
-    if (input.contains('=') || input.contains(':') || has_ascii_bearer_marker(input))
+    if ((mask & (MASK_EQ | MASK_COLON)) != 0
+        || ((mask & MASK_WS) != 0 && has_ascii_bearer_marker(input)))
+        && has_credential_keyword_hint(bytes)
         && has_credential_assignment(input)
     {
         return Some(SecretMatch::CredentialAssignment);
     }
     None
+}
+
+fn has_credential_keyword_hint(bytes: &[u8]) -> bool {
+    bytes.windows(3).any(|w| match w[0] | 0x20 {
+        b'k' => (w[1] | 0x20) == b'e' && (w[2] | 0x20) == b'y',
+        b's' => (w[1] | 0x20) == b'e' && (w[2] | 0x20) == b'c',
+        b't' => (w[1] | 0x20) == b'o' && (w[2] | 0x20) == b'k',
+        b'p' => (w[1] | 0x20) == b'a' && (w[2] | 0x20) == b's',
+        b'u' => (w[1] | 0x20) == b'r' && (w[2] | 0x20) == b'l',
+        b'b' => (w[1] | 0x20) == b'e' && (w[2] | 0x20) == b'a',
+        _ => false,
+    })
 }
 
 fn has_ascii_bearer_marker(input: &str) -> bool {
@@ -197,25 +223,123 @@ pub fn resolve_hint_root(
     HintRoot::Suppressed
 }
 
-fn has_known_prefix(input: &str) -> bool {
-    for prefix in KNOWN_PREFIXES {
-        let min_tail = if *prefix == "AIza" { 30 } else { 16 };
-        let mut start = 0;
-        while let Some(pos) = input[start..].find(prefix) {
-            let abs = start + pos;
-            start = abs + prefix.len();
-            let boundary_ok = abs == 0
-                || (!input.as_bytes()[abs - 1].is_ascii_alphanumeric()
-                    && input.as_bytes()[abs - 1] != b'_');
-            if !boundary_ok {
-                continue;
+fn check_prefix_at(bytes: &[u8], abs: usize, prefix_len: usize, min_tail: usize) -> bool {
+    let boundary_ok =
+        abs == 0 || (!bytes[abs - 1].is_ascii_alphanumeric() && bytes[abs - 1] != b'_');
+    if !boundary_ok {
+        return false;
+    }
+    let tail = &bytes[abs + prefix_len..];
+    if tail.len() < min_tail {
+        return false;
+    }
+    let token_len = tail
+        .iter()
+        .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        .count();
+    token_len >= min_tail
+}
+
+fn has_underscore_known_prefix(bytes: &[u8]) -> bool {
+    for i in 2..bytes.len() {
+        if bytes[i] != b'_' {
+            continue;
+        }
+        let hit = match bytes[i - 1] {
+            b'p' | b'o' | b'u' | b's' | b'r' => {
+                i >= 3
+                    && bytes[i - 3] == b'g'
+                    && bytes[i - 2] == b'h'
+                    && check_prefix_at(bytes, i - 3, 4, 16)
             }
-            let tail = &input[start..];
-            let token_len = tail
-                .bytes()
-                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-                .count();
-            if token_len >= min_tail {
+            b't' => {
+                i >= 10
+                    && &bytes[i - 10..=i] == b"github_pat_"
+                    && check_prefix_at(bytes, i - 10, 11, 16)
+            }
+            b'e' => {
+                i >= 7
+                    && &bytes[i - 6..=i] == b"k_live_"
+                    && matches!(bytes[i - 7], b's' | b'r' | b'p')
+                    && check_prefix_at(bytes, i - 7, 8, 16)
+            }
+            b'm' => i >= 3 && &bytes[i - 3..=i] == b"npm_" && check_prefix_at(bytes, i - 3, 4, 16),
+            b'f' => bytes[i - 2] == b'h' && check_prefix_at(bytes, i - 2, 3, 16),
+            _ => false,
+        };
+        if hit {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_dash_known_prefix(bytes: &[u8]) -> bool {
+    for i in 4..bytes.len() {
+        if bytes[i] != b'-' {
+            continue;
+        }
+        let hit = match bytes[i - 1] {
+            b't' => {
+                (i >= 6 && &bytes[i - 6..=i] == b"sk-ant-" && check_prefix_at(bytes, i - 6, 7, 16))
+                    || (i >= 5
+                        && &bytes[i - 5..=i] == b"glpat-"
+                        && check_prefix_at(bytes, i - 5, 6, 16))
+            }
+            b'j' => {
+                i >= 7 && &bytes[i - 7..=i] == b"sk-proj-" && check_prefix_at(bytes, i - 7, 8, 16)
+            }
+            b'b' | b'a' | b'r' | b's' => {
+                &bytes[i - 4..i - 1] == b"xox" && check_prefix_at(bytes, i - 4, 5, 16)
+            }
+            b'p' => {
+                (&bytes[i - 4..i - 1] == b"xox" && check_prefix_at(bytes, i - 4, 5, 16))
+                    || (i >= 6
+                        && &bytes[i - 6..=i] == b"sq0csp-"
+                        && check_prefix_at(bytes, i - 6, 7, 16))
+            }
+            b'i' => &bytes[i - 4..=i] == b"pypi-" && check_prefix_at(bytes, i - 4, 5, 16),
+            _ => false,
+        };
+        if hit {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_literal_known_prefix(input: &str, prefix: &str, min_tail: usize) -> bool {
+    let bytes = input.as_bytes();
+    let mut start = 0;
+    while let Some(pos) = input[start..].find(prefix) {
+        let abs = start + pos;
+        start = abs + prefix.len();
+        if check_prefix_at(bytes, abs, prefix.len(), min_tail) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_known_prefix(input: &str, mask: u8) -> bool {
+    let bytes = input.as_bytes();
+    if (mask & MASK_UNDER) != 0 && has_underscore_known_prefix(bytes) {
+        return true;
+    }
+    if (mask & MASK_DASH) != 0 && has_dash_known_prefix(bytes) {
+        return true;
+    }
+    if (mask & MASK_DOT) != 0 && has_literal_known_prefix(input, "SG.", 16) {
+        return true;
+    }
+    if (mask & MASK_UPPER_AE) != 0 {
+        for (prefix, min_tail) in [
+            ("AKIA", 16),
+            ("ASIA", 16),
+            ("AIza", 30),
+            ("EAACEdEose0cBA", 16),
+        ] {
+            if has_literal_known_prefix(input, prefix, min_tail) {
                 return true;
             }
         }
@@ -500,5 +624,64 @@ mod tests {
             resolve_hint_root(None, clean_repo, Some(other_cwd)),
             HintRoot::Local
         );
+    }
+
+    #[test]
+    fn detects_every_known_prefix_with_word_boundaries() {
+        const ALL_PREFIXES: &[(&str, usize)] = &[
+            ("AKIA", 16),
+            ("ASIA", 16),
+            ("ghp_", 16),
+            ("gho_", 16),
+            ("ghu_", 16),
+            ("ghs_", 16),
+            ("ghr_", 16),
+            ("github_pat_", 16),
+            ("sk_live_", 16),
+            ("rk_live_", 16),
+            ("pk_live_", 16),
+            ("sk-ant-", 16),
+            ("sk-proj-", 16),
+            ("xoxb-", 16),
+            ("xoxp-", 16),
+            ("xoxa-", 16),
+            ("xoxr-", 16),
+            ("xoxs-", 16),
+            ("AIza", 30),
+            ("npm_", 16),
+            ("glpat-", 16),
+            ("pypi-", 16),
+            ("hf_", 16),
+            ("SG.", 16),
+            ("sq0csp-", 16),
+            ("EAACEdEose0cBA", 16),
+        ];
+        for &(prefix, min_tail) in ALL_PREFIXES {
+            let tail = "0123456789abcdef0123456789abcdef";
+            let exact = format!("{prefix}{}", &tail[..min_tail]);
+            assert_eq!(
+                detect_secret(&exact),
+                Some(SecretMatch::KnownPrefix),
+                "prefix {prefix} must match at offset 0"
+            );
+            let spaced = format!("tok {exact} end");
+            assert_eq!(
+                detect_secret(&spaced),
+                Some(SecretMatch::KnownPrefix),
+                "prefix {prefix} must match after space"
+            );
+            let glued = format!("abc{exact}");
+            assert_eq!(
+                detect_secret(&glued),
+                None,
+                "prefix {prefix} must respect left alphanumeric boundary"
+            );
+            let short = format!("{prefix}{}", &tail[..min_tail - 1]);
+            assert_eq!(
+                detect_secret(&short),
+                None,
+                "prefix {prefix} must reject tail shorter than {min_tail}"
+            );
+        }
     }
 }

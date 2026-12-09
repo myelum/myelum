@@ -3,21 +3,34 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::Connection;
 
 use crate::contract::{DomainError, ErrorCode};
 use crate::core::ledger::{
-    SnapshotPreimage, TicketRevPreimage, bucket_index, hash_edge_bucket, hash_id_rev_bucket,
-    hash_memory_rev, hash_memory_text, hash_set_root, hash_snapshot, hash_ticket_rev,
+    NUM_BUCKETS, SnapshotPreimage, TicketRevPreimage, bucket_index, hash_edge_bucket,
+    hash_id_rev_bucket, hash_memory_rev, hash_memory_text, hash_set_root, hash_snapshot,
+    hash_ticket_rev,
 };
-use crate::core::tickets::validate_ticket_graph;
+use crate::core::tickets::{TicketRecord, validate_ticket_graph};
 use crate::store::ledger::{LedgerStore, SnapshotHeader, decode_snapshot_header_row};
 use crate::store::ledger_boot::load_blocked_stories;
 use crate::store::ledger_commit::preimage_from_stored;
-use crate::store::ledger_sets::{
-    IdSetKind, blob_to_hash, load_edge_set, load_id_set_map, load_memory_rev, load_ticket_rev,
-    unpack_buckets,
-};
+use crate::store::ledger_sets::{BucketHashes, blob_to_hash, unpack_buckets};
+use crate::store::rev_store::{load_all_memory_revs, load_all_ticket_revs};
+
+struct VerifiedBucketFamily<M> {
+    roots: HashMap<[u8; 32], BucketHashes>,
+    buckets: HashMap<[u8; 32], Vec<M>>,
+}
+
+type VerifiedIdSetFamily = VerifiedBucketFamily<(String, [u8; 32])>;
+type VerifiedEdgeSetFamily = VerifiedBucketFamily<(String, String)>;
+
+struct VerifiedIdSets {
+    active: VerifiedIdSetFamily,
+    archived: VerifiedIdSetFamily,
+    ticket: VerifiedIdSetFamily,
+}
 
 impl LedgerStore {
     /// Operator `check`: full logical, structural, FTS5 content, DAG projection, and hash check.
@@ -95,16 +108,18 @@ fn deep_check_inner(
         })?;
     }
 
-    verify_revision_hashes(conn)?;
-    verify_id_sets(conn)?;
-    verify_edge_sets(conn)?;
+    let (rev_archived, ticket_revs) = verify_revision_hashes(conn)?;
+    let id_sets = verify_id_sets(conn)?;
+    let edge_sets = verify_edge_sets(conn)?;
     let snaps = verify_snapshot_chain(conn, project_id)?;
-    verify_memory_set_invariants(conn, &snaps)?;
-    verify_blocked_projections(conn, &snaps)?;
+    verify_memory_set_invariants(&id_sets.active, &id_sets.archived, &rev_archived, &snaps)?;
+    verify_blocked_projections(conn, &id_sets.ticket, &edge_sets, &ticket_revs, &snaps)?;
     Ok(snaps.len() as u64)
 }
 
-fn verify_revision_hashes(conn: &Connection) -> Result<(), DomainError> {
+type VerifiedRevs = (HashMap<[u8; 32], bool>, HashMap<[u8; 32], TicketRecord>);
+
+fn verify_revision_hashes(conn: &Connection) -> Result<VerifiedRevs, DomainError> {
     let mut tstmt = conn
         .prepare("SELECT text_hash, text FROM memory_text")
         .map_err(|_| DomainError::new(ErrorCode::Corrupt, "check: memory_text scan failed"))?;
@@ -124,92 +139,100 @@ fn verify_revision_hashes(conn: &Connection) -> Result<(), DomainError> {
         }
     }
 
-    let mut mstmt = conn
-        .prepare("SELECT rev FROM memory_rev")
-        .map_err(|_| DomainError::new(ErrorCode::Corrupt, "check: memory_rev scan failed"))?;
-    let mrevs: Vec<Vec<u8>> = mstmt
-        .query_map([], |r| r.get(0))
-        .map_err(|_| DomainError::new(ErrorCode::Corrupt, "check: memory_rev query failed"))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| DomainError::new(ErrorCode::Corrupt, "check: rev decode failed"))?;
-    for rev_b in mrevs {
-        let rev_h = blob_to_hash(&rev_b)?;
-        let m = load_memory_rev(conn, &rev_h)?;
+    let all_mrevs = load_all_memory_revs(conn)?;
+    let mut rev_archived = HashMap::with_capacity(all_mrevs.len());
+    for m in all_mrevs {
         let expected = hash_memory_rev(&preimage_from_stored(&m, m.archived, m.last_touch));
-        if expected != rev_h {
+        if expected != m.rev {
             return Err(DomainError::new(
                 ErrorCode::Corrupt,
                 "memory_rev digest mismatch",
             ));
         }
+        rev_archived.insert(m.rev, m.archived);
     }
 
-    let mut kstmt = conn
-        .prepare("SELECT rev FROM ticket_rev")
-        .map_err(|_| DomainError::new(ErrorCode::Corrupt, "check: ticket_rev scan failed"))?;
-    let krevs: Vec<Vec<u8>> = kstmt
-        .query_map([], |r| r.get(0))
-        .map_err(|_| DomainError::new(ErrorCode::Corrupt, "check: ticket_rev query failed"))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| DomainError::new(ErrorCode::Corrupt, "check: ticket decode failed"))?;
-    for rev_b in krevs {
-        let rev_h = blob_to_hash(&rev_b)?;
-        let t = load_ticket_rev(conn, &rev_h)?;
+    let all_trevs = load_all_ticket_revs(conn)?;
+    let mut ticket_revs = HashMap::with_capacity(all_trevs.len());
+    for t in all_trevs {
         let expected = hash_ticket_rev(&TicketRevPreimage {
-            id: t.record.id,
+            id: t.record.id.clone(),
             kind: t.record.kind,
-            epic: t.record.epic,
-            title: t.record.title,
+            epic: t.record.epic.clone(),
+            title: t.record.title.clone(),
             priority: t.record.priority,
-            owner: t.record.owner,
-            acceptance: t.record.acceptance,
+            owner: t.record.owner.clone(),
+            acceptance: t.record.acceptance.clone(),
             status: t.record.status,
         });
-        if expected != rev_h {
+        if expected != t.rev {
             return Err(DomainError::new(
                 ErrorCode::Corrupt,
                 "ticket_rev digest mismatch",
             ));
         }
+        ticket_revs.insert(t.rev, t.record);
     }
-    Ok(())
+    Ok((rev_archived, ticket_revs))
 }
 
-fn verify_id_sets(conn: &Connection) -> Result<(), DomainError> {
-    let specs = [
-        (
-            "active_memory_set_roots",
-            "active_memory_buckets",
-            "active_memory_bucket_members",
-            "engram.v1.bucket.active_memory",
-            "engram.v1.set.active_memory",
-        ),
-        (
-            "archived_memory_set_roots",
-            "archived_memory_buckets",
-            "archived_memory_bucket_members",
-            "engram.v1.bucket.archived_memory",
-            "engram.v1.set.archived_memory",
-        ),
-        (
-            "ticket_set_roots",
-            "ticket_buckets",
-            "ticket_bucket_members",
-            "engram.v1.bucket.ticket",
-            "engram.v1.set.ticket",
-        ),
-    ];
-    for (roots_tbl, buckets_tbl, members_tbl, bucket_tag, set_tag) in specs {
-        verify_one_id_set_family(
-            conn,
-            roots_tbl,
-            buckets_tbl,
-            members_tbl,
-            bucket_tag,
-            set_tag,
-        )?;
+fn verify_id_sets(conn: &Connection) -> Result<VerifiedIdSets, DomainError> {
+    let active = verify_one_id_set_family(
+        conn,
+        "active_memory_set_roots",
+        "active_memory_buckets",
+        "active_memory_bucket_members",
+        "engram.v1.bucket.active_memory",
+        "engram.v1.set.active_memory",
+    )?;
+    let archived = verify_one_id_set_family(
+        conn,
+        "archived_memory_set_roots",
+        "archived_memory_buckets",
+        "archived_memory_bucket_members",
+        "engram.v1.bucket.archived_memory",
+        "engram.v1.set.archived_memory",
+    )?;
+    let ticket = verify_one_id_set_family(
+        conn,
+        "ticket_set_roots",
+        "ticket_buckets",
+        "ticket_bucket_members",
+        "engram.v1.bucket.ticket",
+        "engram.v1.set.ticket",
+    )?;
+    Ok(VerifiedIdSets {
+        active,
+        archived,
+        ticket,
+    })
+}
+
+fn load_grouped_bucket_members<M>(
+    conn: &Connection,
+    sql: &str,
+    known_buckets: &HashSet<[u8; 32]>,
+    decode_row: impl Fn(&rusqlite::Row<'_>) -> rusqlite::Result<Result<([u8; 32], M), DomainError>>,
+) -> Result<HashMap<[u8; 32], Vec<M>>, DomainError> {
+    let mut stmt = conn
+        .prepare(sql)
+        .map_err(|_| DomainError::new(ErrorCode::Corrupt, "check: member table prep failed"))?;
+    let rows = stmt
+        .query_map([], decode_row)
+        .map_err(|_| DomainError::new(ErrorCode::Corrupt, "check: member table query failed"))?;
+    let mut out: HashMap<[u8; 32], Vec<M>> = HashMap::with_capacity(known_buckets.len());
+    for row in rows {
+        let (bh, member) =
+            row.map_err(|_| DomainError::new(ErrorCode::Corrupt, "check: member decode"))??;
+        if !known_buckets.contains(&bh) {
+            return Err(DomainError::new(
+                ErrorCode::Corrupt,
+                "member row references missing bucket",
+            ));
+        }
+        out.entry(bh).or_default().push(member);
     }
-    Ok(())
+    Ok(out)
 }
 
 fn verify_one_id_set_family(
@@ -219,194 +242,142 @@ fn verify_one_id_set_family(
     members_tbl: &str,
     bucket_tag: &str,
     set_tag: &str,
-) -> Result<(), DomainError> {
+) -> Result<VerifiedIdSetFamily, DomainError> {
+    let known_buckets = load_bucket_hash_set(conn, buckets_tbl)?;
+    let sql = format!("SELECT bucket_hash, logical_id, rev FROM {members_tbl}");
+    let members_by_bucket = load_grouped_bucket_members(conn, &sql, &known_buckets, |r| {
+        let raw_bh: Vec<u8> = r.get(0)?;
+        let id: String = r.get(1)?;
+        let raw_rev: Vec<u8> = r.get(2)?;
+        Ok(blob_to_hash(&raw_bh).and_then(|bh| Ok((bh, (id, blob_to_hash(&raw_rev)?)))))
+    })?;
+    verify_bucket_family(
+        conn,
+        roots_tbl,
+        set_tag,
+        known_buckets,
+        members_by_bucket,
+        |(id, _)| id.as_str(),
+        |members| hash_id_rev_bucket(bucket_tag, members),
+    )
+}
+
+fn verify_edge_sets(conn: &Connection) -> Result<VerifiedEdgeSetFamily, DomainError> {
+    let known_buckets = load_bucket_hash_set(conn, "edge_buckets")?;
+    let members_by_bucket = load_grouped_bucket_members(
+        conn,
+        "SELECT bucket_hash, story, requires FROM edge_bucket_members",
+        &known_buckets,
+        |r| {
+            let raw_bh: Vec<u8> = r.get(0)?;
+            let story: String = r.get(1)?;
+            let requires: String = r.get(2)?;
+            Ok(blob_to_hash(&raw_bh).map(|bh| (bh, (story, requires))))
+        },
+    )?;
+    verify_bucket_family(
+        conn,
+        "edge_set_roots",
+        "engram.v1.set.edge",
+        known_buckets,
+        members_by_bucket,
+        |(story, _)| story.as_str(),
+        hash_edge_bucket,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "generic radix-bucket family verifier shares root/partition/hash checks across id & edge sets"
+)]
+fn verify_bucket_family<M>(
+    conn: &Connection,
+    roots_tbl: &str,
+    set_tag: &str,
+    known_buckets: HashSet<[u8; 32]>,
+    members_by_bucket: HashMap<[u8; 32], Vec<M>>,
+    key_of: impl Fn(&M) -> &str,
+    hash_bucket: impl Fn(&[M]) -> [u8; 32],
+) -> Result<VerifiedBucketFamily<M>, DomainError> {
     let mut stmt = conn
         .prepare(&format!("SELECT root_hash, buckets FROM {roots_tbl}"))
         .map_err(|_| DomainError::new(ErrorCode::Corrupt, "check: set root scan failed"))?;
-    let roots: Vec<(Vec<u8>, Vec<u8>)> = stmt
+    let raw_roots: Vec<(Vec<u8>, Vec<u8>)> = stmt
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
         .map_err(|_| DomainError::new(ErrorCode::Corrupt, "check: set root query failed"))?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| DomainError::new(ErrorCode::Corrupt, "check: set root decode failed"))?;
 
-    let exists_sql = format!("SELECT 1 FROM {buckets_tbl} WHERE bucket_hash = ?1");
-    let member_sql = format!("SELECT logical_id, rev FROM {members_tbl} WHERE bucket_hash = ?1");
+    let mut roots = HashMap::with_capacity(raw_roots.len());
     let mut verified_with_idx: HashSet<(u8, [u8; 32])> = HashSet::new();
-    let mut verified_any: HashSet<[u8; 32]> = HashSet::new();
-    for (rh, bb) in roots {
+    let mut verified_hash: HashSet<[u8; 32]> = HashSet::with_capacity(known_buckets.len());
+    for (rh, bb) in raw_roots {
+        let rh_arr = blob_to_hash(&rh)?;
         let buckets = unpack_buckets(&bb)?;
-        if hash_set_root(set_tag, &buckets).as_slice() != rh.as_slice() {
+        if hash_set_root(set_tag, &buckets) != rh_arr {
             return Err(DomainError::new(
                 ErrorCode::Corrupt,
                 "set root hash mismatch",
             ));
         }
+        roots.insert(rh_arr, buckets);
         for (idx, bhash) in buckets.iter().enumerate() {
+            if !known_buckets.contains(bhash) {
+                return Err(DomainError::new(
+                    ErrorCode::Corrupt,
+                    "referenced bucket row is missing",
+                ));
+            }
             let bucket_idx = idx as u8;
-            if verified_with_idx.insert((bucket_idx, *bhash)) {
-                verify_one_id_bucket(
-                    conn,
-                    &exists_sql,
-                    &member_sql,
-                    bucket_tag,
-                    Some(bucket_idx),
-                    bhash,
-                )?;
-                verified_any.insert(*bhash);
+            if !verified_with_idx.insert((bucket_idx, *bhash)) {
+                continue;
+            }
+            let members = members_by_bucket.get(bhash).map_or(&[][..], Vec::as_slice);
+            if members
+                .iter()
+                .any(|m| bucket_index(key_of(m)) != bucket_idx)
+            {
+                return Err(DomainError::new(
+                    ErrorCode::Corrupt,
+                    "bucket member resides in wrong radix partition",
+                ));
+            }
+            if verified_hash.insert(*bhash) && hash_bucket(members) != *bhash {
+                return Err(DomainError::new(ErrorCode::Corrupt, "bucket hash mismatch"));
             }
         }
     }
-    // Also independently verify any stored bucket row not already checked via a root.
+    for bh in &known_buckets {
+        if verified_hash.insert(*bh) {
+            let members = members_by_bucket.get(bh).map_or(&[][..], Vec::as_slice);
+            if hash_bucket(members) != *bh {
+                return Err(DomainError::new(ErrorCode::Corrupt, "bucket hash mismatch"));
+            }
+        }
+    }
+    Ok(VerifiedBucketFamily {
+        roots,
+        buckets: members_by_bucket,
+    })
+}
+
+fn load_bucket_hash_set(
+    conn: &Connection,
+    buckets_tbl: &str,
+) -> Result<HashSet<[u8; 32]>, DomainError> {
     let mut bstmt = conn
         .prepare(&format!("SELECT bucket_hash FROM {buckets_tbl}"))
         .map_err(|_| DomainError::new(ErrorCode::Corrupt, "check: bucket table scan failed"))?;
-    let all_buckets: Vec<Vec<u8>> = bstmt
-        .query_map([], |r| r.get(0))
-        .map_err(|_| DomainError::new(ErrorCode::Corrupt, "check: bucket table query failed"))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| DomainError::new(ErrorCode::Corrupt, "check: bucket hash decode failed"))?;
-    for raw_bh in all_buckets {
-        let bh = blob_to_hash(&raw_bh)?;
-        if verified_any.insert(bh) {
-            verify_one_id_bucket(conn, &exists_sql, &member_sql, bucket_tag, None, &bh)?;
-        }
+    let rows = bstmt
+        .query_map([], |r| r.get::<_, Vec<u8>>(0))
+        .map_err(|_| DomainError::new(ErrorCode::Corrupt, "check: bucket table query failed"))?;
+    let mut out = HashSet::new();
+    for row in rows {
+        let raw_bh =
+            row.map_err(|_| DomainError::new(ErrorCode::Corrupt, "check: bucket hash decode"))?;
+        out.insert(blob_to_hash(&raw_bh)?);
     }
-    Ok(())
-}
-
-fn verify_one_id_bucket(
-    conn: &Connection,
-    exists_sql: &str,
-    member_sql: &str,
-    bucket_tag: &str,
-    expected_idx: Option<u8>,
-    bhash: &[u8; 32],
-) -> Result<(), DomainError> {
-    let exists: Option<i64> = conn
-        .query_row(exists_sql, params![bhash.as_slice()], |r| r.get(0))
-        .optional()
-        .map_err(|_| DomainError::new(ErrorCode::Corrupt, "check: bucket existence failed"))?;
-    if exists.is_none() {
-        return Err(DomainError::new(
-            ErrorCode::Corrupt,
-            "referenced bucket row is missing",
-        ));
-    }
-    let mut mstmt = conn
-        .prepare_cached(member_sql)
-        .map_err(|_| DomainError::new(ErrorCode::Corrupt, "check: bucket prep failed"))?;
-    let raw: Vec<(String, Vec<u8>)> = mstmt
-        .query_map(params![bhash.as_slice()], |r| Ok((r.get(0)?, r.get(1)?)))
-        .map_err(|_| DomainError::new(ErrorCode::Corrupt, "check: bucket read failed"))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| DomainError::new(ErrorCode::Corrupt, "check: member decode"))?;
-    let mut members = Vec::with_capacity(raw.len());
-    for (id, r) in raw {
-        if let Some(exp) = expected_idx
-            && bucket_index(&id) != exp
-        {
-            return Err(DomainError::new(
-                ErrorCode::Corrupt,
-                "bucket member resides in wrong radix partition",
-            ));
-        }
-        members.push((id, blob_to_hash(&r)?));
-    }
-    if hash_id_rev_bucket(bucket_tag, &members) != *bhash {
-        return Err(DomainError::new(ErrorCode::Corrupt, "bucket hash mismatch"));
-    }
-    Ok(())
-}
-
-fn verify_edge_sets(conn: &Connection) -> Result<(), DomainError> {
-    let mut stmt = conn
-        .prepare("SELECT root_hash, buckets FROM edge_set_roots")
-        .map_err(|_| DomainError::new(ErrorCode::Corrupt, "check: edge root scan failed"))?;
-    let roots: Vec<(Vec<u8>, Vec<u8>)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-        .map_err(|_| DomainError::new(ErrorCode::Corrupt, "check: edge root query failed"))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| DomainError::new(ErrorCode::Corrupt, "check: edge root decode failed"))?;
-
-    let mut verified_with_idx: HashSet<(u8, [u8; 32])> = HashSet::new();
-    let mut verified_any: HashSet<[u8; 32]> = HashSet::new();
-    for (rh, bb) in roots {
-        let buckets = unpack_buckets(&bb)?;
-        if hash_set_root("engram.v1.set.edge", &buckets).as_slice() != rh.as_slice() {
-            return Err(DomainError::new(
-                ErrorCode::Corrupt,
-                "edge set root mismatch",
-            ));
-        }
-        for (idx, bhash) in buckets.iter().enumerate() {
-            let bucket_idx = idx as u8;
-            if verified_with_idx.insert((bucket_idx, *bhash)) {
-                verify_one_edge_bucket(conn, Some(bucket_idx), bhash)?;
-                verified_any.insert(*bhash);
-            }
-        }
-    }
-    let mut bstmt = conn
-        .prepare("SELECT bucket_hash FROM edge_buckets")
-        .map_err(|_| DomainError::new(ErrorCode::Corrupt, "check: edge bucket scan failed"))?;
-    let all_buckets: Vec<Vec<u8>> = bstmt
-        .query_map([], |r| r.get(0))
-        .map_err(|_| DomainError::new(ErrorCode::Corrupt, "check: edge bucket query failed"))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| DomainError::new(ErrorCode::Corrupt, "check: edge bucket decode failed"))?;
-    for raw_bh in all_buckets {
-        let bh = blob_to_hash(&raw_bh)?;
-        if verified_any.insert(bh) {
-            verify_one_edge_bucket(conn, None, &bh)?;
-        }
-    }
-    Ok(())
-}
-
-fn verify_one_edge_bucket(
-    conn: &Connection,
-    expected_idx: Option<u8>,
-    bhash: &[u8; 32],
-) -> Result<(), DomainError> {
-    let exists: Option<i64> = conn
-        .query_row(
-            "SELECT 1 FROM edge_buckets WHERE bucket_hash = ?1",
-            params![bhash.as_slice()],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(|_| DomainError::new(ErrorCode::Corrupt, "check: edge bucket existence failed"))?;
-    if exists.is_none() {
-        return Err(DomainError::new(
-            ErrorCode::Corrupt,
-            "referenced edge bucket row is missing",
-        ));
-    }
-    let mut mstmt = conn
-        .prepare_cached("SELECT story, requires FROM edge_bucket_members WHERE bucket_hash = ?1")
-        .map_err(|_| DomainError::new(ErrorCode::Corrupt, "check: edge prep failed"))?;
-    let members: Vec<(String, String)> = mstmt
-        .query_map(params![bhash.as_slice()], |r| Ok((r.get(0)?, r.get(1)?)))
-        .map_err(|_| DomainError::new(ErrorCode::Corrupt, "check: edge read failed"))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| DomainError::new(ErrorCode::Corrupt, "check: edge decode"))?;
-    for (story, _) in &members {
-        if let Some(exp) = expected_idx
-            && bucket_index(story) != exp
-        {
-            return Err(DomainError::new(
-                ErrorCode::Corrupt,
-                "edge bucket member resides in wrong radix partition",
-            ));
-        }
-    }
-    if hash_edge_bucket(&members) != *bhash {
-        return Err(DomainError::new(
-            ErrorCode::Corrupt,
-            "edge bucket hash mismatch",
-        ));
-    }
-    Ok(())
+    Ok(out)
 }
 
 fn verify_snapshot_chain(
@@ -467,80 +438,115 @@ fn verify_snapshot_chain(
     Ok(snaps)
 }
 
+fn corrupt(msg: &'static str) -> DomainError {
+    DomainError::new(ErrorCode::Corrupt, msg)
+}
+
 fn verify_memory_set_invariants(
-    conn: &Connection,
+    active: &VerifiedIdSetFamily,
+    archived: &VerifiedIdSetFamily,
+    rev_archived: &HashMap<[u8; 32], bool>,
     snaps: &[SnapshotHeader],
 ) -> Result<(), DomainError> {
-    let mut rev_archived: HashMap<[u8; 32], bool> = HashMap::new();
-    {
-        let mut stmt = conn
-            .prepare("SELECT rev, archived FROM memory_rev")
-            .map_err(|_| {
-                DomainError::new(ErrorCode::Corrupt, "check: memory_rev flag scan failed")
-            })?;
-        let rows = stmt
-            .query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, bool>(1)?)))
-            .map_err(|_| {
-                DomainError::new(ErrorCode::Corrupt, "check: memory_rev flag query failed")
-            })?;
-        for row in rows {
-            let (raw_rev, archived) =
-                row.map_err(|_| DomainError::new(ErrorCode::Corrupt, "check: rev flag decode"))?;
-            rev_archived.insert(blob_to_hash(&raw_rev)?, archived);
-        }
-    }
-    let mut checked_pairs: HashSet<([u8; 32], [u8; 32])> = HashSet::new();
+    let empty_active = hash_id_rev_bucket("engram.v1.bucket.active_memory", &[]);
+    let empty_archived = hash_id_rev_bucket("engram.v1.bucket.archived_memory", &[]);
+    let mut checked_active_buckets: HashSet<[u8; 32]> = HashSet::new();
+    let mut checked_archived_buckets: HashSet<[u8; 32]> = HashSet::new();
+    let mut checked_root_pairs: HashSet<([u8; 32], [u8; 32])> = HashSet::new();
+    let mut checked_bucket_pairs: HashSet<([u8; 32], [u8; 32])> = HashSet::new();
+
     for snap in snaps {
-        if !checked_pairs.insert((snap.active_memory_set, snap.archived_memory_set)) {
+        if !checked_root_pairs.insert((snap.active_memory_set, snap.archived_memory_set)) {
             continue;
         }
-        let (active_map, _) =
-            load_id_set_map(conn, IdSetKind::ActiveMemory, &snap.active_memory_set)?;
-        let (archived_map, _) =
-            load_id_set_map(conn, IdSetKind::ArchivedMemory, &snap.archived_memory_set)?;
-        for (id, rev) in &active_map {
-            if archived_map.contains_key(id) {
-                return Err(DomainError::new(
-                    ErrorCode::Corrupt,
-                    "memory id appears in both active and archived sets",
-                ));
+        let active_buckets = active
+            .roots
+            .get(&snap.active_memory_set)
+            .ok_or_else(|| corrupt("missing active_memory root"))?;
+        let archived_buckets = archived
+            .roots
+            .get(&snap.archived_memory_set)
+            .ok_or_else(|| corrupt("missing archived_memory root"))?;
+
+        for idx in 0..NUM_BUCKETS {
+            let (ab, rb) = (active_buckets[idx], archived_buckets[idx]);
+            if ab != empty_active && checked_active_buckets.insert(ab) {
+                verify_bucket_archived_flag(&active.buckets, &ab, rev_archived, false)?;
             }
-            if rev_archived.get(rev) != Some(&false) {
-                return Err(DomainError::new(
-                    ErrorCode::Corrupt,
-                    "active_memory_set references archived or missing memory_rev",
-                ));
+            if rb != empty_archived && checked_archived_buckets.insert(rb) {
+                verify_bucket_archived_flag(&archived.buckets, &rb, rev_archived, true)?;
             }
-        }
-        for rev in archived_map.values() {
-            if rev_archived.get(rev) != Some(&true) {
-                return Err(DomainError::new(
-                    ErrorCode::Corrupt,
-                    "archived_memory_set references active or missing memory_rev",
-                ));
+            if ab != empty_active && rb != empty_archived && checked_bucket_pairs.insert((ab, rb)) {
+                verify_buckets_disjoint(&active.buckets, &ab, &archived.buckets, &rb)?;
             }
         }
     }
     Ok(())
 }
 
+fn verify_bucket_archived_flag(
+    buckets: &HashMap<[u8; 32], Vec<(String, [u8; 32])>>,
+    bhash: &[u8; 32],
+    rev_archived: &HashMap<[u8; 32], bool>,
+    expected_archived: bool,
+) -> Result<(), DomainError> {
+    let members = buckets.get(bhash).map_or(&[][..], Vec::as_slice);
+    if members
+        .iter()
+        .any(|(_, rev)| rev_archived.get(rev) != Some(&expected_archived))
+    {
+        return Err(corrupt(if expected_archived {
+            "archived_memory_set references active or missing memory_rev"
+        } else {
+            "active_memory_set references archived or missing memory_rev"
+        }));
+    }
+    Ok(())
+}
+
+fn verify_buckets_disjoint(
+    active_buckets: &HashMap<[u8; 32], Vec<(String, [u8; 32])>>,
+    ab: &[u8; 32],
+    archived_buckets: &HashMap<[u8; 32], Vec<(String, [u8; 32])>>,
+    rb: &[u8; 32],
+) -> Result<(), DomainError> {
+    let a = active_buckets.get(ab).map_or(&[][..], Vec::as_slice);
+    let r = archived_buckets.get(rb).map_or(&[][..], Vec::as_slice);
+    let (small, large) = if a.len() <= r.len() { (a, r) } else { (r, a) };
+    let ids: HashSet<&str> = small.iter().map(|(id, _)| id.as_str()).collect();
+    if large.iter().any(|(id, _)| ids.contains(id.as_str())) {
+        return Err(corrupt(
+            "memory id appears in both active and archived sets",
+        ));
+    }
+    Ok(())
+}
+
 fn verify_blocked_projections(
     conn: &Connection,
+    ticket_sets: &VerifiedIdSetFamily,
+    edge_sets: &VerifiedEdgeSetFamily,
+    ticket_revs: &HashMap<[u8; 32], TicketRecord>,
     snaps: &[SnapshotHeader],
 ) -> Result<(), DomainError> {
-    let mut checked_pairs: BTreeSet<([u8; 32], [u8; 32])> = BTreeSet::new();
+    let mut checked_pairs: HashSet<([u8; 32], [u8; 32])> = HashSet::new();
     let empty_transitioned = BTreeSet::new();
     for snap in snaps {
-        let pair = (snap.ticket_set, snap.edge_set);
-        if !checked_pairs.insert(pair) {
+        if !checked_pairs.insert((snap.ticket_set, snap.edge_set)) {
             continue;
         }
-        let (tmap, _) = load_id_set_map(conn, IdSetKind::Ticket, &snap.ticket_set)?;
-        let (edges, _) = load_edge_set(conn, &snap.edge_set)?;
-        let mut tickets = BTreeMap::new();
-        for (id, rev) in &tmap {
-            tickets.insert(id.clone(), load_ticket_rev(conn, rev)?.record);
-        }
+        let t_buckets = ticket_sets
+            .roots
+            .get(&snap.ticket_set)
+            .ok_or_else(|| DomainError::new(ErrorCode::Corrupt, "missing ticket_set root"))?;
+        let e_buckets = edge_sets
+            .roots
+            .get(&snap.edge_set)
+            .ok_or_else(|| DomainError::new(ErrorCode::Corrupt, "missing edge_set root"))?;
+
+        let tickets = hydrate_tickets_from_family(ticket_sets, t_buckets, ticket_revs)?;
+        let edges = collect_edges_from_family(edge_sets, e_buckets);
+
         let recomputed = validate_ticket_graph(&tickets, &edges, &empty_transitioned)
             .map_err(|_| DomainError::new(ErrorCode::Corrupt, "stored ticket DAG is invalid"))?;
         let stored = load_blocked_stories(conn, &snap.ticket_set, &snap.edge_set)?;
@@ -552,6 +558,44 @@ fn verify_blocked_projections(
         }
     }
     Ok(())
+}
+
+fn hydrate_tickets_from_family(
+    ticket_sets: &VerifiedIdSetFamily,
+    buckets: &BucketHashes,
+    ticket_revs: &HashMap<[u8; 32], TicketRecord>,
+) -> Result<BTreeMap<String, TicketRecord>, DomainError> {
+    let mut tickets = BTreeMap::new();
+    let mut seen: HashSet<[u8; 32]> = HashSet::new();
+    for bh in buckets {
+        if !seen.insert(*bh) {
+            continue;
+        }
+        for (id, rev) in ticket_sets.buckets.get(bh).map_or(&[][..], Vec::as_slice) {
+            let rec = ticket_revs
+                .get(rev)
+                .ok_or_else(|| DomainError::new(ErrorCode::Corrupt, "missing ticket_rev row"))?;
+            tickets.insert(id.clone(), rec.clone());
+        }
+    }
+    Ok(tickets)
+}
+
+fn collect_edges_from_family(
+    edge_sets: &VerifiedEdgeSetFamily,
+    buckets: &BucketHashes,
+) -> BTreeSet<(String, String)> {
+    let mut edges = BTreeSet::new();
+    let mut seen: HashSet<[u8; 32]> = HashSet::new();
+    for bh in buckets {
+        if !seen.insert(*bh) {
+            continue;
+        }
+        for edge in edge_sets.buckets.get(bh).map_or(&[][..], Vec::as_slice) {
+            edges.insert(edge.clone());
+        }
+    }
+    edges
 }
 
 #[cfg(test)]
@@ -568,9 +612,10 @@ mod tests {
     use crate::core::ledger::MemoryRevPreimage;
     use crate::store::ledger::load_head_snapshot_tx;
     use crate::store::ledger_sets::{
-        insert_memory_rev, intern_memory_text, persist_id_set_updates,
+        IdSetKind, insert_memory_rev, intern_memory_text, load_id_set_map, persist_id_set_updates,
     };
     use crate::store::{build_project_paths, compute_project_key, compute_root_id};
+    use rusqlite::params;
 
     fn make_ledger() -> (tempfile::TempDir, LedgerStore) {
         let tmp = tempfile::TempDir::new().unwrap();

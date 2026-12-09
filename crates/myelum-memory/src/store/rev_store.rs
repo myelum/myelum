@@ -16,6 +16,7 @@ use crate::store::ledger_sets::blob_to_hash;
 use crate::store::map_sqlite_read_err;
 
 mod ticket_rev;
+pub(crate) use ticket_rev::load_all_ticket_revs;
 pub use ticket_rev::{insert_ticket_rev, load_ticket_rev, load_ticket_revs};
 
 /// Full hydrated memory revision row read from `memory_rev` + `memory_text`.
@@ -299,6 +300,26 @@ pub fn load_memory_revs_by_hash(
         ));
     }
     Ok(loaded)
+}
+
+/// Bulk-loads every row in `memory_rev` joined with `memory_text` in a single query.
+pub(crate) fn load_all_memory_revs(conn: &Connection) -> Result<Vec<StoredMemoryRev>, DomainError> {
+    record_memory_rev_select();
+    let sql = format!(
+        "SELECT {MEMORY_REV_SELECT_COLS}
+         FROM memory_rev m JOIN memory_text t ON t.text_id = m.text_id"
+    );
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| map_sqlite_read_err(&e, "failed preparing full memory_rev scan"))?;
+    let rows = stmt
+        .query_map([], decode_memory_rev_row)
+        .map_err(|e| map_sqlite_read_err(&e, "failed reading all memory_rev rows"))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| map_sqlite_read_err(&e, "memory revision decode failed"))??);
+    }
+    Ok(out)
 }
 
 fn decode_evidence(

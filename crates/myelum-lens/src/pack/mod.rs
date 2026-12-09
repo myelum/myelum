@@ -41,10 +41,12 @@ use std::{
     env,
     io::{self, Read},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
     time::Instant,
 };
 
 const MAX_SOURCE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PACK_WORKERS: usize = 16;
 
 struct TargetPlan {
     canon: PathBuf,
@@ -125,20 +127,14 @@ pub(crate) fn run_report(args: &PackArgs, deadline: Instant) -> io::Result<PackR
     let infer_names = names.is_empty() && !callers.is_empty();
     // A skeleton is signatures only, so there is nothing to number.
     let numbered = args.line_numbers && !args.skeleton;
-    let mut loaded_targets = Vec::with_capacity(targets.len());
-    for plan in targets {
-        let file = ladder::SourceFile::load(
-            &plan.display,
-            &plan.canon,
-            hint_root.clone(),
-            numbered,
-            deadline,
-        )?;
-        if infer_names {
-            names.extend(file.names());
-        }
-        loaded_targets.push((plan, file));
-    }
+    let loaded_targets = load_targets(
+        targets,
+        &hint_root,
+        numbered,
+        infer_names,
+        &mut names,
+        deadline,
+    )?;
     let batch_changes: Option<Vec<BTreeSet<usize>>> = revision
         .as_ref()
         .map(|rev| {
@@ -160,21 +156,8 @@ pub(crate) fn run_report(args: &PackArgs, deadline: Instant) -> io::Result<PackR
             .map(|(plan, file)| (plan, file, None))
             .collect(),
     };
-    let caller_sections = callers
-        .iter()
-        .map(|plan| {
-            let file = ladder::SourceFile::load(
-                &plan.display,
-                &plan.canon,
-                hint_root.clone(),
-                numbered,
-                deadline,
-            )?;
-            let mut lines = sites.remove(&plan.canon).unwrap_or_default();
-            file.add_reference_lines(&names, &mut lines)?;
-            file.caller(&lines)
-        })
-        .collect::<io::Result<Vec<_>>>()?;
+    let caller_sections =
+        load_caller_sections(&callers, &sites, &names, &hint_root, numbered, deadline)?;
 
     let budget = args.budget_tokens as usize;
     let cap = budget.saturating_mul(tokens::UNITS_PER_TOKEN);
@@ -246,6 +229,113 @@ pub(crate) fn run_report(args: &PackArgs, deadline: Instant) -> io::Result<PackR
         caller_sections,
         budget,
     ))
+}
+
+fn pack_worker_count(items: usize) -> usize {
+    std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .min(MAX_PACK_WORKERS)
+        .min(items)
+        .max(1)
+}
+
+fn par_map_indexed<T: Sync, R: Send>(
+    items: &[T],
+    min_parallel: usize,
+    f: impl Fn(&T) -> io::Result<R> + Sync,
+) -> io::Result<Vec<R>> {
+    let workers = if items.len() >= min_parallel {
+        pack_worker_count(items.len())
+    } else {
+        1
+    };
+    if workers <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let next_idx = AtomicUsize::new(0);
+    let mut results: Vec<(usize, io::Result<R>)> = Vec::with_capacity(items.len());
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let next_ref = &next_idx;
+            let f_ref = &f;
+            handles.push(s.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if idx >= items.len() {
+                        break;
+                    }
+                    local.push((idx, f_ref(&items[idx])));
+                }
+                local
+            }));
+        }
+        for h in handles {
+            match h.join() {
+                Ok(part) => results.extend(part),
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
+        }
+    });
+    results.sort_unstable_by_key(|(idx, _)| *idx);
+    results.into_iter().map(|(_, res)| res).collect()
+}
+
+fn load_targets(
+    targets: Vec<TargetPlan>,
+    hint_root: &myelum_core::HintRoot,
+    numbered: bool,
+    infer_names: bool,
+    names: &mut BTreeSet<String>,
+    deadline: Instant,
+) -> io::Result<Vec<(TargetPlan, ladder::SourceFile)>> {
+    let loaded = par_map_indexed(&targets, 4, |plan| {
+        let file = ladder::SourceFile::load(
+            &plan.display,
+            &plan.canon,
+            hint_root.clone(),
+            numbered,
+            deadline,
+        )?;
+        let inferred = if infer_names {
+            file.names()
+        } else {
+            BTreeSet::new()
+        };
+        Ok((file, inferred))
+    })?;
+    let mut out = Vec::with_capacity(targets.len());
+    for (plan, (file, inferred)) in targets.into_iter().zip(loaded) {
+        if infer_names {
+            names.extend(inferred);
+        }
+        out.push((plan, file));
+    }
+    Ok(out)
+}
+
+fn load_caller_sections(
+    callers: &[CallerPlan],
+    sites: &BTreeMap<PathBuf, BTreeSet<usize>>,
+    names: &BTreeSet<String>,
+    hint_root: &myelum_core::HintRoot,
+    numbered: bool,
+    deadline: Instant,
+) -> io::Result<Vec<budget::PackedSection>> {
+    par_map_indexed(callers, 2, |plan| {
+        let file = ladder::SourceFile::load(
+            &plan.display,
+            &plan.canon,
+            hint_root.clone(),
+            numbered,
+            deadline,
+        )?;
+        let mut lines = sites.get(&plan.canon).cloned().unwrap_or_default();
+        file.add_reference_lines(names, &mut lines)?;
+        file.caller(&lines)
+    })
 }
 
 fn build_plans(

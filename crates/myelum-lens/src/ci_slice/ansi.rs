@@ -169,6 +169,28 @@ pub(crate) fn scan_chunk_flags(slice: &[u8]) -> ChunkFlags {
     }
 }
 
+/// Trim leading ASCII space and tab bytes (exact equivalent of `str::trim_start` on verified ASCII).
+#[inline]
+pub(crate) fn trim_start_space_tab(s: &str) -> &str {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() && (b[i] == b' ' || b[i] == b'\t') {
+        i += 1;
+    }
+    &s[i..]
+}
+
+/// Trim trailing ASCII space and tab bytes (exact equivalent of `str::trim_end` on verified ASCII).
+#[inline]
+pub(crate) fn trim_end_space_tab(s: &str) -> &str {
+    let b = s.as_bytes();
+    let mut end = b.len();
+    while end > 0 && (b[end - 1] == b' ' || b[end - 1] == b'\t') {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 /// Strip ANSI/OSC escapes from a verified pure-ASCII, CR-free, C0/DEL-free (except `\t` and `0x1b`)
 /// line directly into a reusable scratch `String`. Returns `(text_start_offset, had_ansi, malformed)`.
 pub(crate) fn clean_ascii_esc_only_into(raw: &str, out: &mut String) -> (usize, bool, bool) {

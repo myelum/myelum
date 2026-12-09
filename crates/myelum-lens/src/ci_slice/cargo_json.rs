@@ -76,6 +76,11 @@ pub(crate) struct CargoJsonTracker {
 }
 
 impl CargoJsonTracker {
+    pub(crate) fn note_plain_text(&mut self) {
+        self.saw_plain_text = true;
+        self.terminal_build = TerminalBuild::None;
+    }
+
     fn mark_malformed(&mut self) -> CargoLineResult {
         self.saw_unknown_or_malformed = true;
         self.terminal_build = TerminalBuild::None;

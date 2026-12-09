@@ -16,6 +16,7 @@ mod json_parse;
 mod noise;
 mod overflow;
 mod overflow_stream;
+mod retain;
 mod scanner;
 mod two_part;
 
