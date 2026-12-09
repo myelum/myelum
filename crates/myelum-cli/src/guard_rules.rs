@@ -34,22 +34,38 @@ pub(crate) fn screen_rust_unit(unit: &ScanUnit, hits: &mut Vec<AntibodyHit>) {
     }
 }
 
+struct HitSink<'a> {
+    hits: &'a mut Vec<AntibodyHit>,
+    path: &'a str,
+    line: usize,
+}
+
+impl HitSink<'_> {
+    fn add(&mut self, rule: &'static str, detail: &'static str) {
+        self.hits.push(AntibodyHit {
+            rule,
+            path: self.path.to_owned(),
+            line: self.line,
+            detail,
+        });
+    }
+}
+
 fn screen_diff_removals(unit: &ScanUnit, hits: &mut Vec<AntibodyHit>) {
     if !unit.is_diff {
         return;
     }
+    let mut sink = HitSink {
+        hits,
+        path: &unit.path,
+        line: 1,
+    };
     if unit
         .removed_lines
         .iter()
         .any(|l| l.contains("forbid(unsafe_code)"))
     {
-        push_hit(
-            hits,
-            "forbid_unsafe",
-            &unit.path,
-            1,
-            "removed #![forbid(unsafe_code)] guard",
-        );
+        sink.add("forbid_unsafe", "removed #![forbid(unsafe_code)] guard");
     }
     if unit.path.ends_with("migrations.rs")
         && unit.removed_lines.iter().any(|l| {
@@ -59,11 +75,8 @@ fn screen_diff_removals(unit: &ScanUnit, hits: &mut Vec<AntibodyHit>) {
                 || l.contains("PRAGMA user_version")
         })
     {
-        push_hit(
-            hits,
+        sink.add(
             "frozen_migration_edit",
-            &unit.path,
-            1,
             "mutated frozen historical SQLite migration",
         );
     }
@@ -77,17 +90,18 @@ fn screen_rust_line(
     hits: &mut Vec<AntibodyHit>,
 ) {
     let line = &unit.lines[idx];
-    let code = &stripped[idx];
-    let raw = &line.raw;
+    let (code, raw) = (&stripped[idx], &line.raw);
+    let mut sink = HitSink {
+        hits,
+        path: &unit.path,
+        line: line.line_no,
+    };
 
     if has_unsafe_keyword(code)
         && !has_documented_unsafe_justification(&unit.lines, idx, unit.is_diff)
     {
-        push_hit(
-            hits,
+        sink.add(
             "forbid_unsafe",
-            &unit.path,
-            line.line_no,
             "unsafe block/item introduced in safe Rust module",
         );
     }
@@ -95,60 +109,42 @@ fn screen_rust_line(
         return;
     }
     if has_prod_unwrap(code, &unit.lines, idx, ctx.is_store_layer) {
-        push_hit(
-            hits,
+        sink.add(
             "store_unwrap",
-            &unit.path,
-            line.line_no,
             "unchecked .unwrap() or store panic in production Rust code",
         );
     }
     if has_unscrubbed_git_command(raw, &unit.lines, idx) {
-        push_hit(
-            hits,
+        sink.add(
             "git_env_leak",
-            &unit.path,
-            line.line_no,
             "Command::new(\"git\") without GIT_DIR/GIT_WORK_TREE env scrubbing",
         );
     }
     if has_unconfined_fs_read(code, &unit.lines, stripped, idx) {
-        push_hit(
-            hits,
+        sink.add(
             "unconfined_fs_read",
-            &unit.path,
-            line.line_no,
             "unconfined std::fs read on joined path without canonicalize/openat guard",
         );
     }
     if has_unbounded_read_to_end(code, stripped, idx) {
-        push_hit(
-            hits,
+        sink.add(
             "unbounded_read_to_end",
-            &unit.path,
-            line.line_no,
             "unbounded read_to_end/read_to_string without .take() cap",
         );
     }
     if !ctx.is_reflex && has_airgap_http_breach(code) {
-        push_hit(
-            hits,
+        sink.add(
             "ureq_firewall_breach",
-            &unit.path,
-            line.line_no,
             "outbound HTTP/network client introduced inside air-gapped crate",
         );
     }
     if has_wildcard_bind(raw, code) {
-        push_hit(
-            hits,
+        sink.add(
             "wildcard_bind",
-            &unit.path,
-            line.line_no,
             "wildcard network bind (0.0.0.0 / [::]) violates loopback-only invariant",
         );
     }
-    screen_rust_extended(unit, stripped, idx, ctx, hits);
+    screen_rust_extended(unit, stripped, idx, ctx, &mut sink);
 }
 
 fn screen_rust_extended(
@@ -156,90 +152,52 @@ fn screen_rust_extended(
     stripped: &[String],
     idx: usize,
     ctx: &RustScreenCtx,
-    hits: &mut Vec<AntibodyHit>,
+    sink: &mut HitSink<'_>,
 ) {
-    let line = &unit.lines[idx];
-    let code = &stripped[idx];
-    let raw = &line.raw;
+    let (code, raw) = (&stripped[idx], &unit.lines[idx].raw);
 
     if has_sqlite_attach(raw, code) {
-        push_hit(
-            hits,
+        sink.add(
             "sqlite_attach_database",
-            &unit.path,
-            line.line_no,
             "SQLite ATTACH DATABASE violates separate ledger/cache connection boundary",
         );
     }
     if has_unsafe_sqlite_pragma(raw, code) {
-        push_hit(
-            hits,
+        sink.add(
             "sqlite_unsafe_pragma",
-            &unit.path,
-            line.line_no,
             "unsafe SQLite PRAGMA disables durability or integrity checks",
         );
     }
     if ctx.is_core_layer && has_core_purity_breach(code) {
-        push_hit(
-            hits,
+        sink.add(
             "core_purity_breach",
-            &unit.path,
-            line.line_no,
             "src/core/ must stay pure: zero SQL, filesystem, subprocess, or system clock access",
         );
     }
     if has_sql_format_injection(raw, code) {
-        push_hit(
-            hits,
+        sink.add(
             "sql_format_injection",
-            &unit.path,
-            line.line_no,
             "dynamic string interpolation inside SQL query string",
         );
     }
     if has_tls_verify_disabled(code) {
-        push_hit(
-            hits,
+        sink.add(
             "tls_verify_disabled",
-            &unit.path,
-            line.line_no,
             "TLS certificate or hostname verification disabled",
         );
     }
     if code.contains(".follow_links(true)") {
-        push_hit(
-            hits,
+        sink.add(
             "symlink_follow_escape",
-            &unit.path,
-            line.line_no,
             "directory walker enables symlink following across root boundary",
         );
     }
     if has_shell_command_injection(raw, &unit.lines, idx) {
-        push_hit(
-            hits,
+        sink.add(
             "shell_command_injection",
-            &unit.path,
-            line.line_no,
             "shell invocation with interpolated command string",
         );
     }
-}
-
-fn push_hit(
-    hits: &mut Vec<AntibodyHit>,
-    rule: &'static str,
-    path: &str,
-    line: usize,
-    detail: &'static str,
-) {
-    hits.push(AntibodyHit {
-        rule,
-        path: path.to_owned(),
-        line,
-        detail,
-    });
 }
 
 fn has_prod_unwrap(code: &str, lines: &[ScanLine], idx: usize, is_store: bool) -> bool {

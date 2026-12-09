@@ -43,6 +43,7 @@ pub(crate) fn filter_inferred_names(names: &BTreeSet<String>) -> BTreeSet<String
 }
 
 /// Static relevance metadata extracted from all target plans for scoring callers.
+#[derive(Default)]
 pub(crate) struct TargetContext {
     parent_dirs: BTreeSet<String>,
     crate_roots: BTreeSet<String>,
@@ -52,22 +53,15 @@ pub(crate) struct TargetContext {
 
 impl TargetContext {
     pub(crate) fn from_displays(displays: &[String]) -> Self {
-        let mut ctx = Self {
-            parent_dirs: BTreeSet::new(),
-            crate_roots: BTreeSet::new(),
-            stems: BTreeSet::new(),
-            stem_tokens: BTreeSet::new(),
-        };
+        let mut ctx = Self::default();
         for path in displays {
-            let dir = parent_dir(path);
+            let (dir, root, stem) = (parent_dir(path), crate_root(path), file_stem(path));
             if !dir.is_empty() {
                 ctx.parent_dirs.insert(dir.to_owned());
             }
-            let root = crate_root(path);
             if !root.is_empty() {
                 ctx.crate_roots.insert(root.to_owned());
             }
-            let stem = file_stem(path);
             if is_informative_stem(stem) {
                 ctx.stems.insert(stem.to_owned());
             }
@@ -89,25 +83,19 @@ pub(crate) fn score_caller_relevance(
 ) -> u64 {
     let hits = count_distinct_ident_hits(caller_source, target_names, 12);
     let mut score = 100u64 + 55 * (hits as u64) + 15 * (keep_lines.len().min(12) as u64);
-    if target_ctx
+    let has_stem = target_ctx
         .stems
         .iter()
-        .any(|stem| contains_word(caller_source, stem))
-    {
-        score += 130;
-    }
-    if target_ctx.parent_dirs.contains(parent_dir(caller_display)) {
-        score += 100;
-    }
-    if target_ctx.crate_roots.contains(crate_root(caller_display)) {
-        score += 45;
-    }
+        .any(|s| contains_word(caller_source, s));
     let shared_stem = file_stem(caller_display)
         .split(['_', '-'])
         .any(|tok| tok.len() >= 3 && target_ctx.stem_tokens.contains(&tok.to_ascii_lowercase()));
-    if shared_stem {
-        score += 85;
-    }
+    let same_dir = target_ctx.parent_dirs.contains(parent_dir(caller_display));
+    let same_crate = target_ctx.crate_roots.contains(crate_root(caller_display));
+    score += u64::from(has_stem) * 130
+        + u64::from(same_dir) * 100
+        + u64::from(same_crate) * 45
+        + u64::from(shared_stem) * 85;
     if is_test_path(caller_display) && hits < 2 {
         score = (score * 65) / 100;
     }
@@ -142,7 +130,7 @@ pub(crate) fn place_callers_submodular(
         callers[b]
             .caller_score
             .cmp(&callers[a].caller_score)
-            .then_with(|| a.cmp(&b))
+            .then(a.cmp(&b))
     });
 
     let initial_room = ledger.room();

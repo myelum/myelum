@@ -13,7 +13,7 @@ use crate::cli_args::has_offline_flag;
 use crate::cli_args::{
     extract_anchor_root, is_help_or_version_only, parse_top_flags, resolve_lens_subcommand,
 };
-use crate::{context, doctor, guard, hook, preflight, trust};
+use crate::{context, doctor, guard, hook, map, preflight, trust};
 
 /// Effective runtime options after merging `myelum.toml`, environment, sentinel, and CLI flags.
 #[derive(Debug, Clone)]
@@ -83,12 +83,15 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
     };
     let subargs = &rest[1..];
 
-    // `myelum trust` and `myelum guard` operate directly without requiring a trusted target myelum.toml.
+    // `myelum trust`, `myelum guard`, and `myelum map` operate directly without requiring a trusted target myelum.toml.
     if subcmd == "trust" {
         return trust::run(subargs);
     }
     if subcmd == "guard" {
         return guard::run(subargs);
+    }
+    if subcmd == "map" {
+        return map::run(subargs);
     }
 
     let cwd = match std::env::current_dir() {
@@ -314,6 +317,8 @@ UNIFIED COMMANDS:
   hook <event>        Native in-process Claude Code / Antigravity hook handler
   preflight           Concurrent in-process boot + impact --blast + reflex rerank [--pack]
   config <show|init>  Inspect effective config or write starter myelum.toml
+  guard               Offline safety antibodies and edit doom-loop governor
+  map                 Offline Poincare D^2 x altitude 3D repository map (--html)
   trust               Pin, inspect (--status), or revoke (--revoke) project myelum.toml trust
   doctor              Verify features, config, .engram/no-egress (--explain-egress), and SQLite
 
