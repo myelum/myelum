@@ -22,11 +22,11 @@ mod two_part;
 use crate::{capture::Limits, read::open_regular};
 use cargo_json::CargoFinal;
 use clap::{Args, ValueEnum};
-use envelope::{build_window, render_bounded_json, render_text};
+use envelope::{build_window, clip_retained_line, render_bounded_json, render_text};
 use hints::merge_hints;
 pub(crate) use io_stream::write_stdout_with_deadline;
 use io_stream::{scan_file, scan_stdin};
-use scanner::{Scanner, clip_retained_line};
+use scanner::Scanner;
 use std::{
     io,
     path::{Path, PathBuf},

@@ -482,6 +482,62 @@ fn opt_json_u64(val: Option<u64>) -> String {
     val.map_or_else(|| "null".to_owned(), |n| n.to_string())
 }
 
+pub(crate) const MAX_RETAINED_LINE_BYTES: usize = 1024;
+
+pub(crate) fn clip_retained_line(text: String) -> (String, bool) {
+    if text.len() <= MAX_RETAINED_LINE_BYTES {
+        return (text, false);
+    }
+    let (cut, _) = truncate_utf8(&text, MAX_RETAINED_LINE_BYTES - 3);
+    (format!("{cut}..."), true)
+}
+
+pub(crate) fn push_ring<T>(
+    ring: &mut std::collections::VecDeque<T>,
+    item: T,
+    cap: usize,
+) -> Option<T> {
+    let evicted = (ring.len() >= cap).then(|| ring.pop_front()).flatten();
+    ring.push_back(item);
+    evicted
+}
+
+fn write_clipped_into(dst: &mut String, text: &str) -> bool {
+    dst.clear();
+    if text.len() <= MAX_RETAINED_LINE_BYTES {
+        dst.push_str(text);
+        return false;
+    }
+    let (cut, _) = truncate_utf8(text, MAX_RETAINED_LINE_BYTES - 3);
+    dst.push_str(cut);
+    dst.push_str("...");
+    true
+}
+
+pub(crate) fn push_ring_clipped_str(
+    ring: &mut std::collections::VecDeque<RetainedLine>,
+    cap: usize,
+    line_no: usize,
+    seg_idx: usize,
+    text: &str,
+) -> (Option<(usize, usize)>, bool) {
+    if ring.len() >= cap
+        && let Some(mut recycled) = ring.pop_front()
+    {
+        let evicted = (recycled.line_no, recycled.seg_idx);
+        recycled.line_no = line_no;
+        recycled.seg_idx = seg_idx;
+        recycled.priority = 0;
+        let clipped = write_clipped_into(&mut recycled.text, text);
+        ring.push_back(recycled);
+        return (Some(evicted), clipped);
+    }
+    let mut owned = String::with_capacity(text.len().min(MAX_RETAINED_LINE_BYTES));
+    let clipped = write_clipped_into(&mut owned, text);
+    ring.push_back(RetainedLine::plain(line_no, seg_idx, owned));
+    (None, clipped)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

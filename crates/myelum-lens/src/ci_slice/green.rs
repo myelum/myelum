@@ -4,22 +4,18 @@
 /// Rejects malformed durations, duplicate counts, inconsistent nextest totals, and junk suffixes.
 pub(crate) fn is_green_signal(line: &str) -> bool {
     let t = line.trim();
-    if t == "EXIT_CODE=0" {
-        return true;
+    match t.as_bytes().first().copied() {
+        Some(b'E') => t == "EXIT_CODE=0",
+        Some(b'F') => t
+            .strip_prefix("Finished ")
+            .is_some_and(is_valid_cargo_finished),
+        Some(b't') => t
+            .strip_prefix("test result: ok.")
+            .is_some_and(is_valid_libtest_ok),
+        Some(b'S') => t.strip_prefix("Summary [").is_some_and(is_valid_nextest_ok),
+        Some(b'=') => t.starts_with("===") && t.ends_with("===") && is_valid_pytest_ok(t),
+        _ => false,
     }
-    if let Some(rest) = t.strip_prefix("Finished ") {
-        return is_valid_cargo_finished(rest);
-    }
-    if let Some(rest) = t.strip_prefix("test result: ok.") {
-        return is_valid_libtest_ok(rest);
-    }
-    if let Some(rest) = t.strip_prefix("Summary [") {
-        return is_valid_nextest_ok(rest);
-    }
-    if t.starts_with("===") && t.ends_with("===") {
-        return is_valid_pytest_ok(t);
-    }
-    false
 }
 
 /// Strictly match Cargo's `Finished <profile> [[opts]] [target(s)] in <duration>`.
@@ -169,10 +165,10 @@ fn is_valid_pytest_ok(line: &str) -> bool {
 /// Strictly validate a single duration (`1.24s`, `250ms`, `1m`, `1m 02s`, `1h 02m 03s`).
 /// Rejects multiple dots (`1..2s`), leading/trailing dots (`.5s`, `1.s`), or trailing text.
 pub(crate) fn is_valid_duration(text: &str) -> bool {
-    let tokens: Vec<&str> = text.split_whitespace().collect();
-    match tokens.as_slice() {
-        [single] => is_valid_dur_token(single).is_some(),
-        [a, b] => matches!(
+    let mut tokens = text.split_whitespace();
+    match (tokens.next(), tokens.next(), tokens.next()) {
+        (Some(single), None, None) => is_valid_dur_token(single).is_some(),
+        (Some(a), Some(b), None) => matches!(
             (is_valid_dur_token(a), is_valid_dur_token(b)),
             (Some('m'), Some('s')) | (Some('h'), Some('m'))
         ),
@@ -203,18 +199,33 @@ fn is_valid_dur_token(tok: &str) -> Option<char> {
 }
 
 pub(crate) fn contains_suspicious_word(t: &str) -> bool {
-    t.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .filter(|w| matches!(w.len(), 5..=8))
-        .any(|w| {
-            w.eq_ignore_ascii_case("failed")
-                || w.eq_ignore_ascii_case("error")
-                || w.eq_ignore_ascii_case("errors")
-                || w.eq_ignore_ascii_case("panic")
-                || w.eq_ignore_ascii_case("panicked")
-                || w.eq_ignore_ascii_case("fatal")
-                || w.eq_ignore_ascii_case("aborted")
-                || w.eq_ignore_ascii_case("segfault")
-        })
+    let bytes = t.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && !bytes[i].is_ascii_alphanumeric() && bytes[i] != b'_' {
+            i += 1;
+        }
+        let start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+        }
+        let len = i - start;
+        if (5..=8).contains(&len) {
+            let w = &bytes[start..i];
+            let matched = match w[0] | 0x20 {
+                b'f' => w.eq_ignore_ascii_case(b"failed") || w.eq_ignore_ascii_case(b"fatal"),
+                b'e' => w.eq_ignore_ascii_case(b"error") || w.eq_ignore_ascii_case(b"errors"),
+                b'p' => w.eq_ignore_ascii_case(b"panic") || w.eq_ignore_ascii_case(b"panicked"),
+                b'a' => w.eq_ignore_ascii_case(b"aborted"),
+                b's' => w.eq_ignore_ascii_case(b"segfault"),
+                _ => false,
+            };
+            if matched {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub(crate) fn parse_ascii_u64(tok: &str) -> Option<u64> {

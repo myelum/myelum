@@ -85,15 +85,16 @@ impl CargoJsonTracker {
     /// Validate RAW line bytes (strict UTF-8 + RFC-8259 control-byte rejection) BEFORE
     /// any display normalization so malformed raw JSON can never normalize into valid JSON.
     pub(crate) fn feed_raw_line(&mut self, line_no: usize, raw: &[u8]) -> CargoLineResult {
-        let trimmed = trim_ascii_ws(raw);
-        if trimmed.is_empty() {
+        let leading = trim_leading_ascii_ws(raw);
+        let Some(&first) = leading.first() else {
             return CargoLineResult::PlainText;
-        }
-        if trimmed[0] != b'{' {
+        };
+        if first != b'{' {
             self.saw_plain_text = true;
             self.terminal_build = TerminalBuild::None;
             return CargoLineResult::PlainText;
         }
+        let trimmed = trim_trailing_ascii_ws(leading);
         let Ok(strict_str) = std::str::from_utf8(trimmed) else {
             return self.mark_malformed();
         };
@@ -323,14 +324,20 @@ impl CargoJsonTracker {
     }
 }
 
-fn trim_ascii_ws(mut raw: &[u8]) -> &[u8] {
-    raw = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
+fn trim_leading_ascii_ws(mut raw: &[u8]) -> &[u8] {
+    if raw.first() == Some(&0xEF) {
+        raw = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
+    }
     while raw
         .first()
         .is_some_and(|b| matches!(b, b' ' | b'\t' | b'\r'))
     {
         raw = &raw[1..];
     }
+    raw
+}
+
+fn trim_trailing_ascii_ws(mut raw: &[u8]) -> &[u8] {
     while raw
         .last()
         .is_some_and(|b| matches!(b, b' ' | b'\t' | b'\r'))

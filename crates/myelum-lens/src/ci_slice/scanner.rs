@@ -3,13 +3,15 @@
 use super::{
     Anchor, HARD_MAX_SLICE_LINES, RetainedLine, ScanOutput,
     ansi::{
-        CleanLines, CleanSegment, clean_ascii_fast_borrowed, clean_line_segments,
-        clean_line_segments_bounded,
+        CleanLines, CleanSegment, clean_ascii_esc_only_into, clean_ascii_fast_borrowed,
+        clean_line_segments, clean_line_segments_bounded, scan_chunk_flags, strip_gha_timestamp,
     },
     cargo_json::{CargoJsonTracker, CargoLineResult},
     check_deadline,
-    detect::classify_anchor_bounded,
-    envelope::{clip_anchor_text, truncate_utf8},
+    detect::{chunk_has_anchor_substring, classify_anchor_bounded, classify_anchor_bounded_fast},
+    envelope::{
+        clip_anchor_text, clip_retained_line, push_ring, push_ring_clipped_str, truncate_utf8,
+    },
     green::is_green_signal,
     hints::HintExtractor,
     noise::is_noise_line,
@@ -19,7 +21,6 @@ use myelum_core::Sha256;
 use std::{collections::VecDeque, io, time::Instant};
 
 const MAX_RAW_LINE_BYTES: usize = 16 * 1024;
-const MAX_RETAINED_LINE_BYTES: usize = 1024;
 const MAX_REPORTED_ANCHORS: usize = 16;
 const MAX_ANCHOR_TEXT_BYTES: usize = 200;
 const MAX_RETAINED_HEAD: usize = 400;
@@ -35,6 +36,7 @@ pub(crate) struct Scanner {
     input_lines: usize,
     non_ws_lines: usize,
     line_buf: Vec<u8>,
+    ansi_scratch: String,
     overflow: OverflowTracker,
     overflow_head_trim: usize,
     cur_line_overflow: bool,
@@ -83,6 +85,12 @@ impl Scanner {
         self.input_bytes += slice.len();
         self.stream_capped |= capped;
 
+        let flags = scan_chunk_flags(slice);
+        let chunk_has_raw_sub = chunk_has_anchor_substring(slice);
+        let ascii_chunk = (!flags.has_other_ctrl_or_non_ascii && !flags.has_cr)
+            .then(|| std::str::from_utf8(slice).ok())
+            .flatten();
+
         let mut start = 0usize;
         while let Some(rel) = memchr::memchr(b'\n', &slice[start..]) {
             let end = start + rel;
@@ -91,7 +99,16 @@ impl Scanner {
                 && !self.cur_line_overflow
                 && line.len() <= MAX_RAW_LINE_BYTES
             {
-                self.process_complete_line(line);
+                if let Some(chunk_str) = ascii_chunk {
+                    let line_str = &chunk_str[start..end];
+                    if !flags.has_esc || memchr::memchr(0x1b, line).is_none() {
+                        self.process_verified_ascii_line(line_str, chunk_has_raw_sub);
+                    } else {
+                        self.process_ascii_esc_line(line_str);
+                    }
+                } else {
+                    self.process_complete_line(line, chunk_has_raw_sub);
+                }
             } else {
                 self.append_line_bytes(line);
                 self.flush_line();
@@ -107,7 +124,56 @@ impl Scanner {
         Ok(capped)
     }
 
-    fn process_complete_line(&mut self, raw: &[u8]) {
+    fn dispatch_single_ascii_line(
+        &mut self,
+        line_no: usize,
+        cargo_res: CargoLineResult,
+        text: &str,
+        malformed: bool,
+        may_have_sub: bool,
+    ) {
+        match cargo_res {
+            CargoLineResult::PlainText => {
+                self.process_fast_plain_str(line_no, text, malformed, may_have_sub);
+            }
+            CargoLineResult::BenignJson => self.non_ws_lines += 1,
+            other => {
+                let seg = CleanSegment {
+                    text: text.to_owned(),
+                    malformed_escape: malformed,
+                    stripped_control: false,
+                    is_complete: true,
+                };
+                self.handle_cargo_result(line_no, other, &[seg]);
+            }
+        }
+    }
+
+    fn process_verified_ascii_line(&mut self, line_str: &str, may_have_sub: bool) {
+        self.input_lines += 1;
+        let line_no = self.input_lines;
+        if line_str.is_empty() {
+            self.handle_blank_line(line_no, 0);
+            return;
+        }
+        let cargo_res = self.cargo.feed_raw_line(line_no, line_str.as_bytes());
+        let text = strip_gha_timestamp(line_str);
+        self.dispatch_single_ascii_line(line_no, cargo_res, text, false, may_have_sub);
+    }
+
+    fn process_ascii_esc_line(&mut self, line_str: &str) {
+        self.input_lines += 1;
+        let line_no = self.input_lines;
+        let cargo_res = self.cargo.feed_raw_line(line_no, line_str.as_bytes());
+        let mut scratch = std::mem::take(&mut self.ansi_scratch);
+        let (offset, had_ansi, malformed) = clean_ascii_esc_only_into(line_str, &mut scratch);
+        self.ansi_stripped |= had_ansi;
+        self.malformed_escape |= malformed;
+        self.dispatch_single_ascii_line(line_no, cargo_res, &scratch[offset..], malformed, true);
+        self.ansi_scratch = scratch;
+    }
+
+    fn process_complete_line(&mut self, raw: &[u8], may_have_sub: bool) {
         self.input_lines += 1;
         let line_no = self.input_lines;
         if raw.is_empty() {
@@ -116,21 +182,7 @@ impl Scanner {
         }
         let cargo_res = self.cargo.feed_raw_line(line_no, raw);
         if let Some(text) = clean_ascii_fast_borrowed(raw) {
-            if matches!(cargo_res, CargoLineResult::PlainText) {
-                self.process_fast_plain_ascii(line_no, text);
-                return;
-            }
-            if matches!(cargo_res, CargoLineResult::BenignJson) {
-                self.non_ws_lines += 1;
-                return;
-            }
-            let seg = CleanSegment {
-                text: text.to_owned(),
-                malformed_escape: false,
-                stripped_control: false,
-                is_complete: true,
-            };
-            self.handle_cargo_result(line_no, cargo_res, &[seg]);
+            self.dispatch_single_ascii_line(line_no, cargo_res, text, false, may_have_sub);
             return;
         }
         let raw_lossy = String::from_utf8_lossy(raw);
@@ -143,33 +195,34 @@ impl Scanner {
         }
     }
 
-    fn process_fast_plain_ascii(&mut self, line_no: usize, text: &str) {
+    fn process_fast_plain_str(
+        &mut self,
+        line_no: usize,
+        text: &str,
+        anomaly: bool,
+        may_have_sub: bool,
+    ) {
         if text.trim().is_empty() {
             self.handle_blank_line(line_no, 0);
             return;
         }
         self.non_ws_lines += 1;
-        if let Some(kind) = classify_anchor_bounded(text, true) {
+        if let Some(kind) = classify_anchor_bounded_fast(text, true, may_have_sub) {
             self.handle_anchor_line(kind, line_no, 0, text.to_owned());
             return;
         }
         if self.post_context_left > 0 {
             self.post_context_left -= 1;
             self.hints.feed_line(text);
-            if !is_noise_line(text) {
+            if anomaly || !is_noise_line(text) {
                 let capped = self.cap_retained(text.to_owned());
                 self.push_retained(RetainedLine::plain(line_no, 0, capped));
             }
         }
-        if is_green_signal(text) {
-            self.completed_clean = true;
-            let item = RetainedLine::plain(line_no, 0, self.cap_retained(text.to_owned()));
-            push_ring(&mut self.green_tail, item.clone(), 3);
-            push_ring(&mut self.unknown_tail, item, HARD_MAX_SLICE_LINES);
-        } else if is_noise_line(text) {
-            self.completed_clean = false;
+        if anomaly {
+            self.record_unexplained_str(line_no, 0, text);
         } else {
-            self.record_unexplained(line_no, 0, text.to_owned());
+            self.classify_non_anchor_str(line_no, 0, text);
         }
     }
 
@@ -369,9 +422,9 @@ impl Scanner {
             }
         }
         if anomaly || !seg.is_complete {
-            self.record_unexplained(line_no, seg_idx, seg.text);
+            self.record_unexplained_str(line_no, seg_idx, &seg.text);
         } else {
-            self.classify_non_anchor(line_no, seg_idx, seg.text);
+            self.classify_non_anchor_str(line_no, seg_idx, &seg.text);
         }
     }
 
@@ -404,28 +457,49 @@ impl Scanner {
 
     /// Classify the FULL bounded line BEFORE shortening it to 1 KiB for retention.
     /// Plain-text warnings and warning continuations contain unvalidated text and always
-    /// go to `record_unexplained` so they never resolve `clean` (`stage0_resolved: true`).
-    fn classify_non_anchor(&mut self, line_no: usize, seg_idx: usize, text: String) {
-        if is_green_signal(&text) {
+    /// go to `record_unexplained_str` so they never resolve `clean` (`stage0_resolved: true`).
+    fn classify_non_anchor_str(&mut self, line_no: usize, seg_idx: usize, text: &str) {
+        if is_green_signal(text) {
             self.completed_clean = true;
-            let item = RetainedLine::plain(line_no, seg_idx, self.cap_retained(text));
-            push_ring(&mut self.green_tail, item.clone(), 3);
-            push_ring(&mut self.unknown_tail, item, HARD_MAX_SLICE_LINES);
-        } else if is_noise_line(&text) {
+            let (_, clipped) =
+                push_ring_clipped_str(&mut self.green_tail, 3, line_no, seg_idx, text);
+            self.retained_line_clipped |= clipped;
+            let _ = push_ring_clipped_str(
+                &mut self.unknown_tail,
+                HARD_MAX_SLICE_LINES,
+                line_no,
+                seg_idx,
+                text,
+            );
+        } else if is_noise_line(text) {
             self.completed_clean = false;
         } else {
-            self.record_unexplained(line_no, seg_idx, text);
+            self.record_unexplained_str(line_no, seg_idx, text);
         }
     }
 
-    fn record_unexplained(&mut self, line_no: usize, seg_idx: usize, text: String) {
+    fn record_unexplained_str(&mut self, line_no: usize, seg_idx: usize, text: &str) {
         self.completed_clean = false;
         self.unexplained_lines += 1;
-        let item = RetainedLine::plain(line_no, seg_idx, self.cap_retained(text));
-        push_ring(&mut self.unknown_tail, item.clone(), HARD_MAX_SLICE_LINES);
-        if let Some(evicted) = push_ring(&mut self.pre_context, item, CONTEXT_BEFORE)
-            && evicted.line_no == line_no
-            && (evicted.line_no, evicted.seg_idx) > self.last_retained_pos
+        let clipped = push_ring_clipped_str(
+            &mut self.unknown_tail,
+            HARD_MAX_SLICE_LINES,
+            line_no,
+            seg_idx,
+            text,
+        )
+        .1;
+        self.retained_line_clipped |= clipped;
+        let (evicted, _) = push_ring_clipped_str(
+            &mut self.pre_context,
+            CONTEXT_BEFORE,
+            line_no,
+            seg_idx,
+            text,
+        );
+        if let Some((ev_line, ev_seg)) = evicted
+            && ev_line == line_no
+            && (ev_line, ev_seg) > self.last_retained_pos
         {
             self.cr_segments_clipped = true;
         }
@@ -527,18 +601,4 @@ impl Scanner {
             unknown_tail: self.unknown_tail.into_iter().collect(),
         }
     }
-}
-
-pub(crate) fn clip_retained_line(text: String) -> (String, bool) {
-    if text.len() <= MAX_RETAINED_LINE_BYTES {
-        return (text, false);
-    }
-    let (cut, _) = truncate_utf8(&text, MAX_RETAINED_LINE_BYTES - 3);
-    (format!("{cut}..."), true)
-}
-
-fn push_ring<T>(ring: &mut VecDeque<T>, item: T, cap: usize) -> Option<T> {
-    let evicted = (ring.len() >= cap).then(|| ring.pop_front()).flatten();
-    ring.push_back(item);
-    evicted
 }

@@ -140,6 +140,61 @@ pub(crate) fn clean_single_segment(raw: &str) -> CleanLine {
     clean_segment(raw)
 }
 
+/// Chunk-level byte classification computed once per 64 KiB chunk (branchless for SIMD).
+#[derive(Clone, Copy)]
+pub(crate) struct ChunkFlags {
+    pub has_cr: bool,
+    pub has_esc: bool,
+    pub has_other_ctrl_or_non_ascii: bool,
+}
+
+/// Branchless single-pass chunk byte classifier.
+pub(crate) fn scan_chunk_flags(slice: &[u8]) -> ChunkFlags {
+    let mut cr_acc = 0u8;
+    let mut esc_acc = 0u8;
+    let mut other_acc = 0u8;
+    for &b in slice {
+        let is_cr = u8::from(b == b'\r');
+        let is_esc = u8::from(b == 0x1b);
+        let is_ok_ctrl = u8::from(b == b'\n') | u8::from(b == b'\t') | is_cr | is_esc;
+        let is_other = u8::from(b >= 0x7f) | (u8::from(b < 0x20) & (is_ok_ctrl ^ 1));
+        cr_acc |= is_cr;
+        esc_acc |= is_esc;
+        other_acc |= is_other;
+    }
+    ChunkFlags {
+        has_cr: cr_acc != 0,
+        has_esc: esc_acc != 0,
+        has_other_ctrl_or_non_ascii: other_acc != 0,
+    }
+}
+
+/// Strip ANSI/OSC escapes from a verified pure-ASCII, CR-free, C0/DEL-free (except `\t` and `0x1b`)
+/// line directly into a reusable scratch `String`. Returns `(text_start_offset, had_ansi, malformed)`.
+pub(crate) fn clean_ascii_esc_only_into(raw: &str, out: &mut String) -> (usize, bool, bool) {
+    out.clear();
+    let bytes = raw.as_bytes();
+    let mut had_ansi = false;
+    let mut malformed_escape = false;
+    let mut i = 0usize;
+    while let Some(rel) = memchr::memchr(0x1b, &bytes[i..]) {
+        if rel > 0 {
+            out.push_str(&raw[i..i + rel]);
+        }
+        had_ansi = true;
+        let esc_pos = i + rel;
+        let (next_i, malformed) = skip_escape(bytes, esc_pos);
+        malformed_escape |= malformed;
+        i = next_i;
+    }
+    if i < bytes.len() {
+        out.push_str(&raw[i..]);
+    }
+    let trimmed = strip_gha_timestamp(out);
+    let offset = out.len() - trimmed.len();
+    (offset, had_ansi, malformed_escape)
+}
+
 /// Zero-allocation fast path for plain printable-ASCII raw lines (after trailing `\r` trim):
 /// returns `Some(cleaned)` when the line contains no BOM, internal `\r`, `0x1b` escapes,
 /// non-ASCII bytes, or disallowed control bytes, so callers can inspect/skip without allocating.
@@ -206,8 +261,13 @@ fn clean_segment(segment: &str) -> CleanLine {
         i += ch.len_utf8();
     }
     let no_ts = strip_gha_timestamp(&out);
+    let text = if no_ts.len() == out.len() {
+        out
+    } else {
+        no_ts.to_owned()
+    };
     CleanLine {
-        text: no_ts.to_owned(),
+        text,
         had_ansi,
         malformed_escape,
         stripped_control,
