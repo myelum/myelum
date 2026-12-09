@@ -238,6 +238,8 @@ pub struct ImpactData {
     pub items: Vec<ImpactItem>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unknown: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root_candidates: Option<Vec<ImpactRankedPath>>,
 }
 
 /// Rich pointer to the latest open session handoff included in `boot.data.latestHandoff`.
@@ -488,6 +490,7 @@ mod tests {
             to_json(&ImpactData {
                 items: vec![unsafe_impact],
                 unknown: vec!["README.md".to_owned()],
+                root_candidates: None,
             }),
             serde_json::json!({
                 "items": [{

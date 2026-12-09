@@ -51,7 +51,8 @@ impl OperationV1 {
     pub const fn budget_profile(&self) -> BudgetProfile {
         match self {
             Self::Boot(_) | Self::Decay(_) => BudgetProfile::BootOrDecay,
-            Self::Outline(_) | Self::Impact(ImpactArgs { blast: true, .. }) => {
+            Self::Outline(_)
+            | Self::Impact(ImpactArgs { blast: true, .. } | ImpactArgs { reverse: true, .. }) => {
                 BudgetProfile::Outline
             }
             _ => BudgetProfile::Standard,

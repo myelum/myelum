@@ -398,16 +398,22 @@ pub(super) struct CliHandoffSaveArgs {
     pub(super) continues_session: Option<String>,
 }
 
-/// CLI arguments for `engram impact [--blast] [--json] <PATH...>`.
+/// CLI arguments for `engram impact [--blast] [--reverse] [--error-symbol SYM] [--json] <PATH...>`.
 #[derive(Debug, Args)]
 pub(super) struct CliImpactArgs {
     /// Emit full pre-flight blast-radius & gate radar (`lineBudget`, `symbols`, `callers`, `coChanged`, `memories`, `gates`).
     #[arg(long)]
     pub(super) blast: bool,
+    /// Reverse Q16 fault localization: rank candidate root-cause files into `data.rootCandidates`.
+    #[arg(long)]
+    pub(super) reverse: bool,
+    /// Repeatable failing/panic symbol name(s) seeding reverse fault localization.
+    #[arg(long = "error-symbol", value_name = "SYM")]
+    pub(super) error_symbols: Vec<String>,
     /// Explicit JSON output flag (accepted for compatibility; `engram` always emits JSON).
     #[arg(long)]
     pub(super) json: bool,
-    /// Root-relative changed paths.
+    /// Root-relative changed or candidate paths.
     #[arg(value_name = "PATH", required = true)]
     pub(super) paths: Vec<String>,
 }

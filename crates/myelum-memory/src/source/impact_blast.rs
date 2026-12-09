@@ -231,6 +231,42 @@ impl SourceEngine {
         (out, graph, incomplete)
     }
 
+    /// Fast strictly read-only graph-only loader used by `impact --reverse` so candidate fault
+    /// ranking avoids per-file caller validation round-trips.
+    #[must_use]
+    pub fn load_compact_graph_read_only(
+        &self,
+        extra_query_hashes: &[u64],
+        deadline: Instant,
+    ) -> (Option<CompactFileGraph>, bool) {
+        let opened = WorktreeCache::open_strict_read_only_until(
+            &self.cache_db_path,
+            &self.project_id,
+            &self.root_id,
+            Some(deadline),
+        );
+        let cache = match opened {
+            Ok(CacheOpenResult::Ready(c)) => c,
+            Ok(CacheOpenResult::Busy | CacheOpenResult::Unreadable(_)) | Err(_) => {
+                return (None, true);
+            }
+            Ok(CacheOpenResult::NeedsRebuild) => return (None, false),
+        };
+        let graph = if Instant::now() < deadline {
+            cache
+                .load_compact_file_graph(
+                    extra_query_hashes,
+                    MAX_GRAPH_FILES,
+                    MAX_GRAPH_DECLS,
+                    MAX_GRAPH_CALLS,
+                )
+                .ok()
+        } else {
+            None
+        };
+        (graph, false)
+    }
+
     fn collect_one_file_blast(
         &self,
         cache: &WorktreeCache,

@@ -7,6 +7,7 @@ pub mod heat;
 pub mod ident;
 pub mod impact_blast;
 mod impact_cochange;
+pub mod impact_fault;
 pub mod impact_gates;
 pub mod impact_heat;
 mod impact_lines;

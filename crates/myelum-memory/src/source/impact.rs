@@ -66,7 +66,11 @@ impl SourceEngine {
         let env = EnvelopeOk {
             v: WIRE_VERSION,
             ok: true,
-            data: ImpactData { items, unknown },
+            data: ImpactData {
+                items,
+                unknown,
+                root_candidates: None,
+            },
             truncated: false,
         };
         let (encoded, meas) = encode_envelope_with_lf(&env)

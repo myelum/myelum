@@ -99,7 +99,7 @@ pub fn open_dispatcher(
     read_only: bool,
     op: &OperationV1,
 ) -> Result<AppDispatcher, DomainError> {
-    if matches!(op, OperationV1::Impact(args) if args.blast) {
+    if matches!(op, OperationV1::Impact(args) if args.blast || args.reverse) {
         return AppDispatcher::open_strict_read_only_gated(paths, Arc::new(SystemClock));
     }
     if read_only {

@@ -10,7 +10,10 @@ use crate::core::heat::floor_to_minute_secs;
 use crate::core::impact_blast::{
     GateContext, compute_gates, compute_line_budget, pack_impact_envelope, rank_blast_memories,
 };
-use crate::core::impact_heat::compute_ranked_blast;
+use crate::core::impact_fault::{
+    CandidateLiveText, ReverseFaultInput, compute_reverse_fault_candidates,
+};
+use crate::core::impact_heat::{compute_ranked_blast, fnv1a64};
 use crate::source::impact_blast::{LiveFileBlastInfo, empty_co_changed, empty_weighted_co_changed};
 use crate::source::{L2_SERVICE_DEADLINE, SourceEngine};
 use crate::store::ProjectPaths;
@@ -88,10 +91,78 @@ impl AppDispatcher {
         args: ImpactArgs,
         budget: EffectiveBudget,
     ) -> Result<String, DomainError> {
+        if args.reverse {
+            return self.impact_reverse_fault_op(&args, budget);
+        }
         if !args.blast {
             return self.source.impact(&args, budget);
         }
         self.impact_blast_op(&args, budget)
+    }
+
+    fn impact_reverse_fault_op(
+        &mut self,
+        args: &ImpactArgs,
+        budget: EffectiveBudget,
+    ) -> Result<String, DomainError> {
+        let deadline = Instant::now() + L2_SERVICE_DEADLINE;
+        let mut confined_paths = Vec::with_capacity(args.paths.len());
+        let mut unknown = Vec::new();
+        for path in &args.paths {
+            if self.source.path_chain_confined(path) {
+                confined_paths.push(path.clone());
+            } else {
+                unknown.push(path.clone());
+            }
+        }
+        let git_handle = self.source.start_co_changed(&confined_paths);
+        let extra_hashes: Vec<u64> = args
+            .error_symbols
+            .iter()
+            .filter(|s| s.len() >= 2)
+            .map(|s| fnv1a64(s.as_bytes()))
+            .collect();
+        let (graph_input, cache_incomplete) = self
+            .source
+            .load_compact_graph_read_only(&extra_hashes, deadline);
+        let live_files: Vec<Option<LiveFileBlastInfo>> = confined_paths
+            .iter()
+            .map(|p| self.source.read_live_blast_file(p))
+            .collect();
+        let (weighted_co_map, git_timed_out) = match git_handle {
+            Some(handle) => {
+                let out = handle.finish_with_weights(&confined_paths, deadline);
+                (out.weighted, out.truncated)
+            }
+            None => (empty_weighted_co_changed(&confined_paths), false),
+        };
+        let live_texts: Vec<CandidateLiveText<'_>> = confined_paths
+            .iter()
+            .zip(live_files.iter())
+            .filter_map(|(path, live)| {
+                live.as_ref().map(|info| CandidateLiveText {
+                    path: path.as_str(),
+                    text: info.text.as_str(),
+                })
+            })
+            .collect();
+        let ranked = compute_reverse_fault_candidates(&ReverseFaultInput {
+            candidates: &confined_paths,
+            error_symbols: &args.error_symbols,
+            graph: graph_input.as_ref(),
+            co_changes: &weighted_co_map,
+            live_texts: &live_texts,
+        });
+        let truncated = cache_incomplete || git_timed_out;
+        pack_impact_envelope(
+            ImpactData {
+                items: Vec::new(),
+                unknown,
+                root_candidates: (!ranked.is_empty()).then_some(ranked),
+            },
+            truncated,
+            budget,
+        )
     }
 
     fn impact_blast_op(
@@ -174,7 +245,15 @@ impl AppDispatcher {
         }
 
         let truncated = cache_incomplete || git_timed_out || probes.skipped.get();
-        pack_impact_envelope(ImpactData { items, unknown }, truncated, budget)
+        pack_impact_envelope(
+            ImpactData {
+                items,
+                unknown,
+                root_candidates: None,
+            },
+            truncated,
+            budget,
+        )
     }
 
     fn resolve_blast_items(&self, paths: &[String]) -> (Vec<ImpactItem>, Vec<String>) {

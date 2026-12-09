@@ -385,14 +385,14 @@ fn add_cochange_edges(
     }
 }
 
-struct CsrGraph {
-    offsets: Vec<usize>,
-    targets: Vec<u32>,
-    weights: Vec<u64>,
-    row_sums: Vec<u64>,
+pub(crate) struct CsrGraph {
+    pub(crate) offsets: Vec<usize>,
+    pub(crate) targets: Vec<u32>,
+    pub(crate) weights: Vec<u64>,
+    pub(crate) row_sums: Vec<u64>,
 }
 
-fn build_csr(n: usize, edges: &mut [(u32, u32, u64)]) -> CsrGraph {
+pub(crate) fn build_csr(n: usize, edges: &mut [(u32, u32, u64)]) -> CsrGraph {
     edges.sort_unstable_by_key(|&(u, v, _)| (u, v));
     let mut offsets = vec![0_usize; n + 1];
     let mut targets = Vec::with_capacity(edges.len());
@@ -533,7 +533,7 @@ fn source_family(path: &str) -> &str {
     }
 }
 
-fn same_source_family(a: &str, b: &str) -> bool {
+pub(crate) fn same_source_family(a: &str, b: &str) -> bool {
     source_family(a) == source_family(b)
 }
 

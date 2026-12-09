@@ -19,6 +19,8 @@ pub(super) fn command_to_operation(command: Command) -> Result<OperationV1, Doma
         Command::Impact(a) => Ok(OperationV1::Impact(ImpactArgs {
             paths: a.paths,
             blast: a.blast,
+            reverse: a.reverse,
+            error_symbols: a.error_symbols,
         })),
         Command::Outline { .. } | Command::Index(_) | Command::Commit(_) | Command::Rollback(_) => {
             map_source_and_write_cmd(command)

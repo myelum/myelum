@@ -160,17 +160,26 @@ const fn is_false(b: &bool) -> bool {
     !*b
 }
 
-/// Arguments for `impact` (emit fixed-template test commands and optional `--blast` radar for changed file paths).
+/// Maximum `--error-symbol` entries accepted by `impact --reverse`.
+const MAX_IMPACT_ERROR_SYMBOLS: usize = 32;
+/// Maximum byte length for one `--error-symbol` identifier.
+const MAX_IMPACT_ERROR_SYMBOL_LEN: usize = 128;
+
+/// Arguments for `impact` (emit fixed-template test commands and optional `--blast` / `--reverse` radar).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ImpactArgs {
     pub paths: Vec<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub blast: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub reverse: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub error_symbols: Vec<String>,
 }
 
 impl ImpactArgs {
-    /// Validates `paths` contains `1..=32` clean root-relative paths.
+    /// Validates `paths` contains `1..=32` clean root-relative paths and optional error symbols.
     pub fn validate(&self) -> Result<(), DomainError> {
         if self.paths.is_empty() || self.paths.len() > MAX_IMPACT_PATHS {
             return Err(DomainError::new(
@@ -180,6 +189,23 @@ impl ImpactArgs {
         }
         for path in &self.paths {
             validate_relative_path(path, "paths")?;
+        }
+        if self.error_symbols.len() > MAX_IMPACT_ERROR_SYMBOLS {
+            return Err(DomainError::new(
+                ErrorCode::InvalidInput,
+                format!("errorSymbols must contain at most {MAX_IMPACT_ERROR_SYMBOLS} entries"),
+            ));
+        }
+        for sym in &self.error_symbols {
+            if sym.is_empty()
+                || sym.len() > MAX_IMPACT_ERROR_SYMBOL_LEN
+                || sym.bytes().any(|b| b < 0x20 || b == 0x7f)
+            {
+                return Err(DomainError::new(
+                    ErrorCode::InvalidInput,
+                    "errorSymbols entries must be 1..=128 printable bytes",
+                ));
+            }
         }
         Ok(())
     }
@@ -254,6 +280,8 @@ mod tests {
             ImpactArgs {
                 paths: vec!["src/lib.rs".to_owned(); 32],
                 blast: false,
+                reverse: false,
+                error_symbols: vec![],
             }
             .validate()
             .is_ok()
@@ -262,32 +290,43 @@ mod tests {
             serde_json::to_value(&ImpactArgs {
                 paths: vec!["src/lib.rs".to_owned()],
                 blast: false,
+                reverse: false,
+                error_symbols: vec![],
             })
             .unwrap(),
             serde_json::json!({ "paths": ["src/lib.rs"] })
         );
-        let parsed_blast: ImpactArgs =
-            serde_json::from_str(r#"{"paths":["src/lib.rs"],"blast":true}"#).unwrap();
-        assert!(parsed_blast.blast);
-        assert_eq!(
+    }
+
+    #[test]
+    fn impact_reverse_validation() {
+        let parsed: ImpactArgs = serde_json::from_str(
+            r#"{"paths":["src/lib.rs"],"blast":true,"reverse":true,"errorSymbols":["foo"]}"#,
+        )
+        .unwrap();
+        assert!(parsed.blast && parsed.reverse && parsed.error_symbols == vec!["foo"]);
+        assert!(parsed.validate().is_ok());
+        for bad in [
             ImpactArgs {
                 paths: vec![],
                 blast: false,
-            }
-            .validate()
-            .unwrap_err()
-            .code,
-            ErrorCode::InvalidInput
-        );
-        assert_eq!(
+                reverse: false,
+                error_symbols: vec![],
+            },
             ImpactArgs {
                 paths: vec!["src/lib.rs".to_owned(); 33],
                 blast: false,
-            }
-            .validate()
-            .unwrap_err()
-            .code,
-            ErrorCode::InvalidInput
-        );
+                reverse: false,
+                error_symbols: vec![],
+            },
+            ImpactArgs {
+                paths: vec!["src/lib.rs".to_owned()],
+                blast: true,
+                reverse: true,
+                error_symbols: vec![String::new()],
+            },
+        ] {
+            assert_eq!(bad.validate().unwrap_err().code, ErrorCode::InvalidInput);
+        }
     }
 }
