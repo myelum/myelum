@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::contract::{DomainError, ErrorCode};
+pub use crate::store::cache_compact_graph::{CachedGraphFileMeta, CompactGraphLoad};
 pub use crate::store::cache_open::CacheOpenResult;
 use crate::store::cache_ops::restamp_row;
 use crate::store::cache_rows::{decode_call_for_file, decode_decl_for_file, map_cached_file_row};

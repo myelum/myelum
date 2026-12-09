@@ -4,6 +4,7 @@
 pub mod backup_restore;
 pub mod cache;
 mod cache_bulk;
+mod cache_compact_graph;
 mod cache_graph;
 mod cache_open;
 pub mod cache_ops;

@@ -364,8 +364,14 @@ pub fn pack_impact_envelope(
     }
 }
 
-/// Drops one lowest-priority `--blast` entry across items, keeping `lineBudget`, `gates`, and `commands`.
+/// Drops one lowest-priority `--blast` or `--reverse` entry, keeping `lineBudget`, `gates`, and `commands`.
 fn trim_one_blast_entry(data: &mut ImpactData) -> bool {
+    if let Some(cands) = data.root_candidates.as_mut()
+        && cands.len() > 1
+    {
+        cands.pop();
+        return true;
+    }
     for item in data.items.iter_mut().rev() {
         if let Some(ranked) = item.ranked_blast.as_mut()
             && ranked.pop().is_some()
@@ -622,5 +628,48 @@ mod tests {
             wincheck_script: None,
         });
         assert!(wf_gates.iter().any(|g| g.id == "workflow-40-sha"));
+    }
+
+    #[test]
+    fn pack_impact_envelope_trims_reverse_root_candidates_instead_of_budget_too_small() {
+        use crate::contract::ImpactRankedPath;
+
+        let candidates: Vec<ImpactRankedPath> = (0..20_u32)
+            .map(|i| ImpactRankedPath {
+                path: format!("crates/module_{i:02}/src/service_handler_{i:02}.rs"),
+                score: 2_000 - i * 50,
+            })
+            .collect();
+        let data = ImpactData {
+            items: Vec::new(),
+            unknown: Vec::new(),
+            root_candidates: Some(candidates),
+        };
+        let tight = EffectiveBudget {
+            tokens: 4_096,
+            bytes: 280,
+        };
+        let encoded = pack_impact_envelope(data.clone(), false, tight)
+            .expect("reverse candidates must trim to fit tight budget instead of BudgetTooSmall");
+        assert!(encoded.len() <= 280, "encoded len={}", encoded.len());
+        let val: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(val["truncated"], true, "{val}");
+        let kept = val["data"]["rootCandidates"].as_array().unwrap();
+        assert!(
+            !kept.is_empty() && kept.len() < 20,
+            "expected partial top-ranked prefix, got len={}",
+            kept.len()
+        );
+        assert_eq!(
+            kept[0]["path"],
+            "crates/module_00/src/service_handler_00.rs"
+        );
+
+        let impossible = EffectiveBudget {
+            tokens: 4_096,
+            bytes: 40,
+        };
+        let err = pack_impact_envelope(data, false, impossible).unwrap_err();
+        assert_eq!(err.code, ErrorCode::BudgetTooSmall);
     }
 }

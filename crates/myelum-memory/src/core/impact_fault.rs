@@ -234,7 +234,7 @@ fn score_candidate_texts(
     }
     let text_map: BTreeMap<&str, &str> = live_texts.iter().map(|t| (t.path, t.text)).collect();
     for sym in error_symbols {
-        if sym.len() < 3 {
+        if sym.len() < 2 {
             continue;
         }
         let needle = sym.as_bytes();
@@ -484,6 +484,34 @@ mod tests {
         assert_eq!(
             ranked[1].path, "src/store/review_store.rs",
             "ranked={ranked:?}"
+        );
+    }
+
+    #[test]
+    fn two_char_error_symbol_scores_live_text_candidate() {
+        let cands = vec!["src/no_id.rs".to_owned(), "src/has_id.rs".to_owned()];
+        let err_syms = vec!["id".to_owned()];
+        let live_texts = vec![
+            CandidateLiveText {
+                path: "src/no_id.rs",
+                text: "pub fn other() -> u32 { 2 }\n",
+            },
+            CandidateLiveText {
+                path: "src/has_id.rs",
+                text: "pub fn id() -> u32 { 1 }\n",
+            },
+        ];
+        let ranked = compute_reverse_fault_candidates(&ReverseFaultInput {
+            candidates: &cands,
+            error_symbols: &err_syms,
+            graph: None,
+            co_changes: &BTreeMap::new(),
+            live_texts: &live_texts,
+        });
+        assert_eq!(ranked[0].path, "src/has_id.rs", "ranked={ranked:?}");
+        assert!(
+            ranked[0].score > ranked[1].score,
+            "2-char error symbol must raise declarer score: {ranked:?}"
         );
     }
 }

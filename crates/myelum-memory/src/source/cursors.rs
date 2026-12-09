@@ -274,3 +274,41 @@ pub(super) fn encode_fixed_envelope<T: serde::Serialize>(
         ..ErrorDetails::default()
     }))
 }
+
+/// Fast root-confined non-following stat check verifying a cached file's `(size, mtime_ns,
+/// handle_identity)` without reading file bytes.
+pub(super) fn fast_stat_matches(
+    root: &RootHandle,
+    meta: &crate::store::cache::CachedGraphFileMeta<'_>,
+) -> bool {
+    if meta.mtime_ns <= 0 || crate::source::paths::validate_rel_path_syntax(meta.path_key).is_err()
+    {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use rustix::fs::{AtFlags, FileType, statat};
+        let Ok(st) = statat(root.dir_fd(), meta.path_key, AtFlags::SYMLINK_NOFOLLOW) else {
+            return false;
+        };
+        let nsec = i64::try_from(st.st_mtime_nsec).unwrap_or(0);
+        let mtime_ns = st
+            .st_mtime
+            .saturating_mul(1_000_000_000)
+            .saturating_add(nsec);
+        FileType::from_raw_mode(st.st_mode) == FileType::RegularFile
+            && st.st_size == meta.size
+            && mtime_ns == meta.mtime_ns
+            && format!("unix:{}:{}", st.st_dev, st.st_ino) == meta.handle_identity
+    }
+    #[cfg(not(unix))]
+    {
+        let Ok(m) = std::fs::symlink_metadata(root.path().join(meta.path_key)) else {
+            return false;
+        };
+        m.file_type().is_file()
+            && i64::try_from(m.len()).ok() == Some(meta.size)
+            && crate::source::paths::metadata_mtime_ns(&m) == meta.mtime_ns
+            && crate::source::paths::handle_identity(&m, meta.path_key) == meta.handle_identity
+    }
+}

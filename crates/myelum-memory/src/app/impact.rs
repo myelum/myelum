@@ -122,13 +122,18 @@ impl AppDispatcher {
             .filter(|s| s.len() >= 2)
             .map(|s| fnv1a64(s.as_bytes()))
             .collect();
-        let (graph_input, cache_incomplete) = self
-            .source
-            .load_compact_graph_read_only(&extra_hashes, deadline);
         let live_files: Vec<Option<LiveFileBlastInfo>> = confined_paths
             .iter()
             .map(|p| self.source.read_live_blast_file(p))
             .collect();
+        let live_targets: Vec<(String, Option<&LiveFileBlastInfo>)> = confined_paths
+            .iter()
+            .zip(live_files.iter())
+            .map(|(p, live)| (p.clone(), live.as_ref()))
+            .collect();
+        let (graph_input, cache_incomplete) =
+            self.source
+                .load_compact_graph_read_only(&live_targets, &extra_hashes, deadline);
         let (weighted_co_map, git_timed_out) = match git_handle {
             Some(handle) => {
                 let out = handle.finish_with_weights(&confined_paths, deadline);
@@ -510,6 +515,130 @@ mod tests {
                 && elapsed < Duration::from_millis(600),
             "gated open waited {elapsed:?} (expected ~{:?})",
             super::INTERACTIVE_RO_OPEN_DEADLINE
+        );
+    }
+
+    #[test]
+    fn stale_cache_rows_excluded_and_marked_truncated_in_reverse_and_blast() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("repo");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("src/alpha.rs"),
+            "pub fn old_symbol() -> u32 { 1 }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/beta.rs"),
+            "pub fn caller() -> u32 { crate::alpha::old_symbol() }\n",
+        )
+        .unwrap();
+        fs::write(root.join("src/other.rs"), "pub fn other() -> u32 { 2 }\n").unwrap();
+
+        let canonical = fs::canonicalize(&root).unwrap();
+        let paths = build_project_paths(
+            tmp.path().join("data"),
+            compute_project_key(None, &canonical),
+            compute_root_id(&canonical),
+            canonical,
+        );
+        let _ = LedgerStore::init_or_register_root(&paths, T0).unwrap();
+        let mut writer =
+            AppDispatcher::open(paths.clone(), Capabilities::full(), Arc::new(FixedClock)).unwrap();
+        dispatch(&mut writer, "index", &json!({}));
+        drop(writer);
+
+        // Mutate src/alpha.rs on disk without refreshing cache.db: remove old_symbol.
+        fs::write(
+            root.join("src/alpha.rs"),
+            "pub fn completely_renamed_now() -> u32 { 99 }\n",
+        )
+        .unwrap();
+
+        let mut ro = AppDispatcher::open_strict_read_only(paths, Arc::new(FixedClock)).unwrap();
+
+        // 1) Reverse impact for removed `old_symbol` must mark truncated and not award stale
+        //    declaration ownership to src/alpha.rs over src/other.rs.
+        let rev = dispatch(
+            &mut ro,
+            "impact",
+            &json!({
+                "paths": ["src/alpha.rs", "src/other.rs"],
+                "blast": true,
+                "reverse": true,
+                "errorSymbols": ["old_symbol"]
+            }),
+        );
+        assert_eq!(
+            rev["truncated"], true,
+            "stale cached candidate must set truncated=true: {rev}"
+        );
+        let cands = rev["data"]["rootCandidates"].as_array().unwrap();
+        let alpha_score = cands.iter().find(|c| c["path"] == "src/alpha.rs").unwrap()["score"]
+            .as_u64()
+            .unwrap();
+        let other_score = cands.iter().find(|c| c["path"] == "src/other.rs").unwrap()["score"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(
+            alpha_score, other_score,
+            "stale cached decl must not boost src/alpha.rs over src/other.rs: {cands:?}"
+        );
+
+        // 2) Forward blast on src/beta.rs (while related src/alpha.rs is stale on disk) must
+        //    detect the stale cached file and set truncated=true.
+        let blast = dispatch(
+            &mut ro,
+            "impact",
+            &json!({
+                "paths": ["src/beta.rs"],
+                "blast": true
+            }),
+        );
+        assert_eq!(
+            blast["truncated"], true,
+            "stale related cache row must set truncated=true in blast: {blast}"
+        );
+    }
+
+    #[test]
+    fn reverse_impact_ranks_two_char_error_symbol_from_cache_and_live_text() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("repo");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/has_id.rs"), "pub fn id() -> u32 { 1 }\n").unwrap();
+        fs::write(root.join("src/no_id.rs"), "pub fn other() -> u32 { 2 }\n").unwrap();
+
+        let canonical = fs::canonicalize(&root).unwrap();
+        let paths = build_project_paths(
+            tmp.path().join("data"),
+            compute_project_key(None, &canonical),
+            compute_root_id(&canonical),
+            canonical,
+        );
+        let _ = LedgerStore::init_or_register_root(&paths, T0).unwrap();
+        let mut writer =
+            AppDispatcher::open(paths.clone(), Capabilities::full(), Arc::new(FixedClock)).unwrap();
+        dispatch(&mut writer, "index", &json!({}));
+        drop(writer);
+
+        let mut ro = AppDispatcher::open_strict_read_only(paths, Arc::new(FixedClock)).unwrap();
+        let rev = dispatch(
+            &mut ro,
+            "impact",
+            &json!({
+                "paths": ["src/no_id.rs", "src/has_id.rs"],
+                "blast": true,
+                "reverse": true,
+                "errorSymbols": ["id"]
+            }),
+        );
+        assert_eq!(rev["truncated"], false, "{rev}");
+        let cands = rev["data"]["rootCandidates"].as_array().unwrap();
+        assert_eq!(cands[0]["path"], "src/has_id.rs", "cands={cands:?}");
+        assert!(
+            cands[0]["score"].as_u64().unwrap() > cands[1]["score"].as_u64().unwrap(),
+            "2-char error symbol must score declarer strictly higher: {cands:?}"
         );
     }
 }

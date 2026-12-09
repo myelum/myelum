@@ -190,6 +190,11 @@ impl SourceEngine {
             return None;
         }
         let mut cmd = Command::new("git");
+        for (k, _) in std::env::vars_os() {
+            if k.to_string_lossy().starts_with("GIT_") {
+                cmd.env_remove(k);
+            }
+        }
         cmd.arg("-C")
             .arg(self.root.path())
             .arg("--no-pager")
@@ -595,5 +600,96 @@ mod tests {
         assert!(!truncated);
         assert_eq!(map["src/a.rs"].len(), 1);
         assert_eq!(map["src/a.rs"][0].path, "src/b.rs");
+    }
+
+    #[cfg(unix)]
+    fn run_test_git(repo: &std::path::Path, args: &[&str]) {
+        let mut cmd = Command::new("git");
+        for (k, _) in std::env::vars_os() {
+            if k.to_string_lossy().starts_with("GIT_") {
+                cmd.env_remove(k);
+            }
+        }
+        let out = cmd
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "admin")
+            .env("GIT_AUTHOR_EMAIL", "admin@example.invalid")
+            .env("GIT_COMMITTER_NAME", "admin")
+            .env("GIT_COMMITTER_EMAIL", "admin@example.invalid")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn start_co_changed_ignores_inherited_git_object_and_index_env() {
+        use crate::store::{compute_project_key, compute_root_id, path_fs_identity};
+        use std::fs;
+        use std::path::PathBuf;
+
+        if let Some(repo_raw) = std::env::var_os("ENGRAM_IMPACT_GIT_ENV_TEST_REPO") {
+            let repo = fs::canonicalize(PathBuf::from(repo_raw)).unwrap();
+            let cache =
+                PathBuf::from(std::env::var_os("ENGRAM_IMPACT_GIT_ENV_TEST_CACHE").unwrap());
+            let fs_id = path_fs_identity(&repo).unwrap();
+            let engine = SourceEngine::new(
+                repo.clone(),
+                cache,
+                compute_project_key(None, &repo),
+                compute_root_id(&repo),
+                fs_id,
+            )
+            .unwrap();
+            let targets = vec!["src/a.rs".to_owned()];
+            let handle = engine
+                .start_co_changed(&targets)
+                .expect("start_co_changed must spawn in git repo");
+            let (map, truncated) = handle.finish(&targets, Instant::now() + Duration::from_secs(2));
+            assert!(
+                !truncated,
+                "inherited GIT_* env broke co-change git log (truncated=true)"
+            );
+            assert_eq!(map["src/a.rs"].len(), 1, "map={map:?}");
+            assert_eq!(map["src/a.rs"][0].path, "src/b.rs");
+            return;
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        run_test_git(&repo, &["init", "-q"]);
+        fs::write(repo.join("src/a.rs"), "pub fn a() {}\n").unwrap();
+        fs::write(repo.join("src/b.rs"), "pub fn b() {}\n").unwrap();
+        run_test_git(&repo, &["add", "src/a.rs", "src/b.rs"]);
+        run_test_git(&repo, &["commit", "-q", "-m", "cochange 1"]);
+
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "source::impact_git::tests::start_co_changed_ignores_inherited_git_object_and_index_env",
+                "--nocapture",
+            ])
+            .env("ENGRAM_IMPACT_GIT_ENV_TEST_REPO", &repo)
+            .env("ENGRAM_IMPACT_GIT_ENV_TEST_CACHE", tmp.path().join("cache.db"))
+            .env("GIT_OBJECT_DIRECTORY", "/dev/null")
+            .env("GIT_INDEX_FILE", "/dev/null")
+            .env("GIT_COMMON_DIR", "/dev/null")
+            .env("GIT_DIR", "/dev/null")
+            .env("GIT_WORK_TREE", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "impact_git failed under inherited GIT_* env:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }
