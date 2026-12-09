@@ -30,6 +30,8 @@ pub(crate) struct PackedSection {
     pub keep_lines: Vec<usize>,
     /// Source line layout, so `read` hints only promise lines one page returns in full.
     pub pages: ReadPages,
+    /// Static cross-reference and module-proximity relevance score for caller ranking.
+    pub caller_score: u64,
 }
 
 impl PackedSection {
@@ -56,26 +58,26 @@ impl PackedSection {
 }
 
 /// What budget assembly did with one block.
-enum Slot {
+pub(super) enum Slot {
     Kept,
     Clipped { text: String, lost_lines: usize },
     Dropped,
 }
 
 /// Running size of the emitted content, with `\n\n` between consecutive blocks.
-struct Ledger {
+pub(super) struct Ledger {
     used: usize,
     blocks: usize,
     cap: usize,
 }
 
 impl Ledger {
-    fn room(&self) -> usize {
+    pub(super) fn room(&self) -> usize {
         let sep = if self.blocks > 0 { 2 } else { 0 };
         self.cap.saturating_sub(self.used.saturating_add(sep))
     }
 
-    fn take(&mut self, len: usize) -> bool {
+    pub(super) fn take(&mut self, len: usize) -> bool {
         if len > self.room() {
             return false;
         }
@@ -181,7 +183,7 @@ pub(crate) fn assemble_within_budget(
         cap: budget_bytes.saturating_sub(reserve),
     };
     let (t_slots, overflow) = place_targets(&targets, &mut ledger);
-    let c_slots = place_callers(&callers, &mut ledger, overflow);
+    let c_slots = super::submodular::place_callers_submodular(&callers, &mut ledger, overflow);
     finish(targets, t_slots, callers, c_slots, budget_tokens, true)
 }
 
@@ -218,27 +220,6 @@ fn place_targets(targets: &[PackedSection], ledger: &mut Ledger) -> (Vec<Vec<Slo
         }
     }
     (slots, false)
-}
-
-fn place_callers(
-    callers: &[PackedSection],
-    ledger: &mut Ledger,
-    mut overflow: bool,
-) -> Vec<Vec<Slot>> {
-    callers
-        .iter()
-        .map(|section| {
-            let mut row: Vec<Slot> = section.blocks.iter().map(|_| Slot::Dropped).collect();
-            for (slot, block) in row.iter_mut().zip(&section.blocks) {
-                if overflow || !ledger.take(block.units()) {
-                    overflow = true;
-                    break;
-                }
-                *slot = Slot::Kept;
-            }
-            row
-        })
-        .collect()
 }
 
 fn finish(

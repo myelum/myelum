@@ -23,6 +23,7 @@ mod report;
 mod rust_items;
 mod sig;
 mod since;
+mod submodular;
 mod tokens;
 mod trivia;
 mod window;
@@ -135,6 +136,14 @@ pub(crate) fn run_report(args: &PackArgs, deadline: Instant) -> io::Result<PackR
         &mut names,
         deadline,
     )?;
+    if infer_names {
+        names = submodular::filter_inferred_names(&names);
+    }
+    let target_displays: Vec<String> = loaded_targets
+        .iter()
+        .map(|(plan, _)| plan.display.clone())
+        .collect();
+    let target_ctx = submodular::TargetContext::from_displays(&target_displays);
     let batch_changes: Option<Vec<BTreeSet<usize>>> = revision
         .as_ref()
         .map(|rev| {
@@ -156,8 +165,15 @@ pub(crate) fn run_report(args: &PackArgs, deadline: Instant) -> io::Result<PackR
             .map(|(plan, file)| (plan, file, None))
             .collect(),
     };
-    let caller_sections =
-        load_caller_sections(&callers, &sites, &names, &hint_root, numbered, deadline)?;
+    let caller_sections = load_caller_sections(
+        &callers,
+        &sites,
+        &names,
+        &target_ctx,
+        &hint_root,
+        numbered,
+        deadline,
+    )?;
 
     let budget = args.budget_tokens as usize;
     let cap = budget.saturating_mul(tokens::UNITS_PER_TOKEN);
@@ -171,7 +187,7 @@ pub(crate) fn run_report(args: &PackArgs, deadline: Instant) -> io::Result<PackR
         .saturating_sub(1)
         .saturating_mul(2)
         .saturating_add(1);
-    let reserved_callers = caller_units.min(cap / 3);
+    let reserved_callers = submodular::caller_budget_reserve(cap, caller_units, non_empty_callers);
     let footer_reserve = if caller_units > reserved_callers {
         let max_hint = target_files
             .iter()
@@ -320,6 +336,7 @@ fn load_caller_sections(
     callers: &[CallerPlan],
     sites: &BTreeMap<PathBuf, BTreeSet<usize>>,
     names: &BTreeSet<String>,
+    target_ctx: &submodular::TargetContext,
     hint_root: &myelum_core::HintRoot,
     numbered: bool,
     deadline: Instant,
@@ -334,7 +351,15 @@ fn load_caller_sections(
         )?;
         let mut lines = sites.get(&plan.canon).cloned().unwrap_or_default();
         file.add_reference_lines(names, &mut lines)?;
-        file.caller(&lines)
+        let mut section = file.caller(&lines)?;
+        section.caller_score = submodular::score_caller_relevance(
+            &plan.display,
+            &file.source,
+            &lines,
+            target_ctx,
+            names,
+        );
+        Ok(section)
     })
 }
 

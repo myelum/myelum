@@ -298,6 +298,7 @@ impl SourceFile {
             keep_lines: Vec::new(),
             pages: ReadPages::with_root(Arc::clone(&self.lines), self.hint_root.clone())
                 .numbered(self.line_numbers),
+            caller_score: 0,
         }
     }
 
