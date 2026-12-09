@@ -145,6 +145,14 @@ impl RootHandle {
     pub fn fs_identity(&self) -> &str {
         &self.fs_identity
     }
+
+    /// Borrows the authenticated root directory file descriptor on Unix for confined `openat`.
+    #[cfg(unix)]
+    #[must_use]
+    pub(crate) fn dir_fd(&self) -> rustix::fd::BorrowedFd<'_> {
+        use rustix::fd::AsFd;
+        self.dir_fd.as_fd()
+    }
 }
 
 enum IgnoreCheck<'a> {

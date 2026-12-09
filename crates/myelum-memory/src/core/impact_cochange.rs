@@ -134,3 +134,158 @@ fn record_weighted_siblings(
         }
     }
 }
+
+/// Deterministic 64-bit FNV-1a hash for ASCII symbol and stem identifiers.
+#[must_use]
+pub fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+/// Deterministic lowercase ASCII 64-bit FNV-1a hash (zero allocation).
+#[must_use]
+pub fn fnv1a64_lower(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b.to_ascii_lowercase());
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+/// Invokes `f` for every ASCII identifier token of length `>= 3` inside `bytes`.
+pub fn for_each_ident_token(bytes: &[u8], mut f: impl FnMut(&[u8])) {
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            if i - start >= 3 {
+                f(&bytes[start..i]);
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// Normalizes an ASCII stem token by trimming simple English plural/gerund suffixes (`-ing`, `-es`, `-s`).
+#[must_use]
+pub fn normalize_stem_bytes(raw: &[u8]) -> &[u8] {
+    if raw.len() >= 7 && raw.ends_with(b"ing") {
+        return &raw[..raw.len() - 3];
+    }
+    if raw.len() >= 6 && raw.ends_with(b"es") && !raw.ends_with(b"ies") {
+        return &raw[..raw.len() - 2];
+    }
+    if raw.len() >= 5 && raw.ends_with(b"s") && !raw.ends_with(b"ss") && !raw.ends_with(b"us") {
+        return &raw[..raw.len() - 1];
+    }
+    raw
+}
+
+/// Extracts non-generic normalized stem token hashes from a repository-relative file path.
+pub fn for_each_path_stem_hash(path: &str, mut f: impl FnMut(u64)) {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
+    for raw in stem.split(['_', '-', '.']) {
+        if raw.len() < 3 || is_generic_stem_bytes(raw.as_bytes()) {
+            continue;
+        }
+        let norm = normalize_stem_bytes(raw.as_bytes());
+        if norm.len() >= 3 && !is_generic_stem_bytes(norm) {
+            f(fnv1a64_lower(norm));
+        }
+    }
+}
+
+/// Splits a declared symbol name on `_` and `CamelCase` boundaries and emits normalized token hashes.
+pub fn for_each_symbol_subtoken_hash(name: &[u8], mut f: impl FnMut(u64)) {
+    let n = name.len();
+    let mut i = 0;
+    while i < n {
+        if !name[i].is_ascii_alphabetic() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        while i < n && name[i].is_ascii_alphabetic() {
+            if name[i].is_ascii_uppercase() && name[i - 1].is_ascii_lowercase() {
+                break;
+            }
+            i += 1;
+        }
+        let tok = &name[start..i];
+        if tok.len() >= 4 {
+            let norm = normalize_stem_bytes(tok);
+            if norm.len() >= 3 && !is_generic_stem_bytes(norm) {
+                f(fnv1a64_lower(norm));
+            }
+        }
+    }
+}
+
+fn is_generic_stem_bytes(tok: &[u8]) -> bool {
+    matches!(
+        tok,
+        b"mod"
+            | b"lib"
+            | b"main"
+            | b"src"
+            | b"test"
+            | b"tests"
+            | b"store"
+            | b"core"
+            | b"app"
+            | b"cli"
+            | b"ops"
+            | b"type"
+            | b"types"
+            | b"rule"
+            | b"rules"
+            | b"common"
+            | b"util"
+            | b"utils"
+            | b"error"
+            | b"errors"
+            | b"data"
+            | b"read"
+            | b"write"
+            | b"check"
+            | b"build"
+            | b"load"
+            | b"args"
+            | b"cmd"
+            | b"run"
+            | b"impl"
+            | b"v11"
+            | b"v16"
+            | b"v17"
+            | b"v18"
+            | b"index"
+    )
+}
+
+/// Deterministic integer square root (`floor(sqrt(n))`).
+#[must_use]
+pub fn isqrt_u64(n: u64) -> u64 {
+    if n < 2 {
+        return n;
+    }
+    let mut x = 1_u64 << (u64::BITS - (n - 1).leading_zeros()).div_ceil(2);
+    loop {
+        let next = (x + n / x) / 2;
+        if next >= x {
+            return x;
+        }
+        x = next;
+    }
+}

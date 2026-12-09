@@ -100,23 +100,7 @@ impl AppDispatcher {
         budget: EffectiveBudget,
     ) -> Result<String, DomainError> {
         let deadline = Instant::now() + L2_SERVICE_DEADLINE;
-        let mut items = Vec::with_capacity(args.paths.len());
-        let mut unknown = Vec::new();
-        for path in &args.paths {
-            if let Some(item) = self.source.resolve_impact_item(path) {
-                items.push(item);
-            } else if self.source.path_chain_confined(path) {
-                items.push(ImpactItem::basic(
-                    path.clone(),
-                    None,
-                    None,
-                    Vec::new(),
-                    false,
-                ));
-            } else {
-                unknown.push(path.clone());
-            }
-        }
+        let (mut items, unknown) = self.resolve_blast_items(&args.paths);
 
         let confined_paths: Vec<String> = items.iter().map(|i| i.path.clone()).collect();
         // Spawn bounded read-only git log first so it overlaps local SQLite and file reads.
@@ -134,7 +118,7 @@ impl AppDispatcher {
             .collect();
         let (cache_results, graph_input, cache_incomplete) = self
             .source
-            .collect_cache_blast_with_graph(&cache_targets, deadline);
+            .collect_cache_blast_with_graph(&cache_targets, &[], deadline);
 
         let as_of_secs = floor_to_minute_secs(self.clock.now_utc_secs());
         let stored_live: Vec<StoredMemoryRev> = self
@@ -144,6 +128,14 @@ impl AppDispatcher {
             .map(|lm| lm.memory)
             .collect();
         let probes = Probes::with_deadline(&self.source, deadline);
+
+        let import_couplings = collect_import_couplings(
+            &self.source,
+            &items,
+            &live_files,
+            graph_input.as_ref(),
+            deadline,
+        );
 
         let (mut co_changed_map, mut weighted_co_map, git_timed_out) = match git_handle {
             Some(handle) => {
@@ -157,34 +149,113 @@ impl AppDispatcher {
             ),
         };
 
-        for ((item, live), cache) in items.iter_mut().zip(live_files.iter()).zip(cache_results) {
-            let line_budget = live
-                .as_ref()
-                .map(|info| compute_line_budget(&item.path, &info.text));
-            let gates = compute_gates(&GateContext {
-                path: &item.path,
-                ecosystem: item.ecosystem.as_deref(),
-                commands: &item.commands,
-                line_budget: line_budget.as_ref(),
-                has_no_egress_sentinel: signals.has_no_egress_sentinel,
-                wincheck_script: signals.wincheck_script.as_deref(),
-            });
-            let mem_candidates = probes.matches(&stored_live, &item.path, as_of_secs);
+        for (((item, live), cache), imports) in items
+            .iter_mut()
+            .zip(live_files.iter())
+            .zip(cache_results)
+            .zip(import_couplings.iter())
+        {
             let weighted_co = weighted_co_map.remove(&item.path).unwrap_or_default();
-            let ranked = compute_ranked_blast(&item.path, graph_input.as_ref(), &weighted_co);
-            item.line_budget = line_budget;
-            item.cache_status = Some(cache.cache_status);
-            item.symbols = Some(cache.symbols);
-            item.callers = Some(cache.callers);
-            item.co_changed = Some(co_changed_map.remove(&item.path).unwrap_or_default());
-            item.ranked_blast = (!ranked.is_empty()).then_some(ranked);
-            item.memories = Some(rank_blast_memories(mem_candidates));
-            item.gates = Some(gates);
+            let co_changed = co_changed_map.remove(&item.path).unwrap_or_default();
+            let mem_candidates = probes.matches(&stored_live, &item.path, as_of_secs);
+            populate_blast_item(
+                item,
+                BlastItemInputs {
+                    live: live.as_ref(),
+                    cache,
+                    signals: &signals,
+                    graph_input: graph_input.as_ref(),
+                    imports: imports.as_ref(),
+                    co_changed,
+                    weighted_co: &weighted_co,
+                    mem_candidates,
+                },
+            );
         }
 
         let truncated = cache_incomplete || git_timed_out || probes.skipped.get();
         pack_impact_envelope(ImpactData { items, unknown }, truncated, budget)
     }
+
+    fn resolve_blast_items(&self, paths: &[String]) -> (Vec<ImpactItem>, Vec<String>) {
+        let mut items = Vec::with_capacity(paths.len());
+        let mut unknown = Vec::new();
+        for path in paths {
+            if let Some(item) = self.source.resolve_impact_item(path) {
+                items.push(item);
+            } else if self.source.path_chain_confined(path) {
+                items.push(ImpactItem::basic(
+                    path.clone(),
+                    None,
+                    None,
+                    Vec::new(),
+                    false,
+                ));
+            } else {
+                unknown.push(path.clone());
+            }
+        }
+        (items, unknown)
+    }
+}
+
+fn collect_import_couplings(
+    source: &SourceEngine,
+    items: &[ImpactItem],
+    live_files: &[Option<LiveFileBlastInfo>],
+    graph_input: Option<&crate::core::impact_heat::CompactFileGraph>,
+    deadline: Instant,
+) -> Vec<Option<crate::core::impact_heat::SeedImportCoupling>> {
+    let scan_rev = items.len() <= 2;
+    items
+        .iter()
+        .zip(live_files.iter())
+        .map(|(item, live)| {
+            graph_input.map(|g| {
+                source.collect_seed_import_coupling(
+                    &item.path,
+                    live.as_ref().map(|info| info.text.as_str()),
+                    &g.paths,
+                    scan_rev,
+                    deadline,
+                )
+            })
+        })
+        .collect()
+}
+
+struct BlastItemInputs<'a> {
+    live: Option<&'a LiveFileBlastInfo>,
+    cache: crate::source::impact_blast::CacheFileBlast,
+    signals: &'a crate::source::impact_blast::RepoGateSignals,
+    graph_input: Option<&'a crate::core::impact_heat::CompactFileGraph>,
+    imports: Option<&'a crate::core::impact_heat::SeedImportCoupling>,
+    co_changed: Vec<crate::contract::ImpactCoChange>,
+    weighted_co: &'a [crate::core::impact_heat::WeightedCoChange],
+    mem_candidates: Vec<crate::core::matching::MatchCandidate>,
+}
+
+fn populate_blast_item(item: &mut ImpactItem, inp: BlastItemInputs<'_>) {
+    let line_budget = inp
+        .live
+        .map(|info| compute_line_budget(&item.path, &info.text));
+    let gates = compute_gates(&GateContext {
+        path: &item.path,
+        ecosystem: item.ecosystem.as_deref(),
+        commands: &item.commands,
+        line_budget: line_budget.as_ref(),
+        has_no_egress_sentinel: inp.signals.has_no_egress_sentinel,
+        wincheck_script: inp.signals.wincheck_script.as_deref(),
+    });
+    let ranked = compute_ranked_blast(&item.path, inp.graph_input, inp.weighted_co, inp.imports);
+    item.line_budget = line_budget;
+    item.cache_status = Some(inp.cache.cache_status);
+    item.symbols = Some(inp.cache.symbols);
+    item.callers = Some(inp.cache.callers);
+    item.co_changed = Some(inp.co_changed);
+    item.ranked_blast = (!ranked.is_empty()).then_some(ranked);
+    item.memories = Some(rank_blast_memories(inp.mem_candidates));
+    item.gates = Some(gates);
 }
 
 #[cfg(test)]
