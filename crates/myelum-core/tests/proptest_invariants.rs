@@ -46,6 +46,56 @@ fn inv_core_1_symlinked_dot_git_dir_inherits_target_repo_no_egress() {
         matches!(bare_check, SentinelCheck::Found(ref p) if p.ends_with(".engram/no-egress")),
         "INV-CORE-1: symlinked .git -> non-.git dir must enforce parent no-egress, got: {bare_check:?}"
     );
+
+    // Exploit A: symlinked .git -> non-.git dir with self-referencing commondir (`.`) must NOT
+    // spoof main root via work/.git and return Clear.
+    let exp_a_prot = tmp.path().join("exp_a_protected");
+    let exp_a_work = tmp.path().join("exp_a_work");
+    fs::create_dir_all(exp_a_prot.join("repo.git")).expect("exp_a repo.git");
+    fs::write(exp_a_prot.join("repo.git/commondir"), ".\n").expect("exp_a commondir");
+    fs::create_dir_all(exp_a_prot.join(".engram")).expect("exp_a .engram");
+    fs::write(exp_a_prot.join(".engram/no-egress"), "").expect("exp_a sentinel");
+    fs::create_dir_all(&exp_a_work).expect("exp_a work");
+    symlink(exp_a_prot.join("repo.git"), exp_a_work.join(".git")).expect("exp_a symlink");
+    let exp_a_check = check_no_egress_sentinel(&exp_a_work);
+    assert!(
+        exp_a_check.is_blocked(),
+        "INV-CORE-1 Exploit A: symlinked .git -> repo.git with commondir='.' must fail closed, got: {exp_a_check:?}"
+    );
+
+    // Exploit B: symlinked .git -> bare.git/worktrees/w1 with commondir=../.. and
+    // core.worktree pointing back to work_dir (or work_dir/sub) must NOT return Clear.
+    let exp_b_prot = tmp.path().join("exp_b_protected");
+    let exp_b_wt_git = exp_b_prot.join("bare.git/worktrees/w1");
+    let exp_b_work = tmp.path().join("exp_b_work");
+    let exp_b_sub = exp_b_work.join("sub");
+    fs::create_dir_all(&exp_b_wt_git).expect("exp_b wt git");
+    fs::write(exp_b_wt_git.join("commondir"), "../..\n").expect("exp_b commondir");
+    fs::create_dir_all(exp_b_prot.join(".engram")).expect("exp_b .engram");
+    fs::write(exp_b_prot.join(".engram/no-egress"), "").expect("exp_b sentinel");
+    fs::create_dir_all(&exp_b_sub).expect("exp_b sub");
+    fs::write(
+        exp_b_prot.join("bare.git/config"),
+        format!("[core]\n\tworktree = {}\n", exp_b_work.display()),
+    )
+    .expect("exp_b config work");
+    symlink(&exp_b_wt_git, exp_b_work.join(".git")).expect("exp_b symlink");
+    let exp_b_check = check_no_egress_sentinel(&exp_b_work);
+    assert!(
+        exp_b_check.is_blocked(),
+        "INV-CORE-1 Exploit B: symlinked .git -> bare worktree with core.worktree=work must block, got: {exp_b_check:?}"
+    );
+
+    fs::write(
+        exp_b_prot.join("bare.git/config"),
+        format!("[core]\n\tworktree = {}\n", exp_b_sub.display()),
+    )
+    .expect("exp_b config sub");
+    let exp_b_sub_check = check_no_egress_sentinel(&exp_b_work);
+    assert!(
+        exp_b_sub_check.is_blocked(),
+        "INV-CORE-1 Exploit B (subdir): core.worktree=work/sub must still enforce bare repo sentinel, got: {exp_b_sub_check:?}"
+    );
 }
 
 #[test]

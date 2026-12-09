@@ -9,7 +9,10 @@
 
 use std::collections::BTreeMap;
 
-use engram_reflex::egress::parse_http_url;
+use engram_reflex::egress::{
+    parse_http_url, validate_base_url_with_policy, validate_gemini_base_url,
+    validate_openai_compat_base_url,
+};
 use engram_reflex::envelope::is_protected_memory;
 use engram_reflex::{
     Client, Config, DecisionRequest, Provider, Question, SecretString, WorkflowOptions,
@@ -223,6 +226,27 @@ fn inv_reflex_5_char_literal_cfg_attr_global_asm_quoted_paths_and_comment_paren(
             .uses_unsafe_ffi,
         "repeated \"b/ header ending in Cargo.toml must still classify as CargoToml"
     );
+}
+
+#[test]
+fn egress_validation_errors_redact_secret_path_tokens() {
+    let secret = "tok_live_secret_987654321";
+    let https_evil = format!("https://evil.example/{secret}/v1?api_key=leak_query_123");
+    let http_evil = format!("http://evil.example/{secret}/v1?api_key=leak_query_123");
+
+    for err in [
+        validate_base_url_with_policy(&https_evil, false).expect_err("untrusted openrouter"),
+        validate_base_url_with_policy(&http_evil, true).expect_err("non-loopback http"),
+        validate_openai_compat_base_url(&https_evil, false).expect_err("untrusted openai-compat"),
+        validate_openai_compat_base_url(&http_evil, true).expect_err("http openai-compat"),
+        validate_gemini_base_url(&https_evil, false).expect_err("untrusted gemini"),
+        validate_gemini_base_url(&http_evil, true).expect_err("http gemini"),
+    ] {
+        assert!(
+            !err.contains(secret) && !err.contains("leak_query_123"),
+            "egress validation error leaked secret URL path/query: {err}"
+        );
+    }
 }
 
 proptest! {
