@@ -9,6 +9,7 @@ pub mod impact_blast;
 mod impact_cochange;
 pub mod impact_fault;
 pub mod impact_gates;
+mod impact_graph;
 pub mod impact_heat;
 mod impact_lines;
 pub mod ledger;

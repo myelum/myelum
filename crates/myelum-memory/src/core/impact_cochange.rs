@@ -234,44 +234,13 @@ pub fn for_each_symbol_subtoken_hash(name: &[u8], mut f: impl FnMut(u64)) {
 }
 
 fn is_generic_stem_bytes(tok: &[u8]) -> bool {
-    matches!(
-        tok,
-        b"mod"
-            | b"lib"
-            | b"main"
-            | b"src"
-            | b"test"
-            | b"tests"
-            | b"store"
-            | b"core"
-            | b"app"
-            | b"cli"
-            | b"ops"
-            | b"type"
-            | b"types"
-            | b"rule"
-            | b"rules"
-            | b"common"
-            | b"util"
-            | b"utils"
-            | b"error"
-            | b"errors"
-            | b"data"
-            | b"read"
-            | b"write"
-            | b"check"
-            | b"build"
-            | b"load"
-            | b"args"
-            | b"cmd"
-            | b"run"
-            | b"impl"
-            | b"v11"
-            | b"v16"
-            | b"v17"
-            | b"v18"
-            | b"index"
-    )
+    const GENERIC: &[&[u8]] = &[
+        b"mod", b"lib", b"main", b"src", b"test", b"tests", b"store", b"core", b"app", b"cli",
+        b"ops", b"type", b"types", b"rule", b"rules", b"common", b"util", b"utils", b"error",
+        b"errors", b"data", b"read", b"write", b"check", b"build", b"load", b"args", b"cmd",
+        b"run", b"impl", b"v11", b"v16", b"v17", b"v18", b"index",
+    ];
+    GENERIC.iter().any(|g| tok.eq_ignore_ascii_case(g))
 }
 
 /// Deterministic integer square root (`floor(sqrt(n))`).

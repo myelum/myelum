@@ -189,7 +189,7 @@ fn read_prefix_nonblocking(file: &mut std::fs::File, buf: &mut [u8]) -> usize {
 }
 
 fn extract_forward_imports(seed_path: &str, seed_text: &str, graph_paths: &[String]) -> Vec<u32> {
-    let prefix = &seed_text.as_bytes()[..seed_text.len().min(IMPORT_HEADER_BYTES)];
+    let prefix = &seed_text.as_bytes()[..seed_text.len().min(IMPORT_HEADER_BYTES * 2)];
     let mut stem_to_idxs: BTreeMap<&[u8], Vec<u32>> = BTreeMap::new();
     for (idx, path) in graph_paths.iter().enumerate() {
         if path == seed_path {
@@ -206,9 +206,10 @@ fn extract_forward_imports(seed_path: &str, seed_text: &str, graph_paths: &[Stri
     }
 
     let mut hits = Vec::new();
+    let mut in_use_block = false;
     for line in prefix.split(|&b| b == b'\n') {
         let trimmed = trim_ascii_start(line);
-        let is_import_line = trimmed.starts_with(b"use ")
+        let starts_import = trimmed.starts_with(b"use ")
             || trimmed.starts_with(b"pub use ")
             || trimmed.starts_with(b"pub(crate) use ")
             || trimmed.starts_with(b"pub(super) use ")
@@ -217,8 +218,11 @@ fn extract_forward_imports(seed_path: &str, seed_text: &str, graph_paths: &[Stri
             || trimmed.starts_with(b"pub(crate) mod ")
             || trimmed.starts_with(b"import ")
             || trimmed.starts_with(b"from ");
-        if !is_import_line {
+        if !starts_import && !in_use_block {
             continue;
+        }
+        if starts_import && !trimmed.contains(&b';') && trimmed.contains(&b'{') {
+            in_use_block = true;
         }
         for_each_ident_token(trimmed, |tok| {
             if let Some(idxs) = stem_to_idxs.get(tok)
@@ -227,6 +231,9 @@ fn extract_forward_imports(seed_path: &str, seed_text: &str, graph_paths: &[Stri
                 hits.extend_from_slice(idxs);
             }
         });
+        if in_use_block && trimmed.contains(&b';') {
+            in_use_block = false;
+        }
     }
     hits.sort_unstable();
     hits.dedup();
