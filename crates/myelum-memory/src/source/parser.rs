@@ -5,13 +5,14 @@
 //! bodies/expression initializers/comments/string literals, and screens all extracted text.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::time::Instant;
 
 use tree_sitter::{Language, Node, Parser};
 
 use crate::contract::{detect_secret, limits};
 use crate::source::paths::{FileSkipReason, SourceLanguage};
+use crate::source::signature::{extract_signature_slice, sanitize_signature};
 
 /// Extractor grammar/query version stored alongside cached outlines.
 pub const PARSER_VERSION: i64 = 4;
@@ -77,8 +78,8 @@ pub fn extract_symbols_with_deadline(
     }
 
     let mut raw: Vec<ExtractedSymbol> = Vec::new();
-    let mut ordinals: BTreeMap<(String, String, u32), u32> = BTreeMap::new();
-    let mut scope_stack: Vec<String> = Vec::new();
+    let mut ordinals: HashMap<(&'static str, &str, u32), u32> = HashMap::new();
+    let mut scope_stack: Vec<&str> = Vec::new();
 
     walk_iterative(
         tree.root_node(),
@@ -109,17 +110,19 @@ enum WalkStep<'a> {
     PopScope,
 }
 
+type ClassifiedNode<'a> = (&'static str, bool, &'a str, Option<usize>);
+
 #[expect(
     clippy::too_many_arguments,
     reason = "iterative AST walker threads deadline and extraction accumulators"
 )]
-fn walk_iterative(
+fn walk_iterative<'a>(
     root: Node<'_>,
-    src: &[u8],
+    src: &'a [u8],
     lang: SourceLanguage,
     deadline: Option<Instant>,
-    scope: &mut Vec<String>,
-    ordinals: &mut BTreeMap<(String, String, u32), u32>,
+    scope: &mut Vec<&'a str>,
+    ordinals: &mut HashMap<(&'static str, &'a str, u32), u32>,
     out: &mut Vec<ExtractedSymbol>,
 ) -> Result<(), FileSkipReason> {
     let mut stack: Vec<WalkStep<'_>> = vec![WalkStep::Enter(root, 0)];
@@ -139,11 +142,19 @@ fn walk_iterative(
                     return Err(FileSkipReason::ParseError);
                 }
                 let pushed = process_ast_node(node, src, lang, scope, ordinals, out)?;
+                // Preserve exact depth limit even when the child at depth `MAX_AST_DEPTH + 1` is
+                // an anonymous token skipped by `named_children`.
+                if depth == MAX_AST_DEPTH && node.child_count() > 0 {
+                    return Err(FileSkipReason::ParseError);
+                }
                 if pushed {
                     stack.push(WalkStep::PopScope);
                 }
+                if node.named_child_count() == 0 {
+                    continue;
+                }
                 let start = stack.len();
-                for child in node.children(&mut cursor) {
+                for child in node.named_children(&mut cursor) {
                     stack.push(WalkStep::Enter(child, depth + 1));
                 }
                 stack[start..].reverse();
@@ -153,50 +164,41 @@ fn walk_iterative(
     Ok(())
 }
 
-fn process_ast_node(
+fn process_ast_node<'a>(
     node: Node<'_>,
-    src: &[u8],
+    src: &'a [u8],
     lang: SourceLanguage,
-    scope: &mut Vec<String>,
-    ordinals: &mut BTreeMap<(String, String, u32), u32>,
+    scope: &mut Vec<&'a str>,
+    ordinals: &mut HashMap<(&'static str, &'a str, u32), u32>,
     out: &mut Vec<ExtractedSymbol>,
 ) -> Result<bool, FileSkipReason> {
-    let Some((kind_label, is_call, name)) = classify_node(node, src, lang) else {
+    let Some((kind_label, is_call, name, callee_end)) = classify_node(node, src, lang) else {
         return Ok(false);
     };
-    let enclosing = scope.last().cloned();
-    let raw_sig = extract_signature_slice(node, src, is_call);
+    // Every `enclosing` entry on `scope` already passed `detect_secret` and `limits::SYMBOL_NAME`
+    // when pushed, so re-screening it on nested declarations and call sites is redundant.
+    let enclosing = scope.last().copied();
+    let raw_sig = extract_signature_slice(node, src, is_call, callee_end);
     let strip_defaults = !matches!(node.kind(), "type_item" | "type_alias_declaration");
     let sig = sanitize_signature(&raw_sig, lang, strip_defaults)?;
-    if detect_secret(&name).is_some()
-        || detect_secret(&sig).is_some()
-        || enclosing
-            .as_deref()
-            .is_some_and(|e| detect_secret(e).is_some())
-    {
+    if detect_secret(name).is_some() || (sig != name && detect_secret(&sig).is_some()) {
         return Err(FileSkipReason::Secret);
     }
-    if name.is_empty()
-        || name.len() > limits::SYMBOL_NAME
-        || enclosing
-            .as_ref()
-            .is_some_and(|e| e.len() > limits::SYMBOL_NAME)
-    {
+    if name.is_empty() || name.len() > limits::SYMBOL_NAME {
         return Err(FileSkipReason::ParseError);
     }
 
     let first_line = u32::try_from(node.start_position().row + 1).unwrap_or(1);
     let last_line = u32::try_from(node.end_position().row + 1).unwrap_or(first_line);
-    let ord_key = (kind_label.to_owned(), name.clone(), first_line);
-    let ord = ordinals.entry(ord_key).or_insert(0);
+    let ord = ordinals.entry((kind_label, name, first_line)).or_insert(0);
     let ordinal = *ord;
     *ord += 1;
 
     out.push(ExtractedSymbol {
         kind: kind_label.to_owned(),
         is_call,
-        name: name.clone(),
-        enclosing_symbol: enclosing,
+        name: name.to_owned(),
+        enclosing_symbol: enclosing.map(str::to_owned),
         signature: sig,
         first_line,
         last_line,
@@ -209,11 +211,11 @@ fn process_ast_node(
     Ok(false)
 }
 
-fn classify_node(
+fn classify_node<'a>(
     node: Node<'_>,
-    src: &[u8],
+    src: &'a [u8],
     lang: SourceLanguage,
-) -> Option<(&'static str, bool, String)> {
+) -> Option<ClassifiedNode<'a>> {
     match lang {
         SourceLanguage::Rust => classify_rust(node, src),
         SourceLanguage::TypeScript
@@ -225,51 +227,57 @@ fn classify_node(
     }
 }
 
-fn classify_rust(node: Node<'_>, src: &[u8]) -> Option<(&'static str, bool, String)> {
+fn classify_rust<'a>(node: Node<'_>, src: &'a [u8]) -> Option<ClassifiedNode<'a>> {
     match node.kind() {
-        "function_item" => Some(("fn", false, field_text(node, "name", src)?)),
-        "struct_item" => Some(("struct", false, field_text(node, "name", src)?)),
-        "enum_item" => Some(("enum", false, field_text(node, "name", src)?)),
-        "trait_item" => Some(("trait", false, field_text(node, "name", src)?)),
-        "mod_item" => Some(("mod", false, field_text(node, "name", src)?)),
-        "type_item" => Some(("type", false, field_text(node, "name", src)?)),
-        "const_item" => Some(("const", false, field_text(node, "name", src)?)),
-        "static_item" => Some(("static", false, field_text(node, "name", src)?)),
-        "macro_definition" => Some(("macro", false, field_text(node, "name", src)?)),
-        "impl_item" => Some(("impl", false, field_text(node, "type", src)?)),
+        "function_item" => Some(("fn", false, field_text(node, "name", src)?, None)),
+        "struct_item" => Some(("struct", false, field_text(node, "name", src)?, None)),
+        "enum_item" => Some(("enum", false, field_text(node, "name", src)?, None)),
+        "trait_item" => Some(("trait", false, field_text(node, "name", src)?, None)),
+        "mod_item" => Some(("mod", false, field_text(node, "name", src)?, None)),
+        "type_item" => Some(("type", false, field_text(node, "name", src)?, None)),
+        "const_item" => Some(("const", false, field_text(node, "name", src)?, None)),
+        "static_item" => Some(("static", false, field_text(node, "name", src)?, None)),
+        "macro_definition" => Some(("macro", false, field_text(node, "name", src)?, None)),
+        "impl_item" => Some(("impl", false, field_text(node, "type", src)?, None)),
         "call_expression" => {
             let func = node.child_by_field_name("function")?;
-            Some(("call", true, clean_callee(node_text(func, src)?)?))
+            Some((
+                "call",
+                true,
+                clean_callee(node_text(func, src)?)?,
+                Some(func.end_byte()),
+            ))
         }
         "macro_invocation" => {
             let mac = node.child_by_field_name("macro")?;
-            Some(("call", true, clean_callee(node_text(mac, src)?)?))
+            Some((
+                "call",
+                true,
+                clean_callee(node_text(mac, src)?)?,
+                Some(mac.end_byte()),
+            ))
         }
         _ => None,
     }
 }
 
-fn classify_js_ts(node: Node<'_>, src: &[u8]) -> Option<(&'static str, bool, String)> {
+fn classify_js_ts<'a>(node: Node<'_>, src: &'a [u8]) -> Option<ClassifiedNode<'a>> {
     match node.kind() {
         "function_declaration" | "generator_function_declaration" => {
-            Some(("fn", false, field_text(node, "name", src)?))
+            Some(("fn", false, field_text(node, "name", src)?, None))
         }
         "class_declaration" | "abstract_class_declaration" => {
-            Some(("class", false, field_text(node, "name", src)?))
+            Some(("class", false, field_text(node, "name", src)?, None))
         }
-        "interface_declaration" => Some(("interface", false, field_text(node, "name", src)?)),
-        "type_alias_declaration" => Some(("type", false, field_text(node, "name", src)?)),
-        "enum_declaration" => Some(("enum", false, field_text(node, "name", src)?)),
+        "interface_declaration" => Some(("interface", false, field_text(node, "name", src)?, None)),
+        "type_alias_declaration" => Some(("type", false, field_text(node, "name", src)?, None)),
+        "enum_declaration" => Some(("enum", false, field_text(node, "name", src)?, None)),
         "method_definition" => {
             let name_node = node.child_by_field_name("name")?;
             if name_node.kind() == "computed_property_name" {
                 return None;
             }
-            Some((
-                "method",
-                false,
-                node_text(name_node, src)?.trim().to_owned(),
-            ))
+            Some(("method", false, node_text(name_node, src)?.trim(), None))
         }
         "variable_declarator" => {
             let val = node.child_by_field_name("value")?;
@@ -277,36 +285,51 @@ fn classify_js_ts(node: Node<'_>, src: &[u8]) -> Option<(&'static str, bool, Str
                 val.kind(),
                 "arrow_function" | "function_expression" | "function"
             ) {
-                Some(("fn", false, field_text(node, "name", src)?))
+                Some(("fn", false, field_text(node, "name", src)?, None))
             } else {
                 None
             }
         }
         "call_expression" => {
             let func = node.child_by_field_name("function")?;
-            Some(("call", true, clean_callee(node_text(func, src)?)?))
+            Some((
+                "call",
+                true,
+                clean_callee(node_text(func, src)?)?,
+                Some(func.end_byte()),
+            ))
         }
         "new_expression" => {
             let ctor = node.child_by_field_name("constructor")?;
-            Some(("call", true, clean_callee(node_text(ctor, src)?)?))
+            Some((
+                "call",
+                true,
+                clean_callee(node_text(ctor, src)?)?,
+                Some(ctor.end_byte()),
+            ))
         }
         _ => None,
     }
 }
 
-fn classify_python(node: Node<'_>, src: &[u8]) -> Option<(&'static str, bool, String)> {
+fn classify_python<'a>(node: Node<'_>, src: &'a [u8]) -> Option<ClassifiedNode<'a>> {
     match node.kind() {
-        "function_definition" => Some(("fn", false, field_text(node, "name", src)?)),
-        "class_definition" => Some(("class", false, field_text(node, "name", src)?)),
+        "function_definition" => Some(("fn", false, field_text(node, "name", src)?, None)),
+        "class_definition" => Some(("class", false, field_text(node, "name", src)?, None)),
         "call" => {
             let func = node.child_by_field_name("function")?;
-            Some(("call", true, clean_callee(node_text(func, src)?)?))
+            Some((
+                "call",
+                true,
+                clean_callee(node_text(func, src)?)?,
+                Some(func.end_byte()),
+            ))
         }
         _ => None,
     }
 }
 
-fn classify_sql(node: Node<'_>, src: &[u8]) -> Option<(&'static str, bool, String)> {
+fn classify_sql<'a>(node: Node<'_>, src: &'a [u8]) -> Option<ClassifiedNode<'a>> {
     let label = match node.kind() {
         "create_table" => "table",
         "create_view" => "view",
@@ -316,19 +339,25 @@ fn classify_sql(node: Node<'_>, src: &[u8]) -> Option<(&'static str, bool, Strin
         "create_type" => "type",
         "invocation" => {
             let first = node.named_child(0)?;
-            return Some(("call", true, clean_callee(node_text(first, src)?)?));
+            let callee_end = node.child_by_field_name("function").map(|n| n.end_byte());
+            return Some((
+                "call",
+                true,
+                clean_callee(node_text(first, src)?)?,
+                callee_end,
+            ));
         }
         _ => return None,
     };
     let name = find_sql_object_name(node, src)?;
-    Some((label, false, name))
+    Some((label, false, name, None))
 }
 
-fn find_sql_object_name(node: Node<'_>, src: &[u8]) -> Option<String> {
+fn find_sql_object_name<'a>(node: Node<'_>, src: &'a [u8]) -> Option<&'a str> {
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
         if matches!(child.kind(), "object_reference" | "identifier") {
-            let text = node_text(child, src)?.trim().to_owned();
+            let text = node_text(child, src)?.trim();
             if !text.is_empty() {
                 return Some(text);
             }
@@ -337,9 +366,9 @@ fn find_sql_object_name(node: Node<'_>, src: &[u8]) -> Option<String> {
     None
 }
 
-fn field_text(node: Node<'_>, field: &str, src: &[u8]) -> Option<String> {
+fn field_text<'a>(node: Node<'_>, field: &str, src: &'a [u8]) -> Option<&'a str> {
     let child = node.child_by_field_name(field)?;
-    let text = node_text(child, src)?.trim().to_owned();
+    let text = node_text(child, src)?.trim();
     if text.is_empty() { None } else { Some(text) }
 }
 
@@ -348,7 +377,7 @@ fn node_text<'a>(node: Node<'_>, src: &'a [u8]) -> Option<&'a str> {
 }
 
 /// Accepts clean identifier/member-chain callees only; drops arbitrary computed expressions.
-fn clean_callee(raw: &str) -> Option<String> {
+fn clean_callee(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.contains(['(', ')', '[', ']', '{', '}', ';', '\n', '"', '\'', '`'])
@@ -363,233 +392,7 @@ fn clean_callee(raw: &str) -> Option<String> {
     {
         return None;
     }
-    Some(candidate.to_owned())
-}
-
-fn extract_signature_slice(node: Node<'_>, src: &[u8], is_call: bool) -> String {
-    let start = node.start_byte();
-    let end = if is_call {
-        if let Some(func) = node
-            .child_by_field_name("function")
-            .or_else(|| node.child_by_field_name("constructor"))
-            .or_else(|| node.child_by_field_name("macro"))
-        {
-            func.end_byte().min(start + 256)
-        } else {
-            node.end_byte().min(start + 128)
-        }
-    } else if node.kind() == "variable_declarator" {
-        // Strip arrow/function initializer bodies so expression-bodied arrows never leak values.
-        if let Some(val) = node.child_by_field_name("value") {
-            val.child_by_field_name("body")
-                .map_or(val.start_byte(), |b| b.start_byte())
-                .min(start + 512)
-        } else {
-            node.end_byte().min(start + 256)
-        }
-    } else if matches!(node.kind(), "const_item" | "static_item") {
-        // Strip initializer expressions from Rust const/static items.
-        node.child_by_field_name("value")
-            .map_or(node.end_byte(), |v| v.start_byte())
-            .min(start + 512)
-    } else if let Some(body) = node.child_by_field_name("body") {
-        body.start_byte().min(start + 1024)
-    } else {
-        node.end_byte().min(start + 512)
-    };
-    let slice = src.get(start..end).unwrap_or(&[]);
-    let raw = String::from_utf8_lossy(slice);
-    let trimmed = raw.trim_end();
-    let trimmed = trimmed
-        .strip_suffix("=>")
-        .or_else(|| {
-            (!trimmed.ends_with(">=")
-                && !trimmed.ends_with("<=")
-                && !trimmed.ends_with("==")
-                && !trimmed.ends_with("!="))
-            .then(|| trimmed.strip_suffix('='))
-            .flatten()
-        })
-        .unwrap_or(trimmed)
-        .trim_end();
-    trimmed.to_owned()
-}
-
-/// Strips comments, string literals, and `= <default>` literal defaults; returns `ParseError`
-/// when the sanitized signature exceeds `limits::SIGNATURE` instead of silently truncating.
-fn sanitize_signature(
-    raw: &str,
-    lang: SourceLanguage,
-    strip_defaults: bool,
-) -> Result<String, FileSkipReason> {
-    let mut out = String::with_capacity(raw.len().min(limits::SIGNATURE));
-    let chars: Vec<char> = raw.chars().collect();
-    let mut i = 0usize;
-    let mut prev_space = true;
-    let mut angle_depth = 0i32;
-
-    while i < chars.len() {
-        if let Some(next_i) = skip_comment_at(&chars, i, lang) {
-            i = next_i;
-            continue;
-        }
-        let ch = chars[i];
-        // Preserve Rust lifetimes/labels (`'a`, `'static`, `'_`) verbatim while redacting char literals.
-        if lang == SourceLanguage::Rust && ch == '\'' && is_rust_lifetime_at(&chars, i) {
-            out.push('\'');
-            i += 1;
-            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
-                out.push(chars[i]);
-                i += 1;
-            }
-            prev_space = false;
-            continue;
-        }
-        if ch == '"' || ch == '\'' || ch == '`' {
-            out.push(ch);
-            out.push_str("...");
-            out.push(ch);
-            i = skip_quoted_literal(&chars, i + 1, ch);
-            prev_space = false;
-            continue;
-        }
-        // Strip literal default expressions (`= 42`, `= true`, `= "x"`) in non-Rust signatures
-        // (Rust const/static values are already sliced by AST field and functions lack default args).
-        if strip_defaults
-            && lang != SourceLanguage::Rust
-            && ch == '='
-            && chars.get(i + 1).copied() != Some('>')
-            && chars.get(i + 1).copied() != Some('=')
-            && i > 0
-            && !matches!(chars[i - 1], '!' | '<' | '>' | '=')
-        {
-            i = skip_default_expr(&chars, i + 1, angle_depth > 0);
-            continue;
-        }
-        if ch == '{' {
-            break;
-        }
-        update_angle_depth(&chars, i, &mut angle_depth);
-        if ch.is_whitespace() {
-            if !prev_space {
-                out.push(' ');
-                prev_space = true;
-            }
-        } else {
-            out.push(ch);
-            prev_space = false;
-        }
-        i += 1;
-    }
-
-    let trimmed = out.trim();
-    if trimmed.len() <= limits::SIGNATURE {
-        Ok(trimmed.to_owned())
-    } else {
-        Err(FileSkipReason::ParseError)
-    }
-}
-
-fn skip_comment_at(chars: &[char], mut i: usize, lang: SourceLanguage) -> Option<usize> {
-    let ch = chars[i];
-    if ch == '/' && chars.get(i + 1).copied() == Some('/') {
-        while i < chars.len() && chars[i] != '\n' {
-            i += 1;
-        }
-        return Some(i);
-    }
-    if ch == '/' && chars.get(i + 1).copied() == Some('*') {
-        i += 2;
-        while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
-            i += 1;
-        }
-        return Some((i + 2).min(chars.len()));
-    }
-    if lang == SourceLanguage::Python && ch == '#' {
-        while i < chars.len() && chars[i] != '\n' {
-            i += 1;
-        }
-        return Some(i);
-    }
-    if lang == SourceLanguage::Sql && ch == '-' && chars.get(i + 1).copied() == Some('-') {
-        while i < chars.len() && chars[i] != '\n' {
-            i += 1;
-        }
-        return Some(i);
-    }
-    None
-}
-
-fn update_angle_depth(chars: &[char], i: usize, angle_depth: &mut i32) {
-    let ch = chars[i];
-    if ch == '<' && !matches!(chars.get(i + 1).copied(), Some('=' | '<')) {
-        *angle_depth += 1;
-    } else if ch == '>'
-        && *angle_depth > 0
-        && !(i > 0 && matches!(chars[i - 1], '-' | '='))
-        && !matches!(chars.get(i + 1).copied(), Some('=' | '>'))
-    {
-        *angle_depth -= 1;
-    }
-}
-
-fn is_rust_lifetime_at(chars: &[char], idx: usize) -> bool {
-    let Some(&next) = chars.get(idx + 1) else {
-        return false;
-    };
-    if next == '\\' {
-        return false;
-    }
-    if chars.get(idx + 2).copied() == Some('\'') {
-        return false;
-    }
-    next.is_ascii_alphabetic() || next == '_'
-}
-
-fn skip_default_expr(chars: &[char], mut idx: usize, stop_on_gt: bool) -> usize {
-    let mut depth = 0i32;
-    let mut local_angle = 0i32;
-    while idx < chars.len() {
-        let c = chars[idx];
-        if c == '"' || c == '\'' || c == '`' {
-            idx = skip_quoted_literal(chars, idx + 1, c);
-            continue;
-        }
-        if matches!(c, '(' | '[' | '{') {
-            depth += 1;
-        } else if matches!(c, ')' | ']' | '}') {
-            if depth == 0 {
-                break;
-            }
-            depth -= 1;
-        } else if stop_on_gt && depth == 0 && c == '<' {
-            local_angle += 1;
-        } else if stop_on_gt && depth == 0 && c == '>' {
-            if local_angle == 0 {
-                break;
-            }
-            local_angle -= 1;
-        } else if depth == 0 && local_angle == 0 && matches!(c, ',' | ';' | '\n') {
-            break;
-        }
-        idx += 1;
-    }
-    idx
-}
-
-fn skip_quoted_literal(chars: &[char], mut idx: usize, quote: char) -> usize {
-    while idx < chars.len() {
-        if chars[idx] == '\\' && idx + 1 < chars.len() {
-            idx += 2;
-            continue;
-        }
-        let found = chars[idx] == quote;
-        idx += 1;
-        if found {
-            break;
-        }
-    }
-    idx
+    Some(candidate)
 }
 
 #[cfg(test)]
@@ -692,5 +495,19 @@ export type Foo = Map<string, number>;
         );
         let foo = ts_syms.iter().find(|s| s.name == "Foo").unwrap();
         assert_eq!(foo.signature, "type Foo = Map<string, number>;");
+    }
+
+    #[test]
+    fn max_ast_depth_rejects_anonymous_tokens_beyond_256() {
+        // Each nested `(` adds 1 AST depth; the innermost `(`/`1`/`)` tokens sit at depth > 256.
+        let deep = format!(
+            "fn f() {{ let _ = {}1{}; }}",
+            "(".repeat(260),
+            ")".repeat(260)
+        );
+        assert_eq!(
+            extract_symbols(SourceLanguage::Rust, &deep).unwrap_err(),
+            FileSkipReason::ParseError
+        );
     }
 }

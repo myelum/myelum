@@ -13,6 +13,7 @@ mod graph;
 pub mod impact;
 pub mod impact_blast;
 mod impact_git;
+mod index_batch;
 mod indexing;
 pub mod parser;
 pub mod paths;
@@ -21,6 +22,7 @@ mod recall;
 mod recall_dir;
 mod recall_pack;
 mod refresh;
+mod signature;
 pub mod span;
 mod walk;
 

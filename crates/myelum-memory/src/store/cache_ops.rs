@@ -1,15 +1,19 @@
 //! Worktree `cache.db` single-file and batched publishing (monotonic non-reused `file_gen`,
 //! per-row fencing, and LRU payload eviction).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::contract::{DomainError, ErrorCode};
-use crate::core::ident::{identifier_parts_text, path_parts_text};
 use crate::store::cache::{
     CachedFileRow, CachedSymbolRow, MAX_CACHE_DISK_BYTES, MAX_CACHE_PAYLOAD_BYTES, RowRestamp,
     WorktreeCache, is_sqlite_busy,
+};
+use crate::store::cache_bulk::{
+    COLD_BULK_MIN_FILES, bulk_insert_cold_batch_tx, insert_calls_batched_tx, insert_file_row,
+    insert_symbols_batched_tx, preallocate_symbol_vecs, push_file_symbols, read_next_cache_gens_tx,
+    write_next_cache_gens_tx,
 };
 pub use crate::store::cache_rows::{CompactRecallCursorKey, RecallRankKey};
 pub use crate::store::cache_search::{RecallSearchSnapshot, build_escaped_fts_query};
@@ -32,10 +36,10 @@ pub struct BatchPublishOutcome {
     pub root_generation: Option<u64>,
 }
 
-struct PendingFileRef<'a> {
-    expected_file_gen: Option<u64>,
-    file: &'a CachedFileRow,
-    symbols: &'a [CachedSymbolRow],
+pub(super) struct PendingFileRef<'a> {
+    pub(super) expected_file_gen: Option<u64>,
+    pub(super) file: &'a CachedFileRow,
+    pub(super) symbols: &'a [CachedSymbolRow],
 }
 
 impl WorktreeCache {
@@ -110,7 +114,12 @@ impl WorktreeCache {
             }
         };
 
-        let fenced = filter_fenced_batch_tx(&tx, batch)?;
+        let cache_empty = batch.len() >= COLD_BULK_MIN_FILES && is_files_table_empty_tx(&tx)?;
+        let fenced = if cache_empty {
+            filter_fenced_empty_batch(batch)
+        } else {
+            filter_fenced_batch_tx(&tx, batch)?
+        };
         if fenced.accepted.is_empty() {
             return Ok(BatchPublishOutcome {
                 published: 0,
@@ -119,13 +128,19 @@ impl WorktreeCache {
             });
         }
 
-        evict_lru_for_batch_tx(
-            &tx,
-            &fenced.accepted_paths,
-            fenced.replaced_bytes,
-            fenced.incoming_bytes,
-        )?;
-        let next_root_gen = upsert_batch_files_and_symbols_tx(&tx, &fenced.accepted)?;
+        let next_root_gen = if cache_empty && fenced.accepted.len() >= COLD_BULK_MIN_FILES {
+            bulk_insert_cold_batch_tx(&tx, &fenced.accepted)?
+        } else {
+            if !cache_empty {
+                evict_lru_for_batch_tx(
+                    &tx,
+                    &fenced.accepted_paths,
+                    fenced.replaced_bytes,
+                    fenced.incoming_bytes,
+                )?;
+            }
+            upsert_batch_files_and_symbols_tx(&tx, &fenced.accepted)?
+        };
         let published = u32::try_from(fenced.accepted.len()).unwrap_or(u32::MAX);
 
         match tx.commit() {
@@ -181,6 +196,37 @@ struct FencedBatch<'a> {
     busy_or_raced: u32,
 }
 
+fn is_files_table_empty_tx(tx: &rusqlite::Transaction<'_>) -> Result<bool, DomainError> {
+    let exists: i64 = tx
+        .query_row("SELECT EXISTS(SELECT 1 FROM files)", [], |r| r.get(0))
+        .map_err(|_| DomainError::new(ErrorCode::Corrupt, "failed checking empty files table"))?;
+    Ok(exists == 0)
+}
+
+fn filter_fenced_empty_batch<'a>(batch: &'a [PendingFileRef<'a>]) -> FencedBatch<'a> {
+    let mut accepted = Vec::with_capacity(batch.len());
+    let mut seen_paths: HashSet<&'a str> = HashSet::with_capacity(batch.len());
+    let mut incoming_bytes = 0i64;
+    let mut busy_or_raced = 0u32;
+
+    for item in batch {
+        if !seen_paths.insert(item.file.path_key.as_str()) || item.expected_file_gen.is_some() {
+            busy_or_raced = busy_or_raced.saturating_add(1);
+            continue;
+        }
+        incoming_bytes = incoming_bytes.saturating_add(item.file.payload_bytes);
+        accepted.push(item);
+    }
+
+    FencedBatch {
+        accepted,
+        accepted_paths: BTreeSet::new(),
+        replaced_bytes: 0,
+        incoming_bytes,
+        busy_or_raced,
+    }
+}
+
 fn filter_fenced_batch_tx<'a>(
     tx: &rusqlite::Transaction<'_>,
     batch: &'a [PendingFileRef<'a>],
@@ -230,15 +276,8 @@ fn upsert_batch_files_and_symbols_tx(
     tx: &rusqlite::Transaction<'_>,
     accepted: &[&PendingFileRef<'_>],
 ) -> Result<i64, DomainError> {
-    let (cur_root_gen, cur_next_fg): (i64, i64) = tx
-        .query_row(
-            "SELECT generation, next_file_gen FROM cache_meta WHERE singleton = 1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .map_err(|_| DomainError::new(ErrorCode::Corrupt, "missing cache_meta"))?;
-    let next_root_gen = cur_root_gen.saturating_add(1);
-    let mut next_fg = cur_next_fg.max(1);
+    let (next_root_gen, mut next_fg) = read_next_cache_gens_tx(tx)?;
+    let (mut decls, mut calls) = preallocate_symbol_vecs(accepted);
 
     let mut upsert_file = tx
         .prepare_cached(
@@ -270,28 +309,7 @@ fn upsert_batch_files_and_symbols_tx(
     for item in accepted {
         let assigned_fg = next_fg;
         next_fg = next_fg.saturating_add(1);
-        let file = item.file;
-        let file_id: i64 = upsert_file
-            .query_row(
-                params![
-                    file.path_key,
-                    file.display_path,
-                    file.handle_identity,
-                    file.size,
-                    file.mtime_ns,
-                    file.index_oid,
-                    file.blob_id,
-                    file.parser_version,
-                    file.state,
-                    assigned_fg,
-                    file.indexed_at,
-                    file.payload_bytes,
-                    path_parts_text(&file.path_key),
-                ],
-                |r| r.get(0),
-            )
-            .map_err(|_| DomainError::new(ErrorCode::IoError, "failed upserting cached file"))?;
-
+        let file_id = insert_file_row(&mut upsert_file, item.file, assigned_fg)?;
         if item.expected_file_gen.is_some() {
             del_symbols
                 .execute(params![file_id])
@@ -300,67 +318,14 @@ fn upsert_batch_files_and_symbols_tx(
                 DomainError::new(ErrorCode::IoError, "failed clearing old call_sites")
             })?;
         }
-        insert_file_symbols_tx(tx, file_id, item.symbols)?;
+        push_file_symbols(file_id, item.symbols, &mut decls, &mut calls);
     }
+    drop((upsert_file, del_symbols, del_calls));
 
-    tx.execute(
-        "UPDATE cache_meta SET generation = ?1, next_file_gen = ?2 WHERE singleton = 1",
-        params![next_root_gen, next_fg],
-    )
-    .map_err(|_| DomainError::new(ErrorCode::IoError, "failed advancing cache generation"))?;
+    insert_symbols_batched_tx(tx, &decls)?;
+    insert_calls_batched_tx(tx, &calls)?;
+    write_next_cache_gens_tx(tx, next_root_gen, next_fg)?;
     Ok(next_root_gen)
-}
-
-fn insert_file_symbols_tx(
-    tx: &rusqlite::Transaction<'_>,
-    file_id: i64,
-    symbols: &[CachedSymbolRow],
-) -> Result<(), DomainError> {
-    let mut ins_decl = tx
-        .prepare_cached(
-            "INSERT INTO symbols (file_id, kind, name, parts, enclosing_symbol, signature, first_line, last_line, ordinal, span_hash)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-        )
-        .map_err(|_| DomainError::new(ErrorCode::IoError, "failed preparing symbol insert"))?;
-    let mut ins_call = tx
-        .prepare_cached(
-            "INSERT INTO call_sites (file_id, name, enclosing_symbol, first_line, last_line, ordinal)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        )
-        .map_err(|_| DomainError::new(ErrorCode::IoError, "failed preparing call_site insert"))?;
-
-    for sym in symbols {
-        if sym.is_call {
-            ins_call
-                .execute(params![
-                    file_id,
-                    sym.name,
-                    sym.enclosing_symbol,
-                    sym.first_line,
-                    sym.last_line,
-                    sym.ordinal,
-                ])
-                .map_err(|_| {
-                    DomainError::new(ErrorCode::IoError, "failed inserting call_site row")
-                })?;
-        } else {
-            ins_decl
-                .execute(params![
-                    file_id,
-                    sym.kind,
-                    sym.name,
-                    identifier_parts_text(&sym.name),
-                    sym.enclosing_symbol,
-                    sym.signature,
-                    sym.first_line,
-                    sym.last_line,
-                    sym.ordinal,
-                    sym.span_hash,
-                ])
-                .map_err(|_| DomainError::new(ErrorCode::IoError, "failed inserting symbol row"))?;
-        }
-    }
-    Ok(())
 }
 
 fn evict_lru_for_batch_tx(

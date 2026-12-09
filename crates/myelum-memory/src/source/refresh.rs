@@ -220,10 +220,12 @@ pub(crate) fn build_cached_rows(
             } else {
                 (s.name.len() + s.signature.len() + 64) as i64
             };
+            // `cache_ops` stores `path_key`/`blob_id` on `files`, not per symbol row; leaving
+            // them empty here avoids 2 heap allocations per symbol/call site on bulk publishes.
             CachedSymbolRow {
                 rowid: 0,
-                path_key: read.path_key.clone(),
-                blob_id: blob_id.to_owned(),
+                path_key: String::new(),
+                blob_id: String::new(),
                 parser_version: PARSER_VERSION,
                 kind: s.kind,
                 is_call: s.is_call,

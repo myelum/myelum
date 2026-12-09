@@ -5,6 +5,7 @@ pub mod activity_read;
 pub mod activity_store;
 pub mod backup_restore;
 pub mod cache;
+mod cache_bulk;
 mod cache_graph;
 mod cache_open;
 pub mod cache_ops;

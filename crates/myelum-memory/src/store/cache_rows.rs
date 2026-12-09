@@ -35,7 +35,9 @@ pub(super) fn create_cache_db(
         "PRAGMA foreign_keys = ON;\
          PRAGMA journal_mode = WAL;\
          PRAGMA synchronous = NORMAL;\
-         PRAGMA wal_autocheckpoint = 1000;",
+         PRAGMA wal_autocheckpoint = 1000;\
+         PRAGMA cache_size = -16384;\
+         PRAGMA temp_store = MEMORY;",
     )
     .map_err(|_| DomainError::new(ErrorCode::IoError, "failed setting cache PRAGMAs"))?;
     let tx = conn
@@ -43,6 +45,8 @@ pub(super) fn create_cache_db(
         .map_err(|_| DomainError::new(ErrorCode::IoError, "failed starting cache setup"))?;
     tx.execute_batch(CACHE_SCHEMA_SQL)
         .map_err(|_| DomainError::new(ErrorCode::IoError, "failed initializing cache schema"))?;
+    tx.execute_batch(CACHE_BULK_INDEX_TRIGGER_SQL)
+        .map_err(|_| DomainError::new(ErrorCode::IoError, "failed initializing cache indexes"))?;
     tx.pragma_update(None, "application_id", CACHE_APPLICATION_ID)
         .map_err(|_| DomainError::new(ErrorCode::IoError, "failed setting cache app_id"))?;
     tx.pragma_update(None, "user_version", CACHE_FORMAT_VERSION)
@@ -103,11 +107,6 @@ CREATE VIRTUAL TABLE file_path_fts USING fts5(
     tokenize='unicode61'
 );
 
-CREATE TRIGGER files_path_ai AFTER INSERT ON files BEGIN
-    INSERT INTO file_path_fts(rowid, path_parts)
-    VALUES (new.rowid, new.path_parts);
-END;
-
 CREATE TRIGGER files_path_ad AFTER DELETE ON files BEGIN
     INSERT INTO file_path_fts(file_path_fts, rowid, path_parts)
     VALUES ('delete', old.rowid, old.path_parts);
@@ -132,12 +131,8 @@ CREATE TABLE symbols (
     first_line INTEGER NOT NULL,
     last_line INTEGER NOT NULL,
     ordinal INTEGER NOT NULL,
-    span_hash TEXT,
-    UNIQUE (file_id, kind, name, first_line, ordinal)
+    span_hash TEXT
 ) STRICT;
-
-CREATE INDEX idx_symbols_file ON symbols(file_id, first_line, ordinal);
-CREATE INDEX idx_symbols_name ON symbols(name, file_id, first_line);
 
 CREATE VIRTUAL TABLE symbol_fts USING fts5(
     name,
@@ -147,11 +142,6 @@ CREATE VIRTUAL TABLE symbol_fts USING fts5(
     content_rowid='rowid',
     tokenize="unicode61 tokenchars '_'"
 );
-
-CREATE TRIGGER symbols_ai AFTER INSERT ON symbols BEGIN
-    INSERT INTO symbol_fts(rowid, name, parts, signature)
-    VALUES (new.rowid, new.name, new.parts, new.signature);
-END;
 
 CREATE TRIGGER symbols_ad AFTER DELETE ON symbols BEGIN
     INSERT INTO symbol_fts(symbol_fts, rowid, name, parts, signature)
@@ -172,13 +162,70 @@ CREATE TABLE call_sites (
     enclosing_symbol TEXT,
     first_line INTEGER NOT NULL,
     last_line INTEGER NOT NULL,
-    ordinal INTEGER NOT NULL,
-    UNIQUE (file_id, name, first_line, ordinal)
+    ordinal INTEGER NOT NULL
 ) STRICT;
+"#;
+
+/// Secondary indexes and `AFTER INSERT` FTS triggers shared by initial schema creation and the
+/// atomic cold bulk publish restore step so DDL can never drift between the two.
+///
+/// Uniqueness on `(file_id, kind, name, first_line, ordinal)` and `(file_id, name, first_line,
+/// ordinal)` is enforced directly by the named `idx_*_name` unique indexes so cold bulk loads
+/// avoid duplicate random-order autoindex B-trees while keeping identical leading query columns.
+pub(super) const CACHE_BULK_INDEX_TRIGGER_SQL: &str = r#"
+CREATE TRIGGER files_path_ai AFTER INSERT ON files BEGIN
+    INSERT INTO file_path_fts(rowid, path_parts)
+    VALUES (new.rowid, new.path_parts);
+END;
+
+CREATE INDEX idx_symbols_file ON symbols(file_id, first_line, ordinal);
+CREATE UNIQUE INDEX idx_symbols_name ON symbols(name, file_id, first_line, kind, ordinal);
+
+CREATE TRIGGER symbols_ai AFTER INSERT ON symbols BEGIN
+    INSERT INTO symbol_fts(rowid, name, parts, signature)
+    VALUES (new.rowid, new.name, new.parts, new.signature);
+END;
 
 CREATE INDEX idx_call_sites_file ON call_sites(file_id, first_line);
-CREATE INDEX idx_call_sites_name ON call_sites(name, file_id, first_line);
+CREATE UNIQUE INDEX idx_call_sites_name ON call_sites(name, file_id, first_line, ordinal);
 "#;
+
+/// Drops secondary indexes and `AFTER INSERT` FTS triggers inside an atomic cold bulk transaction.
+pub(super) const COLD_BULK_DROP_SQL: &str = r#"
+DROP TRIGGER symbols_ai;
+DROP TRIGGER files_path_ai;
+DROP INDEX idx_symbols_file;
+DROP INDEX idx_symbols_name;
+DROP INDEX idx_call_sites_file;
+DROP INDEX idx_call_sites_name;
+"#;
+
+/// Rebuilds both external-content FTS5 tables in one streaming merge after a cold bulk load.
+pub(super) const COLD_BULK_FTS_REBUILD_SQL: &str = r#"
+INSERT INTO file_path_fts(file_path_fts) VALUES('rebuild');
+INSERT INTO symbol_fts(symbol_fts) VALUES('rebuild');
+"#;
+
+/// Builds a multi-row `INSERT ... VALUES (?,...),(?,...)` SQL statement for `rows` tuples of
+/// `cols` unnamed bind parameters.
+pub(super) fn multi_row_insert_sql(header: &str, cols: usize, rows: usize) -> String {
+    let mut sql = String::with_capacity(header.len() + rows * (cols * 2 + 3));
+    sql.push_str(header);
+    for r in 0..rows {
+        if r > 0 {
+            sql.push(',');
+        }
+        sql.push('(');
+        for c in 0..cols {
+            if c > 0 {
+                sql.push(',');
+            }
+            sql.push('?');
+        }
+        sql.push(')');
+    }
+    sql
+}
 
 /// Compact bounded cursor key referencing a symbol or call-site row within a validated
 /// `(incarnation, generation)` snapshot without embedding arbitrary-length paths (<= 48 bytes).
