@@ -9,7 +9,6 @@ You need:
 - Rust 1.99 or newer (edition 2024), with `rustfmt` and `clippy`.
 - [`cargo-nextest`](https://nexte.st/) and [`cargo-deny`](https://github.com/EmbarkStudios/cargo-deny).
 - Git, plus Python 3 for the adapter tests.
-- For the full `lens` integration tests, the command line backends CI installs: `rg`, `fd`, `eza`, `dust`, `tokei`, `ast-grep`, `jaq`, `difft`, `sd`, `pdfinfo` and `pdftotext`. `myelum lens doctor` shows which ones you have.
 
 ```sh
 git clone https://github.com/myelum/myelum.git
@@ -51,9 +50,9 @@ These are rules, not preferences. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) h
 | Crate | Owns | Must not |
 | --- | --- | --- |
 | `crates/myelum-core` | Shared config, trust pinning, the no-egress guard, home-path redaction | Use SQL or HTTP, or contain `unsafe` |
-| `crates/myelum-memory` | SQLite ledger, symbol index, blast radius, `preflight-diff`, telemetry, MCP | Depend on HTTP crates |
-| `crates/myelum-lens` | Deterministic inspection, `ci-slice`, `pack` | Use ML or HTTP crates, or contain `unsafe` |
-| `crates/myelum-reflex` | Routing, reranking, extraction, `visual-check` | Contain `unsafe`. It is the **only** crate allowed to depend on `ureq` |
+| `crates/myelum-memory` | SQLite ledger, symbol index, blast radius, handoffs, MCP | Depend on HTTP crates |
+| `crates/myelum-lens` | Deterministic `read`, `ci-slice`, and AST-folded `pack` | Use ML or HTTP crates, or contain `unsafe` |
+| `crates/myelum-reflex` | Boot-memory reranking (`rerank-engram`) | Contain `unsafe`. It is the **only** crate allowed to depend on `ureq` |
 | `crates/myelum-cli` | The `myelum` multi-call binary, with `reflex` as an optional default feature | Contain `unsafe`, or fail to build with `--no-default-features` |
 
 Also:

@@ -187,75 +187,6 @@ fn v16_admin_prefix_is_found_after_global_flags_and_keeps_them() {
 }
 
 #[test]
-fn v16_recall_memories_is_memory_search() {
-    let p = seeded_project();
-    let all = p.assert_same(
-        &["memory-search", "--query", "forty"],
-        &["recall", "--memories", "forty"],
-    );
-    assert_eq!(all.code, Some(0), "{all:?}");
-    let filtered = p.assert_same(
-        &[
-            "memory-search",
-            "--query",
-            "forty",
-            "--kind",
-            "finding",
-            "--limit",
-            "1",
-        ],
-        &[
-            "recall",
-            "--memories",
-            "forty",
-            "--kind",
-            "finding",
-            "--limit",
-            "1",
-        ],
-    );
-    let page: Value = serde_json::from_str(filtered.stdout.trim()).expect("json");
-    let cursor = page["data"]["nextCursor"].as_str().expect("second page");
-    let next = p.assert_same(
-        &[
-            "memory-search",
-            "--query",
-            "forty",
-            "--kind",
-            "finding",
-            "--limit",
-            "1",
-            "--cursor",
-            cursor,
-        ],
-        &[
-            "recall",
-            "--memories",
-            "forty",
-            "--kind",
-            "finding",
-            "--limit",
-            "1",
-            "--cursor",
-            cursor,
-        ],
-    );
-    assert_eq!(next.code, Some(0), "{next:?}");
-
-    // Symbol-only flags and the memory-only `--kind` fail closed.
-    for args in [
-        &["recall", "--memories", "forty", "--path", "src/lib.rs"][..],
-        &["recall", "--memories", "forty", "--include-calls"],
-        &["recall", "answer", "--kind", "finding"],
-        &["recall", "--memories"],
-    ] {
-        let run = p.run(args);
-        assert_eq!(run.code, Some(2), "{args:?}: {run:?}");
-        assert!(run.stdout.contains("invalid_input"), "{args:?}: {run:?}");
-    }
-}
-
-#[test]
 fn v16_handoff_save_verb_is_handoff_save() {
     let p = seeded_project();
     for tail in [&["--help"][..], &[], &["--bogus"], &["--summary"]] {
@@ -334,7 +265,7 @@ fn v16_top_level_help_advertises_only_agent_verbs() {
         .filter(|line| !line.starts_with(' '))
         .filter_map(|line| line.split_whitespace().next())
         .collect();
-    assert_eq!(commands, ["recall", "remember", "handoff", "admin", "help"]);
+    assert_eq!(commands, ["remember", "handoff", "admin", "help"]);
 }
 
 #[test]

@@ -1,8 +1,6 @@
 //! v1.1 wire boundary validators for `handoff` and `handoff_save`.
 
-use crate::contract::budget::{
-    MAX_BUDGET_BYTES, MAX_BUDGET_TOKENS, count_tokens, encode_envelope_with_lf,
-};
+use crate::contract::budget::{MAX_BUDGET_BYTES, MAX_BUDGET_TOKENS, encode_envelope_with_lf};
 use crate::contract::cursor::{CursorPayload, encode_cursor};
 use crate::contract::requests::{HandoffArgs, HandoffSaveArgs};
 use crate::contract::responses_v16::{HandoffData, HandoffItem};
@@ -288,14 +286,6 @@ pub fn validate_handoff_readable_within_server_max(
             worst_cursor = cursor;
         }
     }
-    // Equal-length base64 strings can differ in cl100k_base token counts, so one sample is not
-    // an upper bound. Charge every variable cursor byte as one token AND one byte (cl100k never
-    // emits more ordinary tokens than UTF-8 bytes), mirroring the BOOT_PREFIX_MAX_BYTES method.
-    let cursor_token_headroom = worst_cursor
-        .len()
-        .saturating_sub(count_tokens(&worst_cursor));
-    // Two arbitrary future 64-hex snapshot/head hashes: charge 128 bytes as tokens.
-    let hex_headroom = 128usize.saturating_sub(count_tokens(WORST_CASE_HEX64).saturating_mul(2));
     let mut worst_tokens = 0usize;
     let mut worst_bytes = 0usize;
     for drifted in [false, true] {
@@ -313,11 +303,7 @@ pub fn validate_handoff_readable_within_server_max(
         };
         let (_, meas) = encode_envelope_with_lf(&env)
             .map_err(|_| DomainError::new(ErrorCode::InternalError, "handoff encode failed"))?;
-        worst_tokens = worst_tokens.max(
-            meas.tokens
-                .saturating_add(cursor_token_headroom)
-                .saturating_add(hex_headroom),
-        );
+        worst_tokens = worst_tokens.max(meas.tokens);
         worst_bytes = worst_bytes.max(meas.bytes);
     }
     if worst_tokens > MAX_BUDGET_TOKENS || worst_bytes > MAX_BUDGET_BYTES {
@@ -369,8 +355,17 @@ fn worst_case_handoff_item(args: &HandoffSaveArgs, max_id: &str, drifted: bool) 
 mod tests {
     use super::*;
 
-    /// Dense near-limit payload: 59 high-token paths plus a 1-token-per-byte summary knob.
+    /// Near-limit payload spanning touched files + tracked files + checks + pad bytes so total
+    /// serialized JSON crosses `MAX_BUDGET_TOKENS * 4` (131,072 bytes) cleanly.
     fn dense_args(pad: usize) -> HandoffSaveArgs {
+        let long_path = "a/b/".repeat(255) + "f.rs";
+        let tracked = vec![
+            crate::contract::TrackedFileRef {
+                path: long_path.clone(),
+                blob: format!("sha256:{}", "a".repeat(64)),
+            };
+            MAX_HANDOFF_FILES
+        ];
         HandoffSaveArgs {
             request_id: "12000000-0000-4000-8000-000000000090".to_owned(),
             story: None,
@@ -379,15 +374,15 @@ mod tests {
             harness: None,
             model: None,
             token_count: None,
-            summary: "x!y@".repeat(512 + pad),
+            summary: "x!y@".repeat(pad),
             completed: Vec::new(),
             next_steps: Vec::new(),
-            touched_files: vec!["a/b/".repeat(255) + "f.rs"; 59],
+            touched_files: vec![long_path; 55],
             open_questions: Vec::new(),
             verification: None,
             notes: None,
             git_head: None,
-            tracked_files: Vec::new(),
+            tracked_files: tracked,
             checks: Vec::new(),
             supersedes_id: None,
             supersede_latest: false,
@@ -396,46 +391,10 @@ mod tests {
         }
     }
 
-    /// Replicates the OLD sample-cursor bound (all-`f` filter hash, epoch `i64::MAX`) to prove
-    /// the reviewed flaw: equal-length base64 cursors can carry more tokens than the sample.
-    fn old_sample_cursor_bound(args: &HandoffSaveArgs) -> usize {
-        let max_id = i64::MAX.to_string();
-        let sample = encode_cursor(&CursorPayload {
-            v: 1,
-            op: "handoff".to_owned(),
-            filter_hash: "ffffffffffffffff".to_owned(),
-            snapshot: None,
-            as_of: None,
-            incarnation: None,
-            generation: None,
-            epoch: Some(i64::MAX),
-            key: max_id.clone(),
-        })
-        .unwrap();
-        let hex_headroom = 64usize.saturating_sub(count_tokens(WORST_CASE_HEX64)) * 2;
-        let mut worst = 0usize;
-        for drifted in [false, true] {
-            let env = EnvelopeOk {
-                v: WIRE_VERSION,
-                ok: true,
-                data: HandoffData {
-                    head: WORST_CASE_HEX64.to_owned(),
-                    epoch: max_id.clone(),
-                    items: vec![worst_case_handoff_item(args, &max_id, drifted)],
-                    next_cursor: Some(sample.clone()),
-                },
-                truncated: true,
-            };
-            let (_, meas) = encode_envelope_with_lf(&env).unwrap();
-            worst = worst.max(meas.tokens.saturating_add(hex_headroom));
-        }
-        worst
-    }
-
     #[test]
-    fn readability_guard_uses_proven_cursor_bound_not_one_base64_sample() {
+    fn readability_guard_rejects_handoff_crossing_max_budget_tokens() {
         // Binary-search the smallest 4-byte summary pad the guard rejects.
-        let (mut lo, mut hi) = (0usize, 512usize);
+        let (mut lo, mut hi) = (0usize, 1024usize);
         assert!(validate_handoff_readable_within_server_max(&dense_args(lo)).is_ok());
         assert!(validate_handoff_readable_within_server_max(&dense_args(hi)).is_err());
         while lo + 1 < hi {
@@ -451,14 +410,6 @@ mod tests {
         assert_eq!(err.code, ErrorCode::InvalidInput);
         let needed = err.details.unwrap().needed_tokens.unwrap();
         assert!(needed > MAX_BUDGET_TOKENS);
-        // The old single-sample bound still rated this row readable: the proven variable-cursor
-        // upper bound must close that gap (equal-length base64 differs in cl100k token counts).
-        let old_bound = old_sample_cursor_bound(&rejected);
-        assert!(
-            old_bound <= MAX_BUDGET_TOKENS,
-            "expected the old sample-cursor guard to accept this row (old bound {old_bound})"
-        );
-        // The near-limit accepted row stays accepted.
         assert!(validate_handoff_readable_within_server_max(&dense_args(lo)).is_ok());
     }
 

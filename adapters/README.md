@@ -7,8 +7,7 @@ engram error.
 | Adapter | Harness | What it does | Writes the ledger |
 | --- | --- | --- | --- |
 | `claude-code/engram-context.sh`, `pi/engram-context.ts` | Claude Code, Pi | boot block at session start (Pi also: whole handoff) | only with `ENGRAM_AUTO_INIT=on` |
-| `claude-code/engram-elr-context.py` | Claude Code | standalone portable ELR boot hook (optional `decide` reranking, zero-egress guards, verification rule, best-effort WAL telemetry) | only with `ENGRAM_AUTO_INIT=on` |
-| `claude-code/engram-elr-v2.py` (+ `engram-elr-preflight.py`, `engram_elr_common.py`) | Claude Code / CLI | portable ELR v2.0/v2.1 `ci-triage` (`engram-lens ci-slice \| decide extract`), spawn-time-only `spawn-route` (`decide route`), and concurrent `batch-preflight` (`engram boot \| decide batch-preflight` + `engram impact --blast`) | WAL `telemetry.db` only (best-effort) |
+| `claude-code/engram-elr-context.py` | Claude Code | standalone portable ELR boot hook (optional `decide rerank-engram`, zero-egress guards, verification rule) | only with `ENGRAM_AUTO_INIT=on` |
 | `claude-code/engram-handoff-start.sh` | Claude Code | whole latest handoff at session start | no |
 | `claude-code/engram-match.sh` | Claude Code | notes about the file just read or edited | no |
 | `claude-code/engram-hook.sh` | Claude Code | story leases; auto checkpoint at session end | yes |
@@ -80,10 +79,9 @@ D911/D912 fail-closed fallback, and zero external harness dependencies, use
 `adapters/claude-code/engram-elr-context.py` directly (or copy it to `~/.claude/hooks/engram-elr-context.py`):
 
 ```sh
-# 1. Build and install the ELR binaries onto PATH (~/.cargo/bin)
-cargo install --path /path/to/engram
-cargo install --path /path/to/engram-lens      # optional bounded reads/logs/PDF/HTTP probes
-cargo install --path /path/to/engram-reflex    # optional `decide` reranker
+# 1. Build and install `myelum` (and create `engram`, `engram-lens`, `decide` symlinks)
+cargo install --path crates/myelum-cli --locked
+for name in engram engram-lens decide; do ln -sf ~/.cargo/bin/myelum ~/.cargo/bin/$name; done
 
 # 2. Register a repository and build its local code index
 cd /path/to/your-repo
@@ -115,17 +113,6 @@ Wire the standalone hook in `~/.claude/settings.json`:
 - Per-repo sentinel: create `.engram/no-egress` in a repository root (`mkdir -p .engram && touch .engram/no-egress`). Any session started inside that repository or its subdirectories skips `decide`.
 - Environment opt-outs: set `DECIDE_OFFLINE=1` or `ENGRAM_RERANK_DISABLE=1` in your shell or `~/.claude/settings.json` `env` block.
 - Fail-closed guarantee: if `decide` exits non-zero, times out, returns `ok != true`, sets `stats.fallback_used: true` or `stats.error`, or returns a malformed v1 envelope, the hook emits a warning and falls back to the unpruned local `engram boot` packet.
-
-**ELR v2.0/v2.1 helpers & WAL closed-loop telemetry (`adapters/claude-code/engram-elr-v2.py`, `engram-elr-preflight.py`, `engram_elr_common.py`):**
-
-Copy or symlink all three sibling files together when installing into `~/.claude/hooks/`:
-
-- `python3 adapters/claude-code/engram-elr-v2.py ci-triage --schema failure.v1 < ci.log`: pipes through `engram-lens ci-slice --format ir | decide extract --schema failure.v1 --from-ci-slice --compact` (falling back cleanly if either optional binary is absent or offline).
-- `python3 adapters/claude-code/engram-elr-v2.py spawn-route --role api-builder --path src/lib.rs --brief "..."`: calls `decide route` strictly once at subagent/atom spawn (never mutating mid-session `tools[]`).
-- `python3 adapters/claude-code/engram-elr-v2.py batch-preflight --role api-builder --path src/lib.rs --brief "..."`: delegates to `engram-elr-preflight.py` to run `engram --read-only boot | decide batch-preflight` concurrently with `engram --read-only impact --blast` strictly at spawn time.
-- `engram telemetry outcome --event-id <ID> (--passed-first-gate | --failed-first-gate) [--terra-rounds N] [--ci-failures N] [--atom A] [--pr P]`: links review/CI outcomes to WAL telemetry events.
-- `engram telemetry summary [--kind rerank|ci_slice|extract|route|batch_preflight|visual_check|pack|preflight_diff] [--since-hours 24] [--recent 10]`: reads local token-savings and outcome-lift metrics from `<project_dir>/telemetry.db` (set `ENGRAM_TELEMETRY_DISABLE=1` to opt out of helper recording).
-- `engram --read-only preflight-diff [--base REF | --diff-file PATH|-]`: runs the deterministic anti-R18 unified-diff gate against staged/unstaged or provided diffs (exits `2` on blocking findings).
 
 ## Pi
 
@@ -226,8 +213,7 @@ It then ends with `full text: engram handoff --id <ID>`. `ENGRAM_HANDOFF_START=o
 ## File Notes and Auto Checkpoint
 
 **File notes** (`lib/engram-match.sh`): after a file is read or edited, the agent sees
-`engram memories for <path>:` with up to 8 memories anchored, scoped or checked there, then
-`[quirk]` rows when `machineQuirks` is on. Each memory revision and quirk shows once per session.
+`engram memories for <path>:` with up to 8 memories anchored or scoped there. Each memory revision shows once per session.
 Subagents share that record, and nothing is shown again after a compaction. Antigravity shows the
 notes before the next model call. `ENGRAM_MATCH=off` disables them.
 
@@ -320,7 +306,7 @@ Or add a per-project `.mcp.json`:
 }
 ```
 
-Add `--allow-write` only when you want the model to mutate the ledger/leases over MCP; omit it for
+Add `--allow-write` only when you want the model to mutate the ledger over MCP; omit it for
 read-only reviewers and scouts.
 
 ## Verification

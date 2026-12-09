@@ -76,8 +76,8 @@ fn commit_three_global_plus_scoped(
                 "requestId": request_id,
                 "message": "seed 3 global pins plus 1 scoped pin",
                 "changes": [
-                    {"type": "memory.put", "id": "P1", "kind": "invariant", "text": pad_pin(4096), "pinned": true},
-                    {"type": "memory.put", "id": "P2", "kind": "invariant", "text": pad_pin(4096), "pinned": true},
+                    {"type": "memory.put", "id": "P1", "kind": "invariant", "text": pad_pin(2000), "pinned": true},
+                    {"type": "memory.put", "id": "P2", "kind": "invariant", "text": pad_pin(2000), "pinned": true},
                     {"type": "memory.put", "id": "P3", "kind": "invariant", "text": pad_pin(p3_len), "pinned": true},
                     {"type": "memory.put", "id": "PS1", "kind": "invariant", "text": "scoped pin",
                      "pinned": true, "scopePaths": ["src/"]}
@@ -91,22 +91,22 @@ fn commit_three_global_plus_scoped(
 fn v172_admitted_global_pins_plus_scoped_pin_boot_cleanly_at_12288_bytes() {
     let (_tmp, mut app, genesis) = open_app();
 
-    // 1. Pre-v1.7.2 tight 12,288B witness without counter headroom is now rejected at commit time.
+    // 1. Tight 1,536-token witness without counter headroom is rejected at commit time.
     let (rejected, rc) = commit_three_global_plus_scoped(
         &mut app,
         &genesis,
         "17200000-0000-4000-8000-000000000003",
-        3765,
+        1813,
     );
     assert_eq!(rc, 2, "admission must reserve counter headroom: {rejected}");
     assert_eq!(rejected["error"]["code"], "pin_limit");
 
-    // 2. Headroom-fitting set (3708B third pin) is admitted and preserves `scopedOmitted: 1`.
+    // 2. Headroom-fitting set (1756B third pin) is admitted and preserves `scopedOmitted: 1`.
     let (committed, rc) = commit_three_global_plus_scoped(
         &mut app,
         &genesis,
         "17200000-0000-4000-8000-000000000004",
-        3708,
+        1756,
     );
     assert_eq!(rc, 0, "{committed}");
 
@@ -130,7 +130,7 @@ fn v172_admitted_global_pins_plus_scoped_pin_boot_cleanly_at_12288_bytes() {
         &mut app,
         json!({
             "v": 1, "op": "boot",
-            "budget": { "tokens": PIN_ADMISSION_MAX_TOKENS, "bytes": 12_000 },
+            "budget": { "tokens": PIN_ADMISSION_MAX_TOKENS - 50, "bytes": 12_000 },
             "args": {}
         }),
     );

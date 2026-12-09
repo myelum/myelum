@@ -792,10 +792,13 @@ fn v12_handoff_limits_notes_secret_at_end_and_unreadable_rejection() {
     );
 
     // 4. Unreadable checkpoint rejected on save: every individual field is <= its byte limit,
-    //    but high-token paths + items exceed MAX_BUDGET_TOKENS (32,768) for a single-item read!
-    let dense_path = "a/b/".repeat(255) + "f.rs"; // 1,024 bytes (~513 tokens each x 64 = ~32,800+ tokens!)
+    //    but combined payload exceeds MAX_BUDGET_TOKENS (32,768 tokens = 131,072 bytes) for a single-item read!
+    let dense_path = "a/b/".repeat(255) + "f.rs"; // 1,024 bytes
     assert_eq!(dense_path.len(), 1_024);
     let dense_item = "x!y@".repeat(128); // 512 bytes
+    let tracked: Vec<Value> = (0..64)
+        .map(|_| json!({"path": dense_path, "blob": format!("sha256:{}", "a".repeat(64))}))
+        .collect();
     let (unreadable, rc) = send(
         &mut disp,
         json!({
@@ -807,6 +810,7 @@ fn v12_handoff_limits_notes_secret_at_end_and_unreadable_rejection() {
                 "nextSteps": vec![dense_item.clone(); 24],
                 "openQuestions": vec![dense_item; 12],
                 "touchedFiles": vec![dense_path; 64],
+                "trackedFiles": tracked,
                 "verification": "x!y@".repeat(512),
                 "notes": "x!y@".repeat(4_096)
             }
@@ -1266,7 +1270,7 @@ fn v12_boot_retry_hints_respect_wire_floors_through_dispatcher() {
                 "expectHead": genesis2,
                 "requestId": "12000000-0000-4000-8000-000000000081",
                 "message": "token-heavy pin",
-                "changes": [{"type": "memory.put", "id": "P_TOK", "kind": "invariant", "pinned": true, "text": "!@#$%^&*()".repeat(26)}]
+                "changes": [{"type": "memory.put", "id": "P_TOK", "kind": "invariant", "pinned": true, "text": "!@#$%^&*()".repeat(40)}]
             }
         }),
     );
@@ -1294,12 +1298,17 @@ fn v12_boot_retry_hints_respect_wire_floors_through_dispatcher() {
     );
 }
 
-/// Dense near-limit handoff args (59 high-token paths + 1-token-per-byte summary knob).
+/// Near-limit handoff args crossing `MAX_BUDGET_TOKENS * 4` (131,072 bytes) with `pad` knob.
 fn dense_handoff_args(pad: usize, request_id: &str) -> Value {
+    let long_path = "a/b/".repeat(255) + "f.rs";
+    let tracked: Vec<Value> = (0..64)
+        .map(|_| json!({"path": long_path, "blob": format!("sha256:{}", "a".repeat(64))}))
+        .collect();
     json!({
         "requestId": request_id,
-        "summary": "x!y@".repeat(512 + pad),
-        "touchedFiles": vec!["a/b/".repeat(255) + "f.rs"; 59]
+        "summary": "x!y@".repeat(pad),
+        "touchedFiles": vec![long_path; 55],
+        "trackedFiles": tracked
     })
 }
 
@@ -1314,7 +1323,7 @@ fn dense_args_struct(pad: usize) -> engram::contract::requests::HandoffSaveArgs 
 #[test]
 fn v12_handoff_near_limit_resolved_paginated_row_reads_within_server_max() {
     // Find the largest accepted pad via the exported readability guard.
-    let (mut lo, mut hi) = (0usize, 512usize);
+    let (mut lo, mut hi) = (0usize, 1024usize);
     assert!(
         engram::contract::validate_handoff_readable_within_server_max(&dense_args_struct(lo))
             .is_ok()
@@ -1472,7 +1481,7 @@ fn v12_byte_pruning_keeps_rich_list_and_boot_packing_fast() {
     // must be skipped in O(1) each instead of retokenizing the full packet per candidate.
     let mut changes = Vec::new();
     for i in 0..3 {
-        changes.push(json!({"type": "memory.put", "id": format!("PIN_{i}"), "kind": "invariant", "pinned": true, "text": "a".repeat(3_400)}));
+        changes.push(json!({"type": "memory.put", "id": format!("PIN_{i}"), "kind": "invariant", "pinned": true, "text": "a".repeat(1_800)}));
     }
     for i in 0..100 {
         changes.push(json!({"type": "memory.put", "id": format!("HOT_{i:03}"), "kind": "finding", "text": "b".repeat(500)}));
@@ -1684,7 +1693,7 @@ fn v12_paged_list_retry_hints_respect_wire_floors_through_dispatcher() {
         &mut disp2,
         json!({"v": 1, "op": "handoff_save", "args": {
             "requestId": "12000000-0000-4000-8000-000000003002",
-            "summary": "!@#$%^&*()".repeat(16)
+            "summary": "!@#$%^&*()".repeat(36)
         }}),
     );
     assert_eq!(rc, 0, "{r2}");

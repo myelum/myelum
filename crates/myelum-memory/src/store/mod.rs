@@ -8,7 +8,6 @@ mod cache_graph;
 mod cache_open;
 pub mod cache_ops;
 mod cache_rows;
-mod cache_search;
 mod commit_memory;
 mod fs_locks;
 mod handoff_select;

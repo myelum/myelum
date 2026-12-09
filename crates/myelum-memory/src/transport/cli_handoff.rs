@@ -17,11 +17,11 @@ use crate::contract::{
 use crate::source::dirty::DirtyState;
 use crate::store::ProjectPaths;
 use crate::transport::cli_args::Command;
+use crate::transport::cli_io::CliHandoffSaveArgs;
 use crate::transport::cli_ops::{
     emit_domain_error, new_uuid_v4, parse_cli_handoff_checks, read_bounded_notes_file,
     read_bounded_notes_stdin, read_handoff_save_stdin, resolve_bound_paths, write_stdout,
 };
-use crate::transport::cli_values::CliHandoffSaveArgs;
 
 /// Maps `handoff`, `handoff-save`, and `handoff-resolve` subcommands into `OperationV1`.
 pub(super) fn map_handoff_cmd(command: Command) -> Result<OperationV1, DomainError> {

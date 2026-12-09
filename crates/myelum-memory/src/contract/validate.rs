@@ -1,4 +1,4 @@
-//! Strict wire request decoding and boundary validation for all 17 v1 operations.
+//! Strict wire request decoding and boundary validation for all 15 v1 operations.
 
 use std::collections::BTreeMap;
 
@@ -7,7 +7,7 @@ use crate::contract::json::{
 };
 use crate::contract::requests::{
     BootArgs, DecayArgs, IndexArgs, InspectArgs, MemorySearchArgs, OperationV1, OutlineArgs,
-    RecallArgs, RequestBudget, RequestV1,
+    RequestBudget, RequestV1,
 };
 use crate::contract::types::{
     DEFAULT_OUTLINE_LIMIT, DomainError, ErrorCode, WIRE_VERSION, limits, parse_utc_timestamp,
@@ -208,7 +208,6 @@ pub fn validate_request(mut req: RequestV1) -> Result<RequestV1, DomainError> {
         OperationV1::Boot(a) => validate_boot(a)?,
         OperationV1::MemorySearch(a) => validate_memory_search(a)?,
         OperationV1::Decay(a) => validate_decay(a)?,
-        OperationV1::Recall(a) => validate_recall(a)?,
         OperationV1::Outline(a) => validate_outline(a)?,
         OperationV1::Index(a) => validate_index(a)?,
         OperationV1::Commit(a) => validate_commit(a)?,
@@ -256,21 +255,6 @@ fn validate_decay(a: &DecayArgs) -> Result<(), DomainError> {
     }
     if let Some(t) = &a.as_of {
         parse_utc_timestamp(t, "asOf")?;
-    }
-    validate_limit(a.limit)?;
-    Ok(())
-}
-
-fn validate_recall(a: &mut RecallArgs) -> Result<(), DomainError> {
-    validate_text(&a.query, "query", limits::QUERY, false, false)?;
-    if let Some(p) = &mut a.path {
-        if let Some(trimmed) = p.strip_suffix('/')
-            && !trimmed.is_empty()
-            && !trimmed.ends_with('/')
-        {
-            *p = trimmed.to_owned();
-        }
-        validate_relative_path(p, "path")?;
     }
     validate_limit(a.limit)?;
     Ok(())

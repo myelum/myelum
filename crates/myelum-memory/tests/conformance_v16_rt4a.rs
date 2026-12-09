@@ -420,7 +420,7 @@ fn v16_match_caps_trims_and_excludes() {
         json!({"v": 1, "op": "match", "args": {"path": "src/a.rs"},
                "budget": {"tokens": tokens}})
     };
-    let (env, code) = proj.dispatch(&request(600));
+    let (env, code) = proj.dispatch(&request(300));
     assert_eq!(code, 0, "{env}");
     let shown = ids(&env["data"]).len();
     assert!((1..8).contains(&shown), "{env}");

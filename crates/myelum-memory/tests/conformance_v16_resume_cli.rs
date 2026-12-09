@@ -1,5 +1,5 @@
 //! Conformance tests for CLI ergonomics:
-//! 1. `recall --memories --story X <query>` filters memory search by story.
+//! 1. `memory-search --story X --query <query>` filters memory search by story.
 //! 2. `--read-only admin check` runs read-only checks, skips FTS5 integrity-check, and notes it.
 
 #![allow(
@@ -143,7 +143,7 @@ fn git(root: &Path, args: &[&str]) {
 }
 
 #[test]
-fn recall_memories_filters_by_story_and_repo_recall_orders_by_path() {
+fn memory_search_filters_by_story() {
     let p = Project::seeded();
 
     // `memory-search --story S1 --query <q>` filters memory_search to S1.
@@ -162,20 +162,6 @@ fn recall_memories_filters_by_story_and_repo_recall_orders_by_path() {
         .map(|i| i["id"].as_str().unwrap())
         .collect();
     assert_eq!(ids, vec!["F-S1"], "{mems}");
-
-    // Baseline repo-wide recall orders `src/a_other.rs` before `src/z_story.rs`.
-    let plain = p.ok(&["--read-only", "recall", "shared_helper"]);
-    let plain_paths: Vec<&str> = plain["data"]["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|i| i["path"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        plain_paths,
-        vec!["src/a_other.rs", "src/z_story.rs"],
-        "{plain}"
-    );
 }
 
 #[test]

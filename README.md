@@ -100,7 +100,7 @@ myelum memory remember --kind invariant --pin \
 | --- | --- | --- |
 | **Memory** | `myelum memory`, or `engram` | A SQLite ledger plus a per-worktree symbol index: pinned invariants, decisions, session handoffs, blast-radius callers (`myelum impact --blast <path>`) and a stdio MCP server. |
 | **Lens** | `myelum lens`, `myelum pack`, `myelum ci-slice` | Offline, deterministic, no ML. Tree-sitter folding that keeps call sites visible, change-aware packing (`--since <rev>`), opt-in line numbers (`--line-numbers`, new in v1.3.1) and CI failure log slicing. |
-| **Reflex** (optional) | `myelum decide` | Fast routing, reranking and extraction through OpenRouter, Gemini or any OpenAI-compatible endpoint, including keyless Ollama, `llama-server` or vLLM on loopback. |
+| **Reflex** (optional) | `myelum decide`, `myelum rerank` | Fast boot-memory reranking through OpenRouter, Gemini or any OpenAI-compatible endpoint, including keyless Ollama, `llama-server` or vLLM on loopback. |
 
 Targets stay full when the budget allows. If it is too tight, `pack` folds or clips them and says so.
 
@@ -151,7 +151,7 @@ pi mcp add myelum -- myelum memory mcp --allow-cache-refresh
 ```
 
 - **Codex:** the CLI and the MCP server are all it needs.
-- **Pi:** extensions for boot context, file notes and story leases are in [adapters/pi](adapters/pi).
+- **Pi:** extensions for boot context and file notes are in [adapters/pi](adapters/pi).
 - **Cursor:** there is no dedicated adapter. Point `.cursor/mcp.json` at the same server command, and add `--root <repo>` if it lists no tools. The project's tests do not cover this path.
 - **Antigravity and Grok Build:** plugin and hook files ship in [adapters](adapters).
 
@@ -163,10 +163,9 @@ Full setup: [adapters/README.md](adapters/README.md) and the [user guide](docs/U
 
 **Without an API key, or with `--offline`, `MYELUM_OFFLINE=1`, `DECIDE_OFFLINE=1` or a `.engram/no-egress` file, zero bytes leave your machine through `myelum`.** Your coding agent still talks to its own model provider; this guarantee covers `myelum`.
 
-Know these two things:
+Know this:
 
-- **A key already in your environment counts.** Reflex is enabled by default. When a provider key is available and nothing says offline, `preflight`, `hook preflight` and the Reflex commands call that provider. Memory, `context` and `pack` never do. To switch Reflex off, pass `--no-reflex`, set `MYELUM_NO_REFLEX=1` or set `[reflex] enabled = false`.
-- **`myelum lens http-probe <url>` is an HTTP request you type yourself.** It needs no key; the offline switches and the sentinel block it.
+- **A key already in your environment counts.** Reflex is enabled by default. When a provider key is available and nothing says offline, `preflight`, `hook preflight` and `rerank` call that provider. Memory, `context`, `pack`, `ci-slice` and `read` never do. To switch Reflex off, pass `--no-reflex`, set `MYELUM_NO_REFLEX=1` or set `[reflex] enabled = false`.
 
 Stronger guarantees when you need them:
 

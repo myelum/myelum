@@ -1,12 +1,13 @@
 //! Maps parsed `engram` subcommands and their stdin payloads into `OperationV1`.
 
 use crate::contract::{
-    BootArgs, DecayArgs, DomainError, ErrorCode, ImpactArgs, IndexArgs, MatchArgs,
-    MemorySearchArgs, MemorySetStatus, OperationV1, OutlineArgs, RecallArgs, RollbackArgs,
+    BootArgs, CommitArgs, DecayArgs, DiffArgs, DomainError, ErrorCode, HistoryArgs, ImpactArgs,
+    IndexArgs, InspectArgs, InspectKind, MatchArgs, MemorySearchArgs, MemorySetStatus, OperationV1,
+    OutlineArgs, RollbackArgs,
 };
-use crate::transport::cli_args::{CliMemStatus, Command};
-use crate::transport::cli_map_ops::{build_commit_op, map_history_and_inspect_cmd};
-use crate::transport::cli_ops::new_uuid_v4;
+use crate::transport::cli_args::{CliInspectKind, CliMemStatus, Command};
+use crate::transport::cli_handoff::map_handoff_cmd;
+use crate::transport::cli_ops::{new_uuid_v4, read_commit_changes_stdin};
 
 /// Converts one non-operator subcommand into its wire operation (reads stdin where flagged).
 pub(super) fn command_to_operation(command: Command) -> Result<OperationV1, DomainError> {
@@ -14,7 +15,6 @@ pub(super) fn command_to_operation(command: Command) -> Result<OperationV1, Doma
         Command::Boot { .. } | Command::MemorySearch(_) | Command::Decay(_) => {
             map_ledger_read_cmd(command)
         }
-        Command::Recall { .. } => map_recall_cmd(command),
         Command::Match { path, exclude } => Ok(OperationV1::Match(MatchArgs { path, exclude })),
         Command::Impact(a) => Ok(OperationV1::Impact(ImpactArgs {
             paths: a.paths,
@@ -55,73 +55,6 @@ fn map_ledger_read_cmd(command: Command) -> Result<OperationV1, DomainError> {
             "unexpected command",
         )),
     }
-}
-
-/// `recall` searches code symbols, or with `--memories` the ledger (the `memory_search` op).
-/// Without a query, `recall --path P` is the outline of P (v1.6 FR1).
-fn map_recall_cmd(command: Command) -> Result<OperationV1, DomainError> {
-    let Command::Recall {
-        query_pos,
-        query_flag,
-        path,
-        include_calls,
-        graph,
-        body,
-        limit,
-        cursor,
-        memories,
-        kind,
-    } = command
-    else {
-        return Err(DomainError::new(
-            ErrorCode::InternalError,
-            "unexpected command",
-        ));
-    };
-    let Some(query) = query_pos.or(query_flag) else {
-        if graph || body {
-            return Err(DomainError::new(
-                ErrorCode::InvalidInput,
-                "--graph and --body need a query",
-            ));
-        }
-        if let Some(path) = path {
-            return Ok(OperationV1::Outline(OutlineArgs {
-                path,
-                include_calls,
-                limit,
-                cursor,
-            }));
-        }
-        return Err(DomainError::new(
-            ErrorCode::InvalidInput,
-            "recall requires a query or --path",
-        ));
-    };
-    Ok(if memories {
-        // clap rejects `--path`, `--include-calls`, `--graph` and `--body` here, so none can be
-        // dropped silently.
-        OperationV1::MemorySearch(MemorySearchArgs {
-            query,
-            snapshot: None,
-            kind: kind.map(Into::into),
-            story: None,
-            path: None,
-            status: MemorySetStatus::Active,
-            limit,
-            cursor,
-        })
-    } else {
-        OperationV1::Recall(RecallArgs {
-            query,
-            path,
-            include_calls,
-            limit,
-            cursor,
-            graph,
-            body,
-        })
-    })
 }
 
 fn map_source_and_write_cmd(command: Command) -> Result<OperationV1, DomainError> {
@@ -168,4 +101,66 @@ fn map_source_and_write_cmd(command: Command) -> Result<OperationV1, DomainError
             "unexpected command",
         )),
     }
+}
+
+fn map_history_and_inspect_cmd(command: Command) -> Result<OperationV1, DomainError> {
+    match command {
+        Command::History {
+            snapshot,
+            limit,
+            cursor,
+        } => Ok(OperationV1::History(HistoryArgs {
+            snapshot,
+            limit,
+            cursor,
+        })),
+        Command::Diff {
+            from,
+            to,
+            limit,
+            cursor,
+        } => Ok(OperationV1::Diff(DiffArgs {
+            from,
+            to,
+            limit,
+            cursor,
+        })),
+        Command::Inspect {
+            kind,
+            id_pos,
+            id_flag,
+            snapshot,
+            verify_evidence,
+        } => {
+            let resolved_kind = match kind.unwrap_or(CliInspectKind::Memory) {
+                CliInspectKind::Memory => InspectKind::Memory,
+            };
+            Ok(OperationV1::Inspect(InspectArgs {
+                snapshot,
+                kind: resolved_kind,
+                id: id_pos.or(id_flag).unwrap_or_default(),
+                verify_evidence,
+            }))
+        }
+        other => map_handoff_cmd(other),
+    }
+}
+
+fn build_commit_op(
+    message: String,
+    expect_head: String,
+    request_id: String,
+    actor: Option<String>,
+    flags: (bool, bool),
+) -> Result<OperationV1, DomainError> {
+    let (empty, dry_run) = flags;
+    let changes = read_commit_changes_stdin(empty)?;
+    Ok(OperationV1::Commit(CommitArgs {
+        expect_head,
+        request_id,
+        message,
+        actor,
+        changes,
+        dry_run,
+    }))
 }

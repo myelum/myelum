@@ -455,10 +455,9 @@ mod tests {
         };
         assert!(pack_boot_envelope(retry).is_ok());
 
-        // Token-only overflow: dense punctuation pin overflows a 128-token cap while its
-        // measured byte need stays below the 512-byte wire floor.
+        // Token-only overflow: pin overflows a 128-token cap while staying under the 2,000-byte cap.
         let mut token_only = base_input();
-        token_only.active_memories = vec![pin_candidate("!@#$%^&*()".repeat(26))];
+        token_only.active_memories = vec![pin_candidate("!@#$%^&*()".repeat(40))];
         token_only.budget = EffectiveBudget {
             tokens: 128,
             bytes: 2_000,
@@ -611,7 +610,7 @@ mod tests {
     #[test]
     fn hint_cap_1536_tokens_degrades_oversize_rich_hint_even_under_max_budget() {
         let t0 = 1_795_700_000;
-        let dense_summary = "a!b@".repeat(1_024); // 4,096 B, >2,000 tokens
+        let dense_summary = "a!b@".repeat(1_600); // 6,400 B -> >1,536 bytes/4 tokens, <12,288 B
         let encoded = pack_boot_envelope(BootPackInput {
             snapshot: "a".repeat(64),
             as_of_secs: t0,
@@ -855,9 +854,9 @@ mod tests {
             c
         };
 
-        let p1 = make_global("P1", 4_096);
-        let p2 = make_global("P2", 4_096);
-        let p3 = make_global("P3", 3_765);
+        let p1 = make_global("P1", 2_000);
+        let p2 = make_global("P2", 2_000);
+        let p3 = make_global("P3", 1_813);
         let mut scoped_pin = pin_candidate("Scoped pin note".to_owned());
         scoped_pin.id = "PS1".to_owned();
         scoped_pin.scoped = true;
@@ -881,7 +880,7 @@ mod tests {
             })
             .collect();
         let over = check_pin_admission(&v15_pins).unwrap_err();
-        assert!(over.bytes > PIN_ADMISSION_MAX_BYTES);
+        assert!(over.tokens > PIN_ADMISSION_MAX_TOKENS);
 
         let mut input = base_input();
         input.active_memories = vec![p1, p2, p3, scoped_pin];
@@ -893,22 +892,24 @@ mod tests {
             bytes: PIN_ADMISSION_MAX_BYTES,
         };
         let encoded = pack_boot_envelope(input.clone()).expect("legacy pins must fit boot");
-        assert_eq!(encoded.len(), PIN_ADMISSION_MAX_BYTES - 1);
+        let degraded_bytes = PIN_ADMISSION_MAX_TOKENS * 4 - 1;
+        assert_eq!(encoded.len(), degraded_bytes);
         assert!(count_tokens(&encoded) <= PIN_ADMISSION_MAX_TOKENS);
         let parsed: serde_json::Value = serde_json::from_str(&encoded).unwrap();
         assert_eq!(parsed["truncated"], true, "{parsed}");
         assert_eq!(parsed["data"]["hot"].as_array().unwrap().len(), 3);
         assert!(parsed["data"].get("scopedOmitted").is_none());
 
-        // 1 byte below the degraded floor: error hint reports the exact 12,287-byte degraded floor.
+        // 1 token below the degraded floor: error hint reports the exact degraded floor.
         input.budget = EffectiveBudget {
-            tokens: PIN_ADMISSION_MAX_TOKENS,
-            bytes: PIN_ADMISSION_MAX_BYTES - 2,
+            tokens: PIN_ADMISSION_MAX_TOKENS - 1,
+            bytes: PIN_ADMISSION_MAX_BYTES,
         };
         let err = pack_boot_envelope(input.clone()).unwrap_err();
         assert_eq!(err.code, ErrorCode::PinsOverBudget);
         let details = err.details.expect("retry details");
-        assert_eq!(details.needed_bytes, Some(PIN_ADMISSION_MAX_BYTES - 1));
+        assert_eq!(details.needed_tokens, Some(PIN_ADMISSION_MAX_TOKENS));
+        assert_eq!(details.needed_bytes, Some(degraded_bytes));
         input.budget = EffectiveBudget {
             tokens: details.needed_tokens.unwrap(),
             bytes: details.needed_bytes.unwrap(),
@@ -1106,9 +1107,7 @@ mod tests {
     }
 
     fn ref_count_tokens(s: &str) -> usize {
-        static REF_BPE: std::sync::LazyLock<tiktoken_rs::CoreBPE> =
-            std::sync::LazyLock::new(|| tiktoken_rs::cl100k_base().expect("ref cl100k"));
-        REF_BPE.encode_ordinary(s).len()
+        s.len().div_ceil(4)
     }
 
     fn ref_fit_boot(data: &BootData, truncated: bool, budget: EffectiveBudget) -> Option<String> {
@@ -1176,7 +1175,7 @@ mod tests {
         fallbacks
     }
 
-    /// Verbatim reference naive O(N^2) boot packer using `tiktoken_rs::cl100k_base()` directly
+    /// Verbatim reference naive O(N^2) boot packer using `bytes/4` directly
     /// to prove byte-for-byte equivalence of the optimized incremental packer.
     fn reference_naive_pack_boot(input: BootPackInput) -> Result<String, DomainError> {
         let as_of = format_utc_timestamp(input.as_of_secs);

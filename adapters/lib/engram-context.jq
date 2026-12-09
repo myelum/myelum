@@ -99,8 +99,8 @@ def ready:
   end;
 
 def commands:
-  "Engram CLI: engram recall <symbol> | engram outline --path P | engram memory-search --query Q"
-  + " | engram resume --story ID | engram remember --kind finding|decision|invariant --title T --text X"
+  "Engram CLI: engram outline --path P | engram memory-search --query Q"
+  + " | engram remember --kind finding|decision|invariant --title T --text X"
   + " | engram handoff-save --summary S --next-step N";
 
 .truncated as $truncated

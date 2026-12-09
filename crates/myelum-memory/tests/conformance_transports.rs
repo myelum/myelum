@@ -208,8 +208,9 @@ fn golden_cli_and_mcp_yield_byte_identical_envelopes_and_enforce_capabilities() 
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names.len(), 9);
+    assert_eq!(names.len(), 8);
     assert!(names.contains(&"engram_boot"));
+    assert!(!names.contains(&"engram_recall"));
     assert!(!names.contains(&"engram_resume"));
     assert!(!names.contains(&"engram_brief"));
     assert!(names.contains(&"engram_handoff"));
@@ -267,7 +268,7 @@ fn golden_cli_and_mcp_yield_byte_identical_envelopes_and_enforce_capabilities() 
         .iter()
         .map(|t| t["name"].as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(names_c.len(), 10);
+    assert_eq!(names_c.len(), 9);
     assert!(names_c.contains(&"engram_index".to_owned()));
     assert!(!names_c.contains(&"engram_commit".to_owned()));
     assert!(!names_c.contains(&"engram_handoff_save".to_owned()));
@@ -290,7 +291,7 @@ fn golden_cli_and_mcp_yield_byte_identical_envelopes_and_enforce_capabilities() 
         .map(|t| t["name"].as_str().unwrap().to_owned())
         .collect();
     all_w.sort();
-    assert_eq!(all_w.len(), 12);
+    assert_eq!(all_w.len(), 11);
     assert!(all_w.contains(&"engram_commit".to_owned()));
     assert!(all_w.contains(&"engram_handoff_save".to_owned()));
     assert!(!all_w.contains(&"engram_index".to_owned()));
@@ -461,15 +462,6 @@ fn cli_ergonomics_flags_and_error_hints() {
         out["data"]["items"][0]["signature"],
         "pub fn greet<'a>(name: &'a str) -> Result<String, ()>"
     );
-
-    let (rec, rc) = run_cli(
-        &root,
-        &data,
-        &["recall", "--query", "greet", "--path", "src/lib.rs"],
-        None,
-    );
-    assert_eq!(rc, 0, "{rec}");
-    assert_eq!(rec["data"]["items"][0]["name"], "greet");
 
     let (ms, rc) = run_cli(&root, &data, &["memory-search", "--query", "Result"], None);
     assert_eq!(rc, 0, "{ms}");

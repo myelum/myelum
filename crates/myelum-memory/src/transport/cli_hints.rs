@@ -18,8 +18,6 @@ use crate::transport::cli_ops::{emit_domain_error, write_stdout};
 pub(super) const OUTLINE_PATH_HINT: &str =
     "paths are relative to the repository root; new files need engram admin index --all";
 
-const BARE_RECALL_HINT: &str =
-    "recall needs a query (engram recall <symbol>) or a file (engram recall --path <file>)";
 const MEMORY_SEARCH_HINT: &str = "memory-search needs --query <text>";
 const FALLBACK_MESSAGE: &str = "invalid CLI arguments";
 const MAX_PARSE_LINES: usize = 12;
@@ -64,7 +62,6 @@ pub(super) fn missing_arg_hint(err: &clap::Error) -> Option<&'static str> {
     let usage = err.get(ContextKind::Usage)?.to_string();
     let command = usage.lines().next()?.split_whitespace().nth(2)?;
     match command {
-        "recall" => Some(BARE_RECALL_HINT),
         "memory-search" => Some(MEMORY_SEARCH_HINT),
         _ => None,
     }
@@ -279,9 +276,11 @@ mod tests {
     #[test]
     fn missing_arg_hint_matches_the_bare_search_verbs() {
         for (argv, want) in [
-            (&["engram", "recall"][..], BARE_RECALL_HINT),
-            (&["engram", "memory-search"], MEMORY_SEARCH_HINT),
-            (&["engram", "--read-only", "recall"], BARE_RECALL_HINT),
+            (&["engram", "memory-search"][..], MEMORY_SEARCH_HINT),
+            (
+                &["engram", "--read-only", "memory-search"],
+                MEMORY_SEARCH_HINT,
+            ),
         ] {
             let err = Cli::try_parse_from(argv).expect_err("must fail");
             assert_eq!(missing_arg_hint(&err), Some(want), "{argv:?}");
@@ -387,16 +386,16 @@ mod tests {
             tokens: 4096,
             bytes: 512,
         };
-        let (fitted, hint) = fit_parse_message(&message, Some(BARE_RECALL_HINT), budget);
-        assert_eq!(hint, Some(BARE_RECALL_HINT));
+        let (fitted, hint) = fit_parse_message(&message, Some(MEMORY_SEARCH_HINT), budget);
+        assert_eq!(hint, Some(MEMORY_SEARCH_HINT));
         assert!(fitted.ends_with('…'), "{fitted}");
         assert!(fits(measure_parse_envelope(&fitted, hint), budget));
         // A budget too small for skeleton+hint drops the hint but keeps cut clap text.
         let tiny = EffectiveBudget {
             tokens: 128,
-            bytes: 150,
+            bytes: 120,
         };
-        let (fitted, hint) = fit_parse_message(&message, Some(BARE_RECALL_HINT), tiny);
+        let (fitted, hint) = fit_parse_message(&message, Some(MEMORY_SEARCH_HINT), tiny);
         assert_eq!(hint, None);
         assert!(fits(measure_parse_envelope(&fitted, None), tiny));
         // Token-bound budgets shrink the message too.

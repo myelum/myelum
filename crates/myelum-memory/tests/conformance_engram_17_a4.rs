@@ -178,14 +178,16 @@ fn seed_read_families(cli: &Cli) -> String {
         ]),
     );
 
-    // A second commit supplies two long-ID diff rows (one row plus its cursor exceeds 512 bytes).
+    // A second commit supplies three long-ID diff rows so neither all rows nor 1 row + cursor fit 512 bytes.
     cli.commit(
         "17000000-0000-4000-8000-0000000000a4",
         json!([
             {"type": "memory.put", "id": format!("D{}", "a".repeat(63)),
              "kind": "finding", "text": "diff row one"},
             {"type": "memory.put", "id": format!("D{}", "b".repeat(63)),
-             "kind": "finding", "text": "diff row two"}
+             "kind": "finding", "text": "diff row two"},
+            {"type": "memory.put", "id": format!("D{}", "c".repeat(63)),
+             "kind": "finding", "text": "diff row three"}
         ]),
     );
     long_path
@@ -219,11 +221,6 @@ fn read_family_retry_hints_converge_at_the_offered_pair() {
                 "M-LONG".into(),
             ],
             true,
-        ),
-        (
-            "recall",
-            vec!["recall".into(), "retry_hint_target".into()],
-            false,
         ),
         ("outline", vec!["outline".into(), long_path.clone()], false),
         ("impact", vec!["impact".into(), long_path.clone()], true),

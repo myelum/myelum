@@ -3,9 +3,9 @@
 use serde::Deserialize;
 
 use crate::contract::budget::BudgetProfile;
-use crate::contract::requests_v16::{HandoffResolveArgs, ImpactArgs, MatchArgs};
 use crate::contract::types::{
-    EvidenceRef, InspectKind, MemoryKind, MemorySetStatus, VerificationStatus,
+    DomainError, ErrorCode, EvidenceRef, InspectKind, MemoryKind, MemorySetStatus,
+    VerificationStatus,
 };
 use crate::contract::types_v16::MemoryOutcome;
 
@@ -31,7 +31,6 @@ pub enum OperationV1 {
     Boot(BootArgs),
     MemorySearch(MemorySearchArgs),
     Decay(DecayArgs),
-    Recall(RecallArgs),
     Outline(OutlineArgs),
     Index(IndexArgs),
     Commit(CommitArgs),
@@ -107,24 +106,6 @@ pub struct DecayArgs {
     pub kind: Option<MemoryKind>,
     pub limit: Option<usize>,
     pub cursor: Option<String>,
-}
-
-/// Arguments for `recall`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct RecallArgs {
-    pub query: String,
-    pub path: Option<String>,
-    #[serde(default)]
-    pub include_calls: bool,
-    pub limit: Option<usize>,
-    pub cursor: Option<String>,
-    /// Attach a bounded 1-hop graph (callers, siblings, tests) to each hit (RT1).
-    #[serde(default)]
-    pub graph: bool,
-    /// Attach the verified, capped and secret-screened source body to each hit (RT1).
-    #[serde(default)]
-    pub body: bool,
 }
 
 /// Arguments for `outline`.
@@ -262,6 +243,65 @@ pub struct InspectArgs {
     pub verify_evidence: bool,
 }
 
-pub use crate::contract::requests_session::{
-    CheckOutcome, HandoffArgs, HandoffCheck, HandoffSaveArgs, TrackedFileRef,
+pub use crate::contract::requests_ops::{
+    CheckOutcome, HandoffArgs, HandoffCheck, HandoffResolveArgs, HandoffSaveArgs, ImpactArgs,
+    MAX_IMPACT_PATHS, MAX_MATCH_EXCLUDE, MatchArgs, TrackedFileRef,
 };
+
+macro_rules! operation_table {
+    ($( $variant:ident($args:ty) => $name:literal; )+) => {
+        impl OperationV1 {
+            /// Canonical wire name of the operation.
+            #[must_use]
+            pub const fn op_name(&self) -> &'static str {
+                match self {
+                    $(Self::$variant(_) => $name,)+
+                }
+            }
+
+            /// Decodes one canonical operation name and its `args` through the same declaration.
+            pub(crate) fn decode_named(
+                op_name: &str,
+                sv: serde_json::Value,
+            ) -> Result<Self, DomainError> {
+                match op_name {
+                    $($name => Ok(Self::$variant(parse_args::<$args>(sv, $name)?)),)+
+                    _ => Err(DomainError::new(
+                        ErrorCode::InvalidInput,
+                        "unknown operation name",
+                    )),
+                }
+            }
+        }
+
+        fn parse_args<T: serde::de::DeserializeOwned>(
+            sv: serde_json::Value,
+            op_name: &str,
+        ) -> Result<T, DomainError> {
+            serde_json::from_value(sv).map_err(|_| {
+                DomainError::new(
+                    ErrorCode::InvalidInput,
+                    format!("invalid or unknown fields in {op_name} args"),
+                )
+            })
+        }
+    };
+}
+
+operation_table! {
+    Boot(BootArgs) => "boot";
+    MemorySearch(MemorySearchArgs) => "memory_search";
+    Decay(DecayArgs) => "decay";
+    Outline(OutlineArgs) => "outline";
+    Index(IndexArgs) => "index";
+    Commit(CommitArgs) => "commit";
+    Rollback(RollbackArgs) => "rollback";
+    History(HistoryArgs) => "history";
+    Diff(DiffArgs) => "diff";
+    Inspect(InspectArgs) => "inspect";
+    Handoff(HandoffArgs) => "handoff";
+    HandoffSave(Box<HandoffSaveArgs>) => "handoff_save";
+    HandoffResolve(HandoffResolveArgs) => "handoff_resolve";
+    Match(MatchArgs) => "match";
+    Impact(ImpactArgs) => "impact";
+}

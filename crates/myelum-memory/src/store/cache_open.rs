@@ -20,12 +20,6 @@ use crate::store::{
     ensure_private_dir, open_private_file_create, verify_db_and_sidecars, verify_private_path,
 };
 
-// Test seam: how long each `open_existing` on this thread takes, standing in for a slow
-// filesystem so the deadline-clock test does not depend on the one under `TMPDIR`.
-#[cfg(test)]
-thread_local!(pub(crate) static TEST_OPEN_DELAY: std::cell::Cell<Duration> =
-    const { std::cell::Cell::new(Duration::ZERO) });
-
 /// Outcome of opening or rebuilding a worktree cache without disturbing live readers/writers.
 pub enum CacheOpenResult {
     Ready(WorktreeCache),
@@ -76,8 +70,6 @@ impl WorktreeCache {
         require_existing_sidecars: bool,
         close_deadline: Option<Instant>,
     ) -> Result<CacheOpenResult, DomainError> {
-        #[cfg(test)]
-        std::thread::sleep(TEST_OPEN_DELAY.get());
         let Some(parent) = db_path.parent() else {
             return Ok(CacheOpenResult::NeedsRebuild);
         };
@@ -136,8 +128,8 @@ impl WorktreeCache {
         Self::rebuild_quiesced_inner(db_path, project_id, root_id, false)
     }
 
-    /// Acquires exclusive `cache.lock` after a query-time `Corrupt` error, verifies table/FTS
-    /// health (`integrity_check` + `symbols` + `symbols_fts`), and rebuilds only if damaged.
+    /// Acquires exclusive `cache.lock` after a query-time `Corrupt` error, verifies table
+    /// health (`quick_check` + `symbols` + `call_sites`), and rebuilds only if damaged.
     pub fn rebuild_if_corrupt_quiesced(
         db_path: &Path,
         project_id: &str,
@@ -254,13 +246,7 @@ fn verify_cache_tables_healthy(conn: &Connection) -> bool {
             r.get::<_, i64>(0)
         })
         .is_ok();
-    let fts_ok = conn
-        .execute(
-            "INSERT INTO symbol_fts(symbol_fts, rank) VALUES('integrity-check', 1)",
-            [],
-        )
-        .is_ok();
-    sym_ok && call_ok && fts_ok
+    sym_ok && call_ok
 }
 
 /// Why an open-and-check attempt stopped short of a ready handle.

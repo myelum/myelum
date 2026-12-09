@@ -1,9 +1,8 @@
 //! Conformance tests for Engram v1.6.2:
 //! 1. Pin-budget telemetry in `status` (`pinnedCount`, `pinnedTokens`, `bootBudgetTokens`,
 //!    >50% hint) and one-shot `engram unpin --id <ID>` CLI shorthand.
-//! 2. L2 ergonomics: cold auto-index on `recall`, `--read-only` hint without cache write,
-//!    directory-prefix `recall --path <dir>`, and `status` L2 readiness (`indexedFiles`,
-//!    `cacheStale`).
+//! 2. L2 ergonomics: `--read-only` outline hint without cache write and `status` L2 readiness
+//!    (`indexedFiles`, `cacheStale`).
 //! 3. Binary version reports package version.
 
 #![allow(
@@ -18,7 +17,7 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use tempfile::TempDir;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -182,10 +181,9 @@ fn v162_pin_budget_telemetry_and_unpin_shorthand() {
 }
 
 #[test]
-fn v162_l2_auto_index_dir_prefix_and_status_readiness() {
+fn v162_l2_outline_hint_and_status_readiness() {
     let p = Project::new_git();
 
-    // Populate a multi-crate tree with >4 files (exceeding old 4-file bounded discovery cap).
     let files = [
         (
             "crates/alpha/src/a1.rs",
@@ -218,29 +216,7 @@ fn v162_l2_auto_index_dir_prefix_and_status_readiness() {
     assert_eq!(st_cold["data"]["indexedFiles"], 0, "{st_cold}");
     assert_eq!(st_cold["data"]["cacheStale"], true, "{st_cold}");
 
-    // 2. `--read-only recall` (global and directory-prefix) never creates cache.db and returns an indexHint.
-    let ro_rec = p.ok(&["--read-only", "recall", "beta_target"]);
-    assert_eq!(ro_rec["data"]["items"], json!([]), "{ro_rec}");
-    assert!(
-        ro_rec["data"]["indexHint"]
-            .as_str()
-            .is_some_and(|h| h.contains("index")),
-        "read-only cold recall must include indexHint: {ro_rec}"
-    );
-    let ro_dir = p.ok(&[
-        "--read-only",
-        "recall",
-        "handle_event",
-        "--path",
-        "crates/beta",
-    ]);
-    assert_eq!(ro_dir["data"]["items"], json!([]), "{ro_dir}");
-    assert!(
-        ro_dir["data"]["indexHint"]
-            .as_str()
-            .is_some_and(|h| h.contains("index")),
-        "read-only cold dir recall must include indexHint: {ro_dir}"
-    );
+    // 2. `--read-only outline` never creates cache.db and returns an indexHint.
     let ro_out = p.ok(&["--read-only", "outline", "crates/beta/src/sub/b1.rs"]);
     assert_eq!(
         ro_out["data"]["items"][0]["name"], "handle_event",
@@ -255,44 +231,7 @@ fn v162_l2_auto_index_dir_prefix_and_status_readiness() {
     let st_still_cold = p.ok(&["--read-only", "status"]);
     assert_eq!(st_still_cold["data"]["indexedFiles"], 0, "{st_still_cold}");
 
-    // 3. Normal `recall` on cold cache auto-indexes and finds `beta_target` on the FIRST call!
-    let rec = p.ok(&["recall", "beta_target"]);
-    let items = rec["data"]["items"].as_array().unwrap();
-    assert_eq!(
-        items.len(),
-        1,
-        "cold auto-index must find beta_target: {rec}"
-    );
-    assert_eq!(items[0]["path"], "crates/beta/src/sub/b1.rs");
-    assert_eq!(items[0]["name"], "beta_target");
-
-    // 4. Directory prefix `recall --path crates/beta` (and trailing slash `crates/beta/`)
-    //    matches ONLY `crates/beta/...`, excluding `crates/alpha` and `crates/beta_extra`!
-    for dir_arg in ["crates/beta", "crates/beta/"] {
-        let dir_rec = p.ok(&["recall", "handle_event", "--path", dir_arg]);
-        let dir_items = dir_rec["data"]["items"].as_array().unwrap();
-        assert_eq!(
-            dir_items.len(),
-            1,
-            "dir prefix {dir_arg} must match only crates/beta: {dir_rec}"
-        );
-        assert_eq!(dir_items[0]["path"], "crates/beta/src/sub/b1.rs");
-    }
-
-    // 5. Editing a file inside `crates/beta` is immediately visible to `recall --path crates/beta`
-    //    without manually running `engram index`.
-    fs::write(
-        p.repo.path().join("crates/beta/src/sub/b1.rs"),
-        "pub fn handle_event() {}\npub fn beta_target() {}\npub fn freshly_added_beta_fn() {}\n",
-    )
-    .unwrap();
-    let fresh = p.ok(&["recall", "freshly_added_beta_fn", "--path", "crates/beta"]);
-    assert_eq!(
-        fresh["data"]["items"][0]["name"], "freshly_added_beta_fn",
-        "dir-prefix recall must auto-refresh edited file: {fresh}"
-    );
-
-    // 6. Full index warms `status` (`indexedFiles >= 9`, `cacheStale: false`), and a new git commit
+    // 3. Full index warms `status` (`indexedFiles >= 9`, `cacheStale: false`), and a new git commit
     //    flips `cacheStale` back to `true`.
     p.ok(&["admin", "index", "--all"]);
     let st_warm = p.ok(&["status"]);

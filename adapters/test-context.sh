@@ -82,7 +82,7 @@ test_packet_and_hostile_text() {
   [[ "$ctx" == *"Latest handoff "*"Summary:"*"    Halfway through the adapter."* ]] \
     || fail "handoff missing"
   [[ "$ctx" == *"    - Write the tests"* ]] || fail "next step missing"
-  [[ "$(tail -n 1 <<<"$ctx")" == "Engram CLI: engram recall <symbol>"* ]] || fail "CLI line"
+  [[ "$(tail -n 1 <<<"$ctx")" == "Engram CLI: engram outline --path P"* ]] || fail "CLI line"
   ((${#out} < 10240)) || fail "block over 10 KB"
   # Hostile text: every stored line stays indented; nothing starts a line as a heading or JSON.
   while IFS= read -r line; do

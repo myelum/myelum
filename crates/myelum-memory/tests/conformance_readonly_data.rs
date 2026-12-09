@@ -134,13 +134,12 @@ fn first_memory_id(root: &Path, data: &Path) -> String {
 }
 
 fn read_commands(memory_id: &str) -> Vec<Vec<String>> {
-    let cmds: [&[&str]; 7] = [
+    let cmds: [&[&str]; 6] = [
         &["status"],
         &["boot"],
         &["memory-search", "lantern"],
         &["handoff"],
         &["inspect", "--kind", "memory", "--id", memory_id],
-        &["recall", "lantern_probe"],
         &["outline", "src/lib.rs"],
     ];
     cmds.iter()
@@ -334,46 +333,50 @@ fn remove_cache_sidecars(data: &Path) {
     }
 }
 
-/// Freezes the data dir and runs `--read-only recall`, as a sandboxed agent does after a write.
-fn assert_sandboxed_recall(fx: &Fixture, after: &str) {
+/// Freezes the data dir and runs `--read-only status` + `--read-only outline` after a cache write.
+fn assert_sandboxed_cache_read(fx: &Fixture, after: &str) {
     let _frozen = Frozen::new(&fx.data);
+    let (st, rc) = run_cli(&fx.root, &fx.data, &["--read-only", "status"]);
+    assert_eq!(rc, 0, "read-only status failed after `{after}`: {st}");
+    assert_eq!(
+        st["data"]["indexedFiles"], 1,
+        "read-only status missed cached file after `{after}`: {st}"
+    );
     let (v, rc) = run_cli(
         &fx.root,
         &fx.data,
-        &["--read-only", "recall", "lantern_probe"],
+        &["--read-only", "outline", "src/lib.rs"],
     );
-    assert_eq!(rc, 0, "read-only recall failed after `{after}`: {v}");
+    assert_eq!(rc, 0, "read-only outline failed after `{after}`: {v}");
     assert_eq!(
         v["data"]["items"][0]["name"], "lantern_probe",
-        "read-only recall found nothing after `{after}`: {v}"
+        "read-only outline found nothing after `{after}`: {v}"
     );
 }
 
 #[test]
-fn read_only_recall_works_right_after_each_writable_cache_command() {
+fn read_only_cache_works_right_after_each_writable_cache_command() {
     let fx = fixture();
     // The fixture ends with a writable `index`. No read-only open on the writable directory
-    // happens between a writable command and the sandboxed recall.
-    assert_sandboxed_recall(&fx, "index");
-    let writes: [&[&str]; 5] = [
+    // happens between a writable command and the sandboxed read.
+    assert_sandboxed_cache_read(&fx, "index");
+    let writes: [&[&str]; 3] = [
         &["index", "--all"],
         &["index", "--path", "src/lib.rs"],
-        &["recall", "lantern_probe"],
-        &["recall", "lantern_probe", "--path", "src/lib.rs"],
         &["outline", "src/lib.rs"],
     ];
     for args in writes {
         let (v, rc) = run_cli(&fx.root, &fx.data, args);
         assert_eq!(rc, 0, "{args:?}: {v}");
-        assert_sandboxed_recall(&fx, &args.join(" "));
+        assert_sandboxed_cache_read(&fx, &args.join(" "));
     }
 
     // A writable command that has to create the cache from nothing.
-    for first in [&["recall", "lantern_probe"][..], &["index"][..]] {
+    for first in [&["outline", "src/lib.rs"][..], &["index"][..]] {
         fs::remove_dir_all(worktree_cache_db(&fx.data).parent().unwrap()).unwrap();
         let (v, rc) = run_cli(&fx.root, &fx.data, first);
         assert_eq!(rc, 0, "{first:?}: {v}");
-        assert_sandboxed_recall(&fx, &format!("cache created by {first:?}"));
+        assert_sandboxed_cache_read(&fx, &format!("cache created by {first:?}"));
     }
 
     // A writable command that has to replace a damaged cache.
@@ -386,45 +389,39 @@ fn read_only_recall_works_right_after_each_writable_cache_command() {
         let mode = fs::metadata(path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600, "{name}");
     }
-    assert_sandboxed_recall(&fx, "rebuild of a damaged cache");
+    assert_sandboxed_cache_read(&fx, "rebuild of a damaged cache");
 }
 
 #[test]
-fn read_only_recall_reports_an_unreadable_cache_instead_of_an_empty_success() {
+fn read_only_cache_reports_unreadable_without_creating_files_while_outline_still_works() {
     let fx = fixture();
     // As a writer killed between closing the cache and restoring the sidecars would leave it.
     remove_cache_sidecars(&fx.data);
     let before = tree(&fx.data);
     {
         let _frozen = Frozen::new(&fx.data);
-        // Without --read-only the CLI falls back to read-only and must say the same.
-        for args in [
-            &["--read-only", "recall", "lantern_probe"][..],
-            &["recall", "lantern_probe"][..],
-        ] {
-            let (v, rc) = run_cli(&fx.root, &fx.data, args);
-            assert_ne!(rc, 0, "unreadable cache returned success: {v}");
-            assert_eq!(v["error"]["code"], "io_error", "{v}");
-            let msg = v["error"]["message"].as_str().unwrap();
-            assert!(
-                msg.contains("cache.db") && msg.contains("engram index"),
-                "{v}"
-            );
-        }
-        // Path-scoped reads need no cache: they still answer from the live file.
-        for args in [
-            &["--read-only", "outline", "src/lib.rs"][..],
-            &[
-                "--read-only",
-                "recall",
-                "lantern_probe",
-                "--path",
-                "src/lib.rs",
-            ][..],
-        ] {
-            let (v, rc) = run_cli(&fx.root, &fx.data, args);
-            assert_eq!(rc, 0, "{args:?}: {v}");
-            assert_eq!(v["data"]["items"][0]["name"], "lantern_probe", "{v}");
+        // Path-scoped outline needs no cache: it still answers from the live file without writes.
+        let (v, rc) = run_cli(
+            &fx.root,
+            &fx.data,
+            &["--read-only", "outline", "src/lib.rs"],
+        );
+        assert_eq!(rc, 0, "{v}");
+        assert_eq!(v["data"]["items"][0]["name"], "lantern_probe", "{v}");
+
+        // Direct read-only cache open reports Unreadable instead of silently succeeding.
+        let cache_db = worktree_cache_db(&fx.data);
+        let opened =
+            engram::store::cache::WorktreeCache::open_existing(&cache_db, "any", "any", true)
+                .unwrap();
+        match opened {
+            engram::store::cache::CacheOpenResult::Unreadable(err) => {
+                assert!(
+                    err.message.contains("cache.db") && err.message.contains("engram index"),
+                    "{err:?}"
+                );
+            }
+            _ => panic!("expected Unreadable cache when WAL sidecars are missing"),
         }
     }
     assert_eq!(before, tree(&fx.data), "read-only runs created files");
@@ -432,19 +429,20 @@ fn read_only_recall_reports_an_unreadable_cache_instead_of_an_empty_success() {
     // The advised command repairs it.
     let (v, rc) = run_cli(&fx.root, &fx.data, &["index"]);
     assert_eq!(rc, 0, "{v}");
-    assert_sandboxed_recall(&fx, "index after missing sidecars");
+    assert_sandboxed_cache_read(&fx, "index after missing sidecars");
 
     // Read-only mode never bypasses a missing lifecycle lock, and says so.
     fs::remove_file(worktree_cache_db(&fx.data).with_file_name("cache.lock")).unwrap();
     let _frozen = Frozen::new(&fx.data);
-    let (v, rc) = run_cli(
-        &fx.root,
-        &fx.data,
-        &["--read-only", "recall", "lantern_probe"],
-    );
-    assert_ne!(rc, 0, "unreadable cache returned success: {v}");
-    let msg = v["error"]["message"].as_str().unwrap();
-    assert!(msg.contains("cache.lock"), "{v}");
+    let cache_db = worktree_cache_db(&fx.data);
+    let opened =
+        engram::store::cache::WorktreeCache::open_existing(&cache_db, "any", "any", true).unwrap();
+    match opened {
+        engram::store::cache::CacheOpenResult::Unreadable(err) => {
+            assert!(err.message.contains("cache.lock"), "{err:?}");
+        }
+        _ => panic!("expected Unreadable cache when cache.lock is missing"),
+    }
 }
 
 #[test]

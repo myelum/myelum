@@ -149,7 +149,7 @@ fn v16_replay_recorded_cli_mistakes() {
             .iter()
             .map(|v| v.as_str().expect("argv string"))
             .collect();
-        if argv.first() == Some(&"stories") {
+        if matches!(argv.first(), Some(&"stories" | &"recall")) {
             continue;
         }
         let mut run = p.run(&argv);
@@ -172,7 +172,7 @@ fn v16_replay_recorded_cli_mistakes() {
         count += 1;
     }
     assert_eq!(
-        count, 17,
+        count, 11,
         "fixture must hold every surviving recorded mistake"
     );
 }
@@ -180,26 +180,11 @@ fn v16_replay_recorded_cli_mistakes() {
 #[test]
 fn v16_hidden_forms_and_aliases_are_byte_identical() {
     let p = seeded_project();
-    // `recall --path P` without a query is the outline of P; with a query it stays recall.
-    let outline = p.assert_same(
-        &["outline", "--path", "src/lib.rs"],
-        &["recall", "--path", "src/lib.rs"],
-    );
-    assert_eq!(outline.code, Some(0), "{outline:?}");
-    let recall = p.assert_same(
-        &["recall", "--query", "answer", "--path", "src/lib.rs"],
-        &["recall", "--path", "src/lib.rs", "answer"],
-    );
-    assert_eq!(recall.code, Some(0), "{recall:?}");
     // Hidden `--file` alias and positional `inspect`.
     for (legacy, alias) in [
         (
             &["outline", "--path", "src/lib.rs"][..],
             &["outline", "--file", "src/lib.rs"][..],
-        ),
-        (
-            &["recall", "--path", "src/lib.rs", "answer"],
-            &["recall", "--file", "src/lib.rs", "answer"],
         ),
         (
             &["inspect", "--kind", "memory", "--id", "UPD-0"][..],
@@ -210,20 +195,10 @@ fn v16_hidden_forms_and_aliases_are_byte_identical() {
         assert_eq!(run.code, Some(0), "{alias:?}: {run:?}");
     }
     // Hidden spellings stay out of help.
-    for args in [&["outline", "--help"][..], &["recall", "--help"]] {
-        let help = p.run(args);
-        assert_eq!(help.code, Some(0), "{help:?}");
-        assert!(!help.stdout.contains("--file"), "{args:?}: {help:?}");
-        assert!(!help.stdout.contains("--story"), "{args:?}: {help:?}");
-    }
-    // The visible `--path` prose stays exactly as 1.5 rendered it.
-    let recall_help = p.run(&["recall", "--help"]);
-    assert!(
-        recall_help
-            .stdout
-            .contains("Restrict recall to one root-relative file path\n"),
-        "{recall_help:?}"
-    );
+    let help = p.run(&["outline", "--help"]);
+    assert_eq!(help.code, Some(0), "{help:?}");
+    assert!(!help.stdout.contains("--file"), "{help:?}");
+    assert!(!help.stdout.contains("--story"), "{help:?}");
     let top = p.run(&["--help"]);
     assert!(!top.stdout.contains("stories"), "{top:?}");
 }
@@ -306,14 +281,17 @@ fn v16_parse_error_envelope_fits_argv_budget() {
         assert!(msg.ends_with('…'), "{args:?}: no cut marker: {msg}");
     }
     // The hint survives when it fits inside the same budget.
-    let run = p.run(&["--budget-bytes", "512", "recall"]);
+    let run = p.run(&["--budget-bytes", "512", "memory-search"]);
     assert_eq!(run.code, Some(2), "{run:?}");
     assert!(
         run.stdout.len() <= 512,
         "envelope {} bytes",
         run.stdout.len()
     );
-    assert!(run.stdout.contains("recall needs a query"), "{run:?}");
+    assert!(
+        run.stdout.contains("memory-search needs --query"),
+        "{run:?}"
+    );
     // The argv token budget caps the envelope too.
     let run = p.run(&["--budget", "128", "boot", &long]);
     assert_eq!(run.code, Some(2), "{run:?}");

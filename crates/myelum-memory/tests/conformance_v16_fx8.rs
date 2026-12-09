@@ -1,6 +1,5 @@
-//! FX8 conformance: `handoff save --auto` replays its receipt on retry, a relaxed recall retry
-//! never drops an unfinished literal page that can be followed, and `init` refuses a root that is
-//! not valid UTF-8.
+//! FX8 conformance: `handoff save --auto` replays its receipt on retry, and `init` refuses a
+//! root that is not valid UTF-8.
 
 #![allow(
     clippy::unwrap_used,
@@ -9,7 +8,6 @@
     reason = "integration test helpers may panic on failure"
 )]
 
-use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -153,42 +151,6 @@ fn v16_fx8_auto_save_replay_requires_the_same_caller_arguments() {
     assert!(other.contains("\"skipped\":\"clean\""), "{other}");
     let rich = auto_save(&sb, ID_RICH, &[]);
     assert!(rich.contains("\"skipped\":\"clean\""), "{rich}");
-}
-
-/// `count` functions whose names all carry the two query words and the same token count.
-fn alpha_beta_functions(first: usize, count: usize) -> String {
-    (first..first + count).fold(String::new(), |mut text, n| {
-        writeln!(text, "pub fn alpha_beta_{n:02}() {{}}").unwrap();
-        text
-    })
-}
-
-#[test]
-fn v16_fx8_relaxed_recall_keeps_the_cursor_of_an_all_stale_literal_page() {
-    let sb = Sandbox::new("proj");
-    // 70 hits exceed the 64-candidate page, and `a.rs` ranks before `b.rs`.
-    sb.write("src/a.rs", &alpha_beta_functions(10, 70));
-    sb.write("src/b.rs", &alpha_beta_functions(90, 2));
-    sb.ok(&["init"]);
-    sb.ok(&["admin", "index", "--all"]);
-    let stale = alpha_beta_functions(10, 70) + "// edited after indexing\n";
-    sb.write("src/a.rs", &stale);
-
-    let first = sb.json(&["--read-only", "recall", "alpha beta"]);
-    assert_eq!(first["data"]["items"], serde_json::json!([]), "{first}");
-    let cursor = first["data"]["nextCursor"]
-        .as_str()
-        .unwrap_or_else(|| panic!("literal continuation lost: {first}"));
-    assert!(first["data"]["relaxed"].is_null(), "{first}");
-
-    let second = sb.ok(&["--read-only", "recall", "alpha beta", "--cursor", cursor]);
-    let names: Vec<&str> = second["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|hit| hit["name"].as_str().unwrap())
-        .collect();
-    assert_eq!(names, ["alpha_beta_90", "alpha_beta_91"], "{second}");
 }
 
 #[cfg(target_os = "linux")]

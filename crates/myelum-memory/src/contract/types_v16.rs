@@ -1,4 +1,4 @@
-//! Additive v1.6 wire contract types: outcomes, predicates, handoff tiers, and project settings.
+//! Additive v1.6 wire contract types: outcomes, stored predicates, and handoff tiers.
 
 use serde::{Deserialize, Serialize};
 
@@ -83,21 +83,6 @@ impl PredicateKind {
             Self::PathExists => "path_exists",
             Self::PathAbsent => "path_absent",
             Self::LiteralAbsent => "literal_absent",
-        }
-    }
-
-    /// Parses a canonical wire string into `PredicateKind`.
-    pub fn parse_str(s: &str) -> Result<Self, DomainError> {
-        match s {
-            "symbol_exists" => Ok(Self::SymbolExists),
-            "symbol_absent" => Ok(Self::SymbolAbsent),
-            "path_exists" => Ok(Self::PathExists),
-            "path_absent" => Ok(Self::PathAbsent),
-            "literal_absent" => Ok(Self::LiteralAbsent),
-            _ => Err(DomainError::new(
-                ErrorCode::InvalidInput,
-                "invalid predicate type",
-            )),
         }
     }
 }

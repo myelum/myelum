@@ -1,37 +1,24 @@
-//! Incremental O(N) `boot.data.hot` packer with exact `cl100k_base` chunk-boundary accounting.
+//! Incremental O(N) `boot.data.hot` packer with exact `bytes/4` token accounting.
 //!
-//! Each compact serialized `BootHotItem` starts with `{"id":"` (whose first pre-tokenizer chunk
-//! is `{"`, bytes `0..2`) and ends with a punctuation chunk ending in `}`. Every chunk strictly
-//! between `{"` and that trailing punctuation chunk is invariant when concatenated into
-//! `,"hot":[...],"ready":[`, so each ordinary candidate is serialized and tokenized at most once.
+//! Each ordinary candidate is serialized at most once and accepted in strict greedy priority order
+//! whenever the resulting byte length satisfies both `cur_bytes <= budget.bytes` and
+//! `cur_bytes.div_ceil(4) <= budget.tokens`.
 
 use crate::contract::{
     BootData, BootHotItem, DomainError, EffectiveBudget, EnvelopeMeasurement, EnvelopeOk,
-    ErrorCode, WIRE_VERSION, cl100k, count_tokens, encode_envelope_if_fits,
-    encode_envelope_with_lf,
+    ErrorCode, WIRE_VERSION, count_tokens, encode_envelope_if_fits, encode_envelope_with_lf,
 };
 use crate::core::boot::PackState;
 
 const HOT_EMPTY_MARKER: &str = ",\"hot\":[],\"ready\":[";
 const HOT_OPEN_PREFIX: &str = ",\"hot\":[";
-const PREFIX_TAIL: &str = "\":[";
-const SUFFIX_HEAD: &str = "],\"";
 /// Shortest possible serialized `BootHotItem`: `{"id":"","kind":"file","text":"","heat":0}` (42 B).
 const MIN_HOT_ITEM_BYTES: usize = 42;
-/// Provable cl100k lower bound for `bridge_tokens (>=1) + mid_tokens (>=11) + close_tokens (>=1)`
-/// of any `BootHotItem` (6 disjoint alpha/num chunks + 5 punct runs + 2 boundary joins).
-const MIN_HOT_ITEM_TOKEN_DELTA: usize = 13;
-
-struct CachedHotItem {
-    json: String,
-    /// Cached `(mid_tokens, tail_start)` computed lazily once the item passes the byte pre-check.
-    split: Option<Option<(usize, usize)>>,
-}
 
 /// Per-request cache of serialized `ordinary` hot items reused across Pass 1 (`truncated: false`)
-/// and Pass 2 (`truncated: true`) so no candidate is serialized or tokenized twice.
+/// and Pass 2 (`truncated: true`) so no candidate is serialized twice.
 pub(crate) struct PreparedHotCache {
-    entries: Vec<Option<CachedHotItem>>,
+    entries: Vec<Option<String>>,
 }
 
 impl PreparedHotCache {
@@ -41,18 +28,18 @@ impl PreparedHotCache {
         Self { entries }
     }
 
-    fn take_entry(&mut self, idx: usize) -> Option<CachedHotItem> {
+    fn take_entry(&mut self, idx: usize) -> Option<String> {
         self.entries.get_mut(idx)?.take()
     }
 
-    fn store_entry(&mut self, idx: usize, entry: CachedHotItem) {
+    fn store_entry(&mut self, idx: usize, json: String) {
         if let Some(slot) = self.entries.get_mut(idx) {
-            *slot = Some(entry);
+            *slot = Some(json);
         }
     }
 
     fn json_at(&self, idx: usize) -> Option<&str> {
-        self.entries.get(idx)?.as_ref().map(|e| e.json.as_str())
+        self.entries.get(idx)?.as_deref()
     }
 
     #[cfg(test)]
@@ -64,7 +51,7 @@ impl PreparedHotCache {
     fn retained_bytes(&self) -> usize {
         self.entries
             .iter()
-            .filter_map(|e| e.as_ref().map(|c| c.json.len()))
+            .filter_map(|e| e.as_ref().map(String::len))
             .sum()
     }
 }
@@ -72,8 +59,6 @@ impl PreparedHotCache {
 struct ShellSplit {
     shell: String,
     hot_open_end: usize,
-    prefix_tokens: usize,
-    suffix_tokens: usize,
 }
 
 fn prepare_shell(data: &mut BootData, truncated: bool) -> Result<Option<ShellSplit>, DomainError> {
@@ -93,103 +78,49 @@ fn prepare_shell(data: &mut BootData, truncated: bool) -> Result<Option<ShellSpl
         return Ok(None);
     };
     let hot_open_end = marker_pos + HOT_OPEN_PREFIX.len();
-    let Some(prefix_body) = shell.get(..hot_open_end.saturating_sub(PREFIX_TAIL.len())) else {
-        return Ok(None);
-    };
-    let Some(suffix_body) = shell.get(hot_open_end + SUFFIX_HEAD.len()..) else {
-        return Ok(None);
-    };
-    if shell.get(hot_open_end - PREFIX_TAIL.len()..hot_open_end) != Some(PREFIX_TAIL)
-        || shell.get(hot_open_end..hot_open_end + SUFFIX_HEAD.len()) != Some(SUFFIX_HEAD)
-    {
-        return Ok(None);
-    }
-    let prefix_tokens = count_tokens(prefix_body);
-    let suffix_tokens = count_tokens(suffix_body);
     Ok(Some(ShellSplit {
         shell,
         hot_open_end,
-        prefix_tokens,
-        suffix_tokens,
     }))
 }
 
 struct IncrementalHot {
     cur_bytes: usize,
-    cur_mid_tokens: usize,
-    cur_tail: String,
     hot_count: usize,
-    suffix_tokens: usize,
     pin_jsons: Vec<String>,
 }
 
 impl IncrementalHot {
-    fn from_shell_and_pins(
-        shell: &ShellSplit,
-        pins: &[BootHotItem],
-    ) -> Result<Option<Self>, DomainError> {
+    fn from_shell_and_pins(shell: &ShellSplit, pins: &[BootHotItem]) -> Result<Self, DomainError> {
         let mut st = Self {
             cur_bytes: shell.shell.len(),
-            cur_mid_tokens: shell.prefix_tokens,
-            cur_tail: PREFIX_TAIL.to_owned(),
             hot_count: 0,
-            suffix_tokens: shell.suffix_tokens,
             pin_jsons: Vec::with_capacity(pins.len()),
         };
         for pin in pins {
             let json = serde_json::to_string(pin).map_err(|_| {
                 DomainError::new(ErrorCode::InternalError, "boot pin encode failed")
             })?;
-            let Some((mid_tokens, tail_start)) = cl100k::split_json_object_tokens(&json) else {
-                return Ok(None);
-            };
-            let Some(tail) = json.get(tail_start..) else {
-                return Ok(None);
-            };
-            let sep = if st.hot_count > 0 { ",{\"" } else { "{\"" };
             st.cur_bytes += json.len() + usize::from(st.hot_count > 0);
-            st.cur_mid_tokens += cl100k::count_joined(&st.cur_tail, sep) + mid_tokens;
-            st.cur_tail.clear();
-            st.cur_tail.push_str(tail);
             st.hot_count += 1;
             st.pin_jsons.push(json);
         }
-        Ok(Some(st))
+        Ok(st)
     }
 
     fn cannot_fit_any_more(&self, budget: EffectiveBudget) -> bool {
         let sep_byte = usize::from(self.hot_count > 0);
-        self.cur_bytes.saturating_add(MIN_HOT_ITEM_BYTES + sep_byte) > budget.bytes
-            || self
-                .cur_mid_tokens
-                .saturating_add(self.suffix_tokens)
-                .saturating_add(MIN_HOT_ITEM_TOKEN_DELTA)
-                > budget.tokens
+        let min_bytes = self.cur_bytes.saturating_add(MIN_HOT_ITEM_BYTES + sep_byte);
+        min_bytes > budget.bytes || min_bytes.div_ceil(4) > budget.tokens
     }
 
-    fn try_accept(
-        &mut self,
-        json_len: usize,
-        mid_tokens: usize,
-        tail: &str,
-        budget: EffectiveBudget,
-    ) -> bool {
+    fn try_accept(&mut self, json_len: usize, budget: EffectiveBudget) -> bool {
         let added_bytes = json_len + usize::from(self.hot_count > 0);
-        if self.cur_bytes.saturating_add(added_bytes) > budget.bytes {
+        let cand_bytes = self.cur_bytes.saturating_add(added_bytes);
+        if cand_bytes > budget.bytes || cand_bytes.div_ceil(4) > budget.tokens {
             return false;
         }
-        let sep = if self.hot_count > 0 { ",{\"" } else { "{\"" };
-        let bridge_tokens = cl100k::count_joined(&self.cur_tail, sep);
-        let close_tokens = cl100k::count_joined(tail, SUFFIX_HEAD);
-        let cand_tokens =
-            self.cur_mid_tokens + bridge_tokens + mid_tokens + close_tokens + self.suffix_tokens;
-        if cand_tokens > budget.tokens {
-            return false;
-        }
-        self.cur_bytes += added_bytes;
-        self.cur_mid_tokens += bridge_tokens + mid_tokens;
-        self.cur_tail.clear();
-        self.cur_tail.push_str(tail);
+        self.cur_bytes = cand_bytes;
         self.hot_count += 1;
         true
     }
@@ -219,18 +150,13 @@ impl IncrementalHot {
         }
         out.push_str(shell.shell.get(shell.hot_open_end..)?);
         debug_assert_eq!(out.len(), self.cur_bytes);
-        debug_assert_eq!(
-            count_tokens(&out),
-            self.cur_mid_tokens
-                + cl100k::count_joined(&self.cur_tail, SUFFIX_HEAD)
-                + self.suffix_tokens
-        );
+        debug_assert_eq!(count_tokens(&out), self.cur_bytes.div_ceil(4));
         Some(out)
     }
 }
 
 /// Packs ranked `ordinary` hot items in strict greedy priority order using exact incremental
-/// `cl100k_base` token accounting. Returns early when `early_exit_on_truncate` is set and any
+/// `bytes/4` token accounting. Returns early when `early_exit_on_truncate` is set and any
 /// candidate fails to fit.
 pub(crate) fn pack_ordinary_hot(
     st: &mut PackState,
@@ -244,9 +170,7 @@ pub(crate) fn pack_ordinary_hot(
     let Some(shell) = prepare_shell(&mut st.data, st.truncated)? else {
         return pack_ordinary_fallback(st, ordinary, early_exit_on_truncate);
     };
-    let Some(mut inc) = IncrementalHot::from_shell_and_pins(&shell, &st.data.hot)? else {
-        return pack_ordinary_fallback(st, ordinary, early_exit_on_truncate);
-    };
+    let mut inc = IncrementalHot::from_shell_and_pins(&shell, &st.data.hot)?;
 
     let mut accepted = Vec::new();
     for (idx, item) in ordinary.iter().enumerate() {
@@ -262,49 +186,27 @@ pub(crate) fn pack_ordinary_hot(
             .saturating_add(item.id.len())
             .saturating_add(item.text.len())
             .saturating_add(sep_byte);
-        let mut entry = if let Some(existing) = cache.take_entry(idx) {
+        let min_total = inc.cur_bytes.saturating_add(min_item_bytes);
+        let json = if let Some(existing) = cache.take_entry(idx) {
             existing
-        } else if inc.cur_bytes.saturating_add(min_item_bytes) > st.budget.bytes {
+        } else if min_total > st.budget.bytes || min_total.div_ceil(4) > st.budget.tokens {
             st.truncated = true;
             if early_exit_on_truncate {
                 return Ok(());
             }
             continue;
         } else {
-            let json = serde_json::to_string(item).map_err(|_| {
+            serde_json::to_string(item).map_err(|_| {
                 DomainError::new(ErrorCode::InternalError, "boot item encode failed")
-            })?;
-            CachedHotItem { json, split: None }
+            })?
         };
-        let json_len = entry.json.len();
-        let added_bytes = json_len + sep_byte;
-        if inc.cur_bytes.saturating_add(added_bytes) > st.budget.bytes {
-            st.truncated = true;
-            if early_exit_on_truncate {
-                cache.store_entry(idx, entry);
-                return Ok(());
-            }
-            // Final pass: release rejected candidate immediately rather than retaining it.
-            continue;
-        }
-        let split = *entry
-            .split
-            .get_or_insert_with(|| cl100k::split_json_object_tokens(&entry.json));
-        let Some((mid_tokens, tail_start)) = split else {
-            apply_accepted(st, &shell, &inc, &accepted, ordinary, cache)?;
-            return pack_ordinary_fallback(st, &ordinary[idx..], early_exit_on_truncate);
-        };
-        let Some(tail) = entry.json.get(tail_start..) else {
-            apply_accepted(st, &shell, &inc, &accepted, ordinary, cache)?;
-            return pack_ordinary_fallback(st, &ordinary[idx..], early_exit_on_truncate);
-        };
-        if inc.try_accept(json_len, mid_tokens, tail, st.budget) {
-            cache.store_entry(idx, entry);
+        if inc.try_accept(json.len(), st.budget) {
+            cache.store_entry(idx, json);
             accepted.push(idx);
         } else {
             st.truncated = true;
             if early_exit_on_truncate {
-                cache.store_entry(idx, entry);
+                cache.store_entry(idx, json);
                 return Ok(());
             }
             // Final pass: drop rejected candidate so cache memory stays within output budget.
@@ -480,9 +382,9 @@ mod tests {
         let mut ordinary = Vec::with_capacity(66);
         ordinary.push(make_item("FIT-FIRST", "small first entry".to_owned()));
         for i in 0..64 {
-            // ~520 bytes (well under 16 KiB byte cap) but >256 cl100k tokens so rejection
+            // ~1,280 bytes (well under 16 KiB byte cap) but >256 bytes/4 tokens so rejection
             // happens strictly on the token branch (`inc.try_accept == false`).
-            ordinary.push(make_item(&format!("TOK-{i:03}"), "a!b@c#d$".repeat(64)));
+            ordinary.push(make_item(&format!("TOK-{i:03}"), "a!b@c#d$".repeat(160)));
         }
         ordinary.push(make_item("FIT-LAST", "ok".to_owned()));
 
@@ -553,16 +455,6 @@ mod tests {
                 "kind {kind:?} serialized to {} bytes < floor {}",
                 json.len(),
                 MIN_HOT_ITEM_BYTES
-            );
-            let (mid_tokens, tail_start) = cl100k::split_json_object_tokens(&json).unwrap();
-            let tail = &json[tail_start..];
-            let bridge = cl100k::count_joined(PREFIX_TAIL, "{\"");
-            let close = cl100k::count_joined(tail, SUFFIX_HEAD);
-            assert!(
-                bridge + mid_tokens + close >= MIN_HOT_ITEM_TOKEN_DELTA,
-                "kind {kind:?} token delta {} < floor {}",
-                bridge + mid_tokens + close,
-                MIN_HOT_ITEM_TOKEN_DELTA
             );
         }
     }

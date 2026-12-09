@@ -1,5 +1,5 @@
-//! Engram v1.6 FD10 conformance tests: cache format 5 (`files.path_parts`, `file_path_fts`
-//! with insert/update/delete triggers, `symbols.span_hash`, and `cache_meta.full_index_at`).
+//! Engram v1.6 FD10 conformance tests: cache format 6 (`files.path_parts`, FTS-free schema,
+//! `symbols.span_hash`, and `cache_meta.full_index_at`).
 
 #![allow(
     clippy::unwrap_used,
@@ -56,7 +56,7 @@ fn expected_span_hash(lines: &[&str]) -> String {
 }
 
 #[test]
-fn v16_cache_v5_path_parts_and_span_hash() {
+fn v16_cache_v6_path_parts_and_span_hash() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().join("proj");
     let data = tmp.path().join("data");
@@ -83,13 +83,13 @@ fn v16_cache_v5_path_parts_and_span_hash() {
     assert_eq!(rc, 0, "{idx_v}");
     assert_eq!(idx_v["data"]["indexed"], 2);
 
-    // 1. Format version 5 and full_index_at nullable column in cache_meta.
+    // 1. Format version 6 and full_index_at nullable column in cache_meta.
     let conn = Connection::open(&paths.cache_db).unwrap();
     let user_ver: i32 = conn
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(CACHE_FORMAT_VERSION, 5);
-    assert_eq!(user_ver, 5, "cache.db must be format version 5");
+    assert_eq!(CACHE_FORMAT_VERSION, 6);
+    assert_eq!(user_ver, 6, "cache.db must be format version 6");
 
     let (project_id, fmt_ver, full_index_at): (String, i32, Option<i64>) = conn
         .query_row(
@@ -98,10 +98,10 @@ fn v16_cache_v5_path_parts_and_span_hash() {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .unwrap();
-    assert_eq!(fmt_ver, 5);
+    assert_eq!(fmt_ver, 6);
     assert_eq!(full_index_at, None);
 
-    // 2. files.path_parts populated (lowercased, deduplicated, space-joined) and indexed in file_path_fts.
+    // 2. files.path_parts populated (lowercased, deduplicated, space-joined); no FTS virtual tables.
     let loader_parts: String = conn
         .query_row(
             "SELECT path_parts FROM files WHERE path_key = ?1",
@@ -120,14 +120,14 @@ fn v16_cache_v5_path_parts_and_span_hash() {
         .unwrap();
     assert_eq!(auth_parts, "src auth service rs");
 
-    let matched_loader: String = conn
+    let fts_tables: i64 = conn
         .query_row(
-            "SELECT f.path_key FROM file_path_fts JOIN files f ON f.file_id = file_path_fts.rowid WHERE file_path_fts MATCH ?1",
-            params!["\"sheet\" \"loader\""],
+            "SELECT COUNT(*) FROM sqlite_schema WHERE name IN ('file_path_fts', 'symbol_fts')",
+            [],
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(matched_loader, "src/sheet/tokenCache-loader_v2.rs");
+    assert_eq!(fts_tables, 0, "cache.db v6 must not create FTS5 tables");
 
     // 3. symbols.span_hash populated for LF and CRLF files with exact SHA-256 domain preimage.
     let load_sheet_hash: Option<String> = conn
@@ -157,16 +157,9 @@ fn v16_cache_v5_path_parts_and_span_hash() {
         Some(expected_span_hash(&["pub fn verify_token() -> bool {", "    true", "}"]).as_str()),
         "CRLF source lines must hash identically to LF"
     );
-
-    // 4. file_path_fts triggers stay in sync across update & delete and pass FTS5 integrity-check.
-    conn.execute(
-        "INSERT INTO file_path_fts(file_path_fts, rank) VALUES('integrity-check', 1)",
-        [],
-    )
-    .unwrap();
     drop(conn);
 
-    // Re-publish existing file with updated content and verify triggers keep FTS healthy.
+    // 4. Re-publish existing file via outline and verify span_hash updates cleanly.
     fs::write(
         canon.join("src/auth/auth_service.rs"),
         "pub fn verify_token() -> bool {\n    false\n}\n",
@@ -174,7 +167,7 @@ fn v16_cache_v5_path_parts_and_span_hash() {
     .unwrap();
     let (reidx, rc) = send(
         &mut disp,
-        json!({"v": 1, "op": "recall", "args": {"query": "verify_token", "path": "src/auth/auth_service.rs"}}),
+        json!({"v": 1, "op": "outline", "args": {"path": "src/auth/auth_service.rs"}}),
     );
     assert_eq!(rc, 0, "{reidx}");
 
@@ -191,46 +184,13 @@ fn v16_cache_v5_path_parts_and_span_hash() {
         Some(expected_span_hash(&["pub fn verify_token() -> bool {", "    false", "}"]).as_str())
     );
 
-    // Update and delete triggers on files keep file_path_fts consistent.
+    // 5. Legacy v5 cache.db cleanly rebuilds to v6 without disturbing ledger.
     conn.execute(
-        "UPDATE files SET path_parts = 'custom renamed token' WHERE path_key = ?1",
-        params!["src/auth/auth_service.rs"],
-    )
-    .unwrap();
-    let renamed_hits: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM file_path_fts WHERE file_path_fts MATCH '\"renamed\"'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(renamed_hits, 1);
-    conn.execute(
-        "DELETE FROM files WHERE path_key = ?1",
-        params!["src/auth/auth_service.rs"],
-    )
-    .unwrap();
-    let after_del_hits: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM file_path_fts WHERE file_path_fts MATCH '\"renamed\"'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(after_del_hits, 0);
-    conn.execute(
-        "INSERT INTO file_path_fts(file_path_fts, rank) VALUES('integrity-check', 1)",
+        "UPDATE cache_meta SET format_version = 5 WHERE singleton = 1",
         [],
     )
     .unwrap();
-
-    // 5. Legacy v4 cache.db cleanly rebuilds to v5 without disturbing ledger.
-    conn.execute(
-        "UPDATE cache_meta SET format_version = 4 WHERE singleton = 1",
-        [],
-    )
-    .unwrap();
-    conn.pragma_update(None, "user_version", 4).unwrap();
+    conn.pragma_update(None, "user_version", 5).unwrap();
     drop(conn);
     drop(disp);
 
@@ -244,7 +204,7 @@ fn v16_cache_v5_path_parts_and_span_hash() {
             .unwrap()
         {
             CacheOpenResult::Ready(c) => c,
-            _ => panic!("expected ready v5 cache after rebuild"),
+            _ => panic!("expected ready v6 cache after rebuild"),
         };
     let meta = cache.read_meta().unwrap();
     assert_eq!(meta.project_id, project_id);

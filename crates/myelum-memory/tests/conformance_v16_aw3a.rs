@@ -261,10 +261,12 @@ fn v16_memory_pin_rejects_missing_archived_draft_and_over_limit() {
     let mut agent = proj.agent();
     let mut draft = put("DEC-DRAFT", false);
     draft["draft"] = json!(true);
+    let mut filler = put("INV-FILL", true);
+    filler["text"] = json!("x!y@".repeat(750));
     let mut big = put("DEC-BIG", false);
-    // Inside the 4,096-byte text limit, far over the 1,536-token pin admission limit.
-    big["text"] = json!("x!y@".repeat(1000));
-    proj.commit_ok(&mut agent, &[draft, big, put("DEC-OLD", false)]);
+    // Together with INV-FILL (~3,000 B), pinning DEC-BIG (~3,500 B) exceeds the 1,536-token pin limit.
+    big["text"] = json!("x!y@".repeat(875));
+    proj.commit_ok(&mut agent, &[draft, filler, big, put("DEC-OLD", false)]);
     proj.commit_ok(&mut agent, &[on("archive", "DEC-OLD")]);
 
     let before = proj.dump();

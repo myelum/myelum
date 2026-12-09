@@ -1,7 +1,7 @@
 //! In-process concurrent `myelum preflight`.
 //!
 //! Executes `myelum-memory` `boot` + `impact --blast` in strict read-only mode
-//! concurrently with `myelum-reflex` `batch-preflight` (or instant zero-socket
+//! concurrently with `myelum-reflex` `rerank-engram` (or instant zero-socket
 //! deterministic local fallback when offline, `--no-reflex`, `.engram/no-egress`,
 //! or air-gapped `--no-default-features`).
 
@@ -30,32 +30,20 @@ use crate::preflight_reflex::{reflex_error_output, reflex_stage_from_rerank};
 #[derive(Debug, Parser)]
 #[command(
     name = "myelum preflight",
-    about = "Concurrent in-process boot + impact --blast + batch-preflight"
+    about = "Concurrent in-process boot + impact --blast + reflex memory rerank"
 )]
 struct PreflightArgs {
     /// Explicit registered project root (defaults to current working directory)
     #[arg(long)]
     root: Option<PathBuf>,
 
-    /// Task or atom brief text for routing and memory reranking
+    /// Task or atom brief text for memory reranking
     #[arg(long, default_value = "")]
     brief: String,
 
-    /// Target file or crate paths for impact --blast and route risk detection (repeatable)
+    /// Target file or crate paths for impact --blast (repeatable)
     #[arg(long = "path")]
     paths: Vec<String>,
-
-    /// Optional role name or alias (e.g. api-builder, reviewer, scout)
-    #[arg(long)]
-    role: Option<String>,
-
-    /// Optional requested starting tier (`low`, `medium`, `high`, `xhigh`)
-    #[arg(long)]
-    tier: Option<String>,
-
-    /// Optional explicit context label (e.g. `cross`, `plan`)
-    #[arg(long)]
-    context: Option<String>,
 
     /// Token budget for `boot` (defaults to config.default_budget_tokens)
     #[arg(long)]
@@ -204,8 +192,6 @@ fn run_memory_and_reflex(
         let reflex_res = run_reflex_stage(&ReflexStageRequest {
             boot_value: &boot_value,
             brief: &args.brief,
-            role: args.role.as_deref(),
-            context: args.context.as_deref(),
             paths: &args.paths,
             target_root,
             ctx,

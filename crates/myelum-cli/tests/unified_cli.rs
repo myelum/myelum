@@ -1986,3 +1986,35 @@ fn airgapped_build_blocks_lens_http_and_compat_http_probe() {
         "air-gapped --no-default-features build MUST NOT dial network via lens http-probe"
     );
 }
+
+#[test]
+fn preflight_rejects_removed_tier_role_and_context_flags() {
+    let tmp = TempDir::new().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    let data_dir = make_data_dir(&tmp);
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    init_git_repo(&repo);
+    assert!(
+        run_myelum(&repo, &data_dir, &["admin", "init"])
+            .status
+            .success()
+    );
+
+    for bad_flag in [
+        &["--offline", "preflight", "--tier", "low"][..],
+        &["--offline", "preflight", "--role", "api-builder"][..],
+        &["--offline", "preflight", "--context", "plan"][..],
+    ] {
+        let out = run_myelum(&repo, &data_dir, bad_flag);
+        assert!(
+            !out.status.success(),
+            "preflight must reject removed flag {bad_flag:?}, but exited 0: stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("unexpected argument"),
+            "expected clap unexpected argument error for {bad_flag:?}, got stderr={stderr}"
+        );
+    }
+}

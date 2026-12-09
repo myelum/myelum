@@ -133,17 +133,14 @@ fn v11_cache_v3_normalized_call_sites_pagination_and_v2_auto_rebuild() {
     assert_eq!(rc, 0, "{idx_v}");
     assert_eq!(idx_v["data"]["indexed"], 4);
 
-    // Inspect raw cache.db: v4 schema, declarations ONLY in `symbols`/`symbol_fts`, calls ONLY in `call_sites`!
+    // Inspect raw cache.db: v6 FTS-free schema, declarations ONLY in `symbols`, calls ONLY in `call_sites`!
     {
         let conn = Connection::open(&paths.cache_db).unwrap();
         let ver: i32 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
         assert_eq!(ver, CACHE_FORMAT_VERSION);
-        assert_eq!(
-            ver, 5,
-            "v1.6 adds file_path_fts, symbols.span_hash and full_index_at (cache format 5)"
-        );
+        assert_eq!(ver, 6, "cache.db format version 6 drops cache FTS5 tables");
         let decl_calls: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM symbols WHERE kind = 'call'",
@@ -162,18 +159,18 @@ fn v11_cache_v3_normalized_call_sites_pagination_and_v2_auto_rebuild() {
         assert!(call_count >= 8, "expected >=8 call_sites, got {call_count}");
     }
 
-    // `recall` with includeCalls:false returns ONLY declarations.
+    // `outline` with includeCalls:false returns ONLY declarations.
     let (decl_only, rc) = send(
         &mut disp,
-        json!({"v":1,"op":"recall","args":{"query":"compute_token_0","includeCalls":false}}),
+        json!({"v":1,"op":"outline","args":{"path":"src/mod_0.rs","includeCalls":false}}),
     );
     assert_eq!(rc, 0, "{decl_only}");
     let decl_items = decl_only["data"]["items"].as_array().unwrap();
-    assert_eq!(decl_items.len(), 4);
+    assert_eq!(decl_items.len(), 3);
     assert_eq!(decl_items[0]["kind"], "fn");
 
-    // `recall` with includeCalls:true returns exact decls + exact calls
-    // and paginates deterministically with limit=2 across both tables with zero duplicates!
+    // `outline` with includeCalls:true returns decls + calls and paginates deterministically
+    // with limit=2 across both tables with zero duplicates!
     let mut cursor: Option<String> = None;
     let mut seen_locs: BTreeSet<(String, String, u64)> = BTreeSet::new();
     let mut saw_decl = false;
@@ -182,15 +179,15 @@ fn v11_cache_v3_normalized_call_sites_pagination_and_v2_auto_rebuild() {
     loop {
         pages += 1;
         assert!(pages <= 20, "pagination loop did not terminate");
-        let mut args = json!({"query":"compute_token_0","includeCalls":true,"limit":2});
+        let mut args = json!({"path":"src/mod_0.rs","includeCalls":true,"limit":2});
         if let Some(c) = &cursor {
             args["cursor"] = json!(c);
         }
-        let (page, rc) = send(&mut disp, json!({"v":1,"op":"recall","args":args}));
+        let (page, rc) = send(&mut disp, json!({"v":1,"op":"outline","args":args}));
         assert_eq!(rc, 0, "{page}");
         for item in page["data"]["items"].as_array().unwrap() {
             let loc = (
-                item["path"].as_str().unwrap().to_owned(),
+                item["name"].as_str().unwrap().to_owned(),
                 item["kind"].as_str().unwrap().to_owned(),
                 item["firstLine"].as_u64().unwrap(),
             );
@@ -215,20 +212,12 @@ fn v11_cache_v3_normalized_call_sites_pagination_and_v2_auto_rebuild() {
     );
     assert_eq!(
         seen_locs.len(),
-        8,
-        "expected 4 decls + 4 calls, got {}",
+        5,
+        "expected 3 decls + 2 calls in src/mod_0.rs, got {}",
         seen_locs.len()
     );
 
-    // Non-exact call recall (`compute_token_helper` matches `compute_token_helper_v2` calls)!
-    let (nonexact_calls, rc) = send(
-        &mut disp,
-        json!({"v":1,"op":"recall","args":{"query":"compute_token_helper","includeCalls":true,"limit":10}}),
-    );
-    assert_eq!(rc, 0, "{nonexact_calls}");
-    assert_eq!(nonexact_calls["data"]["items"].as_array().unwrap().len(), 4);
-
-    // Verify query_nonexact_calls uses indexed ordered scan without TEMP B-TREE sort!
+    // Verify call_sites ordered scan uses indexes without TEMP B-TREE sort!
     {
         let conn = Connection::open(&paths.cache_db).unwrap();
         let mut stmt = conn
@@ -252,16 +241,16 @@ fn v11_cache_v3_normalized_call_sites_pagination_and_v2_auto_rebuild() {
         );
     }
 
-    // Simulate legacy v3 cache.db -> index automatically rebuilds to v4 without disturbing ledger!
+    // Simulate legacy v5 cache.db -> index automatically rebuilds to v6 without disturbing ledger!
     drop(disp);
     {
         let conn = Connection::open(&paths.cache_db).unwrap();
         conn.execute(
-            "UPDATE cache_meta SET format_version = 3 WHERE singleton = 1",
+            "UPDATE cache_meta SET format_version = 5 WHERE singleton = 1",
             [],
         )
         .unwrap();
-        conn.pragma_update(None, "user_version", 3).unwrap();
+        conn.pragma_update(None, "user_version", 5).unwrap();
     }
     let mut disp2 = AppDispatcher::open(paths.clone(), Capabilities::full(), _clock).unwrap();
     let (reidx, rc) = send(&mut disp2, json!({"v":1,"op":"index","args":{}}));
@@ -272,7 +261,7 @@ fn v11_cache_v3_normalized_call_sites_pagination_and_v2_auto_rebuild() {
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
     assert_eq!(ver_after, CACHE_FORMAT_VERSION);
-    assert_eq!(ver_after, 5);
+    assert_eq!(ver_after, 6);
 }
 
 #[test]
@@ -749,14 +738,14 @@ fn v11_index_all_sweeps_over_64_files_prunes_deleted_and_rejects_conflicts() {
     assert!(res_all["data"]["nextCursor"].is_null(), "{res_all}");
     assert_eq!(res_all["truncated"], false, "{res_all}");
 
-    // Verify last file (#74, beyond page 1) is searchable via recall immediately!
-    let (rec_last, rc) = send(
+    // Verify last file (#74, beyond page 1) is indexed in cache.db and outlined immediately!
+    let (out_last, rc) = send(
         &mut disp,
-        json!({"v":1,"op":"recall","args":{"query":"sweep_fn_074"}}),
+        json!({"v":1,"op":"outline","args":{"path":"src/file_074.rs"}}),
     );
-    assert_eq!(rc, 0, "{rec_last}");
-    assert_eq!(rec_last["data"]["items"].as_array().unwrap().len(), 1);
-    assert_eq!(rec_last["data"]["items"][0]["name"], "sweep_fn_074");
+    assert_eq!(rc, 0, "{out_last}");
+    assert_eq!(out_last["data"]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(out_last["data"]["items"][0]["name"], "sweep_fn_074");
 
     // Delete 3 files and run CLI `engram index --all` -> prunes deleted rows from cache.db!
     for idx in [0_u32, 35, 74] {

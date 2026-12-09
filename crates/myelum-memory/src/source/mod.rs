@@ -1,4 +1,4 @@
-//! L2 source verification engine: verified `recall`, `outline`, `index`, and live evidence checks.
+//! L2 source verification engine: verified `outline`, `index`, and live evidence checks.
 
 pub mod anchor;
 mod cache_session;
@@ -6,7 +6,6 @@ mod cursors;
 pub mod dirty;
 pub mod discovery;
 pub mod git;
-mod graph;
 pub mod impact;
 pub mod impact_blast;
 mod impact_git;
@@ -15,9 +14,6 @@ mod indexing;
 pub mod parser;
 pub mod paths;
 pub mod policy;
-mod recall;
-mod recall_dir;
-mod recall_pack;
 mod refresh;
 mod signature;
 pub mod span;
@@ -33,7 +29,8 @@ use crate::contract::{
 };
 use crate::source::cache_session::{count_text_lines, map_evidence_skip_reason};
 use crate::source::cursors::{
-    empty_partial_recall, read_live_with_retry, validate_blob_cursor, verify_live_blob,
+    empty_partial_recall, pack_blob_paged_recall, read_live_with_retry, symbols_to_pairs,
+    validate_blob_cursor, verify_live_blob,
 };
 use crate::source::git::{GitWorktreeInfo, hash_working_blob, inspect_git_worktree};
 use crate::source::parser::PARSER_VERSION;
@@ -41,18 +38,17 @@ use crate::source::paths::{
     FileSkipReason, RootHandle, SourceLanguage, VerifiedFileRead, language_for_path,
     read_confined_file,
 };
-use crate::source::recall::{pack_blob_paged_recall, symbols_to_pairs};
 use crate::store::cache::{CacheOpenResult, CachedSymbolRow, WorktreeCache};
 use crate::store::ledger_read::digest_filter;
 
-/// Target service deadline for interactive `recall` / `outline` refreshes (`ARCHITECTURE.md:165`).
+/// Target service deadline for interactive `outline` refreshes (`ARCHITECTURE.md:165`).
 pub const L2_SERVICE_DEADLINE: Duration = Duration::from_millis(50);
-/// Maximum symbol candidates inspected per `recall` query (`ARCHITECTURE.md:150`).
-pub const MAX_RECALL_CANDIDATES: usize = 64;
-/// Maximum distinct files verified against live bytes per `recall` page (`ARCHITECTURE.md:150`).
+/// Maximum distinct files verified against live bytes per bounded L2 query (`ARCHITECTURE.md:150`).
 pub const MAX_FILE_VALIDATIONS_PER_PAGE: usize = 16;
 /// Number of files processed per `index` discovery page.
 pub const INDEX_PAGE_SIZE: usize = 64;
+/// Command suggested on `outline` pages until a full `index --all` completes (FR4b).
+const FULL_INDEX_HINT: &str = "engram admin index --all";
 
 /// L2 worktree source engine bound to one verified root directory handle and its isolated `cache.db`.
 pub struct SourceEngine {
@@ -370,5 +366,21 @@ impl SourceEngine {
                 span_hash: None,
             })
             .collect())
+    }
+
+    /// Suggests a full index while the cache records no completed `index --all` (FR4b).
+    /// Missing or rebuilt caches qualify; busy or unreadable caches stay silent.
+    fn full_index_hint(&self) -> Option<String> {
+        let absent = match WorktreeCache::open_existing(
+            &self.cache_db_path,
+            &self.project_id,
+            &self.root_id,
+            true,
+        ) {
+            Ok(CacheOpenResult::Ready(c)) => matches!(c.read_full_index_at(), Ok(None)),
+            Ok(CacheOpenResult::NeedsRebuild) => true,
+            _ => false,
+        };
+        absent.then(|| FULL_INDEX_HINT.to_owned())
     }
 }

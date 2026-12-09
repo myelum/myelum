@@ -30,8 +30,6 @@ pub(crate) struct ReflexStageOutput {
 pub(crate) struct ReflexStageRequest<'a> {
     pub boot_value: &'a Value,
     pub brief: &'a str,
-    pub role: Option<&'a str>,
-    pub context: Option<&'a str>,
     pub paths: &'a [String],
     pub target_root: &'a Path,
     pub ctx: &'a RuntimeContext,
@@ -115,14 +113,7 @@ pub(crate) fn reflex_stage_from_rerank(
 
 #[cfg(feature = "reflex")]
 fn has_secret_input(req: &ReflexStageRequest<'_>) -> bool {
-    if myelum_core::detect_secret(req.brief).is_some()
-        || req
-            .role
-            .is_some_and(|r| myelum_core::detect_secret(r).is_some())
-        || req
-            .context
-            .is_some_and(|c| myelum_core::detect_secret(c).is_some())
-    {
+    if myelum_core::detect_secret(req.brief).is_some() {
         return true;
     }
     let canon_root = req.target_root.canonicalize().ok();

@@ -321,7 +321,6 @@ fn preflight_worst_case_index_budget(
         busy: worst_count,
         discovery_limit: worst_count,
         needs_index: worst_count,
-        graph_capped: 0,
     };
     let _ = encode_fixed_envelope(
         &IndexData {

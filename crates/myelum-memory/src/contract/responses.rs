@@ -130,7 +130,7 @@ pub struct DecayData {
     pub next_cursor: Option<String>,
 }
 
-/// Structured skip breakdown for L2 `index`/`recall`/`outline`.
+/// Structured skip breakdown for L2 `index`/`outline`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SkippedCounts {
@@ -150,9 +150,6 @@ pub struct SkippedCounts {
     pub discovery_limit: u32,
     #[serde(skip_serializing_if = "is_zero")]
     pub needs_index: u32,
-    /// Graph entries dropped without live validation (RT1); recall only.
-    #[serde(skip_serializing_if = "is_zero")]
-    pub graph_capped: u32,
 }
 
 const fn is_zero(n: &u32) -> bool {
@@ -171,11 +168,10 @@ impl SkippedCounts {
             || self.busy > 0
             || self.discovery_limit > 0
             || self.needs_index > 0
-            || self.graph_capped > 0
     }
 }
 
-/// Coverage classification for L2 recall/outline.
+/// Coverage classification for L2 `outline`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Coverage {
@@ -184,29 +180,7 @@ pub enum Coverage {
     Partial,
 }
 
-/// One verified 1-hop graph neighbor: a caller, sibling or test location (RT1).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GraphNeighbor {
-    pub name: String,
-    pub path: String,
-    pub line: u32,
-    /// Symbol kind; present on siblings only.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub kind: Option<String>,
-}
-
-/// Bounded 1-hop symbol graph attached to a recall hit when `graph` is requested (RT1):
-/// at most 3 callers, 5 siblings and 2 tests, each live-verified.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SymbolGraph {
-    pub callers: Vec<GraphNeighbor>,
-    pub siblings: Vec<GraphNeighbor>,
-    pub tests: Vec<GraphNeighbor>,
-}
-
-/// One verified symbol hit from `recall` or `outline`.
+/// One verified symbol hit from `outline`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SymbolHit {
@@ -219,21 +193,9 @@ pub struct SymbolHit {
     pub last_line: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enclosing_symbol: Option<String>,
-    /// Bounded 1-hop graph; present only when `graph` is requested (RT1).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub graph: Option<SymbolGraph>,
-    /// Verified source lines `firstLine..=lastLine`; present only when `body` is requested (RT1).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub body: Option<String>,
-    /// True when the body was clipped to 80 lines or 4 KiB (RT1).
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub body_truncated: bool,
-    /// True when secret screening withheld the body entirely (RT1).
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub body_redacted: bool,
 }
 
-/// Response payload for `recall` and `outline`.
+/// Response payload for `outline`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecallData {
@@ -241,12 +203,6 @@ pub struct RecallData {
     pub coverage: Coverage,
     pub skipped: SkippedCounts,
     pub next_cursor: Option<String>,
-    /// True when a zero-hit literal page was answered by the labeled relaxed retry (FR2a).
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub relaxed: bool,
-    /// Space-joined relaxed retry terms; present only on relaxed pages.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub relaxed_query: Option<String>,
     /// Suggested full-index command while no completed full index exists (set by FR4b).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub index_hint: Option<String>,

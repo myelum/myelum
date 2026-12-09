@@ -225,10 +225,7 @@ impl AppDispatcher {
             };
         };
 
-        let touches_ledger = !matches!(
-            req.op,
-            OperationV1::Recall(_) | OperationV1::Outline(_) | OperationV1::Index(_)
-        );
+        let touches_ledger = !matches!(req.op, OperationV1::Outline(_) | OperationV1::Index(_));
         let receipt_probe = durable_mutation_probe(&req.op);
         let outcome = self.execute_op(req.op, budget);
         let outcome = match outcome {
@@ -260,11 +257,6 @@ impl AppDispatcher {
         let clock = self.clock.clone();
         let now_fn = || clock.now_utc_secs();
         match op {
-            OperationV1::Recall(a) => {
-                return self
-                    .source
-                    .recall(&a, self.caps.allow_cache_refresh, now_fn(), budget);
-            }
             OperationV1::Outline(a) => {
                 return self
                     .source
@@ -315,8 +307,7 @@ impl AppDispatcher {
                     );
                 })
             }
-            OperationV1::Recall(_)
-            | OperationV1::Outline(_)
+            OperationV1::Outline(_)
             | OperationV1::Index(_)
             | OperationV1::HandoffResolve(_)
             | OperationV1::Match(_)
