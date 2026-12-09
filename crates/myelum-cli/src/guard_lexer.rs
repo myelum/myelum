@@ -16,7 +16,9 @@ pub(crate) fn screen_cargo_toml_unit(unit: &ScanUnit, hits: &mut Vec<AntibodyHit
             continue;
         }
         let lhs = trimmed.split('=').next().unwrap_or("").trim();
-        if NET_CRATES.contains(&lhs) {
+        let renamed_net =
+            extract_toml_package_alias(trimmed).is_some_and(|pkg| NET_CRATES.contains(&pkg));
+        if NET_CRATES.contains(&lhs) || renamed_net {
             hits.push(AntibodyHit {
                 rule: "ureq_firewall_breach",
                 path: unit.path.clone(),
@@ -27,24 +29,22 @@ pub(crate) fn screen_cargo_toml_unit(unit: &ScanUnit, hits: &mut Vec<AntibodyHit
     }
 }
 
+fn extract_toml_package_alias(line: &str) -> Option<&str> {
+    let pos = line.find("package")?;
+    let after = line[pos + 7..].trim_start().strip_prefix('=')?.trim_start();
+    let quote = after.as_bytes().first().copied()?;
+    if quote != b'"' && quote != b'\'' {
+        return None;
+    }
+    let rest = &after[1..];
+    let end = rest.find(quote as char)?;
+    Some(&rest[..end])
+}
+
 pub(crate) fn screen_adapter_unit(unit: &ScanUnit, hits: &mut Vec<AntibodyHit>) {
-    const REMOVED: &[&str] = &[
-        "engram telemetry",
-        "myelum telemetry",
-        "engram resume",
-        "myelum resume",
-        "engram brief",
-        "myelum brief",
-        "engram lease",
-        "myelum lease",
-        "engram recall",
-        "myelum recall",
-        "engram graph",
-        "myelum graph",
-        "decide route",
-        "decide serve",
-        "--enable-visual",
-    ];
+    const REMOVED: &str = "engram telemetry|myelum telemetry|engram resume|myelum resume|\
+        engram brief|myelum brief|engram lease|myelum lease|engram recall|myelum recall|\
+        engram graph|myelum graph|decide route|decide serve|--enable-visual";
     for line in &unit.lines {
         if !line.is_added {
             continue;
@@ -53,7 +53,7 @@ pub(crate) fn screen_adapter_unit(unit: &ScanUnit, hits: &mut Vec<AntibodyHit>) 
         if trimmed.starts_with('#') || trimmed.starts_with("//") {
             continue;
         }
-        if REMOVED.iter().any(|p| trimmed.contains(p))
+        if REMOVED.split('|').any(|p| trimmed.contains(p))
             || (trimmed.contains("boot ") && trimmed.contains("--story"))
         {
             hits.push(AntibodyHit {
@@ -185,21 +185,38 @@ fn has_prefixed_token(raw: &str, prefix: &str, min_tail: usize) -> bool {
 
 fn has_curl_pipe_shell(raw: &str) -> bool {
     let lower = raw.to_ascii_lowercase();
-    (lower.contains("curl ") || lower.contains("wget "))
-        && (lower.contains("| sh") || lower.contains("| bash") || lower.contains("|sh"))
+    if !(lower.contains("curl ") || lower.contains("wget ")) {
+        return false;
+    }
+    let mut rest = lower.as_str();
+    while let Some(pos) = rest.find('|') {
+        rest = &rest[pos + 1..];
+        let cmd = rest.trim_start();
+        let word = cmd
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '/'))
+            .next()
+            .unwrap_or("");
+        let base = word.rsplit('/').next().unwrap_or(word);
+        if matches!(base, "sh" | "bash" | "zsh" | "dash") {
+            return true;
+        }
+    }
+    false
 }
 
-/// Strips Rust line/block comments and normal/raw string literals to spaces while preserving
-/// line count and brace structure outside literals.
+/// Strips Rust line/block comments, char literals, and normal/raw string literals to spaces while
+/// preserving line count and brace structure outside literals.
 pub(crate) fn strip_rust_lines(lines: &[ScanLine]) -> Vec<String> {
     let mut out = Vec::with_capacity(lines.len());
     let mut block_depth = 0usize;
     let mut raw_hashes: Option<usize> = None;
+    let mut in_str = false;
     for line in lines {
         out.push(strip_one_rust_line(
             line.raw.as_bytes(),
             &mut block_depth,
             &mut raw_hashes,
+            &mut in_str,
         ));
     }
     out
@@ -209,10 +226,10 @@ fn strip_one_rust_line(
     bytes: &[u8],
     block_depth: &mut usize,
     raw_hashes: &mut Option<usize>,
+    in_str: &mut bool,
 ) -> String {
     let mut clean = String::with_capacity(bytes.len());
     let mut i = 0;
-    let mut in_str = false;
     while i < bytes.len() {
         if let Some(hashes) = *raw_hashes {
             if raw_string_ends_at(bytes, i, hashes) {
@@ -232,8 +249,8 @@ fn strip_one_rust_line(
             i += adv;
             continue;
         }
-        if in_str {
-            let adv = step_string_lit(pair, &mut in_str);
+        if *in_str {
+            let adv = step_string_lit(pair, in_str);
             push_spaces(&mut clean, adv);
             i += adv;
             continue;
@@ -253,8 +270,15 @@ fn strip_one_rust_line(
             i += adv;
             continue;
         }
+        if bytes[i] == b'\''
+            && let Some(adv) = char_literal_len(bytes, i)
+        {
+            push_spaces(&mut clean, adv);
+            i += adv;
+            continue;
+        }
         if bytes[i] == b'"' {
-            in_str = true;
+            *in_str = true;
             clean.push(' ');
             i += 1;
             continue;
@@ -263,6 +287,27 @@ fn strip_one_rust_line(
         i += 1;
     }
     clean
+}
+
+fn char_literal_len(bytes: &[u8], i: usize) -> Option<usize> {
+    let next = *bytes.get(i + 1)?;
+    if next == b'\\' {
+        let mut j = i + 2;
+        if j < bytes.len() {
+            j += 1;
+        }
+        while j < bytes.len() && j <= i + 12 {
+            if bytes[j] == b'\'' {
+                return Some(j - i + 1);
+            }
+            j += 1;
+        }
+        return None;
+    }
+    if bytes.get(i + 2) == Some(&b'\'') {
+        return Some(3);
+    }
+    None
 }
 
 fn push_spaces(dst: &mut String, count: usize) {
@@ -322,7 +367,7 @@ fn step_string_lit(pair: (u8, u8), in_str: &mut bool) -> usize {
     1
 }
 
-/// Marks lines inside `#[cfg(test)]` / `#[cfg(any(test, ...))]` items by tracking brace depth.
+/// Marks lines inside `#[cfg(test)]` / `#[cfg(all(test, ...))]` items by tracking brace depth.
 pub(crate) fn mark_cfg_test_lines(stripped: &[String]) -> Vec<bool> {
     let mut flags = vec![false; stripped.len()];
     let mut pending_cfg_test = false;
@@ -331,9 +376,16 @@ pub(crate) fn mark_cfg_test_lines(stripped: &[String]) -> Vec<bool> {
 
     for (idx, code) in stripped.iter().enumerate() {
         let trimmed = code.trim();
-        if trimmed.contains("#[cfg(test)]") || trimmed.contains("#[cfg(any(test,") {
-            pending_cfg_test = true;
+        if let Some(after_attr) = strip_cfg_test_attr(trimmed) {
             flags[idx] = true;
+            let tail = after_attr.trim();
+            if tail.contains('{') {
+                brace_depth = count_brace_delta(tail);
+                in_test_block = brace_depth > 0;
+                pending_cfg_test = false;
+            } else if !tail.ends_with(';') {
+                pending_cfg_test = true;
+            }
             continue;
         }
         let delta = count_brace_delta(code);
@@ -358,6 +410,15 @@ pub(crate) fn mark_cfg_test_lines(stripped: &[String]) -> Vec<bool> {
         }
     }
     flags
+}
+
+fn strip_cfg_test_attr(trimmed: &str) -> Option<&str> {
+    let pos = trimmed
+        .find("#[cfg(test)]")
+        .or_else(|| trimmed.find("#[cfg(all(test,"))?;
+    let rest = &trimmed[pos..];
+    let end = rest.find(']')?;
+    Some(&rest[end + 1..])
 }
 
 fn count_brace_delta(code: &str) -> i32 {

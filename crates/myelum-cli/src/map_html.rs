@@ -33,9 +33,16 @@ pub(crate) fn render_map_html(repo_label: &str, scan: &RepoScan, layout: &MapLay
         }
     }
 
-    // Ultra-large repo fallback: cap serialized nodes deterministically by highest heat/scars.
-    let minimal = build_minimal_payload(repo_label, scan, layout);
-    assemble_html(repo_label, &minimal)
+    // Ultra-large / long-path repo fallback: shrink node/edge caps until strictly < 60 KiB.
+    for (node_cap, edge_cap) in [(220, 240), (140, 140), (80, 80), (40, 40), (16, 16), (0, 0)] {
+        let minimal = build_minimal_payload(repo_label, scan, layout, node_cap, edge_cap);
+        let html = assemble_html(repo_label, &minimal);
+        if html.len() < MAX_HTML_BYTES {
+            return html;
+        }
+    }
+    let empty = build_minimal_payload(repo_label, scan, layout, 0, 0);
+    assemble_html(repo_label, &empty)
 }
 
 fn build_compact_payload(
@@ -103,7 +110,13 @@ fn build_compact_payload(
     escape_json_for_script(&data.to_string())
 }
 
-fn build_minimal_payload(repo_label: &str, scan: &RepoScan, layout: &MapLayout) -> String {
+fn build_minimal_payload(
+    repo_label: &str,
+    scan: &RepoScan,
+    layout: &MapLayout,
+    node_cap: usize,
+    edge_cap: usize,
+) -> String {
     let mut ranked: Vec<usize> = (0..scan.files.len()).collect();
     ranked.sort_by(|&a, &b| {
         layout.nodes[b]
@@ -112,7 +125,7 @@ fn build_minimal_payload(repo_label: &str, scan: &RepoScan, layout: &MapLayout) 
             .then_with(|| layout.nodes[b].heat_u16.cmp(&layout.nodes[a].heat_u16))
             .then_with(|| a.cmp(&b))
     });
-    ranked.truncate(220);
+    ranked.truncate(node_cap);
     ranked.sort_unstable();
 
     let remap: BTreeMap<u32, u32> = ranked
@@ -156,7 +169,7 @@ fn build_minimal_payload(repo_label: &str, scan: &RepoScan, layout: &MapLayout) 
             let d = remap.get(&e.dst)?;
             Some(json!([s, d, u8::from(e.is_upward)]))
         })
-        .take(240)
+        .take(edge_cap)
         .collect();
 
     let data = json!({

@@ -398,19 +398,16 @@ fn count_distinct_ident_hits(source: &str, target_names: &BTreeSet<String>, cap:
 }
 
 fn contains_word(haystack: &str, needle: &str) -> bool {
-    let (hb, mut off) = (haystack.as_bytes(), 0);
-    while !needle.is_empty()
-        && let Some(pos) = haystack[off..].find(needle)
-    {
-        let (s, e) = (off + pos, off + pos + needle.len());
+    if needle.is_empty() {
+        return false;
+    }
+    let hb = haystack.as_bytes();
+    haystack.match_indices(needle).any(|(s, _)| {
+        let e = s + needle.len();
         let ok_l = s == 0 || !(hb[s - 1].is_ascii_alphanumeric() || hb[s - 1] == b'_');
         let ok_r = e == hb.len() || !(hb[e].is_ascii_alphanumeric() || hb[e] == b'_');
-        if ok_l && ok_r {
-            return true;
-        }
-        off = s + 1;
-    }
-    false
+        ok_l && ok_r
+    })
 }
 
 fn is_informative_stem(stem: &str) -> bool {
@@ -501,5 +498,13 @@ mod tests {
         );
         assert!(outline.contains("LedgerStore"));
         assert!(units(&outline) <= 96);
+    }
+
+    #[test]
+    fn unicode_target_stem_prefix_does_not_panic_contains_word() {
+        assert!(!contains_word("überall", "über"));
+        assert!(contains_word("überall über", "über"));
+        assert!(!contains_word("ééx", "éé"));
+        assert!(contains_word("ééx éé", "éé"));
     }
 }

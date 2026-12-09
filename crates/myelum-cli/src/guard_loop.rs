@@ -34,7 +34,7 @@ pub struct TrajectoryStep {
     #[serde(default)]
     pub diff: String,
     #[serde(default)]
-    pub ci_failures: u32,
+    pub ci_failures: Option<u32>,
     #[serde(default)]
     pub error_signature: String,
     #[serde(default)]
@@ -85,20 +85,22 @@ pub fn evaluate_trajectory(traj: &Trajectory) -> LoopVerdict {
         return verdict(false, "trajectory has fewer than 2 steps".into(), signals);
     }
     let last = &traj.steps[n - 1];
-    if last.ci_failures == 0 {
+    if last.ci_failures == Some(0) {
         return verdict(false, "final step has zero CI failures".into(), signals);
     }
-    let prev_min = traj.steps[..n - 1]
-        .iter()
-        .map(|s| s.ci_failures)
-        .min()
-        .unwrap_or(u32::MAX);
-    if last.ci_failures < prev_min {
-        return verdict(
-            false,
-            "ci_failures reached a strict new minimum".into(),
-            signals,
-        );
+    if let Some(last_ci) = last.ci_failures {
+        let prev_min = traj.steps[..n - 1]
+            .iter()
+            .filter_map(|s| s.ci_failures)
+            .min()
+            .unwrap_or(u32::MAX);
+        if last_ci < prev_min {
+            return verdict(
+                false,
+                "ci_failures reached a strict new minimum".into(),
+                signals,
+            );
+        }
     }
 
     let fps: Vec<StepFingerprint> = traj.steps.iter().map(fingerprint_step).collect();
@@ -115,7 +117,8 @@ pub fn evaluate_trajectory(traj: &Trajectory) -> LoopVerdict {
         );
     }
     if n >= 3
-        && last.ci_failures >= traj.steps[k - 1].ci_failures
+        && let (Some(prev_ci), Some(last_ci)) = (traj.steps[k - 1].ci_failures, last.ci_failures)
+        && last_ci >= prev_ci
         && let Some(reason) = detect_cbf_or_stuck(&traj.steps[k - 2..=k], &mut signals)
     {
         return verdict(true, reason, signals);
@@ -154,18 +157,19 @@ fn detect_patch_cycle(
         let alpha_ior = shingle_jaccard_q16(&prev.alpha_ident_shingles, &cur.alpha_ident_shingles);
         signals.max_alpha_ior_q16 = signals.max_alpha_ior_q16.max(alpha_ior);
 
-        if (prev.raw_len == cur.raw_len && prev.raw_hash == cur.raw_hash)
-            || raw_ior >= EXACT_IOR_Q16
+        let close_hunks = hunks_close(&prev.hunk_lines, &cur.hunk_lines);
+        if close_hunks
+            && ((prev.raw_len == cur.raw_len && prev.raw_hash == cur.raw_hash)
+                || raw_ior >= EXACT_IOR_Q16)
         {
             signals.exact_repeat = true;
             signals.flip_flop = j + 2 <= k;
             return Some(format!(
-                "exact patch repeat matching step {} (raw_ior_q16={raw_ior}) with ci_failures={}",
+                "exact patch repeat matching step {} (raw_ior_q16={raw_ior}) with ci_failures={:?}",
                 j + 1,
                 steps[k].ci_failures
             ));
         }
-        let close_hunks = hunks_close(&prev.hunk_lines, &cur.hunk_lines);
         if is_inverse_patch(prev, cur, close_hunks) {
             signals.flip_flop = true;
             return Some(format!(
@@ -208,8 +212,14 @@ fn is_inverse_patch(prev: &StepFingerprint, cur: &StepFingerprint, close_hunks: 
 }
 
 fn detect_literal_fishing(steps: &[TrajectoryStep], fps: &[StepFingerprint], k: usize) -> bool {
-    let (s0, s1, s2) = (&steps[k - 2], &steps[k - 1], &steps[k]);
-    if s0.ci_failures == 0 || s0.ci_failures > s1.ci_failures || s1.ci_failures > s2.ci_failures {
+    let (Some(c0), Some(c1), Some(c2)) = (
+        steps[k - 2].ci_failures,
+        steps[k - 1].ci_failures,
+        steps[k].ci_failures,
+    ) else {
+        return false;
+    };
+    if c0 == 0 || c0 > c1 || c1 > c2 {
         return false;
     }
     let (f0, f1, f2) = (&fps[k - 2], &fps[k - 1], &fps[k]);
@@ -224,11 +234,14 @@ fn detect_literal_fishing(steps: &[TrajectoryStep], fps: &[StepFingerprint], k: 
 
 fn detect_cbf_or_stuck(window: &[TrajectoryStep], signals: &mut LoopSignals) -> Option<String> {
     let (s0, s1, s2) = (&window[0], &window[1], &window[2]);
-    if s0.ci_failures == 0 || s0.ci_failures > s1.ci_failures || s1.ci_failures > s2.ci_failures {
+    let (Some(c0), Some(c1), Some(c2)) = (s0.ci_failures, s1.ci_failures, s2.ci_failures) else {
+        return None;
+    };
+    if c0 == 0 || c0 > c1 || c1 > c2 {
         return None;
     }
-    let dv1 = cbf_energy(s1) - cbf_energy(s0);
-    let dv2 = cbf_energy(s2) - cbf_energy(s1);
+    let dv1 = cbf_energy(c1, s1.blast_files) - cbf_energy(c0, s0.blast_files);
+    let dv2 = cbf_energy(c2, s2.blast_files) - cbf_energy(c1, s1.blast_files);
     signals.cbf_barrier_tripped = (dv1 > 0 && dv2 > 0)
         || (dv1 >= 0 && dv2 >= 0 && s2.blast_files >= s0.blast_files.saturating_add(2));
     let (e0, e1, e2) = (
@@ -240,28 +253,22 @@ fn detect_cbf_or_stuck(window: &[TrajectoryStep], signals: &mut LoopSignals) -> 
 
     if signals.cbf_barrier_tripped {
         return Some(format!(
-            "CBF barrier tripped over 3 steps: ci_failures {}->{}->{}, blast_files {}->{}->{}",
-            s0.ci_failures,
-            s1.ci_failures,
-            s2.ci_failures,
-            s0.blast_files,
-            s1.blast_files,
-            s2.blast_files
+            "CBF barrier tripped over 3 steps: ci_failures {c0}->{c1}->{c2}, blast_files {}->{}->{}",
+            s0.blast_files, s1.blast_files, s2.blast_files
         ));
     }
     if signals.error_stuck {
         return Some(format!(
-            "error signature stuck across 3 non-improving steps (ci_failures {}->{}->{})",
-            s0.ci_failures, s1.ci_failures, s2.ci_failures
+            "error signature stuck across 3 non-improving steps (ci_failures {c0}->{c1}->{c2})"
         ));
     }
     None
 }
 
-fn cbf_energy(step: &TrajectoryStep) -> i64 {
+fn cbf_energy(ci_failures: u32, blast_files: u32) -> i64 {
     4_i64
-        .saturating_mul(i64::from(step.ci_failures))
-        .saturating_add(i64::from(step.blast_files))
+        .saturating_mul(i64::from(ci_failures))
+        .saturating_add(i64::from(blast_files))
 }
 
 fn norm_err(sig: &str) -> String {
@@ -280,7 +287,7 @@ mod tests {
             step: None,
             files: vec![file.to_owned()],
             diff: diff.to_owned(),
-            ci_failures: ci,
+            ci_failures: Some(ci),
             error_signature: err.to_owned(),
             blast_files: blast,
         }
@@ -536,5 +543,31 @@ mod tests {
             ],
         };
         assert!(evaluate_trajectory(&fish).blocked);
+    }
+
+    #[test]
+    fn missing_ci_failures_does_not_bypass_loop_detection() {
+        let raw = r#"{"steps":[
+            {"files":["src/a.rs"],"diff":"@@ -10,1 +10,1 @@\n-let x = 1;\n+let x = 2;\n"},
+            {"files":["src/a.rs"],"diff":"@@ -10,1 +10,1 @@\n-let x = 1;\n+let x = 2;\n"}
+        ]}"#;
+        let traj = parse_trajectory(raw).expect("parse");
+        assert!(
+            evaluate_trajectory(&traj).blocked,
+            "missing ci_failures bypassed loop detection"
+        );
+    }
+
+    #[test]
+    fn identical_edit_at_distant_hunks_is_allowed() {
+        let raw = r#"{"steps":[
+            {"files":["src/a.rs"],"diff":"@@ -10,0 +11,1 @@\n+#[derive(Debug)]\n","ci_failures":2,"error_signature":"e1","blast_files":1},
+            {"files":["src/a.rs"],"diff":"@@ -500,0 +501,1 @@\n+#[derive(Debug)]\n","ci_failures":2,"error_signature":"e2","blast_files":1}
+        ]}"#;
+        let traj = parse_trajectory(raw).expect("parse");
+        assert!(
+            !evaluate_trajectory(&traj).blocked,
+            "identical edit at distant hunks was falsely blocked"
+        );
     }
 }

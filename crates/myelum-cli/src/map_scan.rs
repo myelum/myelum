@@ -9,7 +9,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::guard_antibodies::scan_repo_root;
+use crate::guard_antibodies::{read_bounded_utf8, scan_repo_root};
 use crate::map_imports::resolve_import_edges;
 
 /// Maximum source files included in a repository map.
@@ -111,8 +111,8 @@ pub(crate) fn scan_repository(root: &Path, max_snapshots: usize) -> Result<RepoS
 
     let edges = resolve_import_edges(&files, &raw_texts);
     apply_antibody_scars(&canon_root, &mut files);
-    let snapshots = collect_git_history(&canon_root, &mut files, max_snapshots);
-    mark_churn_and_stale_scars(&mut files, !snapshots.is_empty());
+    let (snapshots, git_ok) = collect_git_history(&canon_root, &mut files, max_snapshots);
+    mark_churn_and_stale_scars(&mut files, git_ok);
 
     Ok(RepoScan {
         files,
@@ -128,6 +128,12 @@ fn collect_source_files(
     out: &mut Vec<(String, PathBuf, &'static str)>,
 ) {
     if depth > MAX_WALK_DEPTH || out.len() >= MAX_MAP_FILES {
+        return;
+    }
+    if dir
+        .canonicalize()
+        .map_or(true, |c| !c.starts_with(canon_root))
+    {
         return;
     }
     let Ok(rd) = fs::read_dir(dir) else {
@@ -190,22 +196,6 @@ fn classify_source_lang(rel: &str) -> Option<&'static str> {
     } else {
         None
     }
-}
-
-fn read_bounded_utf8(path: &Path, limit: u64) -> Option<String> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    if !meta.file_type().is_file() || meta.len() > limit {
-        return None;
-    }
-    let file = fs::File::open(path).ok()?;
-    let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
-    file.take(limit.saturating_add(1))
-        .read_to_end(&mut buf)
-        .ok()?;
-    if (buf.len() as u64) > limit {
-        return None;
-    }
-    String::from_utf8(buf).ok()
 }
 
 fn count_loc_and_symbols(text: &str, lang: &str) -> (u32, u16) {
@@ -312,9 +302,12 @@ fn collect_git_history(
     canon_root: &Path,
     files: &mut [ScannedFile],
     max_snapshots: usize,
-) -> Vec<CommitSnapshot> {
+) -> (Vec<CommitSnapshot>, bool) {
+    if max_snapshots == 0 {
+        return (Vec::new(), false);
+    }
     let Some(output) = run_git_log_bounded(canon_root, CHURN_LOG_LIMIT) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     let path_to_idx: BTreeMap<&str, u32> = files
         .iter()
@@ -337,7 +330,7 @@ fn collect_git_history(
             });
         }
     }
-    snapshots
+    (snapshots, true)
 }
 
 fn parse_git_log_commits(
@@ -383,6 +376,7 @@ fn run_git_log_bounded(canon_root: &Path, limit: usize) -> Option<String> {
         }
     }
     let mut child = cmd
+        .args(["-c", "core.quotePath=false"])
         .arg("-C")
         .arg(canon_root)
         .args([
@@ -399,20 +393,31 @@ fn run_git_log_bounded(canon_root: &Path, limit: usize) -> Option<String> {
         .spawn()
         .ok()?;
     let stdout = child.stdout.take()?;
-    let mut buf = Vec::new();
-    let _ = stdout
-        .take(MAX_GIT_LOG_BYTES.saturating_add(1))
-        .read_to_end(&mut buf);
-    if (buf.len() as u64) > MAX_GIT_LOG_BYTES {
-        let _ = child.kill();
-        let _ = child.wait();
-        return None;
-    }
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Option<Vec<u8>>>(1);
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let ok = stdout
+            .take(MAX_GIT_LOG_BYTES.saturating_add(1))
+            .read_to_end(&mut buf)
+            .is_ok();
+        let _ = tx.send(ok.then_some(buf));
+    });
+    let deadline = std::time::Duration::from_secs(5);
+    let buf = match rx.recv_timeout(deadline) {
+        Ok(Some(b)) if (b.len() as u64) <= MAX_GIT_LOG_BYTES => b,
+        _ => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = reader.join();
+            return None;
+        }
+    };
+    let _ = reader.join();
     let status = child.wait().ok()?;
-    if !status.success() {
-        return None;
-    }
-    String::from_utf8(buf).ok()
+    status
+        .success()
+        .then(|| String::from_utf8(buf).ok())
+        .flatten()
 }
 
 fn mark_churn_and_stale_scars(files: &mut [ScannedFile], has_git: bool) {
@@ -420,12 +425,9 @@ fn mark_churn_and_stale_scars(files: &mut [ScannedFile], has_git: bool) {
         return;
     }
     for f in files {
-        if f.churn_commits >= 4 {
-            f.scar_flags |= SCAR_HIGH_CHURN;
-        }
-        if f.last_touch_rank == u16::MAX && f.loc >= 120 {
-            f.scar_flags |= SCAR_STALE;
-        }
+        let churn = u8::from(f.churn_commits >= 4) * SCAR_HIGH_CHURN;
+        let stale = u8::from(f.last_touch_rank == u16::MAX && f.loc >= 120) * SCAR_STALE;
+        f.scar_flags |= churn | stale;
     }
 }
 

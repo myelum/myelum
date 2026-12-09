@@ -205,17 +205,13 @@ fn write_html_atomic(out_path: &Path, bytes: &[u8]) -> Result<(), String> {
         .filter(|n| !n.is_empty() && *n != "." && *n != "..")
         .ok_or_else(|| "invalid --html output filename".to_owned())?;
 
-    let tmp_name = format!(".{file_name}.myelum-map.{}.tmp", std::process::id());
-    let tmp_path = canon_parent.join(tmp_name);
+    let (tmp_path, mut f) = create_unique_temp_file(&canon_parent, file_name)?;
     let write_res = (|| -> io::Result<()> {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
         f.write_all(bytes)?;
         f.sync_all()?;
         Ok(())
     })();
+    drop(f);
     if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp_path);
         return Err(format!("failed writing --html temp file: {err}"));
@@ -226,6 +222,24 @@ fn write_html_atomic(out_path: &Path, bytes: &[u8]) -> Result<(), String> {
         return Err(format!("failed replacing --html target: {err}"));
     }
     Ok(())
+}
+
+fn create_unique_temp_file(dir: &Path, file_name: &str) -> Result<(PathBuf, fs::File), String> {
+    let pid = std::process::id();
+    for attempt in 0..32u32 {
+        let suffix = if attempt == 0 {
+            format!(".{file_name}.myelum-map.{pid}.tmp")
+        } else {
+            format!(".{file_name}.myelum-map.{pid}.{attempt}.tmp")
+        };
+        let cand = dir.join(suffix);
+        match OpenOptions::new().write(true).create_new(true).open(&cand) {
+            Ok(file) => return Ok((cand, file)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(format!("failed creating --html temp file: {err}")),
+        }
+    }
+    Err("failed creating unique --html temp file after 32 attempts".to_owned())
 }
 
 fn build_json_envelope(
@@ -515,5 +529,78 @@ mod tests {
             .expect("symlink out");
         let err = write_html_atomic(&link_out, b"<html/>").expect_err("must reject symlink");
         assert!(err.contains("symlink"));
+    }
+
+    #[test]
+    fn write_html_atomic_does_not_delete_preexisting_temp_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("out.html");
+        let existing_tmp = dir
+            .path()
+            .join(format!(".out.html.myelum-map.{}.tmp", std::process::id()));
+        fs::write(&existing_tmp, b"sentinel-preserve").expect("seed tmp");
+
+        write_html_atomic(&target, b"<html>ok</html>").expect("write html");
+        assert_eq!(
+            fs::read(&existing_tmp).expect("preexisting tmp deleted!"),
+            b"sentinel-preserve"
+        );
+        assert_eq!(fs::read(&target).expect("read out"), b"<html>ok</html>");
+    }
+
+    #[test]
+    fn html_enforces_60kb_cap_even_with_250_long_path_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for i in 0..250 {
+            let rel = format!(
+                "crates/long_workspace_crate_segment_{i:03}/nested_subdir_alpha_beta_gamma_{i:03}/deep_module_hierarchy_delta_epsilon_{i:03}/source_file_unit_{i:03}.rs"
+            );
+            write_file(dir.path(), &rel, "pub fn f() -> u32 { 1 }\n");
+        }
+        let map = build_repo_map(dir.path(), 0).expect("build large-path map");
+        let html = render_map_html("long-paths-repo", &map.scan, &map.layout);
+        assert!(
+            html.len() < MAX_HTML_BYTES,
+            "fallback HTML {} exceeded 60KiB cap",
+            html.len()
+        );
+    }
+
+    #[test]
+    fn rust_2018_nested_mod_and_super_import_resolve_accurately() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_file(dir.path(), "src/foo.rs", "mod bar;\npub fn top() {}\n");
+        write_file(
+            dir.path(),
+            "src/foo/bar.rs",
+            "use super::baz::leaf;\npub fn inner() { leaf(); }\n",
+        );
+        write_file(dir.path(), "src/foo/baz.rs", "pub fn leaf() {}\n");
+
+        let map = build_repo_map(dir.path(), 0).expect("map");
+        let idx_of = |p: &str| {
+            map.scan
+                .files
+                .iter()
+                .position(|f| f.rel_path == p)
+                .expect("file present") as u32
+        };
+        let foo = idx_of("src/foo.rs");
+        let bar = idx_of("src/foo/bar.rs");
+        let baz = idx_of("src/foo/baz.rs");
+        assert!(
+            map.layout
+                .edges
+                .iter()
+                .any(|e| e.src == foo && e.dst == bar),
+            "missing Rust 2018 nested mod edge foo.rs -> foo/bar.rs"
+        );
+        assert!(
+            map.layout
+                .edges
+                .iter()
+                .any(|e| e.src == bar && e.dst == baz),
+            "missing super:: same-dir edge foo/bar.rs -> foo/baz.rs"
+        );
     }
 }

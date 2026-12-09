@@ -59,8 +59,20 @@ pub fn scan_unified_diff(diff: &str) -> Vec<AntibodyHit> {
     hits
 }
 
+/// Result of scanning a repository root (`--root`), including whether any cap or read error occurred.
+#[derive(Debug, Clone)]
+pub struct RepoScanReport {
+    pub hits: Vec<AntibodyHit>,
+    pub incomplete: bool,
+}
+
 /// Walks a repository root (`--root`) strictly inside canonical root without following symlinks.
 pub fn scan_repo_root(root: &Path) -> Result<Vec<AntibodyHit>, String> {
+    Ok(scan_repo_root_report(root)?.hits)
+}
+
+/// Walks a repository root (`--root`) and reports both hits and whether any scan cap or read error hit.
+pub fn scan_repo_root_report(root: &Path) -> Result<RepoScanReport, String> {
     let canon_root = root
         .canonicalize()
         .map_err(|err| format!("failed to canonicalize root: {err}"))?;
@@ -68,12 +80,14 @@ pub fn scan_repo_root(root: &Path) -> Result<Vec<AntibodyHit>, String> {
         return Err("guard --root target must be a directory".to_owned());
     }
     let mut files = Vec::new();
-    collect_repo_files(&canon_root, &canon_root, 0, &mut files);
+    let mut incomplete = false;
+    collect_repo_files(&canon_root, &canon_root, 0, &mut files, &mut incomplete);
     files.sort();
 
     let mut hits = Vec::new();
     for (rel, full) in files {
         let Some(text) = read_bounded_utf8(&full, MAX_SCAN_FILE_BYTES) else {
+            incomplete = true;
             continue;
         };
         let lines = text
@@ -94,7 +108,7 @@ pub fn scan_repo_root(root: &Path) -> Result<Vec<AntibodyHit>, String> {
         screen_unit(&unit, &mut hits);
     }
     sort_and_dedup_hits(&mut hits);
-    Ok(hits)
+    Ok(RepoScanReport { hits, incomplete })
 }
 
 fn screen_unit(unit: &ScanUnit, hits: &mut Vec<AntibodyHit>) {
@@ -117,11 +131,21 @@ fn collect_repo_files(
     dir: &Path,
     depth: usize,
     out: &mut Vec<(String, PathBuf)>,
+    incomplete: &mut bool,
 ) {
     if depth > MAX_WALK_DEPTH || out.len() >= MAX_REPO_SCAN_FILES {
+        *incomplete = true;
+        return;
+    }
+    if dir
+        .canonicalize()
+        .map_or(true, |c| !c.starts_with(canon_root))
+    {
+        *incomplete = true;
         return;
     }
     let Ok(rd) = fs::read_dir(dir) else {
+        *incomplete = true;
         return;
     };
     let mut entries: Vec<_> = rd.filter_map(Result::ok).collect();
@@ -129,6 +153,7 @@ fn collect_repo_files(
 
     for entry in entries {
         if out.len() >= MAX_REPO_SCAN_FILES {
+            *incomplete = true;
             break;
         }
         let Ok(ft) = entry.file_type() else {
@@ -148,7 +173,7 @@ fn collect_repo_files(
         let rel = rel_path.to_string_lossy().replace('\\', "/");
         if ft.is_dir() {
             if !is_skipped_dir(name_str, &rel) {
-                collect_repo_files(canon_root, &path, depth + 1, out);
+                collect_repo_files(canon_root, &path, depth + 1, out, incomplete);
             }
             continue;
         }
@@ -192,12 +217,16 @@ fn is_scannable_repo_file(rel: &str) -> bool {
             && (rel.ends_with(".yml") || rel.ends_with(".yaml")))
 }
 
-fn read_bounded_utf8(path: &Path, limit: u64) -> Option<String> {
+pub(crate) fn read_bounded_utf8(path: &Path, limit: u64) -> Option<String> {
     let meta = fs::symlink_metadata(path).ok()?;
     if !meta.file_type().is_file() || meta.len() > limit {
         return None;
     }
     let file = fs::File::open(path).ok()?;
+    let opened = file.metadata().ok()?;
+    if !opened.file_type().is_file() || !same_file_identity(&meta, &opened) {
+        return None;
+    }
     let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
     file.take(limit.saturating_add(1))
         .read_to_end(&mut buf)
@@ -208,29 +237,50 @@ fn read_bounded_utf8(path: &Path, limit: u64) -> Option<String> {
     String::from_utf8(buf).ok()
 }
 
+fn same_file_identity(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        a.dev() == b.dev() && a.ino() == b.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        a.len() == b.len()
+    }
+}
+
 fn parse_unified_diff(diff: &str) -> Vec<ScanUnit> {
     let mut units: Vec<ScanUnit> = Vec::new();
     let mut cur_path: Option<String> = None;
     let mut cur_lines: Vec<ScanLine> = Vec::new();
     let mut cur_removed: Vec<String> = Vec::new();
     let mut cur_line_no = 1usize;
+    let mut rem_old = 0usize;
+    let mut rem_new = 0usize;
 
     for raw in diff.lines() {
-        if let Some(rest) = raw.strip_prefix("+++ ") {
+        if raw.starts_with("diff --git ") {
+            rem_old = 0;
+            rem_new = 0;
+            continue;
+        }
+        if let Some((new_start, old_cnt, new_cnt)) = parse_hunk_header(raw) {
+            cur_line_no = new_start;
+            rem_old = old_cnt;
+            rem_new = new_cnt;
+            continue;
+        }
+        let in_hunk = rem_old > 0 || rem_new > 0;
+        if !in_hunk && let Some(rest) = raw.strip_prefix("+++ ") {
             flush_unit(&mut cur_path, &mut cur_lines, &mut cur_removed, &mut units);
             let trimmed = rest.split('\t').next().unwrap_or(rest).trim();
-            if trimmed == "/dev/null" {
-                continue;
+            if trimmed != "/dev/null" {
+                cur_path = Some(trimmed.strip_prefix("b/").unwrap_or(trimmed).to_owned());
+                cur_line_no = 1;
             }
-            cur_path = Some(trimmed.strip_prefix("b/").unwrap_or(trimmed).to_owned());
-            cur_line_no = 1;
             continue;
         }
-        if raw.starts_with("--- ") || raw.starts_with("diff --git ") || raw.starts_with("index ") {
-            continue;
-        }
-        if let Some(new_start) = parse_hunk_new_start(raw) {
-            cur_line_no = new_start;
+        if !in_hunk && (raw.starts_with("--- ") || raw.starts_with("index ")) {
             continue;
         }
         if cur_path.is_none() {
@@ -243,6 +293,7 @@ fn parse_unified_diff(diff: &str) -> Vec<ScanUnit> {
                 is_added: true,
             });
             cur_line_no += 1;
+            rem_new = rem_new.saturating_sub(1);
         } else if let Some(ctx) = raw.strip_prefix(' ') {
             cur_lines.push(ScanLine {
                 line_no: cur_line_no,
@@ -250,8 +301,11 @@ fn parse_unified_diff(diff: &str) -> Vec<ScanUnit> {
                 is_added: false,
             });
             cur_line_no += 1;
+            rem_old = rem_old.saturating_sub(1);
+            rem_new = rem_new.saturating_sub(1);
         } else if let Some(rem) = raw.strip_prefix('-') {
             cur_removed.push(rem.to_owned());
+            rem_old = rem_old.saturating_sub(1);
         }
     }
     flush_unit(&mut cur_path, &mut cur_lines, &mut cur_removed, &mut units);
@@ -279,14 +333,21 @@ fn flush_unit(
     }
 }
 
-fn parse_hunk_new_start(line: &str) -> Option<usize> {
-    let rest = line.strip_prefix("@@ ")?;
-    let plus_pos = rest.find('+')?;
-    let digits: String = rest[plus_pos + 1..]
-        .chars()
-        .take_while(char::is_ascii_digit)
-        .collect();
-    digits.parse().ok()
+fn parse_hunk_header(line: &str) -> Option<(usize, usize, usize)> {
+    let rest = line.strip_prefix("@@ -")?;
+    let (old_part, after_old) = rest.split_once(" +")?;
+    let new_part = after_old.split_once(" @@")?.0;
+    let (_, old_cnt) = parse_range(old_part)?;
+    let (new_start, new_cnt) = parse_range(new_part)?;
+    Some((new_start, old_cnt, new_cnt))
+}
+
+fn parse_range(spec: &str) -> Option<(usize, usize)> {
+    if let Some((a, b)) = spec.split_once(',') {
+        Some((a.parse().ok()?, b.parse().ok()?))
+    } else {
+        Some((spec.parse().ok()?, 1))
+    }
 }
 
 fn sort_and_dedup_hits(hits: &mut Vec<AntibodyHit>) {
@@ -320,5 +381,111 @@ mod tests {
 
         let clean = "+++ b/crates/myelum-lens/src/pack/clip.rs\n@@ -1,2 +1,3 @@\n+// never add unsafe { ... } or unwrap()\n";
         assert!(scan_unified_diff(clean).is_empty());
+    }
+
+    #[test]
+    fn fake_plus_header_inside_hunk_cannot_bypass_rust_rules() {
+        let diff = "\
+--- a/crates/myelum-lens/src/pack/clip.rs
++++ b/crates/myelum-lens/src/pack/clip.rs
+@@ -1,1 +1,5 @@
+ fn ok() {}
++++ b/notes.md
++unsafe {
++    danger();
++}
+";
+        let hits = scan_unified_diff(diff);
+        assert!(
+            hits.iter().any(|h| h.rule == "forbid_unsafe"),
+            "fake +++ header bypassed Rust rule: {hits:?}"
+        );
+    }
+
+    #[test]
+    fn single_line_cfg_test_and_cfg_any_do_not_hide_prod_unsafe() {
+        let single_line = "\
++++ b/crates/myelum-lens/src/pack/a.rs
+@@ -1,1 +1,4 @@
++#[cfg(test)] mod tests {}
++pub fn prod() {
++    unsafe { bad(); }
++}
+";
+        assert!(
+            scan_unified_diff(single_line)
+                .iter()
+                .any(|h| h.rule == "forbid_unsafe"),
+            "single-line #[cfg(test)] hid prod unsafe"
+        );
+
+        let cfg_any = "\
++++ b/crates/myelum-lens/src/pack/b.rs
+@@ -1,1 +1,4 @@
++#[cfg(any(test, feature = \"prod\"))]
++pub fn prod2() {
++    unsafe { bad(); }
++}
+";
+        assert!(
+            scan_unified_diff(cfg_any)
+                .iter()
+                .any(|h| h.rule == "forbid_unsafe"),
+            "#[cfg(any(test, ...))] hid prod unsafe"
+        );
+    }
+
+    #[test]
+    fn char_literal_quote_and_multiline_string_handled_accurately() {
+        let char_quote = "\
++++ b/crates/myelum-memory/src/store/x.rs
+@@ -1,1 +1,2 @@
++if c == '\"' { return s.parse().unwrap(); }
+";
+        assert!(
+            scan_unified_diff(char_quote)
+                .iter()
+                .any(|h| h.rule == "store_unwrap"),
+            "char literal quote hid store_unwrap"
+        );
+
+        let multiline_str = "\
++++ b/crates/myelum-cli/src/help.rs
+@@ -1,1 +1,4 @@
++const HELP: &str = \"\\
++Never call .unwrap() here
++or unsafe { foo() }\";
+";
+        assert!(
+            scan_unified_diff(multiline_str).is_empty(),
+            "multiline string caused false hit: {:?}",
+            scan_unified_diff(multiline_str)
+        );
+    }
+
+    #[test]
+    fn renamed_cargo_package_triggers_firewall_and_curl_sha256sum_allowed() {
+        let renamed = "\
++++ b/crates/myelum-cli/Cargo.toml
+@@ -10,1 +10,2 @@
++http_client = { package = \"reqwest\", version = \"1\" }
+";
+        assert!(
+            scan_unified_diff(renamed)
+                .iter()
+                .any(|h| h.rule == "ureq_firewall_breach"),
+            "renamed Cargo package bypassed firewall"
+        );
+
+        let checksum = "\
++++ b/.github/workflows/ci.yml
+@@ -10,1 +10,2 @@
++      - run: curl -fsSL \"$U\" | sha256sum
+";
+        assert!(
+            scan_unified_diff(checksum).is_empty(),
+            "curl | sha256sum falsely triggered: {:?}",
+            scan_unified_diff(checksum)
+        );
     }
 }

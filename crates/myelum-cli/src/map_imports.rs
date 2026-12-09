@@ -131,6 +131,22 @@ fn handle_rust_line(
 }
 
 fn resolve_rust_mod_decl(file: &ScannedFile, name: &str, idx: &LookupIndex, out: &mut Vec<u32>) {
+    if !matches!(file.stem.as_str(), "mod" | "lib" | "main") {
+        let sub_dir = if file.dir_path.is_empty() {
+            file.stem.clone()
+        } else {
+            format!("{}/{}", file.dir_path, file.stem)
+        };
+        if let Some(&dst) = idx.by_dir_stem.get(&(sub_dir.clone(), name.to_owned())) {
+            out.push(dst);
+            return;
+        }
+        let sub_mod = format!("{sub_dir}/{name}/mod.rs");
+        if let Some(&dst) = idx.by_rel.get(&sub_mod) {
+            out.push(dst);
+            return;
+        }
+    }
     if let Some(&dst) = idx
         .by_dir_stem
         .get(&(file.dir_path.clone(), name.to_owned()))
@@ -151,6 +167,9 @@ fn resolve_rust_mod_decl(file: &ScannedFile, name: &str, idx: &LookupIndex, out:
 fn resolve_rust_use_stmt(file: &ScannedFile, stmt: &str, idx: &LookupIndex, out: &mut Vec<u32>) {
     let body = stmt.split(';').next().unwrap_or(stmt).trim();
     if let Some(rest) = body.strip_prefix("crate::") {
+        if resolve_exact_crate_path(file, rest, idx, out) {
+            return;
+        }
         for seg in expand_use_segments(rest) {
             resolve_crate_segment(file, &seg, idx, out);
         }
@@ -172,6 +191,37 @@ fn resolve_rust_use_stmt(file: &ScannedFile, stmt: &str, idx: &LookupIndex, out:
     }
 }
 
+fn resolve_exact_crate_path(
+    file: &ScannedFile,
+    rest: &str,
+    idx: &LookupIndex,
+    out: &mut Vec<u32>,
+) -> bool {
+    let parts: Vec<&str> = rest
+        .split("::")
+        .take_while(|p| !p.trim_start().starts_with('{'))
+        .filter_map(leading_ident)
+        .collect();
+    if parts.len() < 2 {
+        return false;
+    }
+    let src_root = file
+        .rel_path
+        .find("/src/")
+        .map_or("src", |pos| &file.rel_path[..pos + 4]);
+    let rel_mod = parts[..2].join("/");
+    for cand in [
+        format!("{src_root}/{rel_mod}.rs"),
+        format!("{src_root}/{rel_mod}/mod.rs"),
+    ] {
+        if let Some(&dst) = idx.by_rel.get(&cand) {
+            out.push(dst);
+            return true;
+        }
+    }
+    false
+}
+
 fn resolve_super_segment(
     file: &ScannedFile,
     up_dir: &str,
@@ -179,12 +229,14 @@ fn resolve_super_segment(
     idx: &LookupIndex,
     out: &mut Vec<u32>,
 ) {
-    if let Some(&dst) = idx.by_dir_stem.get(&(up_dir.to_owned(), seg.to_owned())) {
+    let (primary, secondary) = if matches!(file.stem.as_str(), "mod" | "lib" | "main") {
+        (up_dir, file.dir_path.as_str())
+    } else {
+        (file.dir_path.as_str(), up_dir)
+    };
+    if let Some(&dst) = idx.by_dir_stem.get(&(primary.to_owned(), seg.to_owned())) {
         out.push(dst);
-    } else if let Some(&dst) = idx
-        .by_dir_stem
-        .get(&(file.dir_path.clone(), seg.to_owned()))
-    {
+    } else if let Some(&dst) = idx.by_dir_stem.get(&(secondary.to_owned(), seg.to_owned())) {
         out.push(dst);
     }
 }
