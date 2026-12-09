@@ -116,7 +116,7 @@ pub fn detect_secret(input: &str) -> Option<SecretMatch> {
     {
         return Some(SecretMatch::KnownPrefix);
     }
-    if len >= 17
+    if len >= 16
         && (mask & (MASK_COLON | MASK_AT)) == (MASK_COLON | MASK_AT)
         && input.contains("://")
         && has_credential_uri(input)

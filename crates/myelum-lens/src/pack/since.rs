@@ -24,6 +24,8 @@ const DIFF_BASE_ARGS: &[&str] = &[
     "--no-textconv",
     "--no-color",
     "--no-renames",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
     "--unified=0",
 ];
 
@@ -432,6 +434,10 @@ where
             "-c",
             "diff.external=",
             "-c",
+            "diff.noprefix=false",
+            "-c",
+            "diff.mnemonicPrefix=false",
+            "-c",
             "core.quotepath=false",
         ])
         .arg("-C")
@@ -549,5 +555,46 @@ Binary files a/src/a.rs and b/src/a.rs differ
         let got = parse_single_file_diff(diff, "line1\nline2\nline3\n");
         let expected: BTreeSet<usize> = [1, 2, 3].into_iter().collect();
         assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn lines_batch_ignores_repo_diff_noprefix_and_mnemonic_prefix() {
+        for (key, val) in [("diff.noprefix", "true"), ("diff.mnemonicPrefix", "true")] {
+            let tmp = tempfile::TempDir::new().expect("tempdir");
+            let root = tmp.path();
+            let git = |args: &[&str]| {
+                let st = Command::new("git")
+                    .arg("-C")
+                    .arg(root)
+                    .args(args)
+                    .env("GIT_AUTHOR_NAME", "admin")
+                    .env("GIT_AUTHOR_EMAIL", "admin@example.com")
+                    .env("GIT_COMMITTER_NAME", "admin")
+                    .env("GIT_COMMITTER_EMAIL", "admin@example.com")
+                    .status()
+                    .expect("spawn git");
+                assert!(st.success(), "git {args:?} failed");
+            };
+            git(&["init", "-q"]);
+            git(&["config", key, val]);
+            let file = root.join("lib.rs");
+            std::fs::write(&file, "fn a() {}\nfn b() {}\n").expect("write v1");
+            git(&["add", "lib.rs"]);
+            git(&["commit", "-q", "-m", "init"]);
+
+            let updated = "fn a() {}\nfn b_changed() {}\n";
+            std::fs::write(&file, updated).expect("write v2");
+            let canon = file.canonicalize().expect("canon");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let rev = Revision::resolve(root, "HEAD", deadline).expect("resolve HEAD");
+            let batches = rev
+                .lines_batch(&[(canon.as_path(), updated)], deadline)
+                .expect("lines_batch");
+            assert_eq!(
+                batches[0],
+                BTreeSet::from([2]),
+                "pack --since must report changed lines even with {key}={val}"
+            );
+        }
     }
 }

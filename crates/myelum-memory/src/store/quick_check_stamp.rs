@@ -280,8 +280,7 @@ fn settled_mark(db: &Path) -> Option<(StampProbe, LedgerMark)> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PreVerifyState {
     NotRun,
-    Unchanged,
-    Verified(Option<LedgerMark>),
+    Handled,
     Failed,
 }
 
@@ -385,6 +384,13 @@ impl QuickCheckSession {
     }
 
     pub(crate) fn restore_and_verify_under_lock(&mut self, db: &Path, limit: Option<Instant>) {
+        self.restore_and_verify_with(db, limit, restore_sidecars_and_quick_check);
+    }
+
+    fn restore_and_verify_with<F>(&mut self, db: &Path, limit: Option<Instant>, verify_fn: F)
+    where
+        F: FnOnce(&Path, Duration, Option<Instant>) -> RestoreVerifyOutcome,
+    {
         let Some(verified_at) = self.verified_at else {
             return;
         };
@@ -392,28 +398,41 @@ impl QuickCheckSession {
             && stamp.covers(&mark)
             && stamp.verified_at >= verified_at
         {
-            match limit {
-                Some(l) => {
-                    keep_sidecars_until(db, l.min(Instant::now() + Duration::from_millis(250)));
-                }
-                None => {
-                    keep_sidecars(db);
-                }
-            }
-            self.pre_verify = PreVerifyState::Unchanged;
+            restore_sidecars_only(db, limit);
+            self.pre_verify = PreVerifyState::Handled;
             return;
         }
+        // Capture a settled mark BEFORE running `PRAGMA quick_check(1)` so concurrent writes or
+        // corruption occurring during verification can never be stamped as verified.
+        let Some((probe, before_mark)) = settled_mark(db) else {
+            restore_sidecars_only(db, limit);
+            self.pre_verify = PreVerifyState::Failed;
+            return;
+        };
         let wait = self.close_deadline.map_or(CLOSE_VERIFY_TIMEOUT, |l| {
             l.saturating_duration_since(Instant::now())
                 .min(CLOSE_VERIFY_TIMEOUT)
         });
-        match restore_sidecars_and_quick_check(db, wait, limit) {
-            RestoreVerifyOutcome::Verified => {
-                self.pre_verify = PreVerifyState::Verified(LedgerMark::capture(db));
-            }
-            RestoreVerifyOutcome::Unverified => {
-                self.pre_verify = PreVerifyState::Failed;
-            }
+        let verified = matches!(verify_fn(db, wait, limit), RestoreVerifyOutcome::Verified);
+        if verified
+            && self.close_deadline.is_none_or(|l| Instant::now() < l)
+            && LedgerMark::capture(db) == Some(before_mark)
+        {
+            probe.publish(db, before_mark, verified_at);
+            self.pre_verify = PreVerifyState::Handled;
+        } else {
+            self.pre_verify = PreVerifyState::Failed;
+        }
+    }
+}
+
+fn restore_sidecars_only(db: &Path, limit: Option<Instant>) {
+    match limit {
+        Some(l) => {
+            keep_sidecars_until(db, l.min(Instant::now() + Duration::from_millis(250)));
+        }
+        None => {
+            keep_sidecars(db);
         }
     }
 }
@@ -431,23 +450,8 @@ impl Drop for QuickCheckSession {
             return;
         }
         match self.pre_verify {
-            PreVerifyState::Unchanged => return,
-            PreVerifyState::Failed | PreVerifyState::Verified(None) => {
-                return remove_stamp(&self.db);
-            }
-            PreVerifyState::Verified(Some(verified_mark)) => {
-                if self.close_deadline.is_some_and(|l| Instant::now() >= l) {
-                    return remove_stamp(&self.db);
-                }
-                if let Some((probe, mark)) = settled_mark(&self.db)
-                    && mark == verified_mark
-                {
-                    probe.publish(&self.db, mark, verified_at);
-                } else {
-                    remove_stamp(&self.db);
-                }
-                return;
-            }
+            PreVerifyState::Handled => return,
+            PreVerifyState::Failed => return remove_stamp(&self.db),
             PreVerifyState::NotRun => {}
         }
         // Nothing to do when the stamp already vouches for these exact files.
@@ -1108,6 +1112,38 @@ mod tests {
         assert!(
             !stamp_path(&paths2.ledger_db).exists(),
             "writer close must invalidate stamp when close quick_check detects corruption"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn close_verify_does_not_stamp_db_mutated_during_quick_check() {
+        let (_tmp, paths) = make_paths();
+        let db = paths.ledger_db.clone();
+        seed_stamp(&paths);
+        // Simulate a write that invalidated the previous stamp.
+        remove_stamp(&db);
+        let mut session = QuickCheckSession {
+            db: db.clone(),
+            writable: true,
+            verified_at: Some(now_secs()),
+            opened_version: Some(1),
+            closing_version: Some(1),
+            close_deadline: None,
+            pre_verify: PreVerifyState::NotRun,
+            suspect: false,
+        };
+        session.restore_and_verify_with(&db, None, |db_path, wait, limit| {
+            let outcome = restore_sidecars_and_quick_check(db_path, wait, limit);
+            assert_eq!(outcome, RestoreVerifyOutcome::Verified);
+            // Concurrent writer/corruption alters db AFTER quick_check read its snapshot.
+            corrupt_last_page(db_path);
+            outcome
+        });
+        drop(session);
+        assert!(
+            !stamp_path(&db).exists(),
+            "TOCTOU race: stamp must NOT certify bytes modified during close quick_check"
         );
     }
 }

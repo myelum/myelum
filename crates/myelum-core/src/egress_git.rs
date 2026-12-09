@@ -47,13 +47,31 @@ pub(crate) fn resolve_git_symlink_dir_parent_roots(
 ) -> Result<Vec<PathBuf>, (PathBuf, String)> {
     let (target_dir, visited) = verify_git_pointer_dir(git_symlink, "git symlink", max_hops)?;
     let canon_worktree = fs::canonicalize(worktree_dir).ok();
+    if canon_worktree.as_deref() == Some(target_dir.as_path()) {
+        return Err((
+            git_symlink.to_path_buf(),
+            "cyclic .git symlink (target resolves to worktree itself)".to_owned(),
+        ));
+    }
     let mut roots = Vec::new();
-    let _ = collect_commondir_parent(&target_dir, &target_dir, &visited, max_hops, &mut roots)?;
+    let common_dir =
+        collect_commondir_parent(&target_dir, &target_dir, &visited, max_hops, &mut roots)?;
+    if let Some(ref common) = common_dir
+        && canon_worktree.as_deref() == Some(common.as_path())
+    {
+        return Err((
+            git_symlink.to_path_buf(),
+            "cyclic .git symlink (commondir resolves to worktree itself)".to_owned(),
+        ));
+    }
     let _ = collect_core_worktree_parent(&target_dir, max_hops, &mut roots)?;
     for v in &visited {
         collect_dot_git_ancestor_roots(v, &mut roots);
     }
-    collect_dot_git_ancestor_roots(&target_dir, &mut roots);
+    let canonical_had_dot_git = collect_dot_git_ancestor_roots(&target_dir, &mut roots);
+    if roots.is_empty() || (common_dir.is_none() && !canonical_had_dot_git) {
+        push_unique(&mut roots, target_dir);
+    }
     if let Some(cw) = canon_worktree.as_deref() {
         roots.retain(|r| fs::canonicalize(r).ok().as_deref() != Some(cw));
     }

@@ -73,10 +73,11 @@ pub fn validate_base_url(raw: &str) -> Result<String, String> {
 ///   plaintext `http://` ONLY for local loopback (`127.0.0.1`, `localhost`, `[::1]`).
 pub fn validate_base_url_with_policy(raw: &str, allow_custom: bool) -> Result<String, String> {
     let parsed = parse_http_url(raw)?;
+    let safe = myelum_core::sanitize_url_for_display(raw);
     if !allow_custom {
         if !parsed.is_trusted_openrouter() {
             return Err(format!(
-                "untrusted base_url {raw:?}: default policy permits only https://openrouter.ai \
+                "untrusted base_url {safe:?}: default policy permits only https://openrouter.ai \
                  (set {DECIDE_ALLOW_CUSTOM_BASE_URL_ENV}=1 or --allow-custom-base-url to opt into a custom gateway)"
             ));
         }
@@ -85,7 +86,7 @@ pub fn validate_base_url_with_policy(raw: &str, allow_custom: bool) -> Result<St
 
     if parsed.scheme == "http" && !parsed.is_loopback() {
         return Err(format!(
-            "plaintext http:// base_url {raw:?} is permitted only for loopback hosts \
+            "plaintext http:// base_url {safe:?} is permitted only for loopback hosts \
              (127.0.0.1, localhost, [::1]); use https:// for remote custom gateways"
         ));
     }
@@ -119,10 +120,11 @@ pub fn is_trusted_openai_compat_host(host: &str) -> bool {
 /// - With `allow_custom`: also permits any remote `https://` gateway.
 pub fn validate_openai_compat_base_url(raw: &str, allow_custom: bool) -> Result<String, String> {
     let parsed = parse_http_url(raw)?;
+    let safe = myelum_core::sanitize_url_for_display(raw);
     if parsed.scheme == "http" {
         if !parsed.is_loopback() {
             return Err(format!(
-                "plaintext http:// base_url {raw:?} is permitted only for loopback hosts \
+                "plaintext http:// base_url {safe:?} is permitted only for loopback hosts \
                  (127.0.0.1, localhost, [::1]); use https:// for remote custom gateways"
             ));
         }
@@ -132,7 +134,7 @@ pub fn validate_openai_compat_base_url(raw: &str, allow_custom: bool) -> Result<
         return Ok(parsed.normalized);
     }
     Err(format!(
-        "untrusted base_url {raw:?}: openai-compatible default policy permits https://api.openai.com, \
+        "untrusted base_url {safe:?}: openai-compatible default policy permits https://api.openai.com, \
          https://openrouter.ai, and strict loopback hosts (set allow_custom_base_url = true, \
          {DECIDE_ALLOW_CUSTOM_BASE_URL_ENV}=1, or --allow-custom-base-url to opt into a custom HTTPS gateway)"
     ))
@@ -151,10 +153,11 @@ pub fn is_trusted_gemini_host(host: &str) -> bool {
 /// - With `allow_custom`: permits custom `https://` gateways and local loopback `http://`.
 pub fn validate_gemini_base_url(raw: &str, allow_custom: bool) -> Result<String, String> {
     let parsed = parse_http_url(raw)?;
+    let safe = myelum_core::sanitize_url_for_display(raw);
     if !allow_custom {
         if parsed.scheme != "https" || !is_trusted_gemini_host(&parsed.host) {
             return Err(format!(
-                "untrusted gemini base_url {raw:?}: default policy permits only https://generativelanguage.googleapis.com \
+                "untrusted gemini base_url {safe:?}: default policy permits only https://generativelanguage.googleapis.com \
                  (set {DECIDE_ALLOW_CUSTOM_BASE_URL_ENV}=1 or --allow-custom-base-url to opt into a custom gateway)"
             ));
         }
@@ -162,7 +165,7 @@ pub fn validate_gemini_base_url(raw: &str, allow_custom: bool) -> Result<String,
     }
     if parsed.scheme == "http" && !parsed.is_loopback() {
         return Err(format!(
-            "plaintext http:// base_url {raw:?} is permitted only for loopback hosts \
+            "plaintext http:// base_url {safe:?} is permitted only for loopback hosts \
              (127.0.0.1, localhost, [::1]); use https:// for remote custom gateways"
         ));
     }

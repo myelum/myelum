@@ -31,6 +31,39 @@ fn inv_core_1_symlinked_dot_git_dir_inherits_target_repo_no_egress() {
         matches!(check, SentinelCheck::Found(ref p) if p.ends_with(".engram/no-egress")),
         "INV-CORE-1: symlinked .git dir must enforce target repo no-egress, got: {check:?}"
     );
+
+    // Non-`.git` target directory name (e.g., bare repo `/protected/repo.git`) must also inherit.
+    let protected_bare = tmp.path().join("protected_bare");
+    let work_bare = tmp.path().join("work_bare");
+    fs::create_dir_all(protected_bare.join("repo.git")).expect("protected repo.git");
+    fs::create_dir_all(protected_bare.join(".engram")).expect("protected_bare .engram");
+    fs::write(protected_bare.join(".engram/no-egress"), "").expect("bare sentinel");
+    fs::create_dir_all(&work_bare).expect("work_bare");
+    symlink(protected_bare.join("repo.git"), work_bare.join(".git")).expect("symlink bare .git");
+
+    let bare_check = check_no_egress_sentinel(&work_bare);
+    assert!(
+        matches!(bare_check, SentinelCheck::Found(ref p) if p.ends_with(".engram/no-egress")),
+        "INV-CORE-1: symlinked .git -> non-.git dir must enforce parent no-egress, got: {bare_check:?}"
+    );
+}
+
+#[test]
+fn review_regression_short_empty_user_uri_and_plus_port() {
+    assert_eq!(
+        detect_secret("http://:123456@a"),
+        Some(SecretMatch::CredentialUri),
+        "16-byte empty-user credential URI must not be dropped by length guard"
+    );
+    assert_eq!(
+        detect_secret("amqp://:s3cr3t@x"),
+        Some(SecretMatch::CredentialUri),
+        "16-byte amqp empty-user credential URI must not be dropped"
+    );
+    assert!(
+        validate_reflex_base_url("http://127.0.0.1:+80").is_err(),
+        "leading '+' in port must be rejected"
+    );
 }
 
 #[test]

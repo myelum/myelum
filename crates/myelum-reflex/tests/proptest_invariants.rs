@@ -203,6 +203,26 @@ fn inv_reflex_5_char_literal_cfg_attr_global_asm_quoted_paths_and_comment_paren(
             .uses_unsafe_ffi,
         "INV-REFLEX-5: '(' inside line comment must not mask foreign parameter tail"
     );
+
+    // 7. Adversarial diff header with repeated `" \"b/"` and multibyte UTF-8 must never panic.
+    let utf8_repeat_diff = concat!(
+        "diff --git a/x \"b/a \"b/🦀\"\n",
+        "@@ -1,1 +1,2 @@\n",
+        "+plain\n",
+    );
+    let _ = extract_pr_v1_offline(utf8_repeat_diff).expect("must not panic on utf8 header");
+
+    let ascii_repeat_diff = concat!(
+        "diff --git a/x \"b/mid \"b/Cargo.toml\"\n",
+        "@@ -1,1 +1,2 @@\n",
+        "+libc = \"0.2\"\n",
+    );
+    assert!(
+        extract_pr_v1_offline(ascii_repeat_diff)
+            .expect("extract")
+            .uses_unsafe_ffi,
+        "repeated \"b/ header ending in Cargo.toml must still classify as CargoToml"
+    );
 }
 
 proptest! {

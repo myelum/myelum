@@ -140,10 +140,9 @@ fn extract_git_diff_rhs_token(rest: &str) -> &str {
         }
     }
     trimmed
-        .split(" \"b/")
-        .nth(1)
-        .map(|tail| &trimmed[trimmed.len() - tail.len() - 3..])
-        .or_else(|| trimmed.split(" b/").nth(1))
+        .find(" \"b/")
+        .map(|idx| &trimmed[idx + 1..])
+        .or_else(|| trimmed.split_once(" b/").map(|(_, tail)| tail))
         .or_else(|| trimmed.split_whitespace().last())
         .unwrap_or("")
         .trim()

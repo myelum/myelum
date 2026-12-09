@@ -438,6 +438,9 @@ fn parse_authority_host_port<'a>(
 }
 
 fn parse_nonzero_port(port_str: &str, full_url: &str) -> Result<u16, String> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid port in base_url {full_url:?}"));
+    }
     let port: u16 = port_str
         .parse()
         .map_err(|_| format!("invalid port in base_url {full_url:?}"))?;

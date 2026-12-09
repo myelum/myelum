@@ -136,7 +136,7 @@ impl EscFilter {
     }
 
     fn feed_byte_inner(&mut self, b: u8, on_char: &mut impl FnMut(char)) {
-        for _ in 0..2 {
+        for _ in 0..3 {
             match self.state {
                 EscState::Normal => {
                     if b == 0x1b {
@@ -529,5 +529,19 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn esc_filter_preserves_byte_after_unterminated_osc_esc_non_backslash() {
+        let mut esc = EscFilter::default();
+        let mut out = String::new();
+        for &b in b"\x1b]foo\x1berror[E0308]: bad" {
+            esc.feed_byte(b, |ch| out.push(ch));
+        }
+        esc.finish_segment(|ch| out.push(ch));
+        assert!(
+            out.contains("error[E0308]: bad"),
+            "dropped 'e' after OscEsc->Esc->Normal transition: out={out:?}"
+        );
     }
 }
