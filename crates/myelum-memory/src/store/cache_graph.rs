@@ -4,6 +4,7 @@
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::contract::{DomainError, ErrorCode, SymbolHit};
+use crate::core::impact_heat::{FileGraphInput, GraphCall, GraphDecl, GraphFile};
 use crate::store::cache::{CachedSymbolRow, WorktreeCache};
 use crate::store::cache_rows::{
     decode_decl_for_file, decode_joined_call_row, decode_joined_decl_row,
@@ -152,6 +153,71 @@ impl WorktreeCache {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| DomainError::new(ErrorCode::Corrupt, "graph symbols decode failed"))?;
         Ok(Some(rows))
+    }
+
+    /// Loads a bounded repo-wide file/symbol/call snapshot from read-only `cache.db` for Q16
+    /// directed heat-kernel ranking and reverse fault localization.
+    pub fn load_file_graph(
+        &self,
+        max_files: usize,
+        max_decls: usize,
+        max_calls: usize,
+    ) -> Result<FileGraphInput, DomainError> {
+        let mut fstmt = self
+            .conn
+            .prepare_cached("SELECT file_id, path_key FROM files ORDER BY file_id ASC LIMIT ?1")
+            .map_err(|_| DomainError::new(ErrorCode::Corrupt, "graph files prepare failed"))?;
+        let files = fstmt
+            .query_map(params![i64::try_from(max_files).unwrap_or(i64::MAX)], |r| {
+                Ok(GraphFile {
+                    file_id: r.get(0)?,
+                    path_key: r.get(1)?,
+                })
+            })
+            .map_err(|_| DomainError::new(ErrorCode::Corrupt, "graph files query failed"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| DomainError::new(ErrorCode::Corrupt, "graph files decode failed"))?;
+
+        let mut dstmt = self
+            .conn
+            .prepare_cached(
+                "SELECT file_id, name, signature FROM symbols ORDER BY file_id ASC, rowid ASC LIMIT ?1",
+            )
+            .map_err(|_| DomainError::new(ErrorCode::Corrupt, "graph decls prepare failed"))?;
+        let decls = dstmt
+            .query_map(params![i64::try_from(max_decls).unwrap_or(i64::MAX)], |r| {
+                Ok(GraphDecl {
+                    file_id: r.get(0)?,
+                    name: r.get(1)?,
+                    signature: r.get(2)?,
+                })
+            })
+            .map_err(|_| DomainError::new(ErrorCode::Corrupt, "graph decls query failed"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| DomainError::new(ErrorCode::Corrupt, "graph decls decode failed"))?;
+
+        let mut cstmt = self
+            .conn
+            .prepare_cached(
+                "SELECT DISTINCT file_id, name FROM call_sites ORDER BY file_id ASC, name ASC LIMIT ?1",
+            )
+            .map_err(|_| DomainError::new(ErrorCode::Corrupt, "graph calls prepare failed"))?;
+        let calls = cstmt
+            .query_map(params![i64::try_from(max_calls).unwrap_or(i64::MAX)], |r| {
+                Ok(GraphCall {
+                    file_id: r.get(0)?,
+                    name: r.get(1)?,
+                })
+            })
+            .map_err(|_| DomainError::new(ErrorCode::Corrupt, "graph calls query failed"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| DomainError::new(ErrorCode::Corrupt, "graph calls decode failed"))?;
+
+        Ok(FileGraphInput {
+            files,
+            decls,
+            calls,
+        })
     }
 }
 

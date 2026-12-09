@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use crate::contract::ImpactCoChange;
 use crate::core::impact_blast::parse_co_changed;
+use crate::core::impact_heat::{WeightedCoChange, parse_weighted_co_changed};
 use crate::source::SourceEngine;
 
 /// Hard byte cap on `git log --name-only -z` stdout (1 MiB).
@@ -25,6 +26,13 @@ struct GitReadResult {
     capped: bool,
     io_error: bool,
     finished_at: Instant,
+}
+
+/// Combined output of one bounded read-only `git log` co-change collection pass.
+pub struct CoChangeOutcome {
+    pub co_changed: BTreeMap<String, Vec<ImpactCoChange>>,
+    pub weighted: BTreeMap<String, Vec<WeightedCoChange>>,
+    pub truncated: bool,
 }
 
 /// In-flight bounded `git log` child process collecting co-changed files in parallel with SQLite reads.
@@ -94,21 +102,48 @@ impl GitCoChangeHandle {
     /// Detaches the reader thread on timeout/cap/error so an inherited descendant stdout fd
     /// never blocks past the deadline. Returns `(co_changed_map, truncated)`.
     pub fn finish(
-        mut self,
+        self,
         target_paths: &[String],
         deadline: Instant,
     ) -> (BTreeMap<String, Vec<ImpactCoChange>>, bool) {
+        let out = self.finish_with_weights(target_paths, deadline);
+        (out.co_changed, out.truncated)
+    }
+
+    /// Collects both legacy `coChanged` counts and recency/size-weighted Q16 co-change scores
+    /// from one bounded `git log` pass.
+    pub fn finish_with_weights(
+        self,
+        target_paths: &[String],
+        deadline: Instant,
+    ) -> CoChangeOutcome {
+        let (bytes, truncated) = self.collect_raw_bytes(deadline);
+        if bytes.is_empty() {
+            return CoChangeOutcome {
+                co_changed: empty_co_changed(target_paths),
+                weighted: empty_weighted_co_changed(target_paths),
+                truncated,
+            };
+        }
+        CoChangeOutcome {
+            co_changed: parse_co_changed(&bytes, target_paths),
+            weighted: parse_weighted_co_changed(&bytes, target_paths),
+            truncated,
+        }
+    }
+
+    fn collect_raw_bytes(mut self, deadline: Instant) -> (Vec<u8>, bool) {
         let (Some(mut child), Some(rx), reader) =
             (self.child.take(), self.rx.take(), self.reader.take())
         else {
-            return (empty_co_changed(target_paths), true);
+            return (Vec::new(), true);
         };
         let now = Instant::now();
         if now >= deadline {
             kill_and_reap(&mut child);
             drop(rx);
             drop(reader);
-            return (empty_co_changed(target_paths), true);
+            return (Vec::new(), true);
         }
         let wait_until = (now + self.wait_cap).min(deadline);
         let recv_wait = wait_until.saturating_duration_since(Instant::now());
@@ -116,43 +151,31 @@ impl GitCoChangeHandle {
         let Ok(res) = rx.recv_timeout(recv_wait) else {
             kill_and_reap(&mut child);
             drop(rx);
-            drop(reader); // Detach without blocking join on descendant-held pipe.
-            return (empty_co_changed(target_paths), true);
+            drop(reader);
+            return (Vec::new(), true);
         };
-
-        if res.finished_at >= wait_until || Instant::now() >= wait_until {
+        if res.finished_at >= wait_until || Instant::now() >= wait_until || res.io_error {
             kill_and_reap(&mut child);
             drop(rx);
             drop(reader);
-            return (empty_co_changed(target_paths), true);
+            return (Vec::new(), true);
         }
-
         if res.capped {
             kill_and_reap(&mut child);
             drop(rx);
             drop(reader);
-            let complete_prefix = truncate_to_last_commit_boundary(&res.bytes);
-            return (parse_co_changed(complete_prefix, target_paths), true);
+            return (truncate_to_last_commit_boundary(&res.bytes).to_vec(), true);
         }
-
-        if res.io_error {
-            kill_and_reap(&mut child);
-            drop(rx);
-            drop(reader);
-            return (empty_co_changed(target_paths), true);
-        }
-
         match wait_child_until(&mut child, wait_until) {
             Some(status) if status.success() => {
-                // Both EOF and child exit completed before `wait_until`; join cleanly.
                 if let Some(handle) = reader {
                     let _ = handle.join();
                 }
-                (parse_co_changed(&res.bytes, target_paths), false)
+                (res.bytes, false)
             }
             Some(_) | None => {
                 drop(reader);
-                (empty_co_changed(target_paths), true)
+                (Vec::new(), true)
             }
         }
     }
@@ -182,6 +205,8 @@ impl SourceEngine {
                 "--",
             ])
             .args(paths)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
             .env("GIT_OPTIONAL_LOCKS", "0")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -199,6 +224,17 @@ impl SourceEngine {
 /// Returns an empty `coChanged` entry per requested target path.
 #[must_use]
 pub fn empty_co_changed(target_paths: &[String]) -> BTreeMap<String, Vec<ImpactCoChange>> {
+    target_paths
+        .iter()
+        .map(|p| (p.clone(), Vec::new()))
+        .collect()
+}
+
+/// Returns an empty weighted co-change entry per requested target path.
+#[must_use]
+pub fn empty_weighted_co_changed(
+    target_paths: &[String],
+) -> BTreeMap<String, Vec<WeightedCoChange>> {
     target_paths
         .iter()
         .map(|p| (p.clone(), Vec::new()))

@@ -10,7 +10,8 @@ use crate::core::heat::floor_to_minute_secs;
 use crate::core::impact_blast::{
     GateContext, compute_gates, compute_line_budget, pack_impact_envelope, rank_blast_memories,
 };
-use crate::source::impact_blast::{LiveFileBlastInfo, empty_co_changed};
+use crate::core::impact_heat::compute_ranked_blast;
+use crate::source::impact_blast::{LiveFileBlastInfo, empty_co_changed, empty_weighted_co_changed};
 use crate::source::{L2_SERVICE_DEADLINE, SourceEngine};
 use crate::store::ProjectPaths;
 use crate::store::ledger::LedgerStore;
@@ -131,8 +132,9 @@ impl AppDispatcher {
             .zip(live_files.iter())
             .map(|(p, live)| (p.clone(), live.as_ref()))
             .collect();
-        let (cache_results, cache_incomplete) =
-            self.source.collect_cache_blast(&cache_targets, deadline);
+        let (cache_results, graph_input, cache_incomplete) = self
+            .source
+            .collect_cache_blast_with_graph(&cache_targets, deadline);
 
         let as_of_secs = floor_to_minute_secs(self.clock.now_utc_secs());
         let stored_live: Vec<StoredMemoryRev> = self
@@ -143,9 +145,16 @@ impl AppDispatcher {
             .collect();
         let probes = Probes::with_deadline(&self.source, deadline);
 
-        let (mut co_changed_map, git_timed_out) = match git_handle {
-            Some(handle) => handle.finish(&confined_paths, deadline),
-            None => (empty_co_changed(&confined_paths), false),
+        let (mut co_changed_map, mut weighted_co_map, git_timed_out) = match git_handle {
+            Some(handle) => {
+                let out = handle.finish_with_weights(&confined_paths, deadline);
+                (out.co_changed, out.weighted, out.truncated)
+            }
+            None => (
+                empty_co_changed(&confined_paths),
+                empty_weighted_co_changed(&confined_paths),
+                false,
+            ),
         };
 
         for ((item, live), cache) in items.iter_mut().zip(live_files.iter()).zip(cache_results) {
@@ -161,11 +170,14 @@ impl AppDispatcher {
                 wincheck_script: signals.wincheck_script.as_deref(),
             });
             let mem_candidates = probes.matches(&stored_live, &item.path, as_of_secs);
+            let weighted_co = weighted_co_map.remove(&item.path).unwrap_or_default();
+            let ranked = compute_ranked_blast(&item.path, graph_input.as_ref(), &weighted_co);
             item.line_budget = line_budget;
             item.cache_status = Some(cache.cache_status);
             item.symbols = Some(cache.symbols);
             item.callers = Some(cache.callers);
             item.co_changed = Some(co_changed_map.remove(&item.path).unwrap_or_default());
+            item.ranked_blast = (!ranked.is_empty()).then_some(ranked);
             item.memories = Some(rank_blast_memories(mem_candidates));
             item.gates = Some(gates);
         }

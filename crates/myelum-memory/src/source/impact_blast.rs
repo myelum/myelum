@@ -12,9 +12,12 @@ use crate::core::impact_blast::{
     MAX_BLAST_CALLERS, RawCaller, RawSymbol, caller_query_names, rank_blast_callers,
     select_blast_symbols,
 };
+use crate::core::impact_heat::FileGraphInput;
 use crate::source::cursors::verify_live_blob;
 use crate::source::git::hash_working_blob;
-pub use crate::source::impact_git::{GitCoChangeHandle, empty_co_changed};
+pub use crate::source::impact_git::{
+    GitCoChangeHandle, empty_co_changed, empty_weighted_co_changed,
+};
 use crate::source::parser::PARSER_VERSION;
 use crate::source::paths::read_confined_file;
 use crate::source::{MAX_FILE_VALIDATIONS_PER_PAGE, SourceEngine};
@@ -26,6 +29,10 @@ const MAX_CALLER_QUERY_SYMBOLS: usize = 16;
 const FILE_SYMBOLS_FETCH: usize = 64;
 /// Bounded cross-file call-site cap per queried symbol name (fetched as `+ 1` to detect truncation).
 const CALLERS_PER_SYMBOL_FETCH: usize = 16;
+/// Row bounds when loading the repo-wide file/symbol/call graph from `cache.db`.
+const MAX_GRAPH_FILES: usize = 4_096;
+const MAX_GRAPH_DECLS: usize = 32_768;
+const MAX_GRAPH_CALLS: usize = 65_536;
 
 /// Root-confined repository sentinel flags passed into pure gate calculation.
 #[derive(Debug, Clone, Default)]
@@ -156,6 +163,18 @@ impl SourceEngine {
         targets: &[(String, Option<&LiveFileBlastInfo>)],
         deadline: Instant,
     ) -> (Vec<CacheFileBlast>, bool) {
+        let (out, _graph, incomplete) = self.collect_cache_blast_with_graph(targets, deadline);
+        (out, incomplete)
+    }
+
+    /// Strictly read-only `cache.db` blast pass that also loads the bounded repo symbol/call
+    /// graph once on the same open handle for Q16 directed heat-kernel ranking.
+    #[must_use]
+    pub fn collect_cache_blast_with_graph(
+        &self,
+        targets: &[(String, Option<&LiveFileBlastInfo>)],
+        deadline: Instant,
+    ) -> (Vec<CacheFileBlast>, Option<FileGraphInput>, bool) {
         let opened = WorktreeCache::open_strict_read_only_until(
             &self.cache_db_path,
             &self.project_id,
@@ -170,6 +189,7 @@ impl SourceEngine {
                         .iter()
                         .map(|_| empty_cache_blast(ImpactCacheStatus::Stale))
                         .collect(),
+                    None,
                     true,
                 );
             }
@@ -179,6 +199,7 @@ impl SourceEngine {
                         .iter()
                         .map(|_| empty_cache_blast(ImpactCacheStatus::Missing))
                         .collect(),
+                    None,
                     false,
                 );
             }
@@ -194,7 +215,14 @@ impl SourceEngine {
             incomplete |= item_incomplete;
             out.push(entry);
         }
-        (out, incomplete)
+        let graph = if Instant::now() < deadline {
+            cache
+                .load_file_graph(MAX_GRAPH_FILES, MAX_GRAPH_DECLS, MAX_GRAPH_CALLS)
+                .ok()
+        } else {
+            None
+        };
+        (out, graph, incomplete)
     }
 
     fn collect_one_file_blast(

@@ -367,6 +367,13 @@ pub fn pack_impact_envelope(
 /// Drops one lowest-priority `--blast` entry across items, keeping `lineBudget`, `gates`, and `commands`.
 fn trim_one_blast_entry(data: &mut ImpactData) -> bool {
     for item in data.items.iter_mut().rev() {
+        if let Some(ranked) = item.ranked_blast.as_mut()
+            && ranked.pop().is_some()
+        {
+            return true;
+        }
+    }
+    for item in data.items.iter_mut().rev() {
         if let Some(callers) = item.callers.as_mut()
             && callers.pop().is_some()
         {

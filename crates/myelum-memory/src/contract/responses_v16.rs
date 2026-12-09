@@ -143,6 +143,14 @@ pub struct ImpactCoChange {
     pub is_test: bool,
 }
 
+/// One ranked blast-radius or reverse-fault candidate path with deterministic Q16 score.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImpactRankedPath {
+    pub path: String,
+    pub score: u32,
+}
+
 /// Severity of one deterministic pre-flight gate recipe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -187,6 +195,8 @@ pub struct ImpactItem {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub co_changed: Option<Vec<ImpactCoChange>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub ranked_blast: Option<Vec<ImpactRankedPath>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub memories: Option<Vec<MatchItem>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gates: Option<Vec<ImpactGate>>,
@@ -213,6 +223,7 @@ impl ImpactItem {
             symbols: None,
             callers: None,
             co_changed: None,
+            ranked_blast: None,
             memories: None,
             gates: None,
         }
