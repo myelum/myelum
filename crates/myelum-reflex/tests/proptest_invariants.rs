@@ -231,22 +231,55 @@ fn inv_reflex_5_char_literal_cfg_attr_global_asm_quoted_paths_and_comment_paren(
 #[test]
 fn egress_validation_errors_redact_secret_path_tokens() {
     let secret = "tok_live_secret_987654321";
-    let https_evil = format!("https://evil.example/{secret}/v1?api_key=leak_query_123");
-    let http_evil = format!("http://evil.example/{secret}/v1?api_key=leak_query_123");
+    let https_evil = format!("https://evil.example/{secret}/v1");
+    let http_evil = format!("http://evil.example/{secret}/v1");
 
-    for err in [
-        validate_base_url_with_policy(&https_evil, false).expect_err("untrusted openrouter"),
-        validate_base_url_with_policy(&http_evil, true).expect_err("non-loopback http"),
-        validate_openai_compat_base_url(&https_evil, false).expect_err("untrusted openai-compat"),
-        validate_openai_compat_base_url(&http_evil, true).expect_err("http openai-compat"),
-        validate_gemini_base_url(&https_evil, false).expect_err("untrusted gemini"),
-        validate_gemini_base_url(&http_evil, true).expect_err("http gemini"),
+    for (err, expected_kind) in [
+        (
+            validate_base_url_with_policy(&https_evil, false).expect_err("untrusted openrouter"),
+            "untrusted",
+        ),
+        (
+            validate_base_url_with_policy(&http_evil, true).expect_err("non-loopback http"),
+            "plaintext",
+        ),
+        (
+            validate_openai_compat_base_url(&https_evil, false)
+                .expect_err("untrusted openai-compat"),
+            "untrusted",
+        ),
+        (
+            validate_openai_compat_base_url(&http_evil, true).expect_err("http openai-compat"),
+            "plaintext",
+        ),
+        (
+            validate_gemini_base_url(&https_evil, false).expect_err("untrusted gemini"),
+            "untrusted",
+        ),
+        (
+            validate_gemini_base_url(&http_evil, true).expect_err("http gemini"),
+            "plaintext",
+        ),
     ] {
         assert!(
-            !err.contains(secret) && !err.contains("leak_query_123"),
-            "egress validation error leaked secret URL path/query: {err}"
+            err.contains(expected_kind),
+            "expected {expected_kind} policy error, got: {err}"
+        );
+        assert!(
+            !err.contains(secret),
+            "egress validation error leaked secret URL path: {err}"
         );
     }
+
+    let query_err = validate_base_url_with_policy(
+        &format!("https://evil.example/{secret}/v1?api_key=leak_query_123"),
+        false,
+    )
+    .expect_err("query string rejected by parser");
+    assert!(
+        !query_err.contains(secret) && !query_err.contains("leak_query_123"),
+        "parse_http_url error leaked secret path/query: {query_err}"
+    );
 }
 
 proptest! {
