@@ -110,8 +110,15 @@ fn primary_anchor_index(lines: &[RetainedLine]) -> Option<usize> {
 
 fn select_lines_anchor_first(lines: &[RetainedLine], max_lines: usize) -> Vec<RetainedLine> {
     if let Some(anchor_idx) = primary_anchor_index(lines) {
+        let max_prio = lines[anchor_idx].priority;
         let head = ((max_lines * 7) / 10).clamp(1, max_lines.saturating_sub(2).max(1));
-        if max_lines <= 8 || anchor_idx >= head {
+        let tail = max_lines.saturating_sub(head + 1);
+        let middle_end = lines.len().saturating_sub(tail);
+        let middle_has_top_anchor = head < middle_end
+            && lines[head..middle_end]
+                .iter()
+                .any(|l| l.priority == max_prio);
+        if max_lines <= 8 || anchor_idx >= head || middle_has_top_anchor {
             let mut picked: Vec<usize> =
                 priority_order(lines).into_iter().take(max_lines).collect();
             picked.sort_unstable();

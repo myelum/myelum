@@ -1,322 +1,152 @@
-//! Strict, depth- and node-bounded RFC-8259 JSON parser (zero external crates).
+//! Strict, depth- and node-bounded RFC-8259 JSON parser backed by `serde_json`.
 
 use super::ansi::has_disallowed_control;
-use std::collections::HashMap;
+use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde_json::{Map, Number, Value};
+use std::fmt;
 
 const MAX_JSON_DEPTH: usize = 64;
 const MAX_JSON_NODES: usize = 4_096;
 
 #[derive(Debug)]
-pub(crate) enum JsonValue {
-    Null,
-    Bool(bool),
-    Number(Option<u64>),
-    Str(String),
-    Array(Vec<JsonValue>),
-    Object(HashMap<String, JsonValue>),
-}
-
-impl JsonValue {
-    pub(crate) fn as_str(&self) -> Option<&str> {
-        match self {
-            Self::Str(s) => Some(s.as_str()),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn as_bool(&self) -> Option<bool> {
-        match self {
-            Self::Bool(b) => Some(*b),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn as_u64(&self) -> Option<u64> {
-        match self {
-            Self::Number(n) => *n,
-            _ => None,
-        }
-    }
-
-    pub(crate) fn as_array(&self) -> Option<&[JsonValue]> {
-        match self {
-            Self::Array(arr) => Some(arr.as_slice()),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn as_object(&self) -> Option<&HashMap<String, JsonValue>> {
-        match self {
-            Self::Object(map) => Some(map),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Debug)]
 pub(crate) struct ParsedJson {
-    pub value: JsonValue,
+    pub value: Value,
     pub has_disallowed_control: bool,
 }
 
-pub(crate) fn parse_json(input: &str) -> Option<ParsedJson> {
-    let mut parser = Parser {
-        bytes: input.as_bytes(),
-        pos: 0,
-        nodes: 0,
-        has_disallowed_control: false,
-    };
-    let value = parser.parse_value(0)?;
-    parser.skip_ws();
-    (parser.pos == parser.bytes.len()).then_some(ParsedJson {
-        value,
-        has_disallowed_control: parser.has_disallowed_control,
-    })
-}
-
-struct Parser<'a> {
-    bytes: &'a [u8],
-    pos: usize,
+struct ParseState {
     nodes: usize,
     has_disallowed_control: bool,
 }
 
-impl<'a> Parser<'a> {
-    fn bump_node(&mut self) -> Option<()> {
+impl ParseState {
+    fn bump_node<E: de::Error>(&mut self) -> Result<(), E> {
         self.nodes += 1;
-        (self.nodes <= MAX_JSON_NODES).then_some(())
+        if self.nodes > MAX_JSON_NODES {
+            return Err(E::custom("json node limit exceeded"));
+        }
+        Ok(())
     }
 
-    fn skip_ws(&mut self) {
-        while self
-            .bytes
-            .get(self.pos)
-            .is_some_and(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-        {
-            self.pos += 1;
+    fn note_str(&mut self, s: &str) {
+        if !self.has_disallowed_control && has_disallowed_control(s) {
+            self.has_disallowed_control = true;
         }
+    }
+}
+
+struct BoundedSeed<'a> {
+    state: &'a mut ParseState,
+    depth: usize,
+}
+
+impl<'de> DeserializeSeed<'de> for BoundedSeed<'_> {
+    type Value = Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
+        self.state.bump_node()?;
+        deserializer.deserialize_any(BoundedVisitor {
+            state: self.state,
+            depth: self.depth,
+        })
+    }
+}
+
+struct BoundedVisitor<'a> {
+    state: &'a mut ParseState,
+    depth: usize,
+}
+
+impl<'de> Visitor<'de> for BoundedVisitor<'_> {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a bounded JSON value")
     }
 
-    fn parse_value(&mut self, depth: usize) -> Option<JsonValue> {
-        if depth > MAX_JSON_DEPTH {
-            return None;
-        }
-        self.bump_node()?;
-        self.skip_ws();
-        let byte = *self.bytes.get(self.pos)?;
-        match byte {
-            b'"' => self.parse_string().map(JsonValue::Str),
-            b'{' => self.parse_object(depth + 1),
-            b'[' => self.parse_array(depth + 1),
-            b't' => self.consume(b"true").then_some(JsonValue::Bool(true)),
-            b'f' => self.consume(b"false").then_some(JsonValue::Bool(false)),
-            b'n' => self.consume(b"null").then_some(JsonValue::Null),
-            b'-' | b'0'..=b'9' => self.parse_number(),
-            _ => None,
-        }
+    fn visit_unit<E: de::Error>(self) -> Result<Value, E> {
+        Ok(Value::Null)
     }
 
-    fn consume(&mut self, literal: &[u8]) -> bool {
-        if self.bytes[self.pos..].starts_with(literal) {
-            self.pos += literal.len();
-            true
-        } else {
-            false
-        }
+    fn visit_bool<E: de::Error>(self, v: bool) -> Result<Value, E> {
+        Ok(Value::Bool(v))
     }
 
-    fn parse_object(&mut self, depth: usize) -> Option<JsonValue> {
-        self.pos += 1;
-        let mut map = HashMap::new();
-        self.skip_ws();
-        if self.bytes.get(self.pos) == Some(&b'}') {
-            self.pos += 1;
-            return Some(JsonValue::Object(map));
-        }
-        loop {
-            self.skip_ws();
-            if self.bytes.get(self.pos) != Some(&b'"') {
-                return None;
-            }
-            let key = self.parse_string()?;
-            self.skip_ws();
-            if self.bytes.get(self.pos) != Some(&b':') {
-                return None;
-            }
-            self.pos += 1;
-            let val = self.parse_value(depth)?;
-            if map.insert(key, val).is_some() {
-                return None;
-            }
-            self.skip_ws();
-            match self.bytes.get(self.pos) {
-                Some(&b',') => self.pos += 1,
-                Some(&b'}') => {
-                    self.pos += 1;
-                    return Some(JsonValue::Object(map));
-                }
-                _ => return None,
-            }
-        }
+    fn visit_i64<E: de::Error>(self, v: i64) -> Result<Value, E> {
+        Ok(Value::Number(v.into()))
     }
 
-    fn parse_array(&mut self, depth: usize) -> Option<JsonValue> {
-        self.pos += 1;
-        let mut items = Vec::new();
-        self.skip_ws();
-        if self.bytes.get(self.pos) == Some(&b']') {
-            self.pos += 1;
-            return Some(JsonValue::Array(items));
-        }
-        loop {
-            items.push(self.parse_value(depth)?);
-            self.skip_ws();
-            match self.bytes.get(self.pos) {
-                Some(&b',') => self.pos += 1,
-                Some(&b']') => {
-                    self.pos += 1;
-                    return Some(JsonValue::Array(items));
-                }
-                _ => return None,
-            }
-        }
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<Value, E> {
+        Ok(Value::Number(v.into()))
     }
 
-    fn parse_string(&mut self) -> Option<String> {
-        self.pos += 1;
-        let mut out = String::new();
-        while let Some(&byte) = self.bytes.get(self.pos) {
-            match byte {
-                b'"' => {
-                    self.pos += 1;
-                    if has_disallowed_control(&out) {
-                        self.has_disallowed_control = true;
-                    }
-                    return Some(out);
-                }
-                b'\\' => {
-                    self.pos += 1;
-                    self.parse_escape(&mut out)?;
-                }
-                0x00..=0x1F => return None,
-                _ => {
-                    let start = self.pos;
-                    while let Some(&b) = self.bytes.get(self.pos) {
-                        if b == b'"' || b == b'\\' || b < 0x20 {
-                            break;
-                        }
-                        self.pos += 1;
-                    }
-                    let slice = std::str::from_utf8(&self.bytes[start..self.pos]).ok()?;
-                    out.push_str(slice);
-                }
-            }
-        }
-        None
+    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Value, E> {
+        Number::from_f64(v)
+            .map(Value::Number)
+            .ok_or_else(|| E::custom("non-finite json float"))
     }
 
-    fn parse_escape(&mut self, out: &mut String) -> Option<()> {
-        let esc = *self.bytes.get(self.pos)?;
-        self.pos += 1;
-        match esc {
-            b'"' => out.push('"'),
-            b'\\' => out.push('\\'),
-            b'/' => out.push('/'),
-            b'b' => out.push('\u{08}'),
-            b'f' => out.push('\u{0c}'),
-            b'n' => out.push('\n'),
-            b'r' => out.push('\r'),
-            b't' => out.push('\t'),
-            b'u' => {
-                let code = self.parse_hex4()?;
-                let ch = if (0xD800..=0xDBFF).contains(&code) {
-                    if !self.consume(b"\\u") {
-                        return None;
-                    }
-                    let low = self.parse_hex4()?;
-                    if !(0xDC00..=0xDFFF).contains(&low) {
-                        return None;
-                    }
-                    let combined =
-                        0x10000 + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
-                    char::from_u32(combined)?
-                } else {
-                    char::from_u32(code as u32)?
-                };
-                out.push(ch);
-            }
-            _ => return None,
-        }
-        Some(())
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Value, E> {
+        self.state.note_str(v);
+        Ok(Value::String(v.to_owned()))
     }
 
-    fn parse_hex4(&mut self) -> Option<u16> {
-        let hex = self.bytes.get(self.pos..self.pos + 4)?;
-        if !hex.iter().all(u8::is_ascii_hexdigit) {
-            return None;
-        }
-        let text = std::str::from_utf8(hex).ok()?;
-        let val = u16::from_str_radix(text, 16).ok()?;
-        self.pos += 4;
-        Some(val)
+    fn visit_string<E: de::Error>(self, v: String) -> Result<Value, E> {
+        self.state.note_str(&v);
+        Ok(Value::String(v))
     }
 
-    fn parse_number(&mut self) -> Option<JsonValue> {
-        let start = self.pos;
-        if self.bytes.get(self.pos) == Some(&b'-') {
-            self.pos += 1;
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(de::Error::custom("json depth limit exceeded"));
         }
-        // RFC-8259: int = zero / ( digit1-9 *DIGIT ) — forbid leading zeroes like `01`.
-        match self.bytes.get(self.pos) {
-            Some(&b'0') => {
-                self.pos += 1;
-                if self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
-                    return None;
-                }
-            }
-            Some(b'1'..=b'9') => {
-                self.pos += 1;
-                while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
-                    self.pos += 1;
-                }
-            }
-            _ => return None,
+        let mut out = Vec::new();
+        while let Some(elem) = seq.next_element_seed(BoundedSeed {
+            state: self.state,
+            depth: self.depth + 1,
+        })? {
+            out.push(elem);
         }
-        let mut is_int = self.bytes[start] != b'-';
-        if self.bytes.get(self.pos) == Some(&b'.') {
-            is_int = false;
-            self.pos += 1;
-            let frac = self.pos;
-            while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
-                self.pos += 1;
-            }
-            if self.pos == frac {
-                return None;
-            }
-        }
-        if matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
-            is_int = false;
-            self.pos += 1;
-            if matches!(self.bytes.get(self.pos), Some(b'+' | b'-')) {
-                self.pos += 1;
-            }
-            let exp = self.pos;
-            while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
-                self.pos += 1;
-            }
-            if self.pos == exp {
-                return None;
-            }
-        }
-        let parsed = if is_int {
-            std::str::from_utf8(&self.bytes[start..self.pos])
-                .ok()
-                .and_then(|s| s.parse::<u64>().ok())
-        } else {
-            None
-        };
-        Some(JsonValue::Number(parsed))
+        Ok(Value::Array(out))
     }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(de::Error::custom("json depth limit exceeded"));
+        }
+        let mut out = Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if out.contains_key(&key) {
+                return Err(de::Error::custom("duplicate json object key"));
+            }
+            self.state.note_str(&key);
+            let val = map.next_value_seed(BoundedSeed {
+                state: self.state,
+                depth: self.depth + 1,
+            })?;
+            out.insert(key, val);
+        }
+        Ok(Value::Object(out))
+    }
+}
+
+pub(crate) fn parse_json(input: &str) -> Option<ParsedJson> {
+    let mut de = serde_json::Deserializer::from_str(input);
+    let mut state = ParseState {
+        nodes: 0,
+        has_disallowed_control: false,
+    };
+    let value = BoundedSeed {
+        state: &mut state,
+        depth: 0,
+    }
+    .deserialize(&mut de)
+    .ok()?;
+    de.end().ok()?;
+    Some(ParsedJson {
+        value,
+        has_disallowed_control: state.has_disallowed_control,
+    })
 }
 
 #[cfg(test)]
@@ -328,9 +158,9 @@ mod tests {
         let parsed = parse_json(r#"{"emoji":"\uD83D\uDE80","n":42,"z":0,"f":0.5}"#).unwrap();
         assert!(!parsed.has_disallowed_control);
         let obj = parsed.value.as_object().unwrap();
-        assert_eq!(obj.get("emoji").and_then(JsonValue::as_str), Some("🚀"));
-        assert_eq!(obj.get("n").and_then(JsonValue::as_u64), Some(42));
-        assert_eq!(obj.get("z").and_then(JsonValue::as_u64), Some(0));
+        assert_eq!(obj.get("emoji").and_then(Value::as_str), Some("🚀"));
+        assert_eq!(obj.get("n").and_then(Value::as_u64), Some(42));
+        assert_eq!(obj.get("z").and_then(Value::as_u64), Some(0));
 
         for invalid in [
             r#"{"n":01}"#,
@@ -364,5 +194,34 @@ mod tests {
         );
         let deep = format!("{}1{}", "[".repeat(100), "]".repeat(100));
         assert!(parse_json(&deep).is_none());
+    }
+
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(128))]
+
+        #[test]
+        fn prop_json_parse_enforces_depth_duplicates_and_controls(
+            depth in 1usize..=80,
+            key in "[a-z]{1,8}",
+            ctrl in 0u8..0x20,
+        ) {
+            let nested = format!("{}1{}", "[".repeat(depth), "]".repeat(depth));
+            let res = parse_json(&nested);
+            if depth <= MAX_JSON_DEPTH {
+                prop_assert!(res.is_some());
+            } else {
+                prop_assert!(res.is_none());
+            }
+
+            let dup = format!(r#"{{"{key}":1,"{key}":2}}"#);
+            prop_assert!(parse_json(&dup).is_none());
+
+            let escaped = format!(r#"{{"k":"\u{:04x}"}}"#, ctrl);
+            let parsed = parse_json(&escaped).expect("valid escaped control");
+            let allowed = matches!(ctrl, b'\t' | b'\r' | b'\n');
+            prop_assert_eq!(parsed.has_disallowed_control, !allowed);
+        }
     }
 }

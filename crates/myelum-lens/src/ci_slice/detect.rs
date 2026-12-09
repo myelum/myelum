@@ -1,6 +1,41 @@
 //! Warning-prefix checks and unified failure anchor classification.
 
-use std::ops::Range;
+use aho_corasick::AhoCorasick;
+use std::{ops::Range, sync::OnceLock};
+
+static SUBSTRING_PREFILTER: OnceLock<AhoCorasick> = OnceLock::new();
+
+const SUBSTRING_PREFILTER_PATTERNS: &[&str] = &[
+    " FAILED [",
+    "ERROR_SHARING_VIOLATION",
+    "ERROR_ACCESS_DENIED",
+    "STATUS_ACCESS_VIOLATION",
+    "STATUS_STACK_OVERFLOW",
+    "error LNK",
+    "error C2",
+    "os error ",
+    "error TS",
+    "undefined reference to ",
+    "ld: error:",
+    "Segmentation fault",
+    "SIGSEGV",
+    "SIGABRT",
+    "SIGBUS",
+    "SIGKILL",
+    "SIGILL",
+    "exit status",
+    "exit code",
+];
+
+fn substring_prefilter() -> &'static AhoCorasick {
+    SUBSTRING_PREFILTER.get_or_init(|| {
+        AhoCorasick::new(SUBSTRING_PREFILTER_PATTERNS).expect("static anchor prefilter")
+    })
+}
+
+fn is_anchor_prefix_start(b: u8) -> bool {
+    b"e#:FTL(tS=EUARMIKVDf".contains(&b)
+}
 
 pub(crate) const EXCEPTIONS: &[&str] = &[
     "AssertionError",
@@ -82,22 +117,37 @@ pub(crate) fn classify_anchor_match_bounded(
 ) -> Option<AnchorMatch> {
     let t_open = line.trim_start();
     let t = t_open.trim_end();
-    if t.is_empty() || is_warning_start(t) {
+    let &first = t.as_bytes().first()?;
+    if matches!(first, b'w' | b'#' | b':') && is_warning_start(t) {
         return None;
     }
     let boundary_prev = (t_open.len() == line.len()).then_some(left_prev).flatten();
     let allow_prefix = boundary_prev.is_none_or(char::is_whitespace);
+    let prefix_candidate = allow_prefix && is_anchor_prefix_start(first);
+    let has_sub = substring_prefilter().is_match(t_open);
+    if !prefix_candidate && !has_sub {
+        return None;
+    }
     let open_left_alnum = boundary_prev.is_some_and(|c| c.is_ascii_alphanumeric());
-    if allow_prefix && let Some(m) = match_prefix_any(t, "cargo_error", &["error[", "error:"]) {
+    if prefix_candidate {
+        if first == b'e'
+            && let Some(m) = match_prefix_any(t, "cargo_error", &["error[", "error:"])
+        {
+            return Some(m);
+        }
+        if matches!(first, b'#' | b':')
+            && let Some(m) = match_prefix_any(t, "gha_error", &["##[error]", "::error"])
+        {
+            return Some(m);
+        }
+    }
+    if (prefix_candidate || has_sub)
+        && let Some(m) = classify_test_failure(t, t_open, prefix_candidate, has_sub, is_segment_end)
+    {
         return Some(m);
     }
-    if allow_prefix && let Some(m) = match_prefix_any(t, "gha_error", &["##[error]", "::error"]) {
-        return Some(m);
-    }
-    if let Some(m) = classify_test_failure(t, t_open, allow_prefix, is_segment_end) {
-        return Some(m);
-    }
-    if allow_prefix
+    if prefix_candidate
+        && first == b't'
         && let Some(rest) = t.strip_prefix("thread '")
         && let Some(rel) = rest.find(" panicked at ")
     {
@@ -108,19 +158,28 @@ pub(crate) fn classify_anchor_match_bounded(
             pos..pos + " panicked at ".len(),
         ));
     }
-    if let Some(span) = find_win_error_span(t, t_open, is_segment_end) {
-        return Some(AnchorMatch::single("win_error", span));
+    if has_sub {
+        if let Some(span) = find_win_error_span(t, t_open, is_segment_end) {
+            return Some(AnchorMatch::single("win_error", span));
+        }
+        if let Some(pos) = t.find("error TS") {
+            return Some(AnchorMatch::single("ts_error", pos..pos + "error TS".len()));
+        }
     }
-    if let Some(pos) = t.find("error TS") {
-        return Some(AnchorMatch::single("ts_error", pos..pos + "error TS".len()));
-    }
-    if allow_prefix && let Some(m) = classify_py_error(t) {
+    if prefix_candidate && let Some(m) = classify_py_error(t) {
         return Some(m);
     }
-    if let Some(m) = classify_gha_exit_code(t_open, is_segment_end) {
+    if has_sub && let Some(m) = classify_gha_exit_code(t_open, is_segment_end) {
         return Some(m);
     }
-    classify_generic_failure(t, t_open, allow_prefix, open_left_alnum, is_segment_end)
+    classify_generic_failure(
+        t,
+        t_open,
+        prefix_candidate,
+        has_sub,
+        open_left_alnum,
+        is_segment_end,
+    )
 }
 
 fn classify_gha_exit_code(t_open: &str, is_segment_end: bool) -> Option<AnchorMatch> {
@@ -181,6 +240,7 @@ fn classify_test_failure(
     t: &str,
     t_open: &str,
     allow_prefix: bool,
+    has_sub: bool,
     is_segment_end: bool,
 ) -> Option<AnchorMatch> {
     const DIRECT: &[&str] = &[
@@ -224,7 +284,8 @@ fn classify_test_failure(
             }
         }
     }
-    if let Some(cc) = t.find("::")
+    if has_sub
+        && let Some(cc) = t.find("::")
         && let Some(rel) = t[cc + 2..].find(" FAILED [")
     {
         let fl = cc + 2 + rel;
@@ -280,29 +341,34 @@ fn classify_generic_failure(
     t: &str,
     t_open: &str,
     allow_prefix: bool,
+    has_sub: bool,
     left_prev_alnum: bool,
     is_segment_end: bool,
 ) -> Option<AnchorMatch> {
-    for marker in [
-        "undefined reference to ",
-        "ld: error:",
-        "Segmentation fault",
-    ] {
-        if let Some(pos) = t.find(marker) {
-            return Some(AnchorMatch::single(
-                "generic_error",
-                pos..pos + marker.len(),
-            ));
+    if has_sub {
+        for marker in [
+            "undefined reference to ",
+            "ld: error:",
+            "Segmentation fault",
+        ] {
+            if let Some(pos) = t.find(marker) {
+                return Some(AnchorMatch::single(
+                    "generic_error",
+                    pos..pos + marker.len(),
+                ));
+            }
         }
     }
     if allow_prefix && let Some(m) = match_prefix_any(t, "generic_error", &["fatal:", "Diff in "]) {
         return Some(m);
     }
-    if let Some(span) = find_signal_token_span(t_open, left_prev_alnum, is_segment_end) {
-        return Some(AnchorMatch::single("generic_error", span));
-    }
-    if let Some(span) = find_nonzero_exit_status_span(t_open, is_segment_end) {
-        return Some(AnchorMatch::single("generic_error", span));
+    if has_sub {
+        if let Some(span) = find_signal_token_span(t_open, left_prev_alnum, is_segment_end) {
+            return Some(AnchorMatch::single("generic_error", span));
+        }
+        if let Some(span) = find_nonzero_exit_status_span(t_open, is_segment_end) {
+            return Some(AnchorMatch::single("generic_error", span));
+        }
     }
     if allow_prefix
         && let Some(rest) = t_open.strip_prefix("Found ")

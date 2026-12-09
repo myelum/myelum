@@ -5,9 +5,9 @@ use super::{
     ansi::clean_single_segment,
     envelope::clip_anchor_text,
     hints::cap_field,
-    json_parse::{JsonValue, ParsedJson, parse_json},
+    json_parse::{ParsedJson, parse_json},
 };
-use std::collections::HashMap;
+use serde_json::{Map, Value};
 
 const MAX_RENDERED_LINES: usize = 300;
 const MAX_ANCHOR_TEXT_BYTES: usize = 200;
@@ -98,14 +98,14 @@ impl CargoJsonTracker {
             return self.mark_malformed();
         };
         let Some(ParsedJson {
-            value: JsonValue::Object(obj),
+            value: Value::Object(obj),
             has_disallowed_control: has_ctrl,
         }) = parse_json(strict_str)
         else {
             return self.mark_malformed();
         };
         self.saw_control_or_bad_escape |= has_ctrl;
-        let Some(reason) = obj.get("reason").and_then(JsonValue::as_str) else {
+        let Some(reason) = obj.get("reason").and_then(Value::as_str) else {
             return self.mark_malformed();
         };
         let res = match reason {
@@ -125,10 +125,10 @@ impl CargoJsonTracker {
         }
     }
 
-    fn handle_build_finished(&mut self, obj: &HashMap<String, JsonValue>) -> CargoLineResult {
+    fn handle_build_finished(&mut self, obj: &Map<String, Value>) -> CargoLineResult {
         self.saw_cargo_json = true;
         self.build_finished_count += 1;
-        match obj.get("success").and_then(JsonValue::as_bool) {
+        match obj.get("success").and_then(Value::as_bool) {
             Some(true) => {
                 self.terminal_build = if self.ever_failed_build {
                     TerminalBuild::None
@@ -153,15 +153,15 @@ impl CargoJsonTracker {
     fn handle_compiler_message(
         &mut self,
         line_no: usize,
-        obj: &HashMap<String, JsonValue>,
+        obj: &Map<String, Value>,
     ) -> CargoLineResult {
         self.saw_cargo_json = true;
         self.terminal_build = TerminalBuild::None;
-        let Some(msg) = obj.get("message").and_then(JsonValue::as_object) else {
+        let Some(msg) = obj.get("message").and_then(Value::as_object) else {
             self.saw_unknown_or_malformed = true;
             return CargoLineResult::UnknownOrMalformedJson;
         };
-        let level = msg.get("level").and_then(JsonValue::as_str).unwrap_or("");
+        let level = msg.get("level").and_then(Value::as_str).unwrap_or("");
         match level {
             "warning" | "note" | "help" => CargoLineResult::BenignJson,
             "failure-note" => {
@@ -172,7 +172,7 @@ impl CargoJsonTracker {
                 self.push_rendered(&lines);
                 let raw = msg
                     .get("message")
-                    .and_then(JsonValue::as_str)
+                    .and_then(Value::as_str)
                     .unwrap_or("failure-note");
                 let (anchor_text, anchor_clipped) = cap_anchor(format!("failure-note: {raw}"));
                 self.field_clipped |= anchor_clipped;
@@ -340,15 +340,15 @@ fn trim_ascii_ws(mut raw: &[u8]) -> &[u8] {
     raw
 }
 
-fn collect_rendered(msg: &HashMap<String, JsonValue>) -> (Vec<String>, bool, bool) {
+fn collect_rendered(msg: &Map<String, Value>) -> (Vec<String>, bool, bool) {
     let mut out = Vec::new();
     let mut truncated = false;
     let mut bad_input = false;
-    if let Some(rendered) = msg.get("rendered").and_then(JsonValue::as_str) {
+    if let Some(rendered) = msg.get("rendered").and_then(Value::as_str) {
         push_cleaned_rendered(rendered, &mut out, &mut truncated, &mut bad_input);
     }
     if out.is_empty()
-        && let Some(raw) = msg.get("message").and_then(JsonValue::as_str)
+        && let Some(raw) = msg.get("message").and_then(Value::as_str)
     {
         push_cleaned_rendered(raw, &mut out, &mut truncated, &mut bad_input);
     }
@@ -394,16 +394,13 @@ struct ExtractedCompilerMessage {
     bad_input: bool,
 }
 
-fn extract_compiler_message(
-    msg: &HashMap<String, JsonValue>,
-    level: &str,
-) -> ExtractedCompilerMessage {
+fn extract_compiler_message(msg: &Map<String, Value>, level: &str) -> ExtractedCompilerMessage {
     let mut field_clipped = false;
     let mut error_code = msg
         .get("code")
-        .and_then(JsonValue::as_object)
+        .and_then(Value::as_object)
         .and_then(|c| c.get("code"))
-        .and_then(JsonValue::as_str)
+        .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(|s| {
             let (val, clipped) = cap_field(s.to_owned());
@@ -413,16 +410,16 @@ fn extract_compiler_message(
     if error_code.is_none() && level == "ice" {
         error_code = Some("ICE".to_owned());
     }
-    let spans = msg.get("spans").and_then(JsonValue::as_array);
+    let spans = msg.get("spans").and_then(Value::as_array);
     let primary_span = spans.and_then(|arr| {
         arr.iter()
-            .filter_map(JsonValue::as_object)
-            .find(|s| s.get("is_primary").and_then(JsonValue::as_bool) == Some(true))
-            .or_else(|| arr.iter().filter_map(JsonValue::as_object).next())
+            .filter_map(Value::as_object)
+            .find(|s| s.get("is_primary").and_then(Value::as_bool) == Some(true))
+            .or_else(|| arr.iter().filter_map(Value::as_object).next())
     });
     let primary_file = primary_span
         .and_then(|s| s.get("file_name"))
-        .and_then(JsonValue::as_str)
+        .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(|s| {
             let (val, clipped) = cap_field(s.replace('\\', "/"));
@@ -431,11 +428,11 @@ fn extract_compiler_message(
         });
     let line_number = primary_span
         .and_then(|s| s.get("line_start"))
-        .and_then(JsonValue::as_u64)
+        .and_then(Value::as_u64)
         .filter(|&n| n > 0);
     let raw_msg = msg
         .get("message")
-        .and_then(JsonValue::as_str)
+        .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
     let display_msg = if raw_msg.is_empty() {

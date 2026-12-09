@@ -67,7 +67,7 @@ impl Gutter {
     /// The header naming `path` followed by source lines `first..=last` copied in order.
     fn verbatim(path: &str, text: &str, first: usize, last: usize) -> Self {
         let mut gutter = Self::after_header(path);
-        let total = text.split_inclusive('\n').count();
+        let total = text.split('\n').count();
         let body = total.saturating_sub(gutter.lines.len());
         let span = last.saturating_sub(first).saturating_add(1);
         for offset in 0..body.min(span) {
@@ -319,10 +319,14 @@ mod tests {
     }
 
     #[test]
-    fn a_trailing_newline_never_gets_a_number_of_its_own() {
-        let block = PackedBlock::verbatim("// a:1-3\nx\n".to_owned(), 1, 3).numbered(true, "a");
-        assert_eq!(block.render(), "// a:1-3\n1: x\n");
-        assert_eq!(block.units(), block.render().len());
+    fn trailing_lines_within_span_are_numbered_and_past_span_are_not() {
+        let within = PackedBlock::verbatim("// a:1-2\nx\n".to_owned(), 1, 2).numbered(true, "a");
+        assert_eq!(within.render(), "// a:1-2\n1: x\n2: ");
+        assert_eq!(within.units(), within.render().len());
+
+        let past = PackedBlock::verbatim("// a:1\nx\n".to_owned(), 1, 1).numbered(true, "a");
+        assert_eq!(past.render(), "// a:1\n1: x\n");
+        assert_eq!(past.units(), past.render().len());
     }
 
     #[test]

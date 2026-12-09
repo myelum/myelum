@@ -1801,10 +1801,15 @@ dependencies = [
 name = "myelum-lens"
 version = "0.5.0"
 dependencies = [
+ "aho-corasick",
  "clap",
  "libc",
+ "memchr",
  "myelum-core",
+ "proptest",
  "rustix",
+ "serde",
+ "serde_json",
  "signal-hook",
  "tempfile",
  "tree-sitter",

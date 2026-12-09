@@ -2,7 +2,10 @@
 
 use super::{
     Anchor, HARD_MAX_SLICE_LINES, RetainedLine, ScanOutput,
-    ansi::{CleanLines, CleanSegment, clean_line_segments, clean_line_segments_bounded},
+    ansi::{
+        CleanLines, CleanSegment, clean_ascii_fast_borrowed, clean_line_segments,
+        clean_line_segments_bounded,
+    },
     cargo_json::{CargoJsonTracker, CargoLineResult},
     check_deadline,
     detect::classify_anchor_bounded,
@@ -81,20 +84,93 @@ impl Scanner {
         self.stream_capped |= capped;
 
         let mut start = 0usize;
-        for (idx, &byte) in slice.iter().enumerate() {
-            if byte == b'\n' {
-                self.append_line_bytes(&slice[start..idx]);
+        while let Some(rel) = memchr::memchr(b'\n', &slice[start..]) {
+            let end = start + rel;
+            let line = &slice[start..end];
+            if self.line_buf.is_empty()
+                && !self.cur_line_overflow
+                && line.len() <= MAX_RAW_LINE_BYTES
+            {
+                self.process_complete_line(line);
+            } else {
+                self.append_line_bytes(line);
                 self.flush_line();
-                if self.input_lines.is_multiple_of(1024) {
-                    check_deadline(deadline)?;
-                }
-                start = idx + 1;
             }
+            if self.input_lines.is_multiple_of(1024) {
+                check_deadline(deadline)?;
+            }
+            start = end + 1;
         }
         if start < slice.len() {
             self.append_line_bytes(&slice[start..]);
         }
         Ok(capped)
+    }
+
+    fn process_complete_line(&mut self, raw: &[u8]) {
+        self.input_lines += 1;
+        let line_no = self.input_lines;
+        if raw.is_empty() {
+            self.handle_blank_line(line_no, 0);
+            return;
+        }
+        let cargo_res = self.cargo.feed_raw_line(line_no, raw);
+        if let Some(text) = clean_ascii_fast_borrowed(raw) {
+            if matches!(cargo_res, CargoLineResult::PlainText) {
+                self.process_fast_plain_ascii(line_no, text);
+                return;
+            }
+            if matches!(cargo_res, CargoLineResult::BenignJson) {
+                self.non_ws_lines += 1;
+                return;
+            }
+            let seg = CleanSegment {
+                text: text.to_owned(),
+                malformed_escape: false,
+                stripped_control: false,
+                is_complete: true,
+            };
+            self.handle_cargo_result(line_no, cargo_res, &[seg]);
+            return;
+        }
+        let raw_lossy = String::from_utf8_lossy(raw);
+        let cleaned = clean_line_segments_bounded(&raw_lossy, true);
+        self.absorb_clean(&cleaned);
+        if !self.handle_cargo_result(line_no, cargo_res, &cleaned.segments) {
+            for (seg_idx, seg) in cleaned.segments.into_iter().enumerate() {
+                self.process_plain_segment(line_no, seg_idx, seg, true);
+            }
+        }
+    }
+
+    fn process_fast_plain_ascii(&mut self, line_no: usize, text: &str) {
+        if text.trim().is_empty() {
+            self.handle_blank_line(line_no, 0);
+            return;
+        }
+        self.non_ws_lines += 1;
+        if let Some(kind) = classify_anchor_bounded(text, true) {
+            self.handle_anchor_line(kind, line_no, 0, text.to_owned());
+            return;
+        }
+        if self.post_context_left > 0 {
+            self.post_context_left -= 1;
+            self.hints.feed_line(text);
+            if !is_noise_line(text) {
+                let capped = self.cap_retained(text.to_owned());
+                self.push_retained(RetainedLine::plain(line_no, 0, capped));
+            }
+        }
+        if is_green_signal(text) {
+            self.completed_clean = true;
+            let item = RetainedLine::plain(line_no, 0, self.cap_retained(text.to_owned()));
+            push_ring(&mut self.green_tail, item.clone(), 3);
+            push_ring(&mut self.unknown_tail, item, HARD_MAX_SLICE_LINES);
+        } else if is_noise_line(text) {
+            self.completed_clean = false;
+        } else {
+            self.record_unexplained(line_no, 0, text.to_owned());
+        }
     }
 
     fn append_line_bytes(&mut self, mut bytes: &[u8]) {
@@ -375,10 +451,10 @@ impl Scanner {
     fn push_retained(&mut self, item: RetainedLine) {
         let gap = (self.last_retained_pos.0 > 0 && item.line_no > self.last_retained_pos.0 + 1)
             .then(|| item.line_no - self.last_retained_pos.0 - 1);
-        if item.line_no > 0 {
-            self.last_retained_pos = (item.line_no, item.seg_idx);
-        }
         if self.retained_head.len() < MAX_RETAINED_HEAD {
+            if item.line_no > 0 {
+                self.last_retained_pos = (item.line_no, item.seg_idx);
+            }
             if let Some(skipped) = gap {
                 self.retained_head.push(RetainedLine::marker(format!(
                     "... [{skipped} lines omitted] ..."
@@ -386,9 +462,23 @@ impl Scanner {
             }
             self.retained_head.push(item);
         } else {
-            if self.retained_tail.len() >= MAX_RETAINED_TAIL {
-                self.retained_tail.pop_front();
+            if self.retained_tail.len() >= MAX_RETAINED_TAIL
+                && let Some((min_idx, min_prio)) = self
+                    .retained_tail
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|&(idx, l)| (l.priority, idx))
+                    .map(|(idx, l)| (idx, l.priority))
+            {
+                if item.priority < min_prio {
+                    self.retained_dropped += 1;
+                    return;
+                }
+                self.retained_tail.remove(min_idx);
                 self.retained_dropped += 1;
+            }
+            if item.line_no > 0 {
+                self.last_retained_pos = (item.line_no, item.seg_idx);
             }
             self.retained_tail.push_back(item);
         }

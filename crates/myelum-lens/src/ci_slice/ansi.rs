@@ -140,14 +140,47 @@ pub(crate) fn clean_single_segment(raw: &str) -> CleanLine {
     clean_segment(raw)
 }
 
+/// Zero-allocation fast path for plain printable-ASCII raw lines (after trailing `\r` trim):
+/// returns `Some(cleaned)` when the line contains no BOM, internal `\r`, `0x1b` escapes,
+/// non-ASCII bytes, or disallowed control bytes, so callers can inspect/skip without allocating.
+pub(crate) fn clean_ascii_fast_borrowed(mut raw: &[u8]) -> Option<&str> {
+    while raw.last() == Some(&b'\r') {
+        raw = &raw[..raw.len() - 1];
+    }
+    if !raw
+        .iter()
+        .all(|&b| (0x20..=0x7e).contains(&b) || b == b'\t')
+    {
+        return None;
+    }
+    let s = std::str::from_utf8(raw).ok()?;
+    Some(strip_gha_timestamp(s))
+}
+
 /// Return true if `s` contains any Unicode control char (C0, DEL, or C1) other than `\t`, `\r`, `\n`.
 pub(crate) fn has_disallowed_control(s: &str) -> bool {
+    if s.is_ascii() {
+        return s
+            .bytes()
+            .any(|b| (b < 0x20 && !matches!(b, b'\t' | b'\r' | b'\n')) || b == 0x7f);
+    }
     s.chars()
         .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
 }
 
 fn clean_segment(segment: &str) -> CleanLine {
     let bytes = segment.as_bytes();
+    if bytes
+        .iter()
+        .all(|&b| (0x20..=0x7e).contains(&b) || b == b'\t')
+    {
+        return CleanLine {
+            text: strip_gha_timestamp(segment).to_owned(),
+            had_ansi: false,
+            malformed_escape: false,
+            stripped_control: false,
+        };
+    }
     let mut out = String::with_capacity(segment.len());
     let mut had_ansi = false;
     let mut malformed_escape = false;

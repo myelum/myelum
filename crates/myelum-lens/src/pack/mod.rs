@@ -125,7 +125,7 @@ pub(crate) fn run_report(args: &PackArgs, deadline: Instant) -> io::Result<PackR
     let infer_names = names.is_empty() && !callers.is_empty();
     // A skeleton is signatures only, so there is nothing to number.
     let numbered = args.line_numbers && !args.skeleton;
-    let mut target_files = Vec::new();
+    let mut loaded_targets = Vec::with_capacity(targets.len());
     for plan in targets {
         let file = ladder::SourceFile::load(
             &plan.display,
@@ -137,12 +137,29 @@ pub(crate) fn run_report(args: &PackArgs, deadline: Instant) -> io::Result<PackR
         if infer_names {
             names.extend(file.names());
         }
-        let changes = revision
-            .as_ref()
-            .map(|rev| rev.lines(&plan.canon, &file.source, deadline))
-            .transpose()?;
-        target_files.push((plan, file, changes));
+        loaded_targets.push((plan, file));
     }
+    let batch_changes: Option<Vec<BTreeSet<usize>>> = revision
+        .as_ref()
+        .map(|rev| {
+            let items: Vec<(&Path, &str)> = loaded_targets
+                .iter()
+                .map(|(plan, file)| (plan.canon.as_path(), file.source.as_str()))
+                .collect();
+            rev.lines_batch(&items, deadline)
+        })
+        .transpose()?;
+    let target_files: Vec<_> = match batch_changes {
+        Some(changes_vec) => loaded_targets
+            .into_iter()
+            .zip(changes_vec)
+            .map(|((plan, file), ch)| (plan, file, Some(ch)))
+            .collect(),
+        None => loaded_targets
+            .into_iter()
+            .map(|(plan, file)| (plan, file, None))
+            .collect(),
+    };
     let caller_sections = callers
         .iter()
         .map(|plan| {

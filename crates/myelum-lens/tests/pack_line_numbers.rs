@@ -368,20 +368,21 @@ fn clipping_under_a_two_line_header_keeps_it_whole_and_counts_only_source_lines(
     );
     assert!(empty_body > 0, "the header-only floor was never reached");
 
-    // Without the flag the clip stays byte for byte what v1.3.0 printed, header split and
-    // miscounted lines included; changing that is a decision of its own. Both budgets are too
-    // small for the marker that would carry the temporary root.
-    for (budget, v130) in [
+    // INV-LENS-2: even without `--line-numbers`, a multi-line header is never split and its
+    // continuation line is never miscounted as a body line. At budget=15 (60 bytes) the whole
+    // 2-line header + clip marker + footer cannot fit, so the block is omitted instead of split.
+    for (budget, expected) in [
+        (15, "// [truncated; budget_tokens=15]\n"),
         (
-            15,
-            "// src/two\n// [clipped]\n\n// [truncated; budget_tokens=15]\n",
+            20,
+            "// src/two\nlines.rs:1-42\n// [clipped]\n\n// [truncated; budget_tokens=20]\n",
         ),
         (
             32,
-            "// src/two\nlines.rs:1-42\npub fn long_rust(seed: u64) -> u64 {\n// [clipped: kept 2/43 lines]\n\n// [truncated; budget_tokens=32]\n",
+            "// src/two\nlines.rs:1-42\npub fn long_rust(seed: u64) -> u64 {\n// [clipped: kept 1/42 lines]\n\n// [truncated; budget_tokens=32]\n",
         ),
     ] {
-        assert_eq!(pack(dir.path(), &req, budget, false).text, v130);
+        assert_eq!(pack(dir.path(), &req, budget, false).text, expected);
     }
 }
 
