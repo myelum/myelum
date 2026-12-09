@@ -1,6 +1,6 @@
 //! End-to-end v1.7.2 audit regression witnesses through `AppDispatcher` and SQLite:
-//! 1. Non-monotone `ready` pagination (3-story 555-byte witness and 4-story gap witness).
-//! 2. Pin admission vs global boot `scopedOmitted` (3-global-pin + 1-scoped-pin witness).
+//! 1. Pin admission vs global boot `scopedOmitted` (3-global-pin + 1-scoped-pin witness).
+//! 2. Exhaustive Unicode pagination oracle for `pack_paged_list`.
 
 #![allow(
     clippy::unwrap_used,
@@ -17,14 +17,14 @@ use std::sync::Arc;
 use engram::app::{AppDispatcher, Capabilities, Clock};
 use engram::contract::{
     CursorPayload, EffectiveBudget, EnvelopeOk, ErrorCode, PIN_ADMISSION_MAX_BYTES,
-    PIN_ADMISSION_MAX_TOKENS, ReadyData, ReadyItem, WIRE_VERSION, count_tokens, encode_cursor,
-    encode_envelope_with_lf, fits,
+    PIN_ADMISSION_MAX_TOKENS, WIRE_VERSION, count_tokens, encode_cursor, encode_envelope_with_lf,
+    fits,
 };
-use engram::core::task_brief::{render_dirty_brief_markdown, render_task_brief_markdown};
 use engram::store::ledger::LedgerStore;
 use engram::store::ledger_read::pack_paged_list;
 use engram::store::{build_project_paths, compute_project_key, compute_root_id};
 use proptest::prelude::*;
+use serde::Serialize;
 use serde_json::{Value, json};
 use support::run_json;
 use tempfile::TempDir;
@@ -52,118 +52,6 @@ fn open_app() -> (TempDir, AppDispatcher, String) {
     let (_, genesis, _) = LedgerStore::init_or_register_root(&paths, NOW).unwrap();
     let app = AppDispatcher::open(paths, Capabilities::full(), Arc::new(FixedClock(NOW))).unwrap();
     (tmp, app, genesis)
-}
-
-#[test]
-fn v172_ready_non_monotone_three_story_555_byte_witness_succeeds() {
-    let (_tmp, mut app, genesis) = open_app();
-    let long_id = "B".repeat(64);
-    let (committed, rc) = run_json(
-        &mut app,
-        json!({
-            "v": 1, "op": "commit",
-            "args": {
-                "expectHead": genesis,
-                "requestId": "17200000-0000-4000-8000-000000000001",
-                "message": "seed non-monotone pagination witness",
-                "changes": [
-                    {"type": "ticket.put", "id": "E", "kind": "epic", "title": "E"},
-                    {"type": "ticket.put", "id": long_id, "kind": "story", "epic": "E",
-                     "title": "x", "status": "todo", "priority": 3},
-                    {"type": "ticket.put", "id": "C", "kind": "story", "epic": "E",
-                     "title": "x", "status": "todo", "priority": 2},
-                    {"type": "ticket.put", "id": "D", "kind": "story", "epic": "E",
-                     "title": "x", "status": "todo", "priority": 1}
-                ]
-            }
-        }),
-    );
-    assert_eq!(rc, 0, "{committed}");
-
-    // At limit=2, budget.bytes=555: 1 item + long cursor = 561B (>555), 2 items + short cursor = 552B (<=555).
-    let (page1, rc) = run_json(
-        &mut app,
-        json!({
-            "v": 1, "op": "ready",
-            "budget": { "tokens": 32768, "bytes": 555 },
-            "args": { "limit": 2 }
-        }),
-    );
-    assert_eq!(rc, 0, "{page1}");
-    assert_eq!(page1["truncated"], true, "{page1}");
-    let items = page1["data"]["items"].as_array().unwrap();
-    assert_eq!(items.len(), 2, "{page1}");
-    assert_eq!(items[0]["id"], long_id);
-    assert_eq!(items[1]["id"], "C");
-    let cursor = page1["data"]["nextCursor"].as_str().unwrap();
-
-    // Following the cursor delivers the remaining story D.
-    let (page2, rc) = run_json(
-        &mut app,
-        json!({
-            "v": 1, "op": "ready",
-            "budget": { "tokens": 32768, "bytes": 555 },
-            "args": { "limit": 2, "cursor": cursor }
-        }),
-    );
-    assert_eq!(rc, 0, "{page2}");
-    assert_eq!(page2["truncated"], false, "{page2}");
-    let items2 = page2["data"]["items"].as_array().unwrap();
-    assert_eq!(items2.len(), 1, "{page2}");
-    assert_eq!(items2[0]["id"], "D");
-}
-
-#[test]
-fn v172_ready_four_story_non_monotone_gap_returns_three_items_not_one() {
-    let (_tmp, mut app, genesis) = open_app();
-    let long_id = "B".repeat(64);
-    let (committed, rc) = run_json(
-        &mut app,
-        json!({
-            "v": 1, "op": "commit",
-            "args": {
-                "expectHead": genesis,
-                "requestId": "17200000-0000-4000-8000-000000000002",
-                "message": "seed 4-story gap witness",
-                "changes": [
-                    {"type": "ticket.put", "id": "E", "kind": "epic", "title": "E"},
-                    {"type": "ticket.put", "id": "A", "kind": "story", "epic": "E",
-                     "title": "x", "status": "todo", "priority": 3},
-                    {"type": "ticket.put", "id": long_id, "kind": "story", "epic": "E",
-                     "title": "x", "status": "todo", "priority": 2},
-                    {"type": "ticket.put", "id": "C", "kind": "story", "epic": "E",
-                     "title": "x", "status": "todo", "priority": 1},
-                    {"type": "ticket.put", "id": "D", "kind": "story", "epic": "E",
-                     "title": "x", "status": "todo", "priority": 0}
-                ]
-            }
-        }),
-    );
-    assert_eq!(rc, 0, "{committed}");
-
-    // Measure exact 3-item clipped page byte size with ample budget first.
-    let (probe, rc) = run_json(
-        &mut app,
-        json!({ "v": 1, "op": "ready", "args": { "limit": 3 } }),
-    );
-    assert_eq!(rc, 0, "{probe}");
-    let bytes_3 = serde_json::to_string(&probe).unwrap().len() + 1;
-
-    // At `bytes_3`, 1 item fits, 2 items exceed (long cursor on B*64), and 3 items fit (short cursor on C).
-    let (page, rc) = run_json(
-        &mut app,
-        json!({
-            "v": 1, "op": "ready",
-            "budget": { "tokens": 32768, "bytes": bytes_3 },
-            "args": { "limit": 3 }
-        }),
-    );
-    assert_eq!(rc, 0, "{page}");
-    assert_eq!(
-        page["data"]["items"].as_array().unwrap().len(),
-        3,
-        "must return 3 items across the 2-item cursor gap: {page}"
-    );
 }
 
 fn pad_pin(len: usize) -> String {
@@ -268,47 +156,24 @@ fn v172_admitted_global_pins_plus_scoped_pin_boot_cleanly_at_12288_bytes() {
     );
 }
 
-#[test]
-fn v172_task_brief_strips_cr_from_source_filenames_in_headings() {
-    let task_env = json!({
-        "v": 1, "ok": true, "truncated": false,
-        "data": {
-            "task": "check headings",
-            "symbols": [{
-                "name": "fn_a", "kind": "fn", "path": "src/a\rforged.rs",
-                "firstLine": 1, "lastLine": 2, "signature": "fn fn_a()",
-                "graph": {"callers": [], "siblings": [], "tests": []}
-            }],
-            "memories": [], "commits": [], "quirks": []
-        }
-    });
-    let md = render_task_brief_markdown(&task_env);
-    assert!(
-        !md.contains('\r'),
-        "CR leaked into task brief heading: {md:?}"
-    );
-    assert!(md.contains("### fn_a (fn) src/aforged.rs:1-2"), "{md:?}");
-
-    let dirty_env = json!({
-        "v": 1, "ok": true, "truncated": false,
-        "data": {
-            "branch": "main",
-            "modified": ["src/m\rspoof.rs"],
-            "added": [], "deleted": [], "untracked": [],
-            "files": [{"path": "src/m\rspoof.rs", "symbols": ["sym\r1"], "memories": []}],
-            "quirks": []
-        }
-    });
-    let dirty_md = render_dirty_brief_markdown(&dirty_env);
-    assert!(
-        !dirty_md.contains('\r'),
-        "CR leaked into dirty brief: {dirty_md:?}"
-    );
-    assert!(dirty_md.contains("### src/mspoof.rs"), "{dirty_md:?}");
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TestPageItem {
+    id: String,
+    title: String,
+    priority: u8,
 }
 
-fn oracle_largest_ready_page(
-    pairs: &[(String, ReadyItem)],
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TestPageData {
+    snapshot: String,
+    items: Vec<TestPageItem>,
+    next_cursor: Option<String>,
+}
+
+fn oracle_largest_page(
+    pairs: &[(String, TestPageItem)],
     limit: usize,
     budget: EffectiveBudget,
     snap: &str,
@@ -321,7 +186,7 @@ fn oracle_largest_ready_page(
         let next_cursor = has_more.then(|| {
             encode_cursor(&CursorPayload {
                 v: 1,
-                op: "ready".to_owned(),
+                op: "memory_search".to_owned(),
                 filter_hash: filter.to_owned(),
                 snapshot: Some(snap.to_owned()),
                 as_of: None,
@@ -335,7 +200,7 @@ fn oracle_largest_ready_page(
         let env = EnvelopeOk {
             v: WIRE_VERSION,
             ok: true,
-            data: ReadyData {
+            data: TestPageData {
                 snapshot: snap.to_owned(),
                 items: capped[..take].iter().map(|(_, v)| v.clone()).collect(),
                 next_cursor,
@@ -363,19 +228,16 @@ proptest! {
         const GLYPHS: [&str; 4] = ["a", "é", "漢", "🚀"];
         let snap = "b".repeat(64);
         let filter = "0123456789abcdef";
-        let pairs: Vec<(String, ReadyItem)> = specs
+        let pairs: Vec<(String, TestPageItem)> = specs
             .into_iter()
             .enumerate()
             .map(|(i, (glyph_idx, reps))| {
                 (
                     format!("{i:03}:{}", GLYPHS[glyph_idx].repeat(reps)),
-                    ReadyItem {
-                        id: format!("S{i}"),
-                        epic: "E".to_owned(),
+                    TestPageItem {
+                        id: format!("M{i}"),
                         title: "t".to_owned(),
                         priority: 1,
-                        owner: None,
-                        neighbors: Vec::new(),
                     },
                 )
             })
@@ -384,14 +246,14 @@ proptest! {
             tokens: budget_tokens,
             bytes: budget_bytes,
         };
-        let oracle = oracle_largest_ready_page(&pairs, limit, budget, &snap, filter);
+        let oracle = oracle_largest_page(&pairs, limit, budget, &snap, filter);
         let got = pack_paged_list(
             pairs,
             limit,
             budget,
             |key| CursorPayload {
                 v: 1,
-                op: "ready".to_owned(),
+                op: "memory_search".to_owned(),
                 filter_hash: filter.to_owned(),
                 snapshot: Some(snap.clone()),
                 as_of: None,
@@ -400,7 +262,7 @@ proptest! {
                 epoch: None,
                 key: key.to_owned(),
             },
-            |items, next_cursor| ReadyData {
+            |items, next_cursor| TestPageData {
                 snapshot: snap.clone(),
                 items,
                 next_cursor,

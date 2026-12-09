@@ -2,12 +2,9 @@
 
 pub mod anchor;
 mod cache_session;
-pub mod commits;
 mod cursors;
 pub mod dirty;
-mod dirty_check;
 pub mod discovery;
-pub mod facts;
 pub mod git;
 mod graph;
 pub mod impact;

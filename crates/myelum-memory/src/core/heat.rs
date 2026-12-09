@@ -5,8 +5,7 @@
 
 use crate::contract::{MemoryKind, OutcomeCounts};
 pub use crate::core::boot::{
-    BOOT_MAX_READY_STORIES, BootCandidate, BootHandoffCandidate, BootPackInput, BootScope,
-    pack_boot_envelope,
+    BootCandidate, BootHandoffCandidate, BootPackInput, pack_boot_envelope,
 };
 
 /// Minimum heat score required for an ordinary unpinned active entry to enter `boot`.

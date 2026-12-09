@@ -1,13 +1,8 @@
 //! Single application dispatcher shared by CLI and stdio MCP transports (`ARCHITECTURE.md:14`).
 
-mod capture;
 mod handoff_ops;
 mod impact;
 mod match_op;
-mod quirks;
-mod review;
-mod settings;
-mod task;
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -15,12 +10,10 @@ use std::time::Instant;
 use jiff::Timestamp;
 
 use crate::contract::{
-    BriefArgs, CanonicalValue, DomainError, EffectiveBudget, ErrorCode, EvidenceRef, OperationV1,
-    RequestV1, canonical_obj, fixed_budget_floor_error, format_error_envelope, resolve_budget,
+    DomainError, EffectiveBudget, ErrorCode, EvidenceRef, OperationV1, RequestV1,
+    fixed_budget_floor_error, format_error_envelope, resolve_budget,
 };
-use crate::core::ledger::{
-    hash_commit_request, hash_domain, hash_handoff_save_request, hash_rollback_request,
-};
+use crate::core::ledger::{hash_commit_request, hash_handoff_save_request, hash_rollback_request};
 use crate::source::SourceEngine;
 use crate::store::ProjectPaths;
 use crate::store::ledger::LedgerStore;
@@ -128,14 +121,13 @@ impl AppDispatcher {
         clock: Arc<dyn Clock>,
         deadline: Option<Instant>,
     ) -> Result<Self, DomainError> {
-        let mut ledger = match (caps.allow_write, deadline) {
+        let ledger = match (caps.allow_write, deadline) {
             (true, Some(limit)) => LedgerStore::open_writable_until(paths.clone(), limit)?,
             (false, Some(limit)) => {
                 LedgerStore::open_strict_read_only_gated_until(paths.clone(), Some(limit))?
             }
             (_, None) => LedgerStore::open_with_mode(paths.clone(), !caps.allow_write)?,
         };
-        ledger.set_operator(caps.operator);
         let source = SourceEngine::new(
             paths.root_path.clone(),
             paths.cache_db.clone(),
@@ -235,14 +227,9 @@ impl AppDispatcher {
 
         let touches_ledger = !matches!(
             req.op,
-            OperationV1::Recall(crate::contract::RecallArgs { story: None, .. })
-                | OperationV1::Outline(_)
-                | OperationV1::Index(_)
-        ) && !matches!(
-            req.op,
-            OperationV1::QuirkList(_) | OperationV1::QuirkAdd(_) | OperationV1::QuirkRemove(_)
+            OperationV1::Recall(_) | OperationV1::Outline(_) | OperationV1::Index(_)
         );
-        let receipt_probe = durable_mutation_probe(&req.op, &self.paths.root_id);
+        let receipt_probe = durable_mutation_probe(&req.op);
         let outcome = self.execute_op(req.op, budget);
         let outcome = match outcome {
             Err(err) if touches_ledger && err.code == ErrorCode::Corrupt => {
@@ -273,60 +260,23 @@ impl AppDispatcher {
         let clock = self.clock.clone();
         let now_fn = || clock.now_utc_secs();
         match op {
-            OperationV1::Recall(a) => return self.recall_op(a, budget),
+            OperationV1::Recall(a) => {
+                return self
+                    .source
+                    .recall(&a, self.caps.allow_cache_refresh, now_fn(), budget);
+            }
             OperationV1::Outline(a) => {
                 return self
                     .source
                     .outline(&a, self.caps.allow_cache_refresh, now_fn(), budget);
             }
             OperationV1::Index(a) => return self.source.index(&a, now_fn(), budget),
-            // A task brief reads source and ledger; a story brief stays a ledger op.
-            OperationV1::Brief(BriefArgs {
-                task: Some(task),
-                body,
-                commits,
-                ..
-            }) => return self.task_brief_op(task, body, commits, budget),
-            OperationV1::Brief(BriefArgs { story: None, .. }) => {
-                return self.dirty_brief_op(budget);
-            }
-            OperationV1::Settings(a) => return self.settings_op(a, budget),
-            OperationV1::SettingsSet(a) => return self.settings_set_op(a, budget),
-            OperationV1::Review(a) => return self.review_op(a, budget),
             OperationV1::HandoffResolve(a) => return self.handoff_resolve_op(a, budget),
             OperationV1::Match(a) => return self.match_op(a, budget),
             OperationV1::Impact(a) => return self.impact_op(a, budget),
-            OperationV1::Capture(a) => return self.capture_op(a, budget),
-            OperationV1::QuirkList(a) => return self.quirk_list_op(a, budget),
-            OperationV1::QuirkAdd(a) => return self.quirk_add_op(a, budget),
-            OperationV1::QuirkRemove(a) => return self.quirk_remove_op(a, budget),
             _ => {}
         }
         self.execute_ledger_op(op, budget)
-    }
-
-    fn recall_op(
-        &mut self,
-        args: crate::contract::RecallArgs,
-        budget: EffectiveBudget,
-    ) -> Result<String, DomainError> {
-        let now = self.clock.now_utc_secs();
-        if let Some(story_id) = args.story.as_deref()
-            && args.path.is_none()
-        {
-            let paths = self.ledger_mut()?.story_files(story_id, now)?;
-            if !paths.is_empty() {
-                return self.source.recall_with_priority_paths(
-                    &args,
-                    &paths,
-                    self.caps.allow_cache_refresh,
-                    now,
-                    budget,
-                );
-            }
-        }
-        self.source
-            .recall(&args, self.caps.allow_cache_refresh, now, budget)
     }
 
     fn execute_ledger_op(
@@ -346,27 +296,13 @@ impl AppDispatcher {
             OperationV1::Boot(a) => ledger.boot(&a, now_fn(), budget),
             OperationV1::MemorySearch(a) => ledger.memory_search(&a, now_fn(), budget),
             OperationV1::Decay(a) => ledger.decay(&a, now_fn(), budget),
-            OperationV1::Ready(a) => ledger.ready(&a, budget),
             OperationV1::Commit(a) => ledger.commit(&a, &now_fn, budget),
             OperationV1::Rollback(a) => ledger.rollback(&a, &now_fn, budget),
             OperationV1::History(a) => ledger.history(&a, budget),
             OperationV1::Diff(a) => ledger.diff(&a, budget),
-            OperationV1::Claim(a) => ledger.claim(&a, &now_fn, budget),
-            OperationV1::Heartbeat(a) => ledger.heartbeat(&a, &now_fn, budget),
-            OperationV1::Release(a) => ledger.release(&a, &now_fn, budget),
-            OperationV1::Claims(a) => ledger.claims(&a, now_fn(), budget),
-            OperationV1::PruneClaims(a) => ledger.prune_claims(&a, &now_fn, budget),
-            OperationV1::Activity(a) => ledger.activity(&a, budget),
             OperationV1::Inspect(a) => {
                 let source = &self.source;
-                let facts = crate::source::facts::SourceFacts::new(source);
-                ledger.inspect(
-                    &a,
-                    now_fn(),
-                    budget,
-                    |ev| source.probe_evidence(ev),
-                    |p| crate::core::predicate::evaluate(p, &facts),
-                )
+                ledger.inspect(&a, budget, |ev| source.probe_evidence(ev))
             }
             OperationV1::Handoff(a) => ledger.handoff(&a, budget),
             OperationV1::HandoffSave(a) => {
@@ -379,33 +315,12 @@ impl AppDispatcher {
                     );
                 })
             }
-            OperationV1::Resume(a) => {
-                let source = &self.source;
-                let git_head = source.current_git_head();
-                ledger.resume(&a, now_fn(), git_head, budget, |p, b| {
-                    source.verify_evidence(p, b)
-                })
-            }
-            OperationV1::Brief(a) => {
-                let source = &self.source;
-                let git_head = source.current_git_head();
-                ledger.brief(&a, now_fn(), git_head, budget, |p, b| {
-                    source.verify_evidence(p, b)
-                })
-            }
             OperationV1::Recall(_)
             | OperationV1::Outline(_)
             | OperationV1::Index(_)
-            | OperationV1::Settings(_)
-            | OperationV1::SettingsSet(_)
-            | OperationV1::Review(_)
             | OperationV1::HandoffResolve(_)
             | OperationV1::Match(_)
-            | OperationV1::Impact(_)
-            | OperationV1::Capture(_)
-            | OperationV1::QuirkList(_)
-            | OperationV1::QuirkAdd(_)
-            | OperationV1::QuirkRemove(_) => Err(DomainError::new(
+            | OperationV1::Impact(_) => Err(DomainError::new(
                 ErrorCode::InternalError,
                 "unexpected pre-dispatched operation in ledger branch",
             )),
@@ -426,13 +341,12 @@ impl AppDispatcher {
         {
             return Err(orig);
         }
-        let mut reopened = match self.deadline {
+        let reopened = match self.deadline {
             Some(limit) if self.caps.allow_write => {
                 LedgerStore::open_writable_until(self.paths.clone(), limit)?
             }
             _ => LedgerStore::open_with_full_check(self.paths.clone(), !self.caps.allow_write)?,
         };
-        reopened.set_operator(self.caps.operator);
         self.ledger = Some(reopened);
         if let Some((req_id, digest)) = probe
             && let Some(ledger) = self.ledger.as_ref()
@@ -444,33 +358,17 @@ impl AppDispatcher {
     }
 }
 
-fn durable_mutation_probe(op: &OperationV1, worktree_id: &str) -> Option<(String, [u8; 32])> {
+fn durable_mutation_probe(op: &OperationV1) -> Option<(String, [u8; 32])> {
     match op {
         OperationV1::Commit(a) if !a.dry_run => {
             let actor = a.actor.as_deref().unwrap_or("agent");
             Some((a.request_id.clone(), hash_commit_request(a, actor)))
         }
         OperationV1::HandoffSave(a) => Some((a.request_id.clone(), hash_handoff_save_request(a))),
-        OperationV1::Capture(a) => Some((a.request_id.clone(), capture::capture_request_digest(a))),
         OperationV1::Rollback(a) => {
             let actor = a.actor.as_deref().unwrap_or("agent");
             Some((a.request_id.clone(), hash_rollback_request(a, actor)))
         }
-        OperationV1::Claim(a) => Some((
-            a.request_id.clone(),
-            crate::core::activity::hash_claim_request(a, worktree_id),
-        )),
-        OperationV1::Release(a) => Some((
-            a.request_id.clone(),
-            hash_domain(
-                "engram.v1.request.release",
-                &canonical_obj([
-                    ("claimId", CanonicalValue::String(a.claim_id.clone())),
-                    ("run", CanonicalValue::String(a.run.clone())),
-                    ("story", CanonicalValue::String(a.story.clone())),
-                ]),
-            ),
-        )),
         _ => None,
     }
 }

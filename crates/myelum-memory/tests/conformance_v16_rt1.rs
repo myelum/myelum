@@ -220,7 +220,6 @@ fn v16_recall_page_structured_matches_wire() {
         cursor: None,
         graph: true,
         body: true,
-        story: None,
     };
     let budget = EffectiveBudget {
         tokens: 4096,

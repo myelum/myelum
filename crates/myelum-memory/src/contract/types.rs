@@ -23,10 +23,6 @@ pub const MAX_LIST_LIMIT: usize = 100;
 pub const MAX_CHANGES_PER_COMMIT: usize = 256;
 /// Maximum `supersedes` + `contradicts` links per memory revision.
 pub const MAX_MEMORY_LINKS: usize = 4;
-/// Minimum explicit lease TTL override in seconds (`claim` and `heartbeat`).
-pub const MIN_LEASE_TTL_SECONDS: i64 = 30;
-/// Maximum explicit lease TTL override in seconds (`claim` and `heartbeat`, 2 hours).
-pub const MAX_LEASE_TTL_SECONDS: i64 = 7_200;
 
 /// Wire and storage UTF-8 byte limits (`ARCHITECTURE.md:57` & v1.2 amendments).
 pub mod limits {
@@ -36,7 +32,6 @@ pub mod limits {
     pub const TITLE: usize = 160;
     pub const COMMIT_MESSAGE: usize = 512;
     pub const MEMORY_TEXT: usize = 4_096;
-    pub const ACCEPTANCE: usize = 4_096;
     pub const HANDOFF_SUMMARY: usize = 4_096;
     pub const HANDOFF_VERIFICATION: usize = 2_048;
     pub const HANDOFF_NOTES: usize = 16_384;
@@ -63,11 +58,7 @@ pub enum ErrorCode {
     MigrationRequired,
     UnregisteredRoot,
     Conflict,
-    CycleDetected,
     StaleCursor,
-    AlreadyClaimed,
-    LeaseLost,
-    ClockSkew,
     InvalidTransition,
     IdempotencyMismatch,
     Busy,
@@ -95,11 +86,7 @@ impl ErrorCode {
             | Self::MigrationRequired
             | Self::UnregisteredRoot => 2,
             Self::Conflict
-            | Self::CycleDetected
             | Self::StaleCursor
-            | Self::AlreadyClaimed
-            | Self::LeaseLost
-            | Self::ClockSkew
             | Self::InvalidTransition
             | Self::IdempotencyMismatch => 3,
             Self::Busy | Self::DeadlineExceeded => 4,
@@ -124,10 +111,6 @@ pub struct ErrorDetails {
     pub needed_tokens: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub needed_bytes: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub holder: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<String>,
     /// Short human recovery hint (v1.6; ≤ 200 UTF-8 bytes, errors only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
@@ -138,15 +121,6 @@ pub struct ErrorDetails {
     /// `Some(vec![])` means nothing is allowed).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allowed: Option<Vec<String>>,
-    /// How a lost lease ended (v1.6; `lease_lost` only).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ended_by: Option<String>,
-    /// RFC 3339 time the lease ended (v1.6; `lease_lost` only).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ended_at: Option<String>,
-    /// Why a revoked lease was revoked (v1.6; `lease_lost` only).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub revoke_reason: Option<String>,
 }
 
 impl ErrorDetails {
@@ -156,14 +130,9 @@ impl ErrorDetails {
         self.current_head.is_none()
             && self.needed_tokens.is_none()
             && self.needed_bytes.is_none()
-            && self.holder.is_none()
-            && self.expires_at.is_none()
             && self.hint.is_none()
             && self.current_state.is_none()
             && self.allowed.is_none()
-            && self.ended_by.is_none()
-            && self.ended_at.is_none()
-            && self.revoke_reason.is_none()
     }
 }
 
@@ -369,132 +338,16 @@ pub enum MemorySetStatus {
     Archived,
 }
 
-/// Ticket type: epic or story.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TicketKind {
-    Epic,
-    Story,
-}
-
-impl TicketKind {
-    /// Canonical wire string.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Epic => "epic",
-            Self::Story => "story",
-        }
-    }
-
-    /// Parses canonical wire string.
-    pub fn parse_str(s: &str) -> Result<Self, DomainError> {
-        match s {
-            "epic" => Ok(Self::Epic),
-            "story" => Ok(Self::Story),
-            _ => Err(DomainError::new(
-                ErrorCode::InvalidInput,
-                "invalid ticket kind",
-            )),
-        }
-    }
-}
-
-/// Story workflow state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StoryStatus {
-    Todo,
-    Doing,
-    Done,
-}
-
-impl StoryStatus {
-    /// Canonical wire string.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Todo => "todo",
-            Self::Doing => "doing",
-            Self::Done => "done",
-        }
-    }
-
-    /// Parses canonical wire string.
-    pub fn parse_str(s: &str) -> Result<Self, DomainError> {
-        match s {
-            "todo" => Ok(Self::Todo),
-            "doing" => Ok(Self::Doing),
-            "done" => Ok(Self::Done),
-            _ => Err(DomainError::new(
-                ErrorCode::InvalidInput,
-                "invalid story status",
-            )),
-        }
-    }
-}
-
-/// Fixed lease mode determining TTL (`timer` = 90s, `event` = 600s).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LeaseMode {
-    #[default]
-    Timer,
-    Event,
-}
-
-impl LeaseMode {
-    /// Fixed server TTL in seconds.
-    #[must_use]
-    pub const fn ttl_seconds(self) -> i64 {
-        match self {
-            Self::Timer => 90,
-            Self::Event => 600,
-        }
-    }
-
-    /// Canonical wire string.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Timer => "timer",
-            Self::Event => "event",
-        }
-    }
-
-    /// Parses canonical wire string.
-    pub fn parse_str(s: &str) -> Result<Self, DomainError> {
-        match s {
-            "timer" => Ok(Self::Timer),
-            "event" => Ok(Self::Event),
-            _ => Err(DomainError::new(
-                ErrorCode::InvalidInput,
-                "invalid leaseMode",
-            )),
-        }
-    }
-}
-
-/// Claim liveness state computed at observation time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ClaimState {
-    Active,
-    Stale,
-}
-
 /// Inspect target category.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InspectKind {
     Memory,
-    Ticket,
 }
 
 impl InspectKind {
     /// Static error message for invalid `InspectKind` wire values (never echoes input).
-    pub const INVALID_MSG: &'static str = "kind must be one of: memory, ticket (aliases: story, \
-epic, invariant, decision, blocker, finding, file, dead_end)";
+    pub const INVALID_MSG: &'static str = "kind must be one of: memory (aliases: invariant, decision, blocker, finding, file, dead_end)";
 }
 
 impl<'de> Deserialize<'de> for InspectKind {
@@ -511,7 +364,6 @@ impl<'de> Deserialize<'de> for InspectKind {
             fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
                 match value {
                     "memory" => Ok(InspectKind::Memory),
-                    "ticket" | "story" | "epic" => Ok(InspectKind::Ticket),
                     other if MemoryKind::parse_str(other).is_ok() => Ok(InspectKind::Memory),
                     _ => Err(E::custom(InspectKind::INVALID_MSG)),
                 }
@@ -524,54 +376,10 @@ impl<'de> Deserialize<'de> for InspectKind {
     }
 }
 
-/// Optional view mode on `inspect`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum InspectView {
-    #[default]
-    Default,
-    Story,
-}
-
-impl InspectView {
-    /// Static error message for invalid `InspectView` wire values (never echoes input).
-    pub const INVALID_MSG: &'static str = "view must be one of: default, story";
-}
-
-/// Returns the static safe message when a serde error came from `InspectKind` or `InspectView`.
+/// Returns the static safe message when a serde error came from `InspectKind`.
 #[must_use]
 pub fn inspect_deserialize_error(err_msg: &str) -> Option<&'static str> {
-    match err_msg {
-        InspectKind::INVALID_MSG => Some(InspectKind::INVALID_MSG),
-        InspectView::INVALID_MSG => Some(InspectView::INVALID_MSG),
-        _ => None,
-    }
-}
-
-impl<'de> Deserialize<'de> for InspectView {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct InspectViewVisitor;
-
-        impl serde::de::Visitor<'_> for InspectViewVisitor {
-            type Value = InspectView;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str(InspectView::INVALID_MSG)
-            }
-
-            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
-                match value {
-                    "default" => Ok(InspectView::Default),
-                    "story" => Ok(InspectView::Story),
-                    _ => Err(E::custom(InspectView::INVALID_MSG)),
-                }
-            }
-        }
-
-        deserializer
-            .deserialize_str(InspectViewVisitor)
-            .map_err(|_| serde::de::Error::custom(Self::INVALID_MSG))
-    }
+    (err_msg == InspectKind::INVALID_MSG).then_some(InspectKind::INVALID_MSG)
 }
 
 /// Historical evidence pointer attached to a memory revision.

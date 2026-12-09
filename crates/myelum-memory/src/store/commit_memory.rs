@@ -12,11 +12,8 @@ use crate::contract::{
 };
 use crate::core::heat::PIN_HEAT;
 use crate::core::ledger::{MemoryRevPreimage, bucket_index};
-use crate::store::commit_v16::{
-    confirmed_refusal, dedup_target, dedups_puts, find_duplicate, record_duplicate, report_similar,
-};
 use crate::store::ledger::decode_hex_hash;
-use crate::store::ledger_commit::CommitMutState;
+use crate::store::ledger_commit::{CommitMutState, report_similar};
 use crate::store::ledger_sets::{
     StoredMemoryRev, insert_memory_rev, intern_memory_text, load_memory_rev,
 };
@@ -33,15 +30,18 @@ pub(crate) fn apply_memory_lifecycle(
 ) -> Result<(), DomainError> {
     match op {
         ChangeOp::MemoryTouch { id } => {
-            let (id, prev_rev) = find_active(st, id)?;
+            let prev_rev = *st
+                .active_map
+                .get(id)
+                .ok_or_else(|| DomainError::new(ErrorCode::NotFound, "active memory not found"))?;
             let prev = load_memory_rev(tx, &prev_rev)?;
             let rev = insert_memory_rev(
                 tx,
                 &preimage_from_stored(&prev, false, now_secs),
                 prev.text_id,
             )?;
-            st.touched_active.insert(bucket_index(&id));
-            st.active_map.insert(id, rev);
+            st.touched_active.insert(bucket_index(id));
+            st.active_map.insert(id.clone(), rev);
             st.applied.memories_touched = st.applied.memories_touched.saturating_add(1);
         }
         ChangeOp::MemoryArchive { id } => {
@@ -90,7 +90,6 @@ pub(crate) fn apply_memory_lifecycle(
 }
 
 /// Applies a `memory.put` commit change after checking archive status and resolving its links.
-/// Under the provisional rule, a new id that repeats an active memory only touches that memory.
 pub(crate) fn apply_memory_put(
     tx: &Transaction<'_>,
     op: &ChangeOp,
@@ -114,7 +113,6 @@ pub(crate) fn apply_memory_put(
         draft,
         expires_at,
         session,
-        predicate,
     } = op
     else {
         return Ok(());
@@ -150,20 +148,12 @@ pub(crate) fn apply_memory_put(
         expires_at: expires_at_secs,
         session: session.clone(),
         outcomes: OutcomeCounts::default(),
-        predicate: predicate.clone(),
+        predicate: None,
     };
-    if dedups_puts(&st.applied)
-        && !st.active_map.contains_key(id)
-        && let Some(existing) = find_duplicate(tx, st.active_map, &next, now_secs)?
-    {
-        record_duplicate(&mut st.applied, id, existing.clone());
-        let touch = ChangeOp::MemoryTouch { id: existing };
-        return apply_memory_lifecycle(tx, &touch, now_secs, st);
-    }
     store_put(tx, st, &next, (text_id, text))
 }
 
-/// Stores a put's revision and adds its receipt rows: the draft listing and similar ids.
+/// Stores a put's revision and records similar ids.
 fn store_put(
     tx: &Transaction<'_>,
     st: &mut CommitMutState<'_>,
@@ -174,15 +164,6 @@ fn store_put(
     st.active_map.insert(next.id.clone(), rev);
     st.touched_active.insert(bucket_index(&next.id));
     st.applied.memories_put = st.applied.memories_put.saturating_add(1);
-    if dedups_puts(&st.applied) {
-        // An earlier duplicate put of this id moved it to `deduplicated`; now it is stored.
-        st.applied
-            .deduplicated
-            .retain(|row| row.requested != next.id);
-        if !st.applied.drafted.contains(&next.id) {
-            st.applied.drafted.push(next.id.clone());
-        }
-    }
     report_similar(tx, st.active_map, &mut st.applied, (&next.id, text))
 }
 
@@ -205,7 +186,7 @@ fn parse_future_expiry(
 }
 
 /// Applies `memory.pin`: a new revision of an active memory that differs only in `pinned` and
-/// `last_touch`. The owner pin policy has already run for the whole commit.
+/// `last_touch`.
 pub(crate) fn apply_memory_pin(
     tx: &Transaction<'_>,
     op: &ChangeOp,
@@ -221,11 +202,6 @@ pub(crate) fn apply_memory_pin(
             ErrorCode::InvalidInput,
             "drafts cannot be pinned",
         ));
-    }
-    // Reached through a deduplicated put: the target is confirmed, and the pre-write pin policy
-    // only saw the requested id.
-    if prev.id != *id {
-        return Err(confirmed_refusal());
     }
     let mut next = preimage_from_stored(&prev, false, now_secs);
     next.pinned = *pinned;
@@ -295,28 +271,17 @@ fn check_promoted_shape(next: &MemoryRevPreimage) -> Result<(), DomainError> {
     Ok(())
 }
 
-/// The active memory `id` names in the in-commit state, as `(its id, revision)`: `id` itself, else
-/// the memory a deduplicated put of `id` landed on earlier in this commit.
-fn find_active(st: &CommitMutState<'_>, id: &str) -> Result<(String, [u8; 32]), DomainError> {
-    let named = match dedup_target(&st.applied, id) {
-        Some(existing) if !st.active_map.contains_key(id) => existing,
-        _ => id,
-    };
-    let rev = st
-        .active_map
-        .get(named)
-        .ok_or_else(|| DomainError::new(ErrorCode::NotFound, "active memory not found"))?;
-    Ok((named.to_owned(), *rev))
-}
-
-/// Loads the revision of the active memory `id` names; its `id` differs after a dedup redirect.
+/// Loads the revision of the active memory `id`.
 fn load_active_memory(
     tx: &Transaction<'_>,
     st: &CommitMutState<'_>,
     id: &str,
 ) -> Result<StoredMemoryRev, DomainError> {
-    let (_, rev) = find_active(st, id)?;
-    load_memory_rev(tx, &rev)
+    let rev = st
+        .active_map
+        .get(id)
+        .ok_or_else(|| DomainError::new(ErrorCode::NotFound, "active memory not found"))?;
+    load_memory_rev(tx, rev)
 }
 
 /// Stores `next` as its memory's active revision and counts it as touched.

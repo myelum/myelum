@@ -1,28 +1,16 @@
 //! `recall` result shaping: the global page envelope with its generation-bound cursor, and query
 //! filtering and ordering of one verified file's symbols.
 
-use std::collections::BTreeSet;
 use std::time::Instant;
 
 use crate::contract::{
-    Coverage, CursorPayload, DomainError, EffectiveBudget, ErrorCode, MAX_BUDGET_BYTES,
-    MAX_BUDGET_TOKENS, MAX_LIST_LIMIT, RecallArgs, RecallData, SkippedCounts, SymbolHit,
-    validate_limit,
+    Coverage, CursorPayload, DomainError, EffectiveBudget, ErrorCode, RecallArgs, RecallData,
+    SkippedCounts, SymbolHit, validate_limit,
 };
 use crate::core::query::{lone_term, relaxed_terms};
-use crate::source::git::hash_working_blob;
-use crate::source::paths::{FileSkipReason, language_for_path};
 use crate::source::recall::VerifiedRecallOutcome;
-use crate::source::{
-    L2_SERVICE_DEADLINE, MAX_FILE_VALIDATIONS_PER_PAGE, MAX_RECALL_CANDIDATES, SourceEngine,
-};
+use crate::source::{MAX_RECALL_CANDIDATES, SourceEngine};
 use crate::store::cache::{CacheOpenResult, CachedSymbolRow, WorktreeCache};
-
-/// Room for inner repo-wide recall when merging story-prioritized hits.
-const INNER_RECALL_BUDGET: EffectiveBudget = EffectiveBudget {
-    tokens: MAX_BUDGET_TOKENS,
-    bytes: MAX_BUDGET_BYTES,
-};
 
 /// Command suggested on recall/outline pages until a full `index --all` completes (FR4b).
 pub(super) const FULL_INDEX_HINT: &str = "engram admin index --all";
@@ -153,164 +141,6 @@ fn decode_recall_page(json: &str) -> Result<RecallData, DomainError> {
 }
 
 impl SourceEngine {
-    /// Executes story-prioritized `recall`: searches live verified symbols in `priority_paths`
-    /// first, then appends deduplicated repo-wide hits if the page still has room.
-    pub fn recall_with_priority_paths(
-        &self,
-        args: &RecallArgs,
-        priority_paths: &BTreeSet<String>,
-        allow_cache_refresh: bool,
-        now_secs: i64,
-        budget: EffectiveBudget,
-    ) -> Result<String, DomainError> {
-        let limit = validate_limit(args.limit)?;
-        let mut skipped = SkippedCounts::default();
-        let (mut hits, stopped_early) = self.recall_priority_files(
-            args,
-            priority_paths,
-            allow_cache_refresh,
-            now_secs,
-            &mut skipped,
-        )?;
-        let (has_unexamined, relaxed, relaxed_query, index_hint) = if hits.len() < limit {
-            self.append_repo_recall(args, &mut hits, allow_cache_refresh, now_secs, &mut skipped)?
-        } else {
-            (true, false, None, self.full_index_hint())
-        };
-        let coverage = if stopped_early || has_unexamined || skipped.any() {
-            Coverage::Partial
-        } else {
-            Coverage::Indexed
-        };
-        let trailing = (stopped_early || has_unexamined).then(|| "more".to_owned());
-        let pairs: Vec<(String, SymbolHit)> = hits
-            .into_iter()
-            .enumerate()
-            .map(|(i, h)| (i.to_string(), h))
-            .collect();
-        pack_story_recall_page(
-            pairs,
-            limit,
-            trailing,
-            coverage,
-            skipped,
-            relaxed,
-            relaxed_query,
-            index_hint,
-            budget,
-        )
-    }
-
-    fn recall_priority_files(
-        &self,
-        args: &RecallArgs,
-        priority_paths: &BTreeSet<String>,
-        allow_cache_refresh: bool,
-        now_secs: i64,
-        skipped: &mut SkippedCounts,
-    ) -> Result<(Vec<SymbolHit>, bool), DomainError> {
-        let start = Instant::now();
-        let deadline = start + L2_SERVICE_DEADLINE;
-        let mut hits = Vec::new();
-        let mut checked = 0usize;
-        let mut stopped_early = false;
-        for rel_path in priority_paths {
-            let Some(lang) = language_for_path(rel_path) else {
-                continue;
-            };
-            if checked >= MAX_FILE_VALIDATIONS_PER_PAGE
-                || (checked > 0 && Instant::now() >= deadline)
-            {
-                skipped.discovery_limit += 1;
-                stopped_early = true;
-                break;
-            }
-            checked += 1;
-            let (read, pre_io_gen) =
-                match self.read_resolved_live_with_gen(rel_path, allow_cache_refresh) {
-                    Ok(pair) => pair,
-                    Err(FileSkipReason::Missing) => continue,
-                    Err(reason) => {
-                        reason.record(skipped);
-                        continue;
-                    }
-                };
-            let live_blob = hash_working_blob(self.git.blob_alg, &read.bytes);
-            let syms = self.resolve_verified_file_symbols(
-                &read,
-                &live_blob,
-                lang,
-                args.include_calls,
-                allow_cache_refresh,
-                pre_io_gen,
-                now_secs,
-                Some(deadline),
-                skipped,
-            )?;
-            if !self.revalidate_live_blob(&read.path_key, &live_blob) {
-                skipped.busy += 1;
-                continue;
-            }
-            let mut pairs = filter_path_symbols(&args.query, syms, None);
-            self.enrich_path_pairs(&mut pairs, args, skipped, deadline);
-            hits.extend(pairs.into_iter().map(|(_, h)| h));
-        }
-        Ok((hits, stopped_early))
-    }
-
-    fn append_repo_recall(
-        &self,
-        args: &RecallArgs,
-        hits: &mut Vec<SymbolHit>,
-        allow_cache_refresh: bool,
-        now_secs: i64,
-        skipped: &mut SkippedCounts,
-    ) -> Result<(bool, bool, Option<String>, Option<String>), DomainError> {
-        let repo_args = RecallArgs {
-            story: None,
-            cursor: None,
-            limit: Some(MAX_LIST_LIMIT),
-            ..args.clone()
-        };
-        let page = match self.recall_page(
-            &repo_args,
-            allow_cache_refresh,
-            now_secs,
-            INNER_RECALL_BUDGET,
-        ) {
-            Ok(page) => page,
-            Err(err) if !hits.is_empty() && err.code == ErrorCode::IoError => {
-                skipped.needs_index += 1;
-                return Ok((true, false, None, self.full_index_hint()));
-            }
-            Err(err) => return Err(err),
-        };
-        merge_skipped(skipped, &page.skipped);
-        let mut seen: BTreeSet<(&str, &str, &str, u32, u32)> = BTreeSet::new();
-        for h in hits.iter() {
-            seen.insert((&h.path, &h.kind, &h.name, h.first_line, h.last_line));
-        }
-        let mut extra = Vec::new();
-        for item in page.items {
-            let dup = seen.contains(&(
-                item.path.as_str(),
-                item.kind.as_str(),
-                item.name.as_str(),
-                item.first_line,
-                item.last_line,
-            ));
-            if !dup {
-                extra.push(item);
-            }
-        }
-        let added = !extra.is_empty();
-        hits.extend(extra);
-        let has_unexamined = page.coverage == Coverage::Partial || page.next_cursor.is_some();
-        let used_relaxed = page.relaxed && added;
-        let relaxed_query = used_relaxed.then_some(page.relaxed_query).flatten();
-        Ok((has_unexamined, used_relaxed, relaxed_query, page.index_hint))
-    }
-
     /// Structured recall page for in-process reuse (RT5): runs the same verified pipeline as
     /// `recall` and decodes the packed envelope, so budget clipping and cursors stay identical to
     /// the wire path. The caller takes this one page and follows no cursor, so a hitless
@@ -496,61 +326,6 @@ pub(super) fn pack_relaxed_page(
             next_cursor: None,
             relaxed: true,
             relaxed_query: Some(relaxed_query.clone()),
-            index_hint: index_hint.clone(),
-        },
-    )
-}
-
-fn merge_skipped(dst: &mut SkippedCounts, src: &SkippedCounts) {
-    dst.secret = dst.secret.saturating_add(src.secret);
-    dst.too_large = dst.too_large.saturating_add(src.too_large);
-    dst.parse_error = dst.parse_error.saturating_add(src.parse_error);
-    dst.non_utf8 = dst.non_utf8.saturating_add(src.non_utf8);
-    dst.denied = dst.denied.saturating_add(src.denied);
-    dst.busy = dst.busy.saturating_add(src.busy);
-    dst.discovery_limit = dst.discovery_limit.saturating_add(src.discovery_limit);
-    dst.needs_index = dst.needs_index.saturating_add(src.needs_index);
-    dst.graph_capped = dst.graph_capped.saturating_add(src.graph_capped);
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "packs a single-shot story-prioritized recall page with coverage and relaxed metadata"
-)]
-fn pack_story_recall_page(
-    pairs: Vec<(String, SymbolHit)>,
-    limit: usize,
-    trailing: Option<String>,
-    coverage: Coverage,
-    skipped: SkippedCounts,
-    relaxed: bool,
-    relaxed_query: Option<String>,
-    index_hint: Option<String>,
-    budget: EffectiveBudget,
-) -> Result<String, DomainError> {
-    crate::store::ledger_read::pack_paged_list_with_tail(
-        pairs,
-        limit,
-        trailing,
-        budget,
-        |key| CursorPayload {
-            v: 1,
-            op: "recall".to_owned(),
-            filter_hash: String::new(),
-            snapshot: None,
-            as_of: None,
-            incarnation: None,
-            generation: None,
-            epoch: None,
-            key: key.to_owned(),
-        },
-        |items, _| RecallData {
-            items,
-            coverage,
-            skipped: skipped.clone(),
-            next_cursor: None,
-            relaxed,
-            relaxed_query: relaxed_query.clone(),
             index_hint: index_hint.clone(),
         },
     )

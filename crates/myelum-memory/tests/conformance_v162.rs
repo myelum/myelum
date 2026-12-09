@@ -1,12 +1,10 @@
 //! Conformance tests for Engram v1.6.2:
-//! 1. Stale claim filtering (`claims --active` / `activeOnly`, `staleCount`), explicit pruning
-//!    (`claims --prune` / `prune_claims`), and 24h auto-sweep on claim writes.
-//! 2. Pin-budget telemetry in `status` (`pinnedCount`, `pinnedTokens`, `bootBudgetTokens`,
+//! 1. Pin-budget telemetry in `status` (`pinnedCount`, `pinnedTokens`, `bootBudgetTokens`,
 //!    >50% hint) and one-shot `engram unpin --id <ID>` CLI shorthand.
-//! 3. L2 ergonomics: cold auto-index on `recall`, `--read-only` hint without cache write,
+//! 2. L2 ergonomics: cold auto-index on `recall`, `--read-only` hint without cache write,
 //!    directory-prefix `recall --path <dir>`, and `status` L2 readiness (`indexedFiles`,
 //!    `cacheStale`).
-//! 4. Binary version reports `1.6.2`.
+//! 3. Binary version reports package version.
 
 #![allow(
     clippy::unwrap_used,
@@ -16,30 +14,12 @@
     reason = "end-to-end conformance tests"
 )]
 
-mod support;
-
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
 
-use engram::app::{AppDispatcher, Capabilities, Clock};
-use engram::contract::decode_and_validate_request;
-use engram::store::ledger::LedgerStore;
-use engram::store::{build_project_paths, compute_project_key, compute_root_id};
-use engram::transport::mcp_schemas::enabled_tool_specs;
 use serde_json::{Value, json};
-use support::run_json;
 use tempfile::TempDir;
-
-struct TestClock(AtomicI64);
-
-impl Clock for TestClock {
-    fn now_utc_secs(&self) -> i64 {
-        self.0.load(Ordering::SeqCst)
-    }
-}
 
 #[derive(Debug, PartialEq, Eq)]
 struct Run {
@@ -120,197 +100,6 @@ fn git(root: &Path, args: &[&str]) {
         "git {args:?} failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-}
-
-fn setup_dispatcher(t0: i64) -> (TempDir, AppDispatcher, Arc<TestClock>, String) {
-    let tmp = TempDir::new().unwrap();
-    let root = tmp.path().join("repo");
-    let data = tmp.path().join("data");
-    fs::create_dir_all(&root).unwrap();
-    let canonical = fs::canonicalize(&root).unwrap();
-    let pkey = compute_project_key(None, &canonical);
-    let rid = compute_root_id(&canonical);
-    let paths = build_project_paths(data, pkey, rid, canonical);
-    let (_, genesis, _) = LedgerStore::init_or_register_root(&paths, t0).unwrap();
-    let clock = Arc::new(TestClock(AtomicI64::new(t0)));
-    let mut app = AppDispatcher::open(paths, Capabilities::full(), clock.clone()).unwrap();
-    let (seed, rc) = run_json(
-        &mut app,
-        json!({
-            "v": 1, "op": "commit",
-            "args": {
-                "expectHead": genesis,
-                "requestId": "16200000-0000-4000-8000-000000000001",
-                "message": "seed stories",
-                "changes": [
-                    { "type": "ticket.put", "id": "E1", "kind": "epic", "title": "Work" },
-                    { "type": "ticket.put", "id": "S1", "kind": "story", "epic": "E1", "title": "Story 1", "status": "todo", "priority": 1 },
-                    { "type": "ticket.put", "id": "S2", "kind": "story", "epic": "E1", "title": "Story 2", "status": "todo", "priority": 2 },
-                    { "type": "ticket.put", "id": "S3", "kind": "story", "epic": "E1", "title": "Story 3", "status": "todo", "priority": 3 }
-                ]
-            }
-        }),
-    );
-    assert_eq!(rc, 0, "{seed}");
-    let head = seed["data"]["snapshot"].as_str().unwrap().to_owned();
-    (tmp, app, clock, head)
-}
-
-#[test]
-fn v162_claims_active_filter_stale_count_prune_and_auto_sweep() {
-    let t0 = 1_795_900_000_i64;
-    let (_tmp, mut app, clock, _head) = setup_dispatcher(t0);
-
-    // Claim S1 (60s TTL) and S2 (3600s TTL).
-    let (c1, rc) = run_json(
-        &mut app,
-        json!({
-            "v": 1, "op": "claim",
-            "args": {
-                "story": "S1",
-                "requestId": "16200000-0000-4000-8000-000000000010",
-                "run": "16200000-0000-4000-8000-100000000001",
-                "turn": "t1", "session": "sess-1", "harness": "pi", "model": "neon",
-                "ttlSeconds": 60
-            }
-        }),
-    );
-    assert_eq!(rc, 0, "{c1}");
-    let (c2, rc) = run_json(
-        &mut app,
-        json!({
-            "v": 1, "op": "claim",
-            "args": {
-                "story": "S2",
-                "requestId": "16200000-0000-4000-8000-000000000011",
-                "run": "16200000-0000-4000-8000-100000000002",
-                "turn": "t1", "session": "sess-2", "harness": "pi", "model": "neon",
-                "ttlSeconds": 3600
-            }
-        }),
-    );
-    assert_eq!(rc, 0, "{c2}");
-
-    // Advance 120s: S1 is stale (expired 60s ago), S2 is active.
-    clock.0.store(t0 + 120, Ordering::SeqCst);
-
-    // Default `claims` remains backward-compatible (returns both) and surfaces `staleCount: 1`.
-    let (all_claims, rc) = run_json(&mut app, json!({ "v": 1, "op": "claims", "args": {} }));
-    assert_eq!(rc, 0, "{all_claims}");
-    assert_eq!(all_claims["data"]["items"].as_array().unwrap().len(), 2);
-    assert_eq!(all_claims["data"]["staleCount"], 1, "{all_claims}");
-
-    // `activeOnly: true` returns ONLY active claims while preserving `staleCount: 1`.
-    let (active_only, rc) = run_json(
-        &mut app,
-        json!({ "v": 1, "op": "claims", "args": { "activeOnly": true } }),
-    );
-    assert_eq!(rc, 0, "{active_only}");
-    let active_items = active_only["data"]["items"].as_array().unwrap();
-    assert_eq!(active_items.len(), 1, "{active_only}");
-    assert_eq!(active_items[0]["story"], "S2");
-    assert_eq!(active_items[0]["state"], "active");
-    assert_eq!(active_only["data"]["staleCount"], 1, "{active_only}");
-
-    // `activeOnly: true` conflicts with `state: "stale"`.
-    let bad = serde_json::to_vec(&json!({
-        "v": 1, "op": "claims", "args": { "activeOnly": true, "state": "stale" }
-    }))
-    .unwrap();
-    assert!(decode_and_validate_request(&bad).is_err());
-
-    // `prune_claims` with olderThanSeconds=3600 skips S1 (only expired 60s ago).
-    let (prune_none, rc) = run_json(
-        &mut app,
-        json!({ "v": 1, "op": "prune_claims", "args": { "olderThanSeconds": 3600 } }),
-    );
-    assert_eq!(rc, 0, "{prune_none}");
-    assert_eq!(prune_none["data"]["pruned"], 0, "{prune_none}");
-
-    // `prune_claims` with no grace prunes S1, emits expired event, leaves S2 intact.
-    let (pruned, rc) = run_json(
-        &mut app,
-        json!({ "v": 1, "op": "prune_claims", "args": {} }),
-    );
-    assert_eq!(rc, 0, "{pruned}");
-    assert_eq!(pruned["data"]["pruned"], 1, "{pruned}");
-    assert_eq!(pruned["data"]["stories"], json!(["S1"]), "{pruned}");
-
-    let (after_prune, rc) = run_json(&mut app, json!({ "v": 1, "op": "claims", "args": {} }));
-    assert_eq!(rc, 0, "{after_prune}");
-    assert_eq!(after_prune["data"]["items"].as_array().unwrap().len(), 1);
-    assert_eq!(after_prune["data"]["items"][0]["story"], "S2");
-    assert!(
-        after_prune["data"].get("staleCount").is_none(),
-        "zero stale claims should omit staleCount: {after_prune}"
-    );
-
-    // Auto-sweep: advance >24h past S2 expiry (t0 + 3600 + 86400 + 100), then claim S3.
-    // S2 should be auto-swept from claim_heads and logged as expired.
-    clock.0.store(t0 + 3600 + 86_400 + 100, Ordering::SeqCst);
-    let (c3, rc) = run_json(
-        &mut app,
-        json!({
-            "v": 1, "op": "claim",
-            "args": {
-                "story": "S3",
-                "requestId": "16200000-0000-4000-8000-000000000012",
-                "run": "16200000-0000-4000-8000-100000000003",
-                "turn": "t1", "session": "sess-3", "harness": "pi", "model": "neon",
-                "ttlSeconds": 600
-            }
-        }),
-    );
-    assert_eq!(rc, 0, "{c3}");
-
-    let (after_sweep, rc) = run_json(&mut app, json!({ "v": 1, "op": "claims", "args": {} }));
-    assert_eq!(rc, 0, "{after_sweep}");
-    let items = after_sweep["data"]["items"].as_array().unwrap();
-    assert_eq!(
-        items.len(),
-        1,
-        "S2 >24h stale lease must be auto-swept: {after_sweep}"
-    );
-    assert_eq!(items[0]["story"], "S3");
-    assert!(after_sweep["data"].get("staleCount").is_none());
-
-    // MCP `engram_claims` schema advertises `activeOnly`.
-    let specs = enabled_tool_specs(Capabilities::full());
-    let claims_tool = specs.iter().find(|t| t.name == "engram_claims").unwrap();
-    assert_eq!(
-        claims_tool.input_schema["properties"]["args"]["properties"]["activeOnly"]["type"],
-        "boolean"
-    );
-}
-
-#[test]
-fn v162_cli_claims_active_and_prune_flags() {
-    let p = Project::new_git();
-    p.ok(&["ticket", "new", "E1", "--kind", "epic", "--title", "Epic"]);
-    p.ok(&[
-        "ticket",
-        "new",
-        "S1",
-        "--title",
-        "Story 1",
-        "--epic",
-        "E1",
-        "--status",
-        "todo",
-        "--priority",
-        "1",
-    ]);
-    let active = p.ok(&["claims", "--active"]);
-    assert_eq!(active["data"]["items"], json!([]));
-
-    let prune_ok = p.ok(&["claims", "--prune"]);
-    assert_eq!(prune_ok["data"]["pruned"], 0, "{prune_ok}");
-    let prune_alias = p.ok(&["prune-claims"]);
-    assert_eq!(prune_alias["data"]["pruned"], 0, "{prune_alias}");
-
-    let (ro_err, code) = p.err_json(&["--read-only", "claims", "--prune"]);
-    assert_eq!(code, 2, "{ro_err}");
-    assert_eq!(ro_err["error"]["code"], "permission_denied", "{ro_err}");
 }
 
 #[test]

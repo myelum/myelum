@@ -53,39 +53,20 @@ fn setup() -> (TempDir, PathBuf, PathBuf) {
 }
 
 #[test]
-fn v16_admin_policy_set_refuses_non_tty() {
+fn v16_admin_confirmed_ops_refuse_non_tty_and_read_only() {
     let (_tmp, root, data) = setup();
     let denied = ErrorCode::PermissionDenied.exit_code() as i32;
 
-    // Non-TTY stdin/stderr: the confirmation cannot run, so the write is denied.
-    let (resp, code) = run_cli(
-        &root,
-        &data,
-        &["admin", "policy", "set", "pinPolicy", "owner"],
-    );
-    assert_eq!(code, denied, "{resp}");
-    assert_eq!(resp["ok"], false, "{resp}");
-    assert_eq!(resp["error"]["code"], "permission_denied", "{resp}");
-
-    // The denied set must not change the effective policy.
-    let (settings, code) = run_cli(&root, &data, &["admin", "policy", "show"]);
-    assert_eq!(code, 0, "{settings}");
-    assert_eq!(
-        settings["data"]["settings"]["pinPolicy"], "open",
-        "{settings}"
-    );
-
-    // Every other confirmed operator command refuses non-TTY the same way.
+    // Confirmed operator commands refuse non-TTY stdin/stderr.
     for args in [
         vec!["admin", "pin", "F1"],
         vec!["admin", "pin", "F1", "--off"],
         vec!["admin", "promote", "F1"],
         vec!["admin", "reject", "F1"],
-        vec!["admin", "quirk", "add", "zsh eats unquoted globs"],
-        vec!["admin", "quirk", "remove", "Q-01234567"],
     ] {
         let (resp, code) = run_cli(&root, &data, &args);
         assert_eq!(code, denied, "{args:?}: {resp}");
+        assert_eq!(resp["ok"], false, "{args:?}: {resp}");
         assert_eq!(
             resp["error"]["code"], "permission_denied",
             "{args:?}: {resp}"
@@ -93,74 +74,21 @@ fn v16_admin_policy_set_refuses_non_tty() {
     }
 
     // --read-only refuses confirmed writes before any confirmation prompt.
-    let (resp, code) = run_cli(
-        &root,
-        &data,
-        &[
-            "--read-only",
-            "admin",
-            "policy",
-            "set",
-            "pinPolicy",
-            "owner",
-        ],
-    );
+    let (resp, code) = run_cli(&root, &data, &["--read-only", "admin", "pin", "F1"]);
     assert_eq!(code, denied, "{resp}");
     assert_eq!(
         resp["error"]["message"], "mutating operator command is disabled under --read-only",
         "{resp}"
     );
-
-    // Reads need no confirmation: policy show and quirk list succeed non-TTY.
-    let (quirks, code) = run_cli(&root, &data, &["admin", "quirk", "list"]);
-    assert_eq!(code, 0, "{quirks}");
-    // `items` is skipped when empty (additive wire rule).
-    assert!(
-        quirks["data"].as_object().is_some_and(|m| m.is_empty()),
-        "{quirks}"
-    );
-
-    // review and capture read without a confirmation gate (AW7, AW8a).
-    let (resp, code) = run_cli(&root, &data, &["admin", "review", "--limit", "5"]);
-    assert_eq!(code, 0, "{resp}");
-    assert!(
-        resp["data"].as_object().is_some_and(|m| m.is_empty()),
-        "{resp}"
-    );
-    // capture is implemented (RT9a) and runs on the agent channel, so no confirmation gate.
-    let (resp, code) = run_cli(&root, &data, &["admin", "capture", "--commits", "1"]);
-    assert_eq!(code, 0, "{resp}");
-    assert_eq!(resp["ok"], true, "{resp}");
-    assert!(resp["data"]["head"].is_string(), "{resp}");
-
-    // capture with neither commits nor test flags fails validation, not confirmation.
-    let (resp, code) = run_cli(&root, &data, &["admin", "capture"]);
-    assert_eq!(code, ErrorCode::InvalidInput.exit_code() as i32, "{resp}");
-    assert_eq!(
-        resp["error"]["message"], "capture requires at least one of commits or test",
-        "{resp}"
-    );
-
-    // An unknown policy key fails validation before any confirmation.
-    let (resp, code) = run_cli(&root, &data, &["admin", "policy", "set", "bogusKey", "x"]);
-    assert_eq!(code, ErrorCode::InvalidInput.exit_code() as i32, "{resp}");
-    assert_eq!(resp["error"]["message"], "unknown setting key", "{resp}");
 }
 
 #[test]
 fn v16_operator_cmds_need_admin_prefix() {
     let (_tmp, root, data) = setup();
     for args in [
-        vec!["policy", "show"],
-        vec!["policy", "set", "pinPolicy", "owner"],
         vec!["pin", "F1"],
-        vec!["review"],
         vec!["promote", "F1"],
         vec!["reject", "F1"],
-        vec!["capture", "--commits", "1"],
-        vec!["quirk", "list"],
-        vec!["quirk", "add", "text"],
-        vec!["quirk", "remove", "Q-01234567"],
     ] {
         let (resp, code) = run_cli(&root, &data, &args);
         assert_eq!(
@@ -175,7 +103,7 @@ fn v16_operator_cmds_need_admin_prefix() {
         );
     }
 
-    // The new verbs stay hidden: neither top-level help nor the admin listing names them.
+    // Hidden operator verbs stay absent from top-level help and admin listing.
     for args in [vec!["--help"], vec!["admin"]] {
         let out = Command::new(engram_bin())
             .env("ENGRAM_DATA_DIR", &data)
@@ -186,9 +114,7 @@ fn v16_operator_cmds_need_admin_prefix() {
             .unwrap();
         assert!(out.status.success(), "{args:?}");
         let text = String::from_utf8(out.stdout).unwrap();
-        for verb in [
-            "policy", "pin", "review", "promote", "reject", "capture", "quirk",
-        ] {
+        for verb in ["pin", "promote", "reject"] {
             assert!(
                 !text
                     .lines()

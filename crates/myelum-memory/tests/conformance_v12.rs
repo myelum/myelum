@@ -339,148 +339,6 @@ fn v12_outline_over_16kib_payload_and_mcp_escaped_outer_frame() {
 }
 
 #[test]
-fn v12_boot_five_ready_stories_ordering_packing_priority_and_snapshot_purity() {
-    let (_tmp, _paths, _clock, mut disp, genesis) = open_fixture(1_795_700_000);
-
-    let (seed, rc) = send(
-        &mut disp,
-        json!({
-            "v": 1, "op": "commit",
-            "args": {
-                "expectHead": genesis,
-                "requestId": "12000000-0000-4000-8000-000000000001",
-                "message": "seed 7 ready stories across 2 epics",
-                "changes": [
-                    {"type": "ticket.put", "id": "E1", "kind": "epic", "title": "Epic One"},
-                    {"type": "ticket.put", "id": "E2", "kind": "epic", "title": "Epic Two"},
-                    {"type": "ticket.put", "id": "S_P3_B", "kind": "story", "epic": "E1", "title": "P3 B story", "status": "todo", "priority": 3},
-                    {"type": "ticket.put", "id": "S_P3_A", "kind": "story", "epic": "E1", "title": "P3 A story", "status": "todo", "priority": 3},
-                    {"type": "ticket.put", "id": "S_P2_A", "kind": "story", "epic": "E2", "title": "P2 A story", "status": "todo", "priority": 2},
-                    {"type": "ticket.put", "id": "S_P1_B", "kind": "story", "epic": "E1", "title": "P1 B story", "status": "todo", "priority": 1},
-                    {"type": "ticket.put", "id": "S_P1_A", "kind": "story", "epic": "E2", "title": "P1 A story", "status": "todo", "priority": 1},
-                    {"type": "ticket.put", "id": "S_P0_A", "kind": "story", "epic": "E1", "title": "P0 A story", "status": "todo", "priority": 0},
-                    {"type": "ticket.put", "id": "S_P0_B", "kind": "story", "epic": "E2", "title": "P0 B story", "status": "todo", "priority": 0},
-                    {"type": "ticket.put", "id": "S_BLK", "kind": "story", "epic": "E1", "title": "Blocked story", "status": "todo", "priority": 3},
-                    {"type": "edge.add", "story": "S_BLK", "requires": "S_P3_A"},
-                    {"type": "memory.put", "id": "M_HOT_1", "kind": "decision", "text": "Hot decision alpha for packing priority checks."}
-                ]
-            }
-        }),
-    );
-    assert_eq!(rc, 0, "{seed}");
-    let head1 = seed["data"]["snapshot"].as_str().unwrap().to_owned();
-
-    // Acquire live claim on S_P3_A -> must NOT hide S_P3_A from snapshot-pure ready queue in boot!
-    let (cl, rc) = send(
-        &mut disp,
-        json!({
-            "v": 1, "op": "claim",
-            "args": {
-                "story": "S_P3_A",
-                "requestId": "12000000-0000-4000-8000-000000000002",
-                "run": "12000000-0000-4000-8000-100000000001",
-                "turn": "t1", "session": "s1", "harness": "codex", "model": "gpt-6.2-astra"
-            }
-        }),
-    );
-    assert_eq!(rc, 0, "{cl}");
-
-    // Save an open handoff so we verify live vs explicit snapshot purity and packing order.
-    let (hs, rc) = send(
-        &mut disp,
-        json!({
-            "v": 1, "op": "handoff_save",
-            "args": {
-                "requestId": "12000000-0000-4000-8000-000000000003",
-                "story": "S_P3_A",
-                "summary": "Live handoff for priority ordering test",
-                "nextSteps": ["Step one"]
-            }
-        }),
-    );
-    assert_eq!(rc, 0, "{hs}");
-
-    // Global live boot: offers 5 ready stories ordered priority DESC, id ASC + latestHandoff.
-    let (boot_g, rc) = send(&mut disp, json!({"v": 1, "op": "boot", "args": {}}));
-    assert_eq!(rc, 0, "{boot_g}");
-    let ready_ids: Vec<&str> = boot_g["data"]["ready"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| r["id"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        ready_ids,
-        vec!["S_P3_A", "S_P3_B", "S_P2_A", "S_P1_A", "S_P1_B"]
-    );
-    assert_eq!(boot_g["data"]["latestHandoff"]["id"], "1");
-    assert_eq!(boot_g["truncated"], false);
-
-    // Epic E1 scope: only E1's ready stories in order.
-    let (boot_e1, rc) = send(
-        &mut disp,
-        json!({"v": 1, "op": "boot", "args": {"epic": "E1"}}),
-    );
-    assert_eq!(rc, 0, "{boot_e1}");
-    let e1_ids: Vec<&str> = boot_e1["data"]["ready"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| r["id"].as_str().unwrap())
-        .collect();
-    assert_eq!(e1_ids, vec!["S_P3_A", "S_P3_B", "S_P1_B", "S_P0_A"]);
-    assert_eq!(boot_e1["data"]["focus"]["id"], "E1");
-    assert_eq!(boot_e1["data"]["latestHandoff"]["id"], "1");
-
-    // Story scope on ready S_P3_B: ONLY S_P3_B in ready (never siblings).
-    let (boot_s, rc) = send(
-        &mut disp,
-        json!({"v": 1, "op": "boot", "args": {"story": "S_P3_B"}}),
-    );
-    assert_eq!(rc, 0, "{boot_s}");
-    let s_ids: Vec<&str> = boot_s["data"]["ready"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| r["id"].as_str().unwrap())
-        .collect();
-    assert_eq!(s_ids, vec!["S_P3_B"]);
-
-    // Explicit snapshot boot: NEVER includes live `latestHandoff`, still returns 5 ready stories!
-    let (boot_snap, rc) = send(
-        &mut disp,
-        json!({"v": 1, "op": "boot", "args": {"snapshot": head1}}),
-    );
-    assert_eq!(rc, 0, "{boot_snap}");
-    assert!(boot_snap["data"].get("latestHandoff").is_none());
-    assert_eq!(boot_snap["data"]["ready"].as_array().unwrap().len(), 5);
-
-    // Packing priority order: pins -> focus -> 1st ready story -> latestHandoff -> remaining ready -> hot.
-    // Pick a tight byte budget just large enough for envelope + 1st ready story + latestHandoff,
-    // not enough for all 5 ready stories + hot memory.
-    let (boot_tight, rc) = send(
-        &mut disp,
-        json!({"v": 1, "op": "boot", "args": {}, "budget": {"tokens": 4096, "bytes": 512}}),
-    );
-    assert_eq!(rc, 0, "{boot_tight}");
-    assert_eq!(boot_tight["truncated"], true);
-    let tight_ready: Vec<&str> = boot_tight["data"]["ready"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| r["id"].as_str().unwrap())
-        .collect();
-    assert!(
-        tight_ready.first() == Some(&"S_P3_A"),
-        "first ready story must pack ahead of remaining stories: {boot_tight}"
-    );
-    assert_eq!(
-        boot_tight["data"]["latestHandoff"]["id"], "1",
-        "latestHandoff must pack right after first ready story and ahead of remaining ready/hot: {boot_tight}"
-    );
-}
-
-#[test]
 fn v12_boot_rich_handoff_hint_and_graceful_degradation_500_512_600() {
     let (_tmp, paths, _clock, mut disp, genesis) = open_fixture(1_795_700_000);
 
@@ -491,15 +349,15 @@ fn v12_boot_rich_handoff_hint_and_graceful_degradation_500_512_600() {
             "args": {
                 "expectHead": genesis,
                 "requestId": "12000000-0000-4000-8000-000000000010",
-                "message": "seed story",
+                "message": "seed memory",
                 "changes": [
-                    {"type": "ticket.put", "id": "E1", "kind": "epic", "title": "Rich Handoff"},
-                    {"type": "ticket.put", "id": "S1", "kind": "story", "epic": "E1", "title": "Checkpoint work", "status": "doing", "priority": 2, "owner": "dev"}
+                    {"type": "memory.put", "id": "M_SEED", "kind": "decision", "text": "Checkpoint work context."}
                 ]
             }
         }),
     );
     assert_eq!(rc, 0, "{seed}");
+    let head1 = seed["data"]["snapshot"].as_str().unwrap().to_owned();
 
     // Multibyte summary (~2,200 B) with UTF-8 emoji/CJK straddling 120 B and 1,024 B boundaries,
     // 5 nextSteps, 800 B multiline verification with multibyte chars straddling 512 B, and 4 KiB notes.
@@ -533,13 +391,20 @@ fn v12_boot_rich_handoff_hint_and_graceful_degradation_500_512_600() {
     );
     assert_eq!(rc, 0, "{hs}");
 
-    // 1. Default live boot -> rich hint: full summary, first 3 nextSteps, <=512 B verification, NO notes.
-    let (boot_full, rc) = send(
+    // Explicit snapshot boot NEVER includes live `latestHandoff`, and still emits `ready: []`.
+    let (boot_snap, rc) = send(
         &mut disp,
-        json!({"v": 1, "op": "boot", "args": {"story": "S1"}}),
+        json!({"v": 1, "op": "boot", "args": {"snapshot": head1}}),
     );
+    assert_eq!(rc, 0, "{boot_snap}");
+    assert!(boot_snap["data"].get("latestHandoff").is_none());
+    assert_eq!(boot_snap["data"]["ready"], json!([]));
+
+    // 1. Default live boot -> rich hint: full summary, first 3 nextSteps, <=512 B verification, NO notes.
+    let (boot_full, rc) = send(&mut disp, json!({"v": 1, "op": "boot", "args": {}}));
     assert_eq!(rc, 0, "{boot_full}");
     assert_eq!(boot_full["truncated"], false);
+    assert_eq!(boot_full["data"]["ready"], json!([]));
     let hint = &boot_full["data"]["latestHandoff"];
     assert_eq!(hint["id"], "1");
     assert_eq!(hint["summary"], summary);
@@ -560,7 +425,7 @@ fn v12_boot_rich_handoff_hint_and_graceful_degradation_500_512_600() {
     for tok_cap in [600usize, 512, 500] {
         let (raw, b_tight, rc) = send_raw(
             &mut disp,
-            json!({"v": 1, "op": "boot", "args": {"story": "S1"}, "budget": {"tokens": tok_cap}}),
+            json!({"v": 1, "op": "boot", "args": {}, "budget": {"tokens": tok_cap}}),
         );
         assert_eq!(rc, 0, "boot must succeed at {tok_cap} tokens: {b_tight}");
         assert!(count_tokens(&raw) <= tok_cap);
@@ -584,7 +449,7 @@ fn v12_boot_rich_handoff_hint_and_graceful_degradation_500_512_600() {
     // 3. Even tighter budget where 1,024 B summary doesn't fit -> degrades to <=120 B summary!
     let (raw_120, b_120, rc) = send_raw(
         &mut disp,
-        json!({"v": 1, "op": "boot", "args": {"story": "S1"}, "budget": {"tokens": 200, "bytes": 512}}),
+        json!({"v": 1, "op": "boot", "args": {}, "budget": {"tokens": 200, "bytes": 512}}),
     );
     assert_eq!(rc, 0, "{b_120}");
     assert!(count_tokens(&raw_120) <= 200 && raw_120.len() <= 512);
@@ -614,7 +479,7 @@ fn v12_boot_rich_handoff_hint_and_graceful_degradation_500_512_600() {
     assert_eq!(rc, 0, "{seed_pin}");
     let (raw_omit, b_omit, rc) = send_raw(
         &mut disp,
-        json!({"v": 1, "op": "boot", "args": {"story": "S1"}, "budget": {"tokens": 260, "bytes": 512}}),
+        json!({"v": 1, "op": "boot", "args": {}, "budget": {"tokens": 260, "bytes": 512}}),
     );
     assert_eq!(
         rc, 0,
@@ -629,7 +494,7 @@ fn v12_boot_rich_handoff_hint_and_graceful_degradation_500_512_600() {
     let (cli_b, rc) = run_cli(
         &paths.root_path,
         &paths.data_dir,
-        &["boot", "--story", "S1", "--max-tokens", "500"],
+        &["boot", "--max-tokens", "500"],
         None,
     );
     assert_eq!(rc, 0, "{cli_b}");
@@ -734,8 +599,7 @@ fn v12_pins_admission_1536_and_read_time_pins_over_budget_retry_hints() {
 fn v12_write_limits_exact_boundaries_and_256_commit_changes() {
     let (_tmp, _paths, _clock, mut disp, genesis) = open_fixture(1_795_700_000);
 
-    // 1. memory.text 4096 ok / 4097 rejected; acceptance (put + patch) 4096 ok / 4097 rejected;
-    //    message 512 ok / 513 rejected; title 160 ok / 161 rejected.
+    // 1. memory.text 4096 ok / 4097 rejected; message 512 ok / 513 rejected.
     let (c1, rc) = send(
         &mut disp,
         json!({
@@ -745,41 +609,18 @@ fn v12_write_limits_exact_boundaries_and_256_commit_changes() {
                 "requestId": "12000000-0000-4000-8000-000000000030",
                 "message": "m".repeat(512),
                 "changes": [
-                    {"type": "memory.put", "id": "M4K", "kind": "finding", "text": "x".repeat(4_096)},
-                    {"type": "ticket.put", "id": "E1", "kind": "epic", "title": "t".repeat(160)},
-                    {"type": "ticket.put", "id": "S1", "kind": "story", "epic": "E1", "title": "s".repeat(160), "status": "doing", "priority": 1, "owner": "dev", "acceptance": "a".repeat(4_096)}
+                    {"type": "memory.put", "id": "M4K", "kind": "finding", "text": "x".repeat(4_096)}
                 ]
             }
         }),
     );
     assert_eq!(rc, 0, "{c1}");
-    let head1 = c1["data"]["snapshot"].as_str().unwrap().to_owned();
-
-    // ticket.patch acceptance at 4096 B succeeds.
-    let (c2, rc) = send(
-        &mut disp,
-        json!({
-            "v": 1, "op": "commit",
-            "args": {
-                "expectHead": head1,
-                "requestId": "12000000-0000-4000-8000-000000000031",
-                "message": "patch 4k acceptance",
-                "changes": [
-                    {"type": "ticket.patch", "id": "S1", "status": "done", "acceptance": "b".repeat(4_096)}
-                ]
-            }
-        }),
-    );
-    assert_eq!(rc, 0, "{c2}");
-    let head2 = c2["data"]["snapshot"].as_str().unwrap().to_owned();
+    let head2 = c1["data"]["snapshot"].as_str().unwrap().to_owned();
 
     // Over-limit rejections at +1 byte:
     for bad in [
         json!({"v":1,"op":"commit","args":{"expectHead":head2,"requestId":"12000000-0000-4000-8000-000000000032","message":"m".repeat(513),"changes":[]}}),
         json!({"v":1,"op":"commit","args":{"expectHead":head2,"requestId":"12000000-0000-4000-8000-000000000033","message":"ok","changes":[{"type":"memory.put","id":"X","kind":"finding","text":"x".repeat(4_097)}]}}),
-        json!({"v":1,"op":"commit","args":{"expectHead":head2,"requestId":"12000000-0000-4000-8000-000000000034","message":"ok","changes":[{"type":"ticket.put","id":"E2","kind":"epic","title":"t".repeat(161)}]}}),
-        json!({"v":1,"op":"commit","args":{"expectHead":head2,"requestId":"12000000-0000-4000-8000-000000000035","message":"ok","changes":[{"type":"ticket.put","id":"S2","kind":"story","epic":"E1","title":"ok","status":"todo","priority":1,"acceptance":"a".repeat(4_097)}]}}),
-        json!({"v":1,"op":"commit","args":{"expectHead":head2,"requestId":"12000000-0000-4000-8000-000000000036","message":"ok","changes":[{"type":"ticket.patch","id":"S1","acceptance":"a".repeat(4_097)}]}}),
     ] {
         let bytes = serde_json::to_vec(&bad).unwrap();
         assert_eq!(

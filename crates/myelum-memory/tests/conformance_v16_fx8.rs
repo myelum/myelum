@@ -191,33 +191,6 @@ fn v16_fx8_relaxed_recall_keeps_the_cursor_of_an_all_stale_literal_page() {
     assert_eq!(names, ["alpha_beta_90", "alpha_beta_91"], "{second}");
 }
 
-/// `brief TASK` never follows a cursor, so an all-stale literal page must not end its search.
-#[test]
-fn v16_fx8_task_brief_retries_past_an_all_stale_literal_page() {
-    let sb = Sandbox::new("proj");
-    // "the" is a literal term but a relaxed stop word: only `a.rs` matches literally.
-    let the_functions = alpha_beta_functions(10, 70).replace("alpha_beta", "the_alpha_beta");
-    sb.write("src/a.rs", &the_functions);
-    sb.write("src/b.rs", &alpha_beta_functions(90, 2));
-    sb.ok(&["init"]);
-    sb.ok(&["admin", "index", "--all"]);
-    sb.write("src/a.rs", &(the_functions + "// edited after indexing\n"));
-    let literal = sb.ok(&["--read-only", "recall", "the alpha beta"]);
-    assert_eq!(literal["items"], serde_json::json!([]), "{literal}");
-    assert!(literal["nextCursor"].is_string(), "{literal}");
-
-    let brief = sb.ok(&["--read-only", "brief", "the alpha beta"]);
-
-    let names: Vec<&str> = brief["symbols"]
-        .as_array()
-        .unwrap_or_else(|| panic!("no symbols: {brief}"))
-        .iter()
-        .map(|hit| hit["name"].as_str().unwrap())
-        .collect();
-    assert_eq!(names, ["alpha_beta_90", "alpha_beta_91"], "{brief}");
-    assert_eq!(brief["relaxed"], true, "{brief}");
-}
-
 #[cfg(target_os = "linux")]
 mod non_utf8_root {
     use std::ffi::OsStr;

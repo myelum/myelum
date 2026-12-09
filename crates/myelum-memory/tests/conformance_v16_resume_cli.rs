@@ -1,10 +1,6 @@
-//! Conformance tests for resume CLI ergonomics:
-//! 1. Bare `outline` returns the dirty-tree brief (clean hint when clean).
-//! 2. `recall --story X` and `outline --story X` behave like `brief --story X` when bare;
-//!    `recall --story X <query>` searches story files first then repo-wide, and
-//!    `recall --memories --story X <query>` filters memory search by story.
-//! 3. `ticket --story X` aliases `ticket show X` and `ticket list` aliases `ticket ready`.
-//! 4. `--read-only admin check` runs read-only checks, skips FTS5 integrity-check, and notes it.
+//! Conformance tests for CLI ergonomics:
+//! 1. `recall --memories --story X <query>` filters memory search by story.
+//! 2. `--read-only admin check` runs read-only checks, skips FTS5 integrity-check, and notes it.
 
 #![allow(
     clippy::unwrap_used,
@@ -18,8 +14,6 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use serde_json::Value;
-
-mod alias_out;
 use tempfile::TempDir;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -62,35 +56,6 @@ impl Project {
 
     fn seed_ledger(&self) {
         self.ok(&["init"]);
-        self.ok(&["ticket", "new", "E1", "--kind", "epic", "--title", "Epic"]);
-        self.ok(&[
-            "ticket",
-            "new",
-            "S1",
-            "--title",
-            "Story one",
-            "--epic",
-            "E1",
-            "--status",
-            "doing",
-            "--priority",
-            "2",
-            "--owner",
-            "admin",
-        ]);
-        self.ok(&[
-            "ticket",
-            "new",
-            "S2",
-            "--title",
-            "Story two",
-            "--epic",
-            "E1",
-            "--status",
-            "todo",
-            "--priority",
-            "1",
-        ]);
         self.ok(&[
             "remember",
             "--kind",
@@ -165,26 +130,6 @@ impl Project {
         assert_eq!(v["ok"], false, "{args:?}: {v}");
         (code, v["error"].clone())
     }
-
-    /// Asserts two CLI forms yield the same result. Raw bytes are the fast path; `observedAt`
-    /// and `asOf` are removed before the JSON compare.
-    fn assert_same(&self, a: &[&str], b: &[&str]) {
-        let pair = (self.run(a), self.run(b));
-        alias_out::assert_equivalent(
-            alias_out::CliOutput {
-                code: pair.0.code,
-                stdout: &pair.0.stdout,
-                stderr: &pair.0.stderr,
-            },
-            alias_out::CliOutput {
-                code: pair.1.code,
-                stdout: &pair.1.stdout,
-                stderr: &pair.1.stderr,
-            },
-            &format!("{a:?} differs from {b:?}"),
-        );
-        assert_eq!(pair.0.code, Some(0), "{a:?}: {:?}", pair.0);
-    }
 }
 
 fn git(root: &Path, args: &[&str]) {
@@ -198,68 +143,16 @@ fn git(root: &Path, args: &[&str]) {
 }
 
 #[test]
-fn bare_outline_returns_dirty_tree_brief_and_clean_hint() {
+fn recall_memories_filters_by_story_and_repo_recall_orders_by_path() {
     let p = Project::seeded();
 
-    // Clean tree: matches zero-arg `brief` with clean: true and hint.
-    let clean = p.ok(&["--read-only", "outline"]);
-    assert_eq!(clean["data"]["clean"], true, "{clean}");
-    assert!(clean["data"]["hint"].is_string(), "{clean}");
-    p.assert_same(&["--read-only", "outline"], &["--read-only", "brief"]);
-
-    // Dirty tree: lists the modified file and its live symbols.
-    fs::write(
-        p.repo.path().join("src/z_story.rs"),
-        "pub fn shared_helper() -> u32 { 10 }\npub fn freshly_added() -> u32 { 99 }\n",
-    )
-    .unwrap();
-    let dirty = p.ok(&["--read-only", "outline"]);
-    assert_eq!(dirty["data"]["clean"], false, "{dirty}");
-    assert_eq!(
-        dirty["data"]["modified"],
-        serde_json::json!(["src/z_story.rs"]),
-        "{dirty}"
-    );
-    let symbols = dirty["data"]["files"][0]["symbols"].as_array().unwrap();
-    assert!(
-        symbols.iter().any(|s| s == "freshly_added"),
-        "expected freshly_added in dirty outline: {dirty}"
-    );
-
-    // Explicit file path still returns the file outline, and `--cursor` without a path is rejected.
-    let explicit = p.ok(&["--read-only", "outline", "src/z_story.rs"]);
-    assert_eq!(explicit["data"]["items"][1]["name"], "freshly_added");
-    let (rc, err) = p.err(&["--read-only", "outline", "--cursor", "bogus"]);
-    assert_eq!(rc, 2);
-    assert_eq!(err["code"], "invalid_input");
-}
-
-#[test]
-fn recall_and_outline_with_story_behave_like_brief_when_bare() {
-    let p = Project::seeded();
-
-    p.assert_same(
-        &["--read-only", "recall", "--story", "S1"],
-        &["--read-only", "brief", "--story", "S1"],
-    );
-    p.assert_same(
-        &["--read-only", "outline", "--story", "S1"],
-        &["--read-only", "brief", "--story", "S1"],
-    );
-
-    // Explicit file on `outline --story S1 <file>` still outlines that file.
-    p.assert_same(
-        &["--read-only", "outline", "--story", "S1", "src/a_other.rs"],
-        &["--read-only", "outline", "src/a_other.rs"],
-    );
-
-    // `--memories --story S1 <query>` filters memory_search to S1.
+    // `memory-search --story S1 --query <q>` filters memory_search to S1.
     let mems = p.ok(&[
         "--read-only",
-        "recall",
-        "--memories",
+        "memory-search",
         "--story",
         "S1",
+        "--query",
         "sqlite",
     ]);
     let ids: Vec<&str> = mems["data"]["items"]
@@ -269,16 +162,6 @@ fn recall_and_outline_with_story_behave_like_brief_when_bare() {
         .map(|i| i["id"].as_str().unwrap())
         .collect();
     assert_eq!(ids, vec!["F-S1"], "{mems}");
-
-    // Missing story fails cleanly with not_found.
-    let (rc, err) = p.err(&["--read-only", "recall", "--story", "NOPE"]);
-    assert_eq!(rc, 2);
-    assert_eq!(err["code"], "not_found");
-}
-
-#[test]
-fn recall_with_story_and_query_searches_story_files_first_then_repo() {
-    let p = Project::seeded();
 
     // Baseline repo-wide recall orders `src/a_other.rs` before `src/z_story.rs`.
     let plain = p.ok(&["--read-only", "recall", "shared_helper"]);
@@ -293,95 +176,6 @@ fn recall_with_story_and_query_searches_story_files_first_then_repo() {
         vec!["src/a_other.rs", "src/z_story.rs"],
         "{plain}"
     );
-
-    // Story-scoped recall puts S1's file first, then repo-wide, with no duplicates.
-    let scoped = p.ok(&["--read-only", "recall", "--story", "S1", "shared_helper"]);
-    let scoped_paths: Vec<&str> = scoped["data"]["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|i| i["path"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        scoped_paths,
-        vec!["src/z_story.rs", "src/a_other.rs"],
-        "{scoped}"
-    );
-
-    // Unindexed live edit in S1's file is found immediately even under `--read-only`.
-    fs::write(
-        p.repo.path().join("src/z_story.rs"),
-        "pub fn shared_helper() -> u32 { 10 }\npub fn live_unindexed_sym() -> u32 { 77 }\n",
-    )
-    .unwrap();
-    let live = p.ok(&[
-        "--read-only",
-        "recall",
-        "--story",
-        "S1",
-        "live_unindexed_sym",
-    ]);
-    assert_eq!(live["data"]["items"][0]["path"], "src/z_story.rs", "{live}");
-    assert_eq!(
-        live["data"]["items"][0]["name"], "live_unindexed_sym",
-        "{live}"
-    );
-
-    // Fallback to repo-wide when story files have no match.
-    let fallback = p.ok(&["--read-only", "recall", "--story", "S1", "only_in_other"]);
-    assert_eq!(
-        fallback["data"]["items"][0]["path"], "src/a_other.rs",
-        "{fallback}"
-    );
-
-    // Missing story fails cleanly with not_found; cursor with --story fails with invalid_input.
-    let (rc, err) = p.err(&["--read-only", "recall", "--story", "NOPE", "shared_helper"]);
-    assert_eq!(rc, 2);
-    assert_eq!(err["code"], "not_found");
-
-    let (rc, err) = p.err(&[
-        "--read-only",
-        "recall",
-        "--story",
-        "S1",
-        "shared_helper",
-        "--cursor",
-        "bogus",
-    ]);
-    assert_eq!(rc, 2);
-    assert_eq!(err["code"], "invalid_input");
-}
-
-#[test]
-fn ticket_story_and_list_aliases_match_show_and_ready() {
-    let p = Project::seeded();
-
-    p.assert_same(
-        &["--read-only", "ticket", "--story", "S1"],
-        &["--read-only", "ticket", "show", "S1"],
-    );
-    p.assert_same(
-        &["--read-only", "ticket", "list"],
-        &["--read-only", "ticket", "ready"],
-    );
-    p.assert_same(
-        &["--read-only", "ticket", "list", "--limit", "1"],
-        &["--read-only", "ticket", "ready", "--limit", "1"],
-    );
-
-    // Conflicting `--story` with subcommand and bare `ticket` fail with invalid_input.
-    let (rc, err) = p.err(&["ticket", "--story", "S1", "show", "S1"]);
-    assert_eq!(rc, 2);
-    assert_eq!(err["code"], "invalid_input");
-
-    let (rc, err) = p.err(&["ticket"]);
-    assert_eq!(rc, 2);
-    assert_eq!(err["code"], "invalid_input");
-
-    // Hidden `--story` stays out of `ticket --help`.
-    let help = p.run(&["ticket", "--help"]);
-    assert_eq!(help.code, Some(0), "{help:?}");
-    assert!(!help.stdout.contains("--story"), "{help:?}");
 }
 
 #[test]

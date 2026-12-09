@@ -151,12 +151,8 @@ fn span_evidence(path: &str) -> Value {
     ev
 }
 
-fn symbol(kind: &str, path: &str) -> Value {
-    json!({"type": kind, "path": path, "symbol": "rt4a_demo"})
-}
-
 #[test]
-fn v16_match_scope_anchor_deadend_invariant() {
+fn v16_match_scope_anchor_and_deadend() {
     let mut proj = Project::init();
     let on_a = blob_evidence("src/a.rs", DEMO.as_bytes());
     let on_b = blob_evidence("src/b.rs", DEMO.as_bytes());
@@ -171,16 +167,6 @@ fn v16_match_scope_anchor_deadend_invariant() {
             json!({"evidence": on_b, "extraEvidence": [on_a]})
         ),
         put("ZED-DEC", "decision", json!({"evidence": on_a})),
-        put(
-            "ZZ-BROKEN",
-            "invariant",
-            json!({"predicate": symbol("symbol_absent", "src/a.rs")})
-        ),
-        put(
-            "INV-OK",
-            "invariant",
-            json!({"predicate": symbol("symbol_exists", "src/a.rs")})
-        ),
         put("YY-DEAD", "dead_end", json!({"evidence": on_a})),
         // Rows that must not show.
         put(
@@ -202,11 +188,6 @@ fn v16_match_scope_anchor_deadend_invariant() {
             "finding",
             json!({"evidence": on_a, "expiresAt": expires})
         ),
-        put(
-            "INV-ELSEWHERE",
-            "invariant",
-            json!({"predicate": symbol("symbol_exists", "src/b.rs")})
-        ),
     ]));
     let old = proj.rev("FND-OLD");
     proj.commit(json!([put(
@@ -218,13 +199,11 @@ fn v16_match_scope_anchor_deadend_invariant() {
     proj.now.store(T0 + 3_660, Ordering::SeqCst);
 
     let data = proj.matched("src/a.rs");
-    // Violated invariant, dead end, then the file's own rows by heat and id, then scope.
+    // Dead end, then the file's own anchored rows by heat and id, then scope.
     assert_eq!(
         ids(&data),
         [
-            "ZZ-BROKEN",
             "YY-DEAD",
-            "INV-OK",
             "ZED-DEC",
             "FND-ANCHOR",
             "FND-EXTRA",
@@ -233,16 +212,13 @@ fn v16_match_scope_anchor_deadend_invariant() {
         ],
         "{data}"
     );
-    for (id, reason, status) in [
-        ("ZZ-BROKEN", "invariant", json!("violated")),
-        ("INV-OK", "invariant", json!("holds")),
-        ("YY-DEAD", "deadEnd", Value::Null),
-        ("FND-ANCHOR", "anchor", Value::Null),
-        ("FND-EXTRA", "anchor", Value::Null),
-        ("AAA-SCOPE", "scope", Value::Null),
+    for (id, reason) in [
+        ("YY-DEAD", "deadEnd"),
+        ("FND-ANCHOR", "anchor"),
+        ("FND-EXTRA", "anchor"),
+        ("AAA-SCOPE", "scope"),
     ] {
         assert_eq!(row(&data, id)["reason"], reason, "{data}");
-        assert_eq!(row(&data, id)["status"], status, "{data}");
     }
     let anchor = row(&data, "FND-ANCHOR");
     assert_eq!(anchor["rev"], proj.rev("FND-ANCHOR"));
@@ -255,43 +231,32 @@ fn v16_match_scope_anchor_deadend_invariant() {
 }
 
 #[test]
-fn v16_match_deadend_and_status_follow_the_live_file() {
+fn v16_match_deadend_follows_the_live_file() {
     let mut proj = Project::init();
-    proj.commit(json!([
-        put(
-            "DE-SPAN",
-            "dead_end",
-            json!({"evidence": span_evidence("src/a.rs")})
-        ),
-        put(
-            "INV-LIVE",
-            "invariant",
-            json!({"predicate": symbol("symbol_exists", "src/a.rs")})
-        ),
-    ]));
+    proj.commit(json!([put(
+        "DE-SPAN",
+        "dead_end",
+        json!({"evidence": span_evidence("src/a.rs")})
+    )]));
     let data = proj.matched("src/a.rs");
-    assert_eq!(ids(&data), ["DE-SPAN", "INV-LIVE"], "{data}");
+    assert_eq!(ids(&data), ["DE-SPAN"], "{data}");
 
     // The span only moved: the dead end still stands.
     fs::write(proj.root.join("src/a.rs"), format!("// header\n{DEMO}")).unwrap();
     let data = proj.matched("src/a.rs");
-    assert_eq!(ids(&data), ["DE-SPAN", "INV-LIVE"], "{data}");
+    assert_eq!(ids(&data), ["DE-SPAN"], "{data}");
 
     // The body changed: the dead end was learnt on other code.
     fs::write(proj.root.join("src/a.rs"), "fn rt4a_demo() {\n    43\n}\n").unwrap();
-    assert_eq!(ids(&proj.matched("src/a.rs")), ["INV-LIVE"]);
+    assert_eq!(proj.matched("src/a.rs"), json!({}));
 
-    // A missing file drops the dead end and breaks the invariant.
+    // A missing file drops the dead end.
     fs::remove_file(proj.root.join("src/a.rs")).unwrap();
-    let data = proj.matched("src/a.rs");
-    assert_eq!(ids(&data), ["INV-LIVE"], "{data}");
-    assert_eq!(row(&data, "INV-LIVE")["status"], "violated");
+    assert_eq!(proj.matched("src/a.rs"), json!({}));
 
-    // A target that cannot be read as a file is unknown, never holds or violated.
+    // A target that cannot be read as a file drops the dead end.
     fs::create_dir(proj.root.join("src/a.rs")).unwrap();
-    let data = proj.matched("src/a.rs");
-    assert_eq!(ids(&data), ["INV-LIVE"], "{data}");
-    assert_eq!(row(&data, "INV-LIVE")["status"], "unknown");
+    assert_eq!(proj.matched("src/a.rs"), json!({}));
 }
 
 #[test]
@@ -324,27 +289,18 @@ fn v16_match_deadend_listing_the_path_second_follows_its_primary_evidence() {
 #[test]
 fn v16_match_never_reads_through_a_link_out_of_the_root() {
     let mut proj = Project::init();
-    proj.commit(json!([
-        put(
-            "DE-LINK",
-            "dead_end",
-            json!({"evidence": blob_evidence("src/a.rs", DEMO.as_bytes())})
-        ),
-        put(
-            "INV-LINK",
-            "invariant",
-            json!({"predicate": symbol("symbol_exists", "src/a.rs")})
-        ),
-    ]));
+    proj.commit(json!([put(
+        "DE-LINK",
+        "dead_end",
+        json!({"evidence": blob_evidence("src/a.rs", DEMO.as_bytes())})
+    )]));
     // The file is swapped for a link to identical bytes outside the root.
     let outside = proj.root.parent().unwrap().join("outside.rs");
     fs::write(&outside, DEMO).unwrap();
     fs::remove_file(proj.root.join("src/a.rs")).unwrap();
     std::os::unix::fs::symlink(&outside, proj.root.join("src/a.rs")).unwrap();
 
-    let data = proj.matched("src/a.rs");
-    assert_eq!(ids(&data), ["INV-LINK"], "{data}");
-    assert_eq!(row(&data, "INV-LINK")["status"], "unknown");
+    assert_eq!(proj.matched("src/a.rs"), json!({}));
 }
 
 #[test]

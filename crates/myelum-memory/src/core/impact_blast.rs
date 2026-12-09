@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::contract::{
     DomainError, EffectiveBudget, EnvelopeOk, ErrorCode, ErrorDetails, ImpactCaller,
-    ImpactCoChange, ImpactData, ImpactSymbol, MatchItem, MatchReason, MemoryKind, PredicateStatus,
-    WIRE_VERSION, detect_secret, encode_envelope_if_fits, encode_envelope_with_lf, retry_hint,
+    ImpactCoChange, ImpactData, ImpactSymbol, MatchItem, MatchReason, MemoryKind, WIRE_VERSION,
+    detect_secret, encode_envelope_if_fits, encode_envelope_with_lf, retry_hint,
     validate_relative_path,
 };
 use crate::core::boot::truncate_utf8_bytes;
@@ -278,8 +278,8 @@ fn record_commit_siblings(
     }
 }
 
-/// Ranks matched ledger memories for `--blast`: violated invariants, dead ends, invariants,
-/// decisions (`D*`), anchored rows, then scoped rows, breaking ties by heat DESC then id ASC.
+/// Ranks matched ledger memories for `--blast`: dead ends, invariants, decisions (`D*`),
+/// anchored rows, then scoped rows, breaking ties by heat DESC then id ASC.
 #[must_use]
 pub fn rank_blast_memories(mut candidates: Vec<MatchCandidate>) -> Vec<MatchItem> {
     candidates.sort_by(|a, b| {
@@ -299,14 +299,11 @@ pub fn rank_blast_memories(mut candidates: Vec<MatchCandidate>) -> Vec<MatchItem
 
 fn blast_memory_tier(item: &MatchItem) -> u8 {
     match item.reason {
-        MatchReason::Invariant if item.status == Some(PredicateStatus::Violated) => 0,
         MatchReason::DeadEnd => 1,
-        MatchReason::Invariant => 2,
         _ if item.kind == MemoryKind::Invariant => 2,
         _ if item.kind == MemoryKind::Decision || item.id.starts_with('D') => 3,
         MatchReason::Anchor => 4,
         MatchReason::Scope => 5,
-        MatchReason::Search => 6,
     }
 }
 

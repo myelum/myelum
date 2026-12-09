@@ -36,31 +36,17 @@ pub(super) enum CliMemStatus {
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
-pub(super) enum CliLeaseMode {
-    Timer,
-    Event,
-}
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-pub(super) enum CliClaimState {
-    Active,
-    Stale,
-}
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
 pub(super) enum CliInspectKind {
+    #[value(
+        alias = "invariant",
+        alias = "decision",
+        alias = "blocker",
+        alias = "finding",
+        alias = "file",
+        alias = "dead_end",
+        alias = "dead-end"
+    )]
     Memory,
-    Ticket,
-    /// Friendly CLI alias for `ticket`.
-    Story,
-    /// Friendly CLI alias for `ticket`.
-    Epic,
-}
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-pub(super) enum CliInspectView {
-    Default,
-    Story,
 }
 
 #[derive(Debug, Args)]
@@ -89,7 +75,7 @@ pub(super) struct CliRememberArgs {
     /// Optional explicit logical memory ID (defaults to `<KIND_PREFIX>-<8-hex>`).
     #[arg(long)]
     pub(super) id: Option<String>,
-    /// Optional story ID linked to this memory (included in `engram resume --story`).
+    /// Optional story ID linked to this memory.
     #[arg(long)]
     pub(super) story: Option<String>,
     /// Pin this memory into the mandatory boot prefix tier (or matching stories when `--scope` is set).
@@ -123,16 +109,13 @@ pub(super) struct CliRememberArgs {
         requires = "id",
         conflicts_with_all = [
             "kind", "title", "text", "text_file", "story", "pin", "scope", "tags", "evidence",
-            "anchor", "predicate", "session",
+            "anchor", "session",
         ]
     )]
     pub(super) outcome: Option<MemoryOutcome>,
     /// Make a symbol span the primary evidence: `PATH#SYMBOL[@LINE]`.
     #[arg(long)]
     pub(super) anchor: Option<String>,
-    /// Invariant check: `TYPE:PATH[#SYMBOL]` or `literal_absent:PATH=LITERAL`.
-    #[arg(long)]
-    pub(super) predicate: Option<String>,
 }
 
 #[derive(Debug, Args)]

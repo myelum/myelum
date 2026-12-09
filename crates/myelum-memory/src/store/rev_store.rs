@@ -1,5 +1,5 @@
 //! Immutable `memory_text` and `memory_rev` rows: text interning plus memory revision
-//! insertion and hydration by revision hash. Ticket revisions live in the `ticket_rev` submodule.
+//! insertion and hydration by revision hash.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -11,13 +11,8 @@ use crate::contract::{
     validate_stored_evidence,
 };
 use crate::core::ledger::{MemoryRevPreimage, hash_memory_rev, hash_memory_text};
-use crate::core::tickets::TicketRecord;
 use crate::store::ledger_sets::blob_to_hash;
 use crate::store::map_sqlite_read_err;
-
-mod ticket_rev;
-pub(crate) use ticket_rev::load_all_ticket_revs;
-pub use ticket_rev::{insert_ticket_rev, load_ticket_rev, load_ticket_revs};
 
 /// Full hydrated memory revision row read from `memory_rev` + `memory_text`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,13 +51,6 @@ struct EvidenceSpanJson {
     last_line: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     span_hash: Option<String>,
-}
-
-/// Full hydrated ticket revision row read from `ticket_rev`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StoredTicketRev {
-    pub rev: [u8; 32],
-    pub record: TicketRecord,
 }
 
 /// Interns UTF-8 memory text once in `memory_text`, verifying exact byte equality on hash reuse.

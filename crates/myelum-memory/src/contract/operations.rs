@@ -2,15 +2,10 @@
 //! argument type, so naming and decoding cannot drift apart.
 
 use crate::contract::requests::{
-    ActivityArgs, BootArgs, BriefArgs, ClaimArgs, ClaimsArgs, CommitArgs, DecayArgs, DiffArgs,
-    HandoffArgs, HandoffSaveArgs, HeartbeatArgs, HistoryArgs, IndexArgs, InspectArgs,
-    MemorySearchArgs, OperationV1, OutlineArgs, ReadyArgs, RecallArgs, ReleaseArgs, ResumeArgs,
-    RollbackArgs,
+    BootArgs, CommitArgs, DecayArgs, DiffArgs, HandoffArgs, HandoffSaveArgs, HistoryArgs,
+    IndexArgs, InspectArgs, MemorySearchArgs, OperationV1, OutlineArgs, RecallArgs, RollbackArgs,
 };
-use crate::contract::requests_v16::{
-    CaptureArgs, HandoffResolveArgs, ImpactArgs, MatchArgs, PruneClaimsArgs, QuirkAddArgs,
-    QuirkListArgs, QuirkRemoveArgs, ReviewArgs, SettingsArgs, SettingsSetArgs,
-};
+use crate::contract::requests_v16::{HandoffResolveArgs, ImpactArgs, MatchArgs};
 use crate::contract::types::{DomainError, ErrorCode};
 
 macro_rules! operation_table {
@@ -57,7 +52,6 @@ operation_table! {
     Boot(BootArgs) => "boot";
     MemorySearch(MemorySearchArgs) => "memory_search";
     Decay(DecayArgs) => "decay";
-    Ready(ReadyArgs) => "ready";
     Recall(RecallArgs) => "recall";
     Outline(OutlineArgs) => "outline";
     Index(IndexArgs) => "index";
@@ -65,25 +59,10 @@ operation_table! {
     Rollback(RollbackArgs) => "rollback";
     History(HistoryArgs) => "history";
     Diff(DiffArgs) => "diff";
-    Claim(ClaimArgs) => "claim";
-    Heartbeat(HeartbeatArgs) => "heartbeat";
-    Release(ReleaseArgs) => "release";
-    Claims(ClaimsArgs) => "claims";
-    Activity(ActivityArgs) => "activity";
     Inspect(InspectArgs) => "inspect";
     Handoff(HandoffArgs) => "handoff";
     HandoffSave(Box<HandoffSaveArgs>) => "handoff_save";
-    Resume(ResumeArgs) => "resume";
-    Brief(BriefArgs) => "brief";
-    Settings(SettingsArgs) => "settings";
-    SettingsSet(SettingsSetArgs) => "settings_set";
-    Review(ReviewArgs) => "review";
     HandoffResolve(HandoffResolveArgs) => "handoff_resolve";
     Match(MatchArgs) => "match";
     Impact(ImpactArgs) => "impact";
-    Capture(CaptureArgs) => "capture";
-    QuirkList(QuirkListArgs) => "quirk_list";
-    QuirkAdd(QuirkAddArgs) => "quirk_add";
-    QuirkRemove(QuirkRemoveArgs) => "quirk_remove";
-    PruneClaims(PruneClaimsArgs) => "prune_claims";
 }

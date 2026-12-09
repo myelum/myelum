@@ -14,35 +14,14 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use engram::app::{AppDispatcher, Capabilities, Clock};
-use engram::contract::{decode_and_validate_request, decode_mcp_tool_call, parse_strict_json};
+use engram::contract::{decode_mcp_tool_call, parse_strict_json};
 use engram::source::git::{BlobHashAlg, hash_working_blob};
 use engram::store::ledger::LedgerStore;
 use engram::store::{build_project_paths, compute_project_key, compute_root_id};
-
-struct ManualClock(AtomicI64);
-
-impl ManualClock {
-    fn new(secs: i64) -> Self {
-        Self(AtomicI64::new(secs))
-    }
-
-    fn set(&self, secs: i64) {
-        self.0.store(secs, Ordering::SeqCst);
-    }
-}
-
-impl Clock for ManualClock {
-    fn now_utc_secs(&self) -> i64 {
-        self.0.load(Ordering::SeqCst)
-    }
-}
 
 fn engram_bin() -> &'static str {
     env!("CARGO_BIN_EXE_engram")
@@ -72,14 +51,6 @@ fn run_cli(root: &Path, data: &Path, args: &[&str], stdin_bytes: Option<&[u8]>) 
         )
     });
     (parsed, code)
-}
-
-fn send(disp: &mut AppDispatcher, body: Value) -> (Value, u8) {
-    let bytes = serde_json::to_vec(&body).unwrap();
-    let req = decode_and_validate_request(&bytes).unwrap();
-    let res = disp.dispatch(req);
-    let parsed = serde_json::from_str(&res.json_with_lf).unwrap();
-    (parsed, res.exit_code)
 }
 
 fn assert_prefixed_hex8(id: &str, prefix: &str) {
@@ -582,8 +553,7 @@ fn v13_cli_optional_request_id_and_raw_wire_contract_unchanged() {
 
     // 1. `engram commit` WITHOUT --request-id succeeds!
     let changes = serde_json::to_vec(&json!([
-        {"type": "ticket.put", "id": "E1", "kind": "epic", "title": "Ergo"},
-        {"type": "ticket.put", "id": "S1", "kind": "story", "epic": "E1", "title": "Optional UUID", "status": "todo", "priority": 2}
+        {"type": "memory.put", "id": "M_UUID", "kind": "decision", "text": "Optional UUID commit"}
     ]))
     .unwrap();
     let (cm, rc) = run_cli(
@@ -601,50 +571,7 @@ fn v13_cli_optional_request_id_and_raw_wire_contract_unchanged() {
     assert_eq!(rc, 0, "{cm}");
     let head1 = cm["data"]["snapshot"].as_str().unwrap().to_owned();
 
-    // 2. `engram claim` WITHOUT --request-id succeeds!
-    let run_uuid = "13000000-0000-4000-8000-100000000001";
-    let (cl, rc) = run_cli(
-        &root,
-        &data,
-        &[
-            "claim",
-            "--story",
-            "S1",
-            "--run",
-            run_uuid,
-            "--turn",
-            "t1",
-            "--session",
-            "sess-1",
-            "--harness",
-            "codex",
-            "--model",
-            "gpt-6.2-sol",
-        ],
-        None,
-    );
-    assert_eq!(rc, 0, "{cl}");
-    let claim_id = cl["data"]["claimId"].as_str().unwrap().to_owned();
-
-    // 3. `engram release` WITHOUT --request-id succeeds!
-    let (rel, rc) = run_cli(
-        &root,
-        &data,
-        &[
-            "release",
-            "--story",
-            "S1",
-            "--claim-id",
-            &claim_id,
-            "--run",
-            run_uuid,
-        ],
-        None,
-    );
-    assert_eq!(rc, 0, "{rel}");
-    assert_eq!(rel["data"]["state"], "released");
-
-    // 4. `engram handoff-save` WITHOUT --request-id works with --notes, --notes-file, and --notes-stdin!
+    // 2. `engram handoff-save` WITHOUT --request-id works with --notes, --notes-file, and --notes-stdin!
     let (hs1, rc) = run_cli(
         &root,
         &data,
@@ -714,21 +641,13 @@ fn v13_cli_optional_request_id_and_raw_wire_contract_unchanged() {
     assert_eq!(rc, 2, "{hs_huge}");
     assert_eq!(hs_huge["error"]["code"], "invalid_input");
 
-    // 5. Raw `engram request` JSON and MCP `RequestV1` MUST still reject omitted `requestId`!
+    // 3. Raw `engram request` JSON and MCP `RequestV1` MUST still reject omitted `requestId`!
     let raw_missing_reqs = [
         (
             "commit",
             json!({"expectHead": head1, "message": "raw commit", "changes": []}),
         ),
         ("handoff_save", json!({"summary": "raw handoff"})),
-        (
-            "claim",
-            json!({"story": "S1", "run": run_uuid, "turn": "t1", "session": "s1", "harness": "codex", "model": "m"}),
-        ),
-        (
-            "release",
-            json!({"story": "S1", "claimId": claim_id, "run": run_uuid}),
-        ),
     ];
     for (op_name, args) in raw_missing_reqs {
         let req = json!({"v": 1, "op": op_name, "args": args});
@@ -765,10 +684,10 @@ fn v13_status_health_telemetry_and_actionable_hints() {
         canon,
     );
     let t0 = 1_795_800_000_i64;
-    let (_, genesis, created) = LedgerStore::init_or_register_root(&paths, t0).unwrap();
+    let (_, _genesis, created) = LedgerStore::init_or_register_root(&paths, t0).unwrap();
     assert!(created);
 
-    // 1. Fresh empty ledger: unhealthy on memories (<5) and handoffs (0), healthy on claims (0 -> 100%).
+    // 1. Fresh empty ledger: unhealthy on memories (<5) and handoffs (0).
     let (st0, rc) = run_cli(&root, &data, &["status"], None);
     assert_eq!(rc, 0, "{st0}");
     assert_eq!(st0["data"]["activeMemories"], 0);
@@ -777,10 +696,7 @@ fn v13_status_health_telemetry_and_actionable_hints() {
     assert_eq!(h0["pinnedMemories"], 0);
     assert_eq!(h0["openHandoffs"], 0);
     assert!(h0["latestHandoffAt"].is_null(), "h0={h0}");
-    assert_eq!(
-        h0["claims"],
-        json!({"claimed": 0, "released": 0, "revoked": 0, "expired": 0, "cleanRatePct": 100, "nonExpiredRatePct": 100})
-    );
+    assert!(h0.get("claims").is_none(), "h0={h0}");
     let hints0: Vec<&str> = h0["hints"]
         .as_array()
         .unwrap()
@@ -791,91 +707,7 @@ fn v13_status_health_telemetry_and_actionable_hints() {
     assert!(hints0.iter().any(|h| h.contains("engram remember")));
     assert!(hints0.iter().any(|h| h.contains("handoff-save")));
 
-    // 2. Drive deterministic claim expiry + takeover via ManualClock -> all 3 hints active!
-    let clock = Arc::new(ManualClock::new(t0));
-    let mut disp = AppDispatcher::open(paths.clone(), Capabilities::full(), clock.clone()).unwrap();
-    let (seed, rc) = send(
-        &mut disp,
-        json!({
-            "v": 1, "op": "commit",
-            "args": {
-                "expectHead": genesis,
-                "requestId": "13000000-0000-4000-8000-200000000001",
-                "message": "seed story",
-                "changes": [
-                    {"type": "ticket.put", "id": "E1", "kind": "epic", "title": "Health"},
-                    {"type": "ticket.put", "id": "S1", "kind": "story", "epic": "E1", "title": "Lease health", "status": "todo", "priority": 2}
-                ]
-            }
-        }),
-    );
-    assert_eq!(rc, 0, "{seed}");
-
-    let (cl1, rc) = send(
-        &mut disp,
-        json!({
-            "v": 1, "op": "claim",
-            "args": {
-                "story": "S1",
-                "requestId": "13000000-0000-4000-8000-200000000002",
-                "run": "13000000-0000-4000-8000-300000000001",
-                "turn": "t1", "session": "s1", "harness": "pi", "model": "qwen4-max"
-            }
-        }),
-    );
-    assert_eq!(rc, 0, "{cl1}");
-
-    // Advance past 90s timer TTL -> takeover records `expired` for cl1 and `claimed` for cl2.
-    clock.set(t0 + 120);
-    let (cl2, rc) = send(
-        &mut disp,
-        json!({
-            "v": 1, "op": "claim",
-            "args": {
-                "story": "S1",
-                "requestId": "13000000-0000-4000-8000-200000000003",
-                "run": "13000000-0000-4000-8000-300000000002",
-                "turn": "t2", "session": "s2", "harness": "codex", "model": "gpt-6.2-sol"
-            }
-        }),
-    );
-    assert_eq!(rc, 0, "{cl2}");
-    let cid2 = cl2["data"]["claimId"].as_str().unwrap().to_owned();
-    let (rel2, rc) = send(
-        &mut disp,
-        json!({
-            "v": 1, "op": "release",
-            "args": {
-                "story": "S1",
-                "claimId": cid2,
-                "run": "13000000-0000-4000-8000-300000000002",
-                "requestId": "13000000-0000-4000-8000-200000000004"
-            }
-        }),
-    );
-    assert_eq!(rc, 0, "{rel2}");
-    drop(disp);
-
-    let (st_bad, rc) = run_cli(&root, &data, &["status"], None);
-    assert_eq!(rc, 0, "{st_bad}");
-    let hb = &st_bad["data"]["health"];
-    assert_eq!(
-        hb["claims"],
-        json!({"claimed": 2, "released": 1, "revoked": 0, "expired": 1, "cleanRatePct": 50, "nonExpiredRatePct": 50})
-    );
-    let hints_bad: Vec<&str> = hb["hints"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v.as_str().unwrap())
-        .collect();
-    assert_eq!(hints_bad.len(), 3, "hints_bad={hints_bad:?}");
-    assert!(hints_bad.iter().any(|h| h.contains("engram remember")));
-    assert!(hints_bad.iter().any(|h| h.contains("handoff-save")));
-    assert!(hints_bad.iter().any(|h| h.contains("lease expiry")));
-
-    // 3. Bring repo into healthy state: 5 active memories (2 pinned), 1 open handoff,
-    //    and 6 more clean claim/release cycles -> 1/8 = 12.5% expired (<= 15%), cleanRatePct = 88.
+    // 2. Bring repo into healthy state: 5 active memories (2 pinned) and 1 open handoff.
     for i in 0..5 {
         let title = format!("Healthy memory {i}");
         let body = format!("Captured lesson number {i}.");
@@ -902,47 +734,6 @@ fn v13_status_health_telemetry_and_actionable_hints() {
     );
     assert_eq!(rc, 0, "{hs}");
 
-    for i in 0..6 {
-        let run_u = format!("13000000-0000-4000-8000-4000000000{i:02}");
-        let (c, rc) = run_cli(
-            &root,
-            &data,
-            &[
-                "claim",
-                "--story",
-                "S1",
-                "--run",
-                &run_u,
-                "--turn",
-                "t",
-                "--session",
-                "s",
-                "--harness",
-                "codex",
-                "--model",
-                "gpt-6.2-sol",
-            ],
-            None,
-        );
-        assert_eq!(rc, 0, "{c}");
-        let cid = c["data"]["claimId"].as_str().unwrap().to_owned();
-        let (r, rc) = run_cli(
-            &root,
-            &data,
-            &[
-                "release",
-                "--story",
-                "S1",
-                "--claim-id",
-                &cid,
-                "--run",
-                &run_u,
-            ],
-            None,
-        );
-        assert_eq!(rc, 0, "{r}");
-    }
-
     let (st_ok, rc) = run_cli(&root, &data, &["--read-only", "status"], None);
     assert_eq!(rc, 0, "{st_ok}");
     let h_ok = &st_ok["data"]["health"];
@@ -952,10 +743,6 @@ fn v13_status_health_telemetry_and_actionable_hints() {
     assert!(
         h_ok["latestHandoffAt"].as_i64().is_some_and(|ts| ts > 0),
         "expected unix timestamp latestHandoffAt: {h_ok}"
-    );
-    assert_eq!(
-        h_ok["claims"],
-        json!({"claimed": 8, "released": 7, "revoked": 0, "expired": 1, "cleanRatePct": 88, "nonExpiredRatePct": 88})
     );
     assert_eq!(
         h_ok["hints"],

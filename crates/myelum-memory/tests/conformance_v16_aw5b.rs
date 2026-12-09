@@ -139,25 +139,13 @@ fn row<'a>(data: &'a Value, id: &str) -> &'a Value {
 #[test]
 fn v16_boot_hides_superseded() {
     let mut proj = Project::init();
-    proj.commit(json!([
-        {"type": "ticket.put", "id": "E-AW5B", "kind": "epic", "title": "AW5b epic"},
-        {"type": "ticket.put", "id": "S-AW5B", "kind": "story", "epic": "E-AW5B",
-         "title": "AW5b story", "status": "todo", "priority": 2},
-        finding("FND-OLD"),
-        finding("FND-OTHER")
-    ]));
+    proj.commit(json!([finding("FND-OLD"), finding("FND-OTHER")]));
     let before = proj.boot(json!({}));
     let old = proj.rev("FND-OLD");
     proj.commit(json!([finding_with("FND-NEW", "supersedes", json!([old]))]));
 
-    for args in [
-        json!({}),
-        json!({"story": "S-AW5B"}),
-        json!({"epic": "E-AW5B"}),
-    ] {
-        let data = proj.boot(args);
-        assert_eq!(hot_ids(&data), ["FND-NEW", "FND-OTHER"], "{data}");
-    }
+    let data = proj.boot(json!({}));
+    assert_eq!(hot_ids(&data), ["FND-NEW", "FND-OTHER"], "{data}");
 
     // Links are read from the snapshot, so a replay from before the link is unchanged.
     let replay = proj.boot(json!({"snapshot": before["snapshot"], "asOf": before["asOf"]}));

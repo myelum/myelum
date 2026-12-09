@@ -134,12 +134,10 @@ fn first_memory_id(root: &Path, data: &Path) -> String {
 }
 
 fn read_commands(memory_id: &str) -> Vec<Vec<String>> {
-    let cmds: [&[&str]; 9] = [
+    let cmds: [&[&str]; 7] = [
         &["status"],
         &["boot"],
         &["memory-search", "lantern"],
-        &["ready"],
-        &["claims"],
         &["handoff"],
         &["inspect", "--kind", "memory", "--id", memory_id],
         &["recall", "lantern_probe"],

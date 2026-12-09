@@ -13,7 +13,7 @@ use crate::cli_args::has_offline_flag;
 use crate::cli_args::{
     extract_anchor_root, is_help_or_version_only, parse_top_flags, resolve_lens_subcommand,
 };
-use crate::{context, doctor, hook, preflight, telemetry_report, trust};
+use crate::{context, doctor, hook, preflight, trust};
 
 /// Effective runtime options after merging `myelum.toml`, environment, sentinel, and CLI flags.
 #[derive(Debug, Clone)]
@@ -185,16 +185,12 @@ fn dispatch_subcommand(subcmd: &str, subargs: &[OsString], ctx: &RuntimeContext)
         "context" => context::run(subargs, ctx),
         "hook" => hook::run(subargs, ctx),
         "preflight" => preflight::run(subargs, ctx),
-        "telemetry" if subargs.first().and_then(|s| s.to_str()) == Some("report") => {
-            telemetry_report::run(&subargs[1..])
-        }
         "config" => doctor::run_config(subargs, ctx),
         "doctor" => doctor::run_doctor(subargs, ctx),
 
         "memory" => run_memory_subcommand(subargs),
-        "boot" | "brief" | "remember" | "recall" | "outline" | "impact" | "handoff"
-        | "handoff-save" | "ticket" | "activity" | "preflight-diff" | "telemetry" | "admin"
-        | "mcp" => run_memory_direct(subcmd, subargs),
+        "boot" | "remember" | "recall" | "outline" | "impact" | "handoff" | "handoff-save"
+        | "admin" | "mcp" => run_memory_direct(subcmd, subargs),
 
         "lens" => run_lens_subcommand(subargs),
         "pack" | "ci-slice" | "read" => run_lens_direct(subcmd, subargs),
@@ -318,14 +314,13 @@ UNIFIED COMMANDS:
   context             Byte-stable prelude + blast callers + AST-packed target context
   hook <event>        Native in-process Claude Code / Antigravity hook handler
   preflight           Concurrent in-process boot + impact --blast + batch-preflight [--pack]
-  telemetry report    Measured token savings, hit rates, and median latencies from telemetry.db
   config <show|init>  Inspect effective config or write starter myelum.toml
   trust               Pin, inspect (--status), or revoke (--revoke) project myelum.toml trust
   doctor              Verify features, config, .engram/no-egress (--explain-egress), and SQLite
 
 MEMORY COMMANDS (myelum-memory / engram):
-  boot, brief, remember, recall, outline, impact, handoff, handoff-save,
-  ticket, activity, preflight-diff, telemetry, admin, mcp, memory <...>
+  boot, remember, recall, outline, impact, handoff, handoff-save,
+  admin, mcp, memory <...>
 
 LENS COMMANDS (myelum-lens / engram-lens):
   pack, ci-slice, read, lens <read|log|pack|ci-slice>

@@ -10,8 +10,8 @@ use crate::core::ledger::{
 };
 use crate::store::map_sqlite_read_err;
 pub use crate::store::rev_store::{
-    StoredMemoryRev, StoredTicketRev, insert_memory_rev, insert_ticket_rev, intern_memory_text,
-    load_memory_rev, load_memory_revs_by_hash, load_ticket_rev, load_ticket_revs,
+    StoredMemoryRev, insert_memory_rev, intern_memory_text, load_memory_rev,
+    load_memory_revs_by_hash,
 };
 
 /// Sealed set table family descriptor for the 3 id->rev sets.
@@ -64,8 +64,6 @@ pub type BucketHashes = [[u8; 32]; NUM_BUCKETS];
 pub type EmptySetRoots = ([u8; 32], [u8; 32], [u8; 32], [u8; 32]);
 /// Loaded id-to-revision map plus its 32 bucket digests.
 pub type LoadedIdSet = (BTreeMap<String, [u8; 32]>, BucketHashes);
-/// Loaded edge set plus its 32 bucket digests.
-pub type LoadedEdgeSet = (BTreeSet<(String, String)>, BucketHashes);
 
 /// Converts a SQLite 32-byte BLOB into `[u8; 32]`.
 pub fn blob_to_hash(bytes: &[u8]) -> Result<[u8; 32], DomainError> {
@@ -295,82 +293,5 @@ pub fn persist_id_set_updates(
         params![root.as_slice(), packed.as_slice()],
     )
     .map_err(|_| DomainError::new(ErrorCode::IoError, "failed inserting set root"))?;
-    Ok(root)
-}
-
-/// Loads all `(story, requires)` edges from an edge-set root.
-pub fn load_edge_set(
-    conn: &Connection,
-    root_hash: &[u8; 32],
-) -> Result<LoadedEdgeSet, DomainError> {
-    let buckets_blob: Vec<u8> = conn
-        .query_row(
-            "SELECT buckets FROM edge_set_roots WHERE root_hash = ?1",
-            params![root_hash.as_slice()],
-            |r| r.get(0),
-        )
-        .map_err(|e| map_sqlite_read_err(&e, "missing edge_set_roots row"))?;
-    let buckets = unpack_buckets(&buckets_blob)?;
-    let mut unique = BTreeSet::new();
-    let mut edges = BTreeSet::new();
-    let mut stmt = conn
-        .prepare("SELECT story, requires FROM edge_bucket_members WHERE bucket_hash = ?1")
-        .map_err(|e| map_sqlite_read_err(&e, "failed preparing edge bucket read"))?;
-    for bhash in &buckets {
-        if !unique.insert(*bhash) {
-            continue;
-        }
-        let rows = stmt
-            .query_map(params![bhash.as_slice()], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })
-            .map_err(|e| map_sqlite_read_err(&e, "failed reading edge bucket"))?;
-        for row in rows {
-            let pair = row.map_err(|e| map_sqlite_read_err(&e, "edge decode failed"))?;
-            edges.insert(pair);
-        }
-    }
-    Ok((edges, buckets))
-}
-
-/// Persists updated edge-set root by copying ONLY touched buckets.
-pub fn persist_edge_set_updates(
-    tx: &Transaction<'_>,
-    old_buckets: &[[u8; 32]; NUM_BUCKETS],
-    new_edges: &BTreeSet<(String, String)>,
-    touched_buckets: &BTreeSet<u8>,
-) -> Result<[u8; 32], DomainError> {
-    let mut new_buckets = *old_buckets;
-    for &bidx in touched_buckets {
-        let members: Vec<(String, String)> = new_edges
-            .iter()
-            .filter(|(story, _)| bucket_index(story) == bidx)
-            .cloned()
-            .collect();
-        let bhash = hash_edge_bucket(&members);
-        new_buckets[usize::from(bidx)] = bhash;
-        tx.execute(
-            "INSERT OR IGNORE INTO edge_buckets (bucket_hash, bucket_idx) VALUES (?1, ?2)",
-            params![bhash.as_slice(), i64::from(bidx)],
-        )
-        .map_err(|_| DomainError::new(ErrorCode::IoError, "failed inserting edge bucket"))?;
-        let mut ins = tx
-            .prepare_cached(
-                "INSERT OR IGNORE INTO edge_bucket_members (bucket_hash, story, requires) VALUES (?1, ?2, ?3)",
-            )
-            .map_err(|_| DomainError::new(ErrorCode::IoError, "failed preparing edge insert"))?;
-        for (s, r) in &members {
-            ins.execute(params![bhash.as_slice(), s, r]).map_err(|_| {
-                DomainError::new(ErrorCode::IoError, "failed inserting edge member")
-            })?;
-        }
-    }
-    let root = hash_set_root("engram.v1.set.edge", &new_buckets);
-    let packed = pack_buckets(&new_buckets);
-    tx.execute(
-        "INSERT OR IGNORE INTO edge_set_roots (root_hash, buckets) VALUES (?1, ?2)",
-        params![root.as_slice(), packed.as_slice()],
-    )
-    .map_err(|_| DomainError::new(ErrorCode::IoError, "failed inserting edge root"))?;
     Ok(root)
 }

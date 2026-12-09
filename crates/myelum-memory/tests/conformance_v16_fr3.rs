@@ -12,17 +12,15 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-use engram::contract::{
-    ErrorCode, InspectKind, InspectView, OperationV1, decode_and_validate_request,
-};
+use engram::contract::{ErrorCode, InspectKind, OperationV1, decode_and_validate_request};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
 const INITIALIZE: &[u8] = b"{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"fr3-test\"}}}\n";
 const INITIALIZED: &[u8] = b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n";
 
-const EXPECTED_KIND_ERR: &str = "kind must be one of: memory, ticket (aliases: story, epic, invariant, decision, blocker, finding, file, dead_end)";
-const EXPECTED_VIEW_ERR: &str = "view must be one of: default, story";
+const EXPECTED_KIND_ERR: &str =
+    "kind must be one of: memory (aliases: invariant, decision, blocker, finding, file, dead_end)";
 
 struct Mcp {
     child: Child,
@@ -96,7 +94,7 @@ fn registered_root(tmp: &TempDir) -> (PathBuf, PathBuf) {
     (root, data)
 }
 
-fn seed_memory_and_tickets(root: &Path, data: &Path) {
+fn seed_memory(root: &Path, data: &Path) {
     let boot = engram(root, data).arg("boot").output().unwrap();
     assert!(boot.status.success(), "boot must succeed: {boot:?}");
     let boot_json: Value = serde_json::from_slice(&boot.stdout).unwrap();
@@ -108,21 +106,6 @@ fn seed_memory_and_tickets(root: &Path, data: &Path) {
             "id": "M1",
             "kind": "finding",
             "text": "Sample finding body"
-        },
-        {
-            "type": "ticket.put",
-            "id": "E1",
-            "kind": "epic",
-            "title": "Sample epic"
-        },
-        {
-            "type": "ticket.put",
-            "id": "S1",
-            "kind": "story",
-            "epic": "E1",
-            "title": "Sample story",
-            "status": "todo",
-            "priority": 1
         }
     ]);
     let mut commit = engram(root, data)
@@ -149,9 +132,6 @@ fn assert_wire_inspect_decoding(secret: &str) {
         ("finding", InspectKind::Memory),
         ("file", InspectKind::Memory),
         ("dead_end", InspectKind::Memory),
-        ("ticket", InspectKind::Ticket),
-        ("story", InspectKind::Ticket),
-        ("epic", InspectKind::Ticket),
     ] {
         let req_bytes =
             json!({"v": 1, "op": "inspect", "args": {"kind": raw_kind, "id": "X1"}}).to_string();
@@ -161,7 +141,6 @@ fn assert_wire_inspect_decoding(secret: &str) {
             panic!("expected inspect op");
         };
         assert_eq!(args.kind, expected, "kind={raw_kind}");
-        assert_eq!(args.view, InspectView::Default);
     }
 
     for bad_kind in [json!("bogus"), json!(123), json!(secret)] {
@@ -170,18 +149,6 @@ fn assert_wire_inspect_decoding(secret: &str) {
         let err = decode_and_validate_request(raw.as_bytes()).unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidInput);
         assert_eq!(err.message, EXPECTED_KIND_ERR);
-    }
-
-    for bad_view in [json!("bogus"), json!(42)] {
-        let raw = json!({
-            "v": 1,
-            "op": "inspect",
-            "args": {"kind": "ticket", "id": "S1", "view": bad_view}
-        })
-        .to_string();
-        let err = decode_and_validate_request(raw.as_bytes()).unwrap_err();
-        assert_eq!(err.code, ErrorCode::InvalidInput);
-        assert_eq!(err.message, EXPECTED_VIEW_ERR);
     }
 
     let extra_raw = json!({
@@ -213,9 +180,6 @@ fn assert_mcp_inspect_schema_and_aliases(mcp: &mut Mcp) {
         props["kind"]["enum"],
         json!([
             "memory",
-            "ticket",
-            "story",
-            "epic",
             "invariant",
             "decision",
             "blocker",
@@ -224,7 +188,6 @@ fn assert_mcp_inspect_schema_and_aliases(mcp: &mut Mcp) {
             "dead_end"
         ])
     );
-    assert_eq!(props["view"]["enum"], json!(["default", "story"]));
 
     for (i, kind) in [
         "memory",
@@ -249,29 +212,6 @@ fn assert_mcp_inspect_schema_and_aliases(mcp: &mut Mcp) {
         }));
         assert_eq!(reply["result"]["isError"], false, "kind={kind}: {reply}");
     }
-
-    for (i, (kind, id, view)) in [
-        ("ticket", "S1", "default"),
-        ("story", "S1", "story"),
-        ("epic", "E1", "default"),
-    ]
-    .iter()
-    .enumerate()
-    {
-        let reply = mcp.call(&json!({
-            "jsonrpc": "2.0",
-            "id": 30 + i,
-            "method": "tools/call",
-            "params": {
-                "name": "engram_inspect",
-                "arguments": {"args": {"kind": kind, "id": id, "view": view}}
-            }
-        }));
-        assert_eq!(
-            reply["result"]["isError"], false,
-            "kind={kind} view={view}: {reply}"
-        );
-    }
 }
 
 fn assert_mcp_inspect_errors(mcp: &mut Mcp, secret: &str) {
@@ -288,21 +228,6 @@ fn assert_mcp_inspect_errors(mcp: &mut Mcp, secret: &str) {
     assert_eq!(
         bad_kind_reply["error"]["message"], EXPECTED_KIND_ERR,
         "{bad_kind_reply}"
-    );
-
-    let bad_view_reply = mcp.call(&json!({
-        "jsonrpc": "2.0",
-        "id": 41,
-        "method": "tools/call",
-        "params": {
-            "name": "engram_inspect",
-            "arguments": {"args": {"kind": "ticket", "id": "S1", "view": "bogus"}}
-        }
-    }));
-    assert_eq!(bad_view_reply["error"]["code"], -32602, "{bad_view_reply}");
-    assert_eq!(
-        bad_view_reply["error"]["message"], EXPECTED_VIEW_ERR,
-        "{bad_view_reply}"
     );
 
     let extra_secret_reply = mcp.call(&json!({
@@ -339,7 +264,7 @@ fn v16_inspect_kind_aliases_and_error_lists_values() {
 
     let tmp = TempDir::new().unwrap();
     let (root, data) = registered_root(&tmp);
-    seed_memory_and_tickets(&root, &data);
+    seed_memory(&root, &data);
     let mut cmd = engram(&root, &data);
     cmd.arg("mcp");
     let mut mcp = Mcp::start(cmd, tmp);

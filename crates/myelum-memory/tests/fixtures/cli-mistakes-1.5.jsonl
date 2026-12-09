@@ -1,50 +1,12 @@
-{"argv":["--read-only","outline"],"expectRc":0,"expect":["\"ok\":true","\"clean\":true"]}
-{"argv":["--read-only","outline"],"expectRc":0,"expect":["\"ok\":true","\"clean\":true"]}
-{"argv":["--read-only","outline"],"expectRc":0,"expect":["\"ok\":true","\"clean\":true"]}
-{"argv":["--read-only","outline"],"expectRc":0,"expect":["\"ok\":true","\"clean\":true"]}
-{"argv":["--read-only","outline"],"expectRc":0,"expect":["\"ok\":true","\"clean\":true"]}
-{"argv":["--read-only","outline"],"expectRc":0,"expect":["\"ok\":true","\"clean\":true"]}
-{"argv":["--read-only","outline"],"expectRc":0,"expect":["\"ok\":true","\"clean\":true"]}
-{"argv":["--read-only","outline"],"expectRc":0,"expect":["\"ok\":true","\"clean\":true"]}
-{"argv":["--read-only","outline"],"expectRc":0,"expect":["\"ok\":true","\"clean\":true"]}
-{"argv":["--read-only","outline"],"expectRc":0,"expect":["\"ok\":true","\"clean\":true"]}
-{"argv":["--read-only","outline"],"expectRc":0,"expect":["\"ok\":true","\"clean\":true"]}
-{"argv":["--read-only","outline"],"expectRc":0,"expect":["\"ok\":true","\"clean\":true"]}
-{"argv":["--read-only","outline"],"expectRc":0,"expect":["\"ok\":true","\"clean\":true"]}
-{"argv":["--read-only","outline"],"expectRc":0,"expect":["\"ok\":true","\"clean\":true"]}
-{"argv":["--read-only","outline"],"expectRc":0,"expect":["\"ok\":true","\"clean\":true"]}
-{"argv":["--read-only","outline"],"expectRc":0,"expect":["\"ok\":true","\"clean\":true"]}
-{"argv":["--read-only","outline"],"expectRc":0,"expect":["\"ok\":true","\"clean\":true"]}
-{"argv":["--read-only","outline"],"expectRc":0,"expect":["\"ok\":true","\"clean\":true"]}
-{"argv":["--read-only","outline"],"expectRc":0,"expect":["\"ok\":true","\"clean\":true"]}
-{"argv":["--read-only","outline"],"expectRc":0,"expect":["\"ok\":true","\"clean\":true"]}
-{"argv":["--read-only","outline"],"expectRc":0,"expect":["\"ok\":true","\"clean\":true"]}
-{"argv":["--read-only","outline"],"expectRc":0,"expect":["\"ok\":true","\"clean\":true"]}
-{"argv":["--read-only","outline"],"expectRc":0,"expect":["\"ok\":true","\"clean\":true"]}
-{"argv":["--read-only","outline"],"expectRc":0,"expect":["\"ok\":true","\"clean\":true"]}
-{"argv":["--read-only","outline"],"expectRc":0,"expect":["\"ok\":true","\"clean\":true"]}
 {"argv":["outline","--path","missing/file.rs"],"expectRc":2,"expect":["not_found","paths are relative to the repository root"]}
 {"argv":["outline","--path","missing/file.rs"],"expectRc":2,"expect":["not_found","paths are relative to the repository root"]}
 {"argv":["outline","--path","missing/file.rs"],"expectRc":2,"expect":["not_found","paths are relative to the repository root"]}
 {"argv":["outline","--path","missing/file.rs"],"expectRc":2,"expect":["not_found","paths are relative to the repository root"]}
 {"argv":["outline","--path","missing/file.rs"],"expectRc":2,"expect":["not_found","paths are relative to the repository root"]}
-{"argv":["recall","--story","HEX-1"],"expectRc":2,"expect":["not_found","story not found"]}
-{"argv":["recall","--story","HEX-1"],"expectRc":2,"expect":["not_found","story not found"]}
-{"argv":["recall","--story","HEX-1"],"expectRc":2,"expect":["not_found","story not found"]}
-{"argv":["recall","--story","HEX-1"],"expectRc":2,"expect":["not_found","story not found"]}
-{"argv":["recall","--story","SQL-1"],"expectRc":2,"expect":["not_found","story not found"]}
-{"argv":["recall","--story","SQL-1"],"expectRc":2,"expect":["not_found","story not found"]}
-{"argv":["recall","--story","SQL-1"],"expectRc":2,"expect":["not_found","story not found"]}
-{"argv":["recall","--story","UPD-1"],"expectRc":2,"expect":["not_found","story not found"]}
-{"argv":["recall","--story","UPD-1"],"expectRc":2,"expect":["not_found","story not found"]}
-{"argv":["recall","--story","UPD-0"],"expectRc":0,"expect":["\"ok\":true","\"id\":\"UPD-0\""]}
-{"argv":["recall","--story","UPD-0"],"expectRc":0,"expect":["\"ok\":true","\"id\":\"UPD-0\""]}
 {"argv":["recall"],"expectRc":2,"expect":["invalid_input","recall needs a query"]}
-{"argv":["outline","--story","UPD-1"],"expectRc":2,"expect":["not_found","story not found"]}
 {"argv":["memory-search","--kind","invariant","--path","src/lib.rs","--limit","20"],"expectRc":2,"expect":["invalid_input","memory-search needs --query <text>"]}
 {"argv":["memory-search","--limit","5"],"expectRc":2,"expect":["invalid_input","memory-search needs --query <text>"]}
 {"argv":["inspect","UPD-0"],"expectRc":0,"expect":["\"id\":\"UPD-0\""]}
-{"argv":["brief","--story","HEX-1","--verbose"],"expectRc":2,"expect":["invalid_input","Usage:","--verbose"]}
 {"argv":["recall","--path","src/lib.rs"],"expectRc":0,"expect":["\"name\":\"answer\"","\"coverage\":\"verified\""]}
 {"argv":["recall","--path","src/lib.rs"],"expectRc":0,"expect":["\"name\":\"answer\"","\"coverage\":\"verified\""]}
 {"argv":["recall","--path","src/lib.rs"],"expectRc":0,"expect":["\"name\":\"answer\"","\"coverage\":\"verified\""]}

@@ -1,15 +1,21 @@
 //! Additive v1.6 wire response payloads with deterministic camelCase field ordering.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
-use crate::contract::responses::{BootHandoffHint, SymbolHit};
+use crate::contract::requests_session::{HandoffCheck, TrackedFileRef};
 use crate::contract::responses_impact::{
     ImpactCacheStatus, ImpactCaller, ImpactCoChange, ImpactGate, ImpactLineBudget, ImpactSymbol,
 };
 use crate::contract::types::MemoryKind;
-use crate::contract::types_v16::{SettingKey, Settings};
+use crate::contract::types_v16::HandoffTier;
 
 const fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+const fn is_zero_count(n: &u64) -> bool {
     *n == 0
 }
 
@@ -17,52 +23,9 @@ const fn is_false(b: &bool) -> bool {
     !*b
 }
 
-/// Response payload for `settings`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SettingsData {
-    pub settings: Settings,
-}
-
-/// Response payload for `settings_set`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SettingsSetData {
-    pub key: SettingKey,
-    pub value: String,
-    pub changed: bool,
-}
-
-/// One memory candidate surfaced by operator `review`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ReviewItem {
-    pub id: String,
-    pub kind: MemoryKind,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
-    pub preview: String,
-    pub reason: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<String>,
-}
-
-/// Response payload for operator `review`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ReviewData {
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub drafts: Vec<ReviewItem>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub nominated: Vec<ReviewItem>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub expiring: Vec<ReviewItem>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub expired: Vec<ReviewItem>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub disputed: Vec<ReviewItem>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub contradicted: Vec<ReviewItem>,
+/// Serde skip predicate: the default `rich` tier stays off the wire (v1.6).
+pub(crate) fn is_rich_tier(tier: &HandoffTier) -> bool {
+    *tier == HandoffTier::Rich
 }
 
 /// Response payload for `handoff_resolve`.
@@ -73,36 +36,13 @@ pub struct HandoffResolveData {
     pub already_resolved: bool,
 }
 
-/// Evaluation verdict for an inert invariant predicate against the live worktree.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PredicateStatus {
-    Holds,
-    Violated,
-    Unknown,
-}
-
-impl PredicateStatus {
-    /// Canonical lowercase wire string.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Holds => "holds",
-            Self::Violated => "violated",
-            Self::Unknown => "unknown",
-        }
-    }
-}
-
-/// Reason a memory matched a target path in `match`; `search`: task-brief text hit only (RT5).
+/// Reason a memory matched a target path in `match`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum MatchReason {
     Scope,
     Anchor,
     DeadEnd,
-    Invariant,
-    Search,
 }
 
 impl MatchReason {
@@ -113,13 +53,11 @@ impl MatchReason {
             Self::Scope => "scope",
             Self::Anchor => "anchor",
             Self::DeadEnd => "deadEnd",
-            Self::Invariant => "invariant",
-            Self::Search => "search",
         }
     }
 }
 
-/// One active memory matched to a file path by `match` or brief assembly.
+/// One active memory matched to a file path by `match`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MatchItem {
@@ -130,8 +68,6 @@ pub struct MatchItem {
     pub title: Option<String>,
     pub text: String,
     pub reason: MatchReason,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub status: Option<PredicateStatus>,
 }
 
 /// Response payload for `match`.
@@ -142,10 +78,6 @@ pub struct MatchData {
     pub items: Vec<MatchItem>,
     #[serde(skip_serializing_if = "is_zero")]
     pub omitted: u32,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub quirks: Vec<QuirkItem>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub quirks_error: Option<String>,
 }
 
 /// Fixed-template test command suggestion (and optional `--blast` radar) for one changed path in `impact`.
@@ -214,205 +146,161 @@ pub struct ImpactData {
     pub unknown: Vec<String>,
 }
 
-/// Response payload for `capture`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CaptureData {
-    pub head: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub created: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub existing: Vec<String>,
-}
-
-/// One owner-maintained global machine quirk record.
+/// Rich pointer to the latest open session handoff included in `boot.data.latestHandoff`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct QuirkItem {
+pub struct BootHandoffHint {
     pub id: String,
-    pub text: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tags: Vec<String>,
-    pub added_at: String,
-}
-
-/// Response payload for `quirk_list`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct QuirkListData {
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub items: Vec<QuirkItem>,
-}
-
-/// Bounded summary of one recent first-parent git commit.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CommitFactItem {
-    pub id: String,
-    pub summary: String,
-    pub time: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub paths: Vec<String>,
-    #[serde(skip_serializing_if = "is_false")]
-    pub truncated: bool,
-}
-
-/// Evidenced test hint and commands for the top symbol hit in `TaskBriefData`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TaskBriefTest {
+    pub at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub path: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub line: Option<u32>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub commands: Vec<String>,
-}
-
-impl TaskBriefTest {
-    /// Returns `true` when no test hint or command is present.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.name.is_none()
-            && self.path.is_none()
-            && self.line.is_none()
-            && self.commands.is_empty()
-    }
-}
-
-/// Inventory of sections or items omitted from `TaskBriefData` to fit the budget.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TaskBriefOmitted {
-    #[serde(skip_serializing_if = "is_false")]
-    pub bodies: bool,
-    #[serde(skip_serializing_if = "is_false")]
-    pub graph: bool,
-    #[serde(skip_serializing_if = "is_zero")]
-    pub memories: u32,
-    #[serde(skip_serializing_if = "is_zero")]
-    pub symbols: u32,
-}
-
-impl TaskBriefOmitted {
-    /// Returns `true` when nothing was omitted from the task brief.
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        !self.bodies && !self.graph && self.memories == 0 && self.symbols == 0
-    }
-}
-
-/// Response payload for task-shaped `brief "<task>"`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TaskBriefData {
-    pub task: String,
-    /// True when a symbol or a `search` memory shown here comes from a relaxed retry.
-    #[serde(skip_serializing_if = "is_false")]
-    pub relaxed: bool,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub symbols: Vec<SymbolHit>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub memories: Vec<MatchItem>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub test: Option<TaskBriefTest>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub commits: Vec<CommitFactItem>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub quirks: Vec<QuirkItem>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub quirks_error: Option<String>,
-    #[serde(skip_serializing_if = "TaskBriefOmitted::is_empty")]
-    pub omitted: TaskBriefOmitted,
-}
-
-/// Per-file summary inside a zero-arg dirty-branch brief.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DirtyFileItem {
-    pub path: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub memories: Vec<MatchItem>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub symbols: Vec<String>,
-}
-
-/// Response payload for zero-arg `brief` summarizing the dirty working tree.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DirtyBriefData {
-    pub clean: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub hint: Option<String>,
+    pub story: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub modified: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub deleted: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub untracked: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub files: Vec<DirtyFileItem>,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub next_steps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<String>,
+    /// Quality tier; serialised only when `auto` (v1.6).
+    #[serde(default, skip_serializing_if = "is_rich_tier")]
+    pub tier: HandoffTier,
+}
+
+/// Response payload for `handoff_save`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffSaveData {
+    pub handoff_id: String,
+    pub snapshot: String,
+    pub epoch: String,
+    pub created_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub latest_handoff: Option<BootHandoffHint>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub quirks: Vec<QuirkItem>,
+    pub superseded_id: Option<String>,
+    /// `"unchanged"` when a tier-auto save reused an identical open checkpoint (v1.6).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub quirks_error: Option<String>,
+    pub skipped: Option<String>,
+}
+
+/// One structured session handoff record returned by `handoff`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffItem {
+    pub handoff_id: String,
+    pub created_at: String,
+    pub snapshot: String,
+    pub snapshot_drifted: bool,
+    pub epoch: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub story: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_count: Option<u64>,
+    pub summary: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub completed: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub next_steps: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub touched_files: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub open_questions: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verification: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub git_head: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tracked_files: Vec<TrackedFileRef>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<HandoffCheck>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supersedes_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_at: Option<String>,
+    /// Quality tier; serialised only when `auto` (v1.6).
+    #[serde(skip_serializing_if = "is_rich_tier")]
+    pub tier: HandoffTier,
+}
+
+/// Response payload for `handoff`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffData {
+    pub head: String,
+    pub epoch: String,
+    pub items: Vec<HandoffItem>,
+    pub next_cursor: Option<String>,
+}
+
+/// Actionable adoption and pin-budget telemetry included in `engram status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatusHealth {
+    pub active_memories: u64,
+    pub pinned_memories: u64,
+    /// Number of active pinned memories at HEAD (v1.6.2 pin-budget telemetry).
+    pub pinned_count: u64,
+    /// Reference `cl100k_base` tokens consumed by active pinned memories (v1.6.2).
+    pub pinned_tokens: u64,
+    /// Default `boot` token budget ceiling (`4096`) for pin-budget comparison (v1.6.2).
+    pub boot_budget_tokens: u64,
+    pub open_handoffs: u64,
+    pub latest_handoff_at: Option<i64>,
+    pub hints: Vec<String>,
+    /// Active draft memories at HEAD, expired ones included (v1.6).
+    #[serde(skip_serializing_if = "is_zero_count")]
+    pub drafts: u64,
+    /// The subset of `drafts` with `expiresAt` at or before the status time (v1.6).
+    #[serde(skip_serializing_if = "is_zero_count")]
+    pub expired_drafts: u64,
+    /// Active memories with `verificationStatus=disputed` (v1.6).
+    #[serde(skip_serializing_if = "is_zero_count")]
+    pub disputed_memories: u64,
+}
+
+/// Operator `status` response payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatusData {
+    pub project_id: String,
+    pub root_id: String,
+    pub head: String,
+    pub head_seq: i64,
+    pub snapshots: u64,
+    pub active_memories: u64,
+    pub archived_memories: u64,
+    pub open_handoffs: u64,
+    pub registered_roots: u64,
+    pub ledger_bytes: u64,
+    pub ledger_wal_bytes: u64,
+    pub cache_bytes: u64,
+    pub cache_wal_bytes: u64,
+    /// Number of source files currently indexed in this worktree's L2 `cache.db` (v1.6.2).
+    pub indexed_files: u64,
+    /// Whether the worktree L2 `cache.db` is cold, lacks a completed full index, or drifted from HEAD/index (v1.6.2).
+    pub cache_stale: bool,
+    pub roots: BTreeMap<String, String>,
+    pub health: StatusHealth,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::contract::types_v16::{AgentWritesPolicy, MachineQuirksPolicy, PinPolicy};
 
     fn to_json<T: Serialize>(value: &T) -> serde_json::Value {
         serde_json::to_value(value).expect("serialize v1.6 response")
     }
 
     #[test]
-    fn settings_and_handoff_resolve_serialize_camel_case() {
-        let settings_data = SettingsData {
-            settings: Settings {
-                agent_writes: AgentWritesPolicy::Provisional,
-                pin_policy: PinPolicy::Owner,
-                session_write_cap: 12,
-                boot_agent_rows: 5,
-                draft_ttl_days: 7,
-                machine_quirks: MachineQuirksPolicy::On,
-            },
-        };
-        assert_eq!(
-            to_json(&settings_data),
-            serde_json::json!({
-                "settings": {
-                    "agentWrites": "provisional",
-                    "pinPolicy": "owner",
-                    "sessionWriteCap": 12,
-                    "bootAgentRows": 5,
-                    "draftTtlDays": 7,
-                    "machineQuirks": "on"
-                }
-            })
-        );
-
-        let set_data = SettingsSetData {
-            key: SettingKey::PinPolicy,
-            value: "owner".to_owned(),
-            changed: false,
-        };
-        assert_eq!(
-            to_json(&set_data),
-            serde_json::json!({
-                "key": "pinPolicy",
-                "value": "owner",
-                "changed": false
-            })
-        );
-
+    fn handoff_resolve_serializes_camel_case() {
         let resolved = HandoffResolveData {
             id: "42".to_owned(),
             already_resolved: true,
@@ -427,71 +315,11 @@ mod tests {
     }
 
     #[test]
-    fn review_types_skip_empty_and_none_fields() {
-        assert_eq!(to_json(&ReviewData::default()), serde_json::json!({}));
-
-        let minimal_item = ReviewItem {
-            id: "M-1".to_owned(),
-            kind: MemoryKind::Finding,
-            title: None,
-            preview: "short preview".to_owned(),
-            reason: "draft".to_owned(),
-            expires_at: None,
-        };
-        assert_eq!(
-            to_json(&minimal_item),
-            serde_json::json!({
-                "id": "M-1",
-                "kind": "finding",
-                "preview": "short preview",
-                "reason": "draft"
-            })
-        );
-
-        let full_item = ReviewItem {
-            id: "M-2".to_owned(),
-            kind: MemoryKind::DeadEnd,
-            title: Some("Dead end".to_owned()),
-            preview: "tried X".to_owned(),
-            reason: "expiring".to_owned(),
-            expires_at: Some("2026-12-01T00:00:00Z".to_owned()),
-        };
-        let review = ReviewData {
-            expiring: vec![full_item],
-            ..ReviewData::default()
-        };
-        assert_eq!(
-            to_json(&review),
-            serde_json::json!({
-                "expiring": [{
-                    "id": "M-2",
-                    "kind": "dead_end",
-                    "title": "Dead end",
-                    "preview": "tried X",
-                    "reason": "expiring",
-                    "expiresAt": "2026-12-01T00:00:00Z"
-                }]
-            })
-        );
-    }
-
-    #[test]
-    fn match_and_predicate_status_serialize_and_skip_empty() {
-        for (status, expected) in [
-            (PredicateStatus::Holds, "holds"),
-            (PredicateStatus::Violated, "violated"),
-            (PredicateStatus::Unknown, "unknown"),
-        ] {
-            assert_eq!(status.as_str(), expected);
-            assert_eq!(to_json(&status), serde_json::json!(expected));
-        }
-
+    fn match_types_serialize_and_skip_empty() {
         for (reason, expected) in [
             (MatchReason::Scope, "scope"),
             (MatchReason::Anchor, "anchor"),
             (MatchReason::DeadEnd, "deadEnd"),
-            (MatchReason::Invariant, "invariant"),
-            (MatchReason::Search, "search"),
         ] {
             assert_eq!(reason.as_str(), expected);
             assert_eq!(to_json(&reason), serde_json::json!(expected));
@@ -506,7 +334,6 @@ mod tests {
             title: None,
             text: "avoid X".to_owned(),
             reason: MatchReason::DeadEnd,
-            status: None,
         };
         assert_eq!(
             to_json(&item_min),
@@ -526,17 +353,9 @@ mod tests {
                 kind: MemoryKind::Invariant,
                 title: Some("Symbol exists".to_owned()),
                 text: "keep main".to_owned(),
-                reason: MatchReason::Invariant,
-                status: Some(PredicateStatus::Violated),
+                reason: MatchReason::Anchor,
             }],
             omitted: 3,
-            quirks: vec![QuirkItem {
-                id: "Q-0123abcd".to_owned(),
-                text: "quote globs".to_owned(),
-                tags: vec![],
-                added_at: "2026-11-30T20:00:00Z".to_owned(),
-            }],
-            quirks_error: Some("unreadable".to_owned()),
         };
         assert_eq!(
             to_json(&data_full),
@@ -547,22 +366,15 @@ mod tests {
                     "kind": "invariant",
                     "title": "Symbol exists",
                     "text": "keep main",
-                    "reason": "invariant",
-                    "status": "violated"
+                    "reason": "anchor"
                 }],
-                "omitted": 3,
-                "quirks": [{
-                    "id": "Q-0123abcd",
-                    "text": "quote globs",
-                    "addedAt": "2026-11-30T20:00:00Z"
-                }],
-                "quirksError": "unreadable"
+                "omitted": 3
             })
         );
     }
 
     #[test]
-    fn impact_capture_quirks_and_commits_skip_empty_fields() {
+    fn impact_skips_empty_fields() {
         assert_eq!(to_json(&ImpactData::default()), serde_json::json!({}));
 
         let safe_impact = ImpactItem::basic("src/lib.rs".to_owned(), None, None, vec![], false);
@@ -592,145 +404,6 @@ mod tests {
                     "unsafeName": true
                 }],
                 "unknown": ["README.md"]
-            })
-        );
-
-        let capture_empty = CaptureData {
-            head: "0".repeat(64),
-            created: vec![],
-            existing: vec![],
-        };
-        assert_eq!(
-            to_json(&capture_empty),
-            serde_json::json!({ "head": "0".repeat(64) })
-        );
-
-        assert_eq!(to_json(&QuirkListData::default()), serde_json::json!({}));
-        let quirk_no_tags = QuirkItem {
-            id: "Q-deadbeef".to_owned(),
-            text: "use rg with path".to_owned(),
-            tags: vec![],
-            added_at: "2026-11-30T20:00:00Z".to_owned(),
-        };
-        let quirk_json = to_json(&quirk_no_tags);
-        assert_eq!(
-            quirk_json,
-            serde_json::json!({
-                "id": "Q-deadbeef",
-                "text": "use rg with path",
-                "addedAt": "2026-11-30T20:00:00Z"
-            })
-        );
-        let parsed_quirk: QuirkItem = serde_json::from_value(quirk_json).unwrap();
-        assert_eq!(parsed_quirk, quirk_no_tags);
-
-        let commit_min = CommitFactItem {
-            id: "0123456789ab".to_owned(),
-            summary: "init".to_owned(),
-            time: "2026-11-30T20:00:00Z".to_owned(),
-            paths: vec![],
-            truncated: false,
-        };
-        assert_eq!(
-            to_json(&commit_min),
-            serde_json::json!({
-                "id": "0123456789ab",
-                "summary": "init",
-                "time": "2026-11-30T20:00:00Z"
-            })
-        );
-    }
-
-    #[test]
-    fn task_brief_skips_empty_fields() {
-        assert!(TaskBriefTest::default().is_empty());
-        assert!(TaskBriefOmitted::default().is_empty());
-
-        let task_min = TaskBriefData {
-            task: "find parser".to_owned(),
-            relaxed: false,
-            symbols: vec![],
-            memories: vec![],
-            test: None,
-            commits: vec![],
-            quirks: vec![],
-            quirks_error: None,
-            omitted: TaskBriefOmitted::default(),
-        };
-        assert_eq!(
-            to_json(&task_min),
-            serde_json::json!({ "task": "find parser" })
-        );
-
-        let task_omitted = TaskBriefData {
-            task: "find parser".to_owned(),
-            relaxed: false,
-            symbols: vec![],
-            memories: vec![],
-            test: Some(TaskBriefTest {
-                name: Some("test_parse".to_owned()),
-                path: Some("tests/parse.rs".to_owned()),
-                line: Some(10),
-                commands: vec!["cargo test --test parse".to_owned()],
-            }),
-            commits: vec![],
-            quirks: vec![],
-            quirks_error: None,
-            omitted: TaskBriefOmitted {
-                bodies: true,
-                graph: false,
-                memories: 2,
-                symbols: 0,
-            },
-        };
-        assert!(!task_omitted.test.as_ref().unwrap().is_empty());
-        assert_eq!(
-            to_json(&task_omitted),
-            serde_json::json!({
-                "task": "find parser",
-                "test": {
-                    "name": "test_parse",
-                    "path": "tests/parse.rs",
-                    "line": 10,
-                    "commands": ["cargo test --test parse"]
-                },
-                "omitted": {
-                    "bodies": true,
-                    "memories": 2
-                }
-            })
-        );
-    }
-
-    #[test]
-    fn dirty_brief_skips_empty_fields() {
-        let dirty_file_min = DirtyFileItem {
-            path: "src/main.rs".to_owned(),
-            memories: vec![],
-            symbols: vec![],
-        };
-        assert_eq!(
-            to_json(&dirty_file_min),
-            serde_json::json!({ "path": "src/main.rs" })
-        );
-
-        let clean_brief = DirtyBriefData {
-            clean: true,
-            hint: Some(r#"engram brief "<task>" or engram brief --story <ID>"#.to_owned()),
-            branch: None,
-            modified: vec![],
-            deleted: vec![],
-            untracked: vec![],
-            files: vec![],
-            latest_handoff: None,
-            quirks: vec![],
-            quirks_error: None,
-        };
-        assert_eq!(
-            to_json(&clean_brief),
-            serde_json::json!({
-                "clean": true,
-                "hint": "engram brief \"<task>\" or engram brief --story <ID>"
             })
         );
     }

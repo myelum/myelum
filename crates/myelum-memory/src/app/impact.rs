@@ -211,7 +211,7 @@ mod tests {
         serde_json::from_str(&res.json_with_lf).unwrap()
     }
 
-    fn seed_four_symbol_predicates(paths: &crate::store::ProjectPaths) -> String {
+    fn seed_four_invariants(paths: &crate::store::ProjectPaths) -> String {
         let (project_id, _head, _created) = LedgerStore::init_or_register_root(paths, T0).unwrap();
         let mut writer =
             AppDispatcher::open(paths.clone(), Capabilities::full(), Arc::new(FixedClock)).unwrap();
@@ -224,11 +224,7 @@ mod tests {
                     "id": format!("INV-SYM-{idx}"),
                     "kind": "invariant",
                     "text": format!("{sym} must remain exported in src/core.rs"),
-                    "predicate": {
-                        "type": "symbol_exists",
-                        "path": "src/core.rs",
-                        "symbol": sym
-                    }
+                    "scopePaths": ["src/core.rs"]
                 })
             })
             .collect();
@@ -239,7 +235,7 @@ mod tests {
             &json!({
                 "expectHead": head,
                 "requestId": "18000000-0000-4000-8000-000000000001",
-                "message": "seed four symbol predicates",
+                "message": "seed four invariants",
                 "changes": changes,
             }),
         );
@@ -247,7 +243,7 @@ mod tests {
     }
 
     #[test]
-    fn impact_blast_shares_single_deadline_across_cache_and_multiple_symbol_predicates() {
+    fn impact_blast_shares_single_deadline_across_contended_cache_and_memories() {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().join("repo");
         fs::create_dir_all(root.join("src")).unwrap();
@@ -263,7 +259,7 @@ mod tests {
             compute_root_id(&canonical),
             canonical,
         );
-        let project_id = seed_four_symbol_predicates(&paths);
+        let project_id = seed_four_invariants(&paths);
         drop(
             WorktreeCache::open_or_rebuild_quiesced(&paths.cache_db, &project_id, &paths.root_id)
                 .unwrap(),
@@ -299,21 +295,15 @@ mod tests {
         );
         let item = &resp["data"]["items"][0];
         assert_eq!(item["cacheStatus"], "stale", "{item}");
-        // Single 50 ms budget shared across collect_cache_blast + all 4 symbol predicates
-        // (without deadline propagation, 1 + 4 waits would take >= 200 ms).
         assert!(
             elapsed < Duration::from_millis(120),
-            "impact --blast restarted close-lock waits across symbol predicates (took {elapsed:?})"
+            "impact --blast exceeded single deadline window (took {elapsed:?})"
         );
         let memories = item["memories"].as_array().unwrap();
         assert_eq!(
             memories.len(),
             4,
-            "expected 4 symbol-predicate memories: {item}"
-        );
-        assert!(
-            memories.iter().all(|m| m["status"] == "unknown"),
-            "post-deadline symbol predicates must short-circuit to unknown: {memories:?}"
+            "expected 4 scoped invariant memories: {item}"
         );
     }
 
@@ -330,7 +320,7 @@ mod tests {
             compute_root_id(&canonical),
             canonical,
         );
-        let _ = seed_four_symbol_predicates(&paths);
+        let _ = seed_four_invariants(&paths);
 
         let close_lock_path = {
             let mut os = paths.ledger_db.as_os_str().to_os_string();

@@ -179,11 +179,7 @@ fn seed_memories(root: &Path, data: &Path, head: &str) {
             "kind": "invariant",
             "title": "compute_score symbol must exist",
             "text": "compute_score must remain exported in src/core.rs",
-            "predicate": {
-                "type": "symbol_exists",
-                "path": "src/core.rs",
-                "symbol": "compute_score"
-            }
+            "scopePaths": ["src/core.rs"]
         }
     ]);
     let (resp, code) = run_json(

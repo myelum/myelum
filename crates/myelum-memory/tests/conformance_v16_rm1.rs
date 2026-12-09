@@ -1,5 +1,5 @@
 //! Engram v1.6 RM1 conformance: `engram remember` accepts `--session`, `--outcome`,
-//! `--anchor` and `--predicate`, and `span_for` reports a parse error on a syntax-error file.
+//! and `--anchor`, and `span_for` reports a parse error on a syntax-error file.
 
 #![allow(
     clippy::unwrap_used,
@@ -8,20 +8,15 @@
     reason = "end-to-end CLI conformance tests"
 )]
 
-use std::cell::Cell;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::Arc;
 
 use rusqlite::Connection;
-use serde_json::{Value, json};
+use serde_json::Value;
 use tempfile::TempDir;
 
-use engram::app::{AppDispatcher, Capabilities, Clock};
-use engram::contract::{
-    ErrorCode, Predicate, PredicateKind, VerificationStatus, decode_and_validate_request,
-};
+use engram::contract::{ErrorCode, VerificationStatus};
 use engram::source::SourceEngine;
 use engram::source::git::{BlobHashAlg, hash_working_blob};
 use engram::source::span::span_hash;
@@ -37,19 +32,11 @@ const EXTRA: &str = "pub const EXTRA: u32 = 1;\n";
 const BAD: &str = "pub fn broken( {\n";
 const NOW: i64 = 1_795_700_000;
 
-struct TestClock;
-impl Clock for TestClock {
-    fn now_utc_secs(&self) -> i64 {
-        NOW
-    }
-}
-
 struct Project {
     _tmp: TempDir,
     root: PathBuf,
     data: PathBuf,
     paths: ProjectPaths,
-    requests: Cell<u32>,
 }
 
 impl Project {
@@ -73,7 +60,6 @@ impl Project {
             root,
             data,
             paths,
-            requests: Cell::new(0),
         };
         project.ok(&["init"]);
         project
@@ -112,23 +98,6 @@ impl Project {
         self.cli(&args, env)
     }
 
-    fn set_setting(&self, key: &str, value: &str) {
-        let mut app = AppDispatcher::open(
-            self.paths.clone(),
-            Capabilities::operator(),
-            Arc::new(TestClock),
-        )
-        .unwrap();
-        self.requests.set(self.requests.get() + 1);
-        let request_id = format!("a1000000-0000-4000-8000-{:012}", self.requests.get());
-        let req = json!({"v": 1, "op": "settings_set", "args": {
-            "requestId": request_id, "key": key, "value": value
-        }});
-        let req = decode_and_validate_request(&serde_json::to_vec(&req).unwrap()).unwrap();
-        let res = app.dispatch(req);
-        assert_eq!(res.exit_code, 0, "{}", res.json_with_lf);
-    }
-
     fn find(&self, id: &str) -> Option<StoredMemoryRev> {
         let conn = Connection::open(&self.paths.ledger_db).unwrap();
         let head = load_head_snapshot_tx(&conn).unwrap();
@@ -155,11 +124,10 @@ fn assert_invalid(result: &(Value, i32)) -> String {
 }
 
 #[test]
-fn v16_remember_outcome_anchor_predicate_session() {
+fn v16_remember_outcome_anchor_and_session() {
     let proj = Project::init(&[("src/uniq.rs", UNIQ), ("src/extra.rs", EXTRA)]);
 
-    // The anchor is the primary evidence with a span; --evidence becomes extra; session and
-    // predicate are stored on the invariant.
+    // The anchor is the primary evidence with a span; --evidence becomes extra; session is stored.
     proj.ok(&[
         "remember",
         "--kind",
@@ -174,23 +142,12 @@ fn v16_remember_outcome_anchor_predicate_session() {
         "sess-1",
         "--anchor",
         "src/uniq.rs#solo_fn",
-        "--predicate",
-        "symbol_exists:src/uniq.rs#solo_fn",
         "--evidence",
         "src/extra.rs:1-1",
     ]);
 
     let m = proj.current("INV-RM1");
     assert_eq!(m.session.as_deref(), Some("sess-1"));
-    assert_eq!(
-        m.predicate,
-        Some(Predicate {
-            kind: PredicateKind::SymbolExists,
-            path: "src/uniq.rs".to_owned(),
-            symbol: Some("solo_fn".to_owned()),
-            literal: None,
-        })
-    );
     assert_eq!(m.verification_status, VerificationStatus::Verified);
     let ev = m.evidence.expect("anchor must become primary evidence");
     assert_eq!(ev.path, "src/uniq.rs");
@@ -265,7 +222,6 @@ fn v16_remember_outcome_needs_id_and_rejects_put_flags() {
         &["--tags", "a"],
         &["--evidence", "src/uniq.rs:1-1"],
         &["--anchor", "src/uniq.rs#solo_fn"],
-        &["--predicate", "path_exists:src/uniq.rs"],
         &["--session", "flag-sess"],
     ] {
         let args: Vec<&str> = outcome.iter().chain(flags).copied().collect();
@@ -330,79 +286,6 @@ fn v16_remember_anchor_leaves_seven_evidence_slots() {
     assert_eq!(proj.current("F-SEVEN").extra_evidence.len(), 7);
     assert_invalid(&with_evidence("F-EIGHT", 8));
     assert!(proj.find("F-EIGHT").is_none());
-}
-
-#[test]
-fn v16_remember_predicate_forms() {
-    let proj = Project::init(&[("src/uniq.rs", UNIQ)]);
-    let invariant = |id: &str, predicate: &str| {
-        proj.cli(
-            &[
-                "remember",
-                "--kind",
-                "invariant",
-                "--id",
-                id,
-                "--title",
-                "T",
-                "--text",
-                "X",
-                "--predicate",
-                predicate,
-            ],
-            &[],
-        )
-    };
-
-    // The literal keeps every `=` after the first one.
-    let (value, code) = invariant("INV-LIT", "literal_absent:src/uniq.rs=a=b");
-    assert_eq!(code, 0, "{value}");
-    let predicate = proj.current("INV-LIT").predicate.unwrap();
-    assert_eq!(predicate.kind, PredicateKind::LiteralAbsent);
-    assert_eq!(predicate.path, "src/uniq.rs");
-    assert_eq!(predicate.literal.as_deref(), Some("a=b"));
-    let (value, code) = invariant("INV-PATH", "path_exists:src/uniq.rs");
-    assert_eq!(code, 0, "{value}");
-
-    for bad in [
-        "path_exists",
-        "nope:src/uniq.rs",
-        "symbol_exists:src/uniq.rs",
-        "path_exists:src/uniq.rs#solo_fn",
-        "literal_absent:src/uniq.rs",
-    ] {
-        assert_invalid(&invariant("INV-BAD", bad));
-    }
-    assert!(proj.find("INV-BAD").is_none());
-}
-
-#[test]
-fn v16_remember_pin_hint_only_for_owner_pin_policy() {
-    let proj = Project::init(&[]);
-    let (value, code) = proj.put("F-OLD", &[], &[]);
-    assert_eq!(code, 0, "{value}");
-
-    // Another permission refusal on a `--pin` put must not blame the pin policy.
-    proj.set_setting("agentWrites", "provisional");
-    let refused = proj.put("F-OLD", &["--pin"], &[]);
-    assert_error(&refused, ErrorCode::PermissionDenied, "permission_denied");
-    assert_eq!(
-        refused.0["error"]["details"]["hint"],
-        Value::Null,
-        "{}",
-        refused.0
-    );
-
-    proj.set_setting("agentWrites", "legacy");
-    proj.set_setting("pinPolicy", "owner");
-    let refused = proj.put("F-PIN", &["--pin"], &[]);
-    assert_error(&refused, ErrorCode::PermissionDenied, "permission_denied");
-    assert_eq!(
-        refused.0["error"]["details"]["hint"],
-        "pins need the owner: rerun without --pin, then the owner runs engram admin pin F-PIN",
-        "{}",
-        refused.0
-    );
 }
 
 #[test]

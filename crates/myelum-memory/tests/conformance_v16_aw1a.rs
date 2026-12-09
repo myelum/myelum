@@ -1,5 +1,5 @@
 //! Conformance tests for AW1a: boot rows expose title/pinned/origin/verificationStatus,
-//! global boot omits scoped pins (`scopedOmitted`), story and epic boots keep 1.5 demotion.
+//! and global boot omits scoped pins (`scopedOmitted`).
 
 #![allow(
     clippy::unwrap_used,
@@ -176,9 +176,6 @@ fn v16_scoped_pins_not_in_global_boot() {
     proj.commit(
         "16000000-0000-4000-8000-0000000000a2",
         json!([
-            {"type": "ticket.put", "id": "E-AW1A", "kind": "epic", "title": "AW1a epic"},
-            {"type": "ticket.put", "id": "S-AW1A", "kind": "story", "epic": "E-AW1A",
-             "title": "AW1a story", "status": "todo", "priority": 2},
             {"type": "memory.put", "id": "INV-GLOBAL", "kind": "invariant",
              "pinned": true, "text": "aw1a global pin."},
             {"type": "memory.put", "id": "DEC-SCOPED", "kind": "decision",
@@ -203,22 +200,4 @@ fn v16_scoped_pins_not_in_global_boot() {
     assert!(ids.contains(&"FND-SCOPED-PLAIN"), "{global}");
     assert!(!ids.contains(&"DEC-SCOPED"), "{global}");
     assert_eq!(hot_row(&global, "INV-GLOBAL")["pinned"], true);
-
-    // Story boot keeps 1.5 behaviour: the scoped pin is demoted to an ordinary row.
-    let story = proj.boot(json!({"story": "S-AW1A"}));
-    assert!(story.get("scopedOmitted").is_none(), "{story}");
-    let demoted = hot_row(&story, "DEC-SCOPED");
-    assert_eq!(sorted_keys(demoted), ["heat", "id", "kind", "text"]);
-    assert_eq!(
-        demoted["heat"], 950,
-        "fresh decision heat, not PIN_HEAT: {demoted}"
-    );
-    assert_eq!(hot_row(&story, "INV-GLOBAL")["pinned"], true);
-
-    // Epic boot keeps 1.5 behaviour as well.
-    let epic = proj.boot(json!({"epic": "E-AW1A"}));
-    assert!(epic.get("scopedOmitted").is_none(), "{epic}");
-    let demoted = hot_row(&epic, "DEC-SCOPED");
-    assert_eq!(sorted_keys(demoted), ["heat", "id", "kind", "text"]);
-    assert_eq!(demoted["heat"], 950);
 }

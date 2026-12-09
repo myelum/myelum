@@ -215,12 +215,6 @@ fn v16_recall_relaxed_retry_single_word_matches_path_parts() {
     let data = recall(&mut app, "total");
     assert_eq!(names(&data), ["total"], "{data}");
     assert!(data.get("relaxed").is_none(), "{data}");
-    // The task brief calls path-only hits loose.
-    let req = json!({"v": 1, "op": "brief", "args": { "task": "cart" }});
-    let (brief, rc) = run_json(&mut app, req);
-    assert_eq!(rc, 0, "{brief}");
-    assert_eq!(brief["data"]["relaxed"], json!(true), "{brief}");
-    assert!(brief["data"]["symbols"][0]["name"].is_string(), "{brief}");
 }
 
 #[test]
@@ -265,32 +259,6 @@ fn v16_recall_single_word_keeps_the_literal_cursor() {
     assert_eq!(data["items"], json!([]), "{data}");
     assert!(data["nextCursor"].is_string(), "{data}");
     assert!(data.get("relaxed").is_none(), "{data}");
-}
-
-#[test]
-fn v16_task_brief_multi_word_finds_symbol_and_memory() {
-    let (_tmp, mut app) = setup_indexed(CART);
-    let head = app.head_hash().unwrap();
-    let (resp, rc) = run_json(
-        &mut app,
-        json!({"v": 1, "op": "commit", "args": {
-            "expectHead": head,
-            "requestId": "16000000-0000-4000-8000-0000000000f2",
-            "message": "seed",
-            "changes": [{"type": "memory.put", "id": "D-ROUND", "kind": "decision",
-                         "text": "rounding goes down"}]
-        }}),
-    );
-    assert_eq!(rc, 0, "{resp}");
-
-    let (resp, rc) = run_json(
-        &mut app,
-        json!({"v": 1, "op": "brief", "args": { "task": "fix discounted rounding" }}),
-    );
-    assert_eq!(rc, 0, "{resp}");
-    let data = &resp["data"];
-    assert_eq!(data["symbols"][0]["name"], json!("discounted"), "{resp}");
-    assert_eq!(data["memories"][0]["id"], json!("D-ROUND"), "{resp}");
 }
 
 #[test]

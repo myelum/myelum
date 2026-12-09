@@ -6,8 +6,8 @@ use crate::contract::json::{
     CanonicalValue, StrictJsonError, canonical_to_serde_value, parse_strict_json,
 };
 use crate::contract::requests::{
-    BootArgs, BriefArgs, DecayArgs, IndexArgs, InspectArgs, MemorySearchArgs, OperationV1,
-    OutlineArgs, ReadyArgs, RecallArgs, RequestBudget, RequestV1, ResumeArgs,
+    BootArgs, DecayArgs, IndexArgs, InspectArgs, MemorySearchArgs, OperationV1, OutlineArgs,
+    RecallArgs, RequestBudget, RequestV1,
 };
 use crate::contract::types::{
     DEFAULT_OUTLINE_LIMIT, DomainError, ErrorCode, WIRE_VERSION, limits, parse_utc_timestamp,
@@ -15,8 +15,7 @@ use crate::contract::types::{
     validate_sha256_hex, validate_text,
 };
 use crate::contract::validate_ops::{
-    validate_activity, validate_claim, validate_claims, validate_commit, validate_diff,
-    validate_heartbeat, validate_history, validate_inspect, validate_release, validate_rollback,
+    validate_commit, validate_diff, validate_history, validate_inspect, validate_rollback,
 };
 use crate::contract::validate_v11::{validate_handoff, validate_handoff_save};
 
@@ -167,12 +166,6 @@ fn validate_commit_nested_shapes(
 ) -> Result<(), DomainError> {
     let is_obj_or_null =
         |v: &CanonicalValue| matches!(v, CanonicalValue::Object(_) | CanonicalValue::Null);
-    if map.get("releaseClaim").is_some_and(|v| !is_obj_or_null(v)) {
-        return Err(DomainError::new(
-            ErrorCode::InvalidInput,
-            "releaseClaim must be an object",
-        ));
-    }
     if let Some(CanonicalValue::Array(items)) = map.get("changes") {
         for item in items {
             let CanonicalValue::Object(cm) = item else {
@@ -215,7 +208,6 @@ pub fn validate_request(mut req: RequestV1) -> Result<RequestV1, DomainError> {
         OperationV1::Boot(a) => validate_boot(a)?,
         OperationV1::MemorySearch(a) => validate_memory_search(a)?,
         OperationV1::Decay(a) => validate_decay(a)?,
-        OperationV1::Ready(a) => validate_ready(a)?,
         OperationV1::Recall(a) => validate_recall(a)?,
         OperationV1::Outline(a) => validate_outline(a)?,
         OperationV1::Index(a) => validate_index(a)?,
@@ -223,84 +215,14 @@ pub fn validate_request(mut req: RequestV1) -> Result<RequestV1, DomainError> {
         OperationV1::Rollback(a) => validate_rollback(a)?,
         OperationV1::History(a) => validate_history(a)?,
         OperationV1::Diff(a) => validate_diff(a)?,
-        OperationV1::Claim(a) => validate_claim(a)?,
-        OperationV1::Heartbeat(a) => validate_heartbeat(a)?,
-        OperationV1::Release(a) => validate_release(a)?,
-        OperationV1::Claims(a) => validate_claims(a)?,
-        OperationV1::Activity(a) => validate_activity(a)?,
         OperationV1::Inspect(a) => validate_inspect(a)?,
         OperationV1::Handoff(a) => validate_handoff(a)?,
         OperationV1::HandoffSave(a) => validate_handoff_save(a)?,
-        OperationV1::Resume(a) => validate_resume(a)?,
-        OperationV1::Brief(a) => validate_brief(a)?,
-        OperationV1::Settings(a) => a.validate()?,
-        OperationV1::SettingsSet(a) => {
-            let _ = a.validate()?;
-        }
-        OperationV1::Review(a) => a.validate()?,
         OperationV1::HandoffResolve(a) => a.validate()?,
         OperationV1::Match(a) => a.validate()?,
         OperationV1::Impact(a) => a.validate()?,
-        OperationV1::Capture(a) => a.validate()?,
-        OperationV1::QuirkList(a) => a.validate()?,
-        OperationV1::QuirkAdd(a) => a.validate()?,
-        OperationV1::QuirkRemove(a) => a.validate()?,
-        OperationV1::PruneClaims(a) => a.validate()?,
     }
     Ok(req)
-}
-
-fn validate_resume(a: &ResumeArgs) -> Result<(), DomainError> {
-    validate_logical_id(&a.story, "story")?;
-    if let Some(s) = &a.snapshot {
-        validate_sha256_hex(s, "snapshot")?;
-    }
-    if let Some(t) = &a.as_of {
-        parse_utc_timestamp(t, "asOf")?;
-    }
-    Ok(())
-}
-
-fn validate_brief(a: &BriefArgs) -> Result<(), DomainError> {
-    let invalid = |msg: &str| Err(DomainError::new(ErrorCode::InvalidInput, msg));
-    if a.commits && a.task.is_none() {
-        return invalid("brief commits applies only to a task");
-    }
-    match (&a.story, &a.task) {
-        (Some(story), None) => {
-            validate_logical_id(story, "story")?;
-            if a.body {
-                return invalid("brief body applies only to a task");
-            }
-        }
-        (None, Some(task)) => {
-            validate_text(task, "task", limits::QUERY, false, false)?;
-            if a.snapshot.is_some() || a.as_of.is_some() || a.markdown {
-                return invalid(
-                    "a task brief reads the live worktree; snapshot, asOf and markdown do not apply",
-                );
-            }
-        }
-        // Neither: the dirty-tree brief.
-        (None, None) => {
-            if a.body {
-                return invalid("brief body applies only to a task");
-            }
-            if a.snapshot.is_some() || a.as_of.is_some() || a.markdown {
-                return invalid(
-                    "a brief without story or task reads the live worktree; snapshot, asOf and markdown do not apply",
-                );
-            }
-        }
-        (Some(_), Some(_)) => return invalid("brief takes at most one of story and task"),
-    }
-    if let Some(s) = &a.snapshot {
-        validate_sha256_hex(s, "snapshot")?;
-    }
-    if let Some(t) = &a.as_of {
-        parse_utc_timestamp(t, "asOf")?;
-    }
-    Ok(())
 }
 
 fn validate_boot(a: &BootArgs) -> Result<(), DomainError> {
@@ -309,18 +231,6 @@ fn validate_boot(a: &BootArgs) -> Result<(), DomainError> {
     }
     if let Some(t) = &a.as_of {
         parse_utc_timestamp(t, "asOf")?;
-    }
-    if a.story.is_some() && a.epic.is_some() {
-        return Err(DomainError::new(
-            ErrorCode::InvalidInput,
-            "boot story and epic filters are mutually exclusive",
-        ));
-    }
-    if let Some(id) = &a.story {
-        validate_logical_id(id, "story")?;
-    }
-    if let Some(id) = &a.epic {
-        validate_logical_id(id, "epic")?;
     }
     Ok(())
 }
@@ -351,25 +261,6 @@ fn validate_decay(a: &DecayArgs) -> Result<(), DomainError> {
     Ok(())
 }
 
-fn validate_ready(a: &ReadyArgs) -> Result<(), DomainError> {
-    if let Some(s) = &a.snapshot {
-        validate_sha256_hex(s, "snapshot")?;
-    }
-    if let Some(e) = &a.epic {
-        validate_logical_id(e, "epic")?;
-    }
-    if let Some(d) = a.depth
-        && d > 2
-    {
-        return Err(DomainError::new(
-            ErrorCode::InvalidInput,
-            "ready depth must be in 0..=2",
-        ));
-    }
-    validate_limit(a.limit)?;
-    Ok(())
-}
-
 fn validate_recall(a: &mut RecallArgs) -> Result<(), DomainError> {
     validate_text(&a.query, "query", limits::QUERY, false, false)?;
     if let Some(p) = &mut a.path {
@@ -380,15 +271,6 @@ fn validate_recall(a: &mut RecallArgs) -> Result<(), DomainError> {
             *p = trimmed.to_owned();
         }
         validate_relative_path(p, "path")?;
-    }
-    if let Some(story) = &a.story {
-        validate_logical_id(story, "story")?;
-        if a.cursor.is_some() {
-            return Err(DomainError::new(
-                ErrorCode::InvalidInput,
-                "recall with story does not take a cursor",
-            ));
-        }
     }
     validate_limit(a.limit)?;
     Ok(())
@@ -423,7 +305,7 @@ mod tests {
         let req = decode_and_validate_request(ok).unwrap();
         assert_eq!(req.op.op_name(), "boot");
 
-        let dup = br#"{"v":1,"op":"boot","args":{"story":"S1","story":"S2"}}"#;
+        let dup = br#"{"v":1,"op":"boot","args":{"asOf":"2026-11-26T12:00:00Z","asOf":"2026-11-27T12:00:00Z"}}"#;
         assert_eq!(
             decode_and_validate_request(dup).unwrap_err().code,
             ErrorCode::InvalidInput
@@ -432,12 +314,6 @@ mod tests {
         let extra = br#"{"v":1,"op":"boot","args":{"bogus":1}}"#;
         assert_eq!(
             decode_and_validate_request(extra).unwrap_err().code,
-            ErrorCode::InvalidInput
-        );
-
-        let mutex = br#"{"v":1,"op":"boot","args":{"story":"S1","epic":"E1"}}"#;
-        assert_eq!(
-            decode_and_validate_request(mutex).unwrap_err().code,
             ErrorCode::InvalidInput
         );
     }

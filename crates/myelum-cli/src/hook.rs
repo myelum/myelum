@@ -14,9 +14,9 @@ use engram::transport::cli_ops::auto_checkpoint_until;
 use serde_json::{Value, json};
 
 use crate::dispatch::RuntimeContext;
-use crate::hook_lease::{env_non_empty, handle_lifecycle_lease};
 use crate::hook_match::{is_valid_session_id, run_match_hook};
 use crate::hook_preflight::run_hook_preflight;
+use crate::hook_state::env_non_empty;
 
 const MAX_STDIN_BYTES: u64 = 16 * 1024 * 1024;
 const AUTO_CHECKPOINT_DEADLINE: Duration = Duration::from_millis(1000);
@@ -54,8 +54,6 @@ impl HookEvent {
 pub(super) struct HookInput {
     pub session_id: String,
     pub cwd: String,
-    pub model: String,
-    pub turn_id: String,
     pub file_path: String,
     #[cfg_attr(not(feature = "reflex"), allow(dead_code))]
     pub prompt: String,
@@ -84,32 +82,18 @@ pub fn run(subargs: &[OsString], ctx: &RuntimeContext) -> ExitCode {
         return emit_empty();
     };
 
-    let story = env_non_empty("ENGRAM_STORY");
     match event {
         HookEvent::SessionStart
         | HookEvent::PreToolUse
         | HookEvent::UserPromptSubmit
         | HookEvent::Stop
-        | HookEvent::StopFailure => {
-            if let Some(ref st) = story {
-                handle_lifecycle_lease(event, &input, st);
-            }
-            emit_empty()
-        }
-        HookEvent::PostToolUse => {
-            if let Some(ref st) = story {
-                handle_lifecycle_lease(event, &input, st);
-            }
-            match run_match_hook(&input) {
-                Some(text) => emit_additional_context("PostToolUse", &text),
-                None => emit_empty(),
-            }
-        }
+        | HookEvent::StopFailure => emit_empty(),
+        HookEvent::PostToolUse => match run_match_hook(&input) {
+            Some(text) => emit_additional_context("PostToolUse", &text),
+            None => emit_empty(),
+        },
         HookEvent::SessionEnd => {
-            if let Some(ref st) = story {
-                handle_lifecycle_lease(event, &input, st);
-            }
-            run_auto_checkpoint(&input, story);
+            run_auto_checkpoint(&input, env_non_empty("ENGRAM_STORY"));
             emit_empty()
         }
         HookEvent::Match => match run_match_hook(&input) {
@@ -156,10 +140,6 @@ fn parse_hook_input(raw: &[u8]) -> Option<HookInput> {
         .or_else(|| env_non_empty("ENGRAM_SESSION"))
         .unwrap_or_default();
     let cwd = plain_str(val.get("cwd")).unwrap_or_default();
-    let model = plain_str(val.get("model"))
-        .or_else(|| env_non_empty("ENGRAM_MODEL"))
-        .unwrap_or_else(|| "unknown".to_owned());
-    let turn_id = plain_str(val.get("turn_id")).unwrap_or_default();
     let file_path = plain_str(val.pointer("/tool_input/file_path"))
         .or_else(|| plain_str(val.pointer("/tool_input/path")))
         .or_else(|| plain_str(val.get("file_path")))
@@ -176,8 +156,6 @@ fn parse_hook_input(raw: &[u8]) -> Option<HookInput> {
     Some(HookInput {
         session_id,
         cwd,
-        model,
-        turn_id,
         file_path,
         prompt,
         prompt_has_secret,

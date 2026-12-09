@@ -1,5 +1,5 @@
-//! Conformance tests for AW6a: applying `memory.outcome` and `memory.promote`, the provisional
-//! promotion gate, the owner pin policy, and a failed write leaving no residue.
+//! Conformance tests for AW6a: applying `memory.outcome` and `memory.promote`, and a failed
+//! write leaving no residue.
 
 #![allow(
     clippy::unwrap_used,
@@ -124,26 +124,10 @@ impl Project {
         resp
     }
 
-    fn rollback(&self, app: &mut AppDispatcher, target: &str) -> Value {
-        let request = json!({"v": 1, "op": "rollback", "args": {
-            "expectHead": app.head_hash().unwrap(), "requestId": self.request_id(),
-            "target": target
-        }});
-        dispatch(app, &request)
-    }
-
     fn assert_check_ok(&self) {
         let root = self.tmp.path().join("proj");
         let check = run_cli(&root, &self.tmp.path().join("data"), &["check"]);
         assert_eq!(check["data"]["integrity"], "ok");
-    }
-
-    fn set_policy(&self, key: &str, value: &str) {
-        let request = json!({"v": 1, "op": "settings_set", "args": {
-            "requestId": self.request_id(), "key": key, "value": value
-        }});
-        let resp = dispatch(&mut self.owner(), &request);
-        assert!(resp.get("error").is_none(), "{resp}");
     }
 
     fn sql(&self) -> Connection {
@@ -343,60 +327,6 @@ fn v16_promote_keeps_put_rules() {
     assert!(!proj.current("DE-EV").draft && !proj.current("DE-EXTRA").draft);
     assert_eq!(proj.current("DE-LIVE").rev, live, "non-draft keeps expiry");
     proj.assert_check_ok();
-}
-
-#[test]
-fn v16_provisional_promote_needs_operator() {
-    let proj = Project::init();
-    let mut agent = proj.agent();
-    proj.commit_ok(&mut agent, &[draft("DEC-D"), put("DEC-A")]);
-    proj.set_policy("agentWrites", "provisional");
-
-    let before = proj.dump();
-    // The second case guards against checking only HEAD: the draft is created in the same commit.
-    for changes in [
-        vec![promote("DEC-D")],
-        vec![draft("DEC-N"), promote("DEC-N")],
-        vec![promote("DEC-A")],
-        vec![promote("DEC-NEVER")],
-        vec![outcome("DEC-A", "used"), promote("DEC-D")],
-    ] {
-        proj.assert_rejected(&mut agent, &changes, "permission_denied");
-    }
-    assert_eq!(proj.dump(), before, "denials must write nothing");
-
-    proj.commit_ok(&mut proj.owner(), &[promote("DEC-D")]);
-    assert!(!proj.current("DEC-D").draft);
-}
-
-#[test]
-fn v16_outcome_and_promote_never_move_pins() {
-    let proj = Project::init();
-    let mut agent = proj.agent();
-    let mut pinned = put("INV-PIN");
-    pinned["pinned"] = json!(true);
-    proj.commit_ok(&mut agent, &[pinned, draft("DEC-D")]);
-    proj.set_policy("pinPolicy", "owner");
-    let clean = agent.head_hash().unwrap();
-
-    proj.commit_ok(
-        &mut agent,
-        &[outcome("INV-PIN", "contradicted"), promote("DEC-D")],
-    );
-    assert!(proj.current("INV-PIN").pinned);
-    assert!(!proj.current("DEC-D").pinned);
-
-    // An allowed outcome in front does not open the gate for a pin change behind it.
-    let before = proj.dump();
-    let unpin = json!({"type": "memory.pin", "id": "INV-PIN", "pinned": false});
-    let resp = proj.commit(&mut agent, &[outcome("INV-PIN", "used"), unpin]);
-    assert_code(&resp, "permission_denied");
-    // The outcome changed pinned content, so only the owner rolls back past it (fail closed).
-    assert_code(&proj.rollback(&mut agent, &clean), "permission_denied");
-    assert_eq!(proj.dump(), before);
-    let resp = proj.rollback(&mut proj.owner(), &clean);
-    assert!(resp.get("error").is_none(), "{resp}");
-    assert_eq!(proj.current("INV-PIN").outcomes.contradicted, 0);
 }
 
 #[test]

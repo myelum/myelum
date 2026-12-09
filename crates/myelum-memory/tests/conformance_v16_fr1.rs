@@ -7,11 +7,10 @@
 )]
 
 use std::fs;
-use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use tempfile::TempDir;
 
 mod alias_out;
@@ -108,7 +107,17 @@ fn seeded_project() -> Project {
     git(repo.path(), &["commit", "-m", "initial"]);
     let project = Project { repo, data };
     project.ok_json(&["init"]);
-    seed_ticket(&project);
+    project.ok_json(&[
+        "remember",
+        "--kind",
+        "finding",
+        "--id",
+        "UPD-0",
+        "--title",
+        "Update",
+        "--text",
+        "Memory seeded for positional inspect replay.",
+    ]);
     project.ok_json(&[
         "remember",
         "--kind",
@@ -121,35 +130,6 @@ fn seeded_project() -> Project {
         "The answer is forty two.",
     ]);
     project
-}
-
-/// The fixture replays `inspect UPD-0`, so the temp project must contain that ticket.
-fn seed_ticket(project: &Project) {
-    let head = project.ok_json(&["status"])["data"]["head"]
-        .as_str()
-        .expect("head")
-        .to_owned();
-    let changes = json!([
-        {"type": "ticket.put", "id": "E1", "kind": "epic", "title": "Epic"},
-        {"type": "ticket.put", "id": "UPD-0", "kind": "story", "epic": "E1", "title": "Update",
-         "status": "todo", "priority": 1, "acceptance": "done"}
-    ]);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_engram"))
-        .env("ENGRAM_DATA_DIR", project.data.path().join("engram-data"))
-        .args(["--root", project.root(), "commit", "--expect-head", &head])
-        .args(["--message", "seed"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("engram spawn");
-    child
-        .stdin
-        .take()
-        .expect("stdin")
-        .write_all(changes.to_string().as_bytes())
-        .expect("write changes");
-    let out = child.wait_with_output().expect("commit output");
-    assert!(out.status.success(), "{out:?}");
 }
 
 #[test]
@@ -169,6 +149,9 @@ fn v16_replay_recorded_cli_mistakes() {
             .iter()
             .map(|v| v.as_str().expect("argv string"))
             .collect();
+        if argv.first() == Some(&"stories") {
+            continue;
+        }
         let mut run = p.run(&argv);
         // L2 can report a transient `busy` skip under host load; retry before judging content.
         for _ in 0..4 {
@@ -188,7 +171,10 @@ fn v16_replay_recorded_cli_mistakes() {
         }
         count += 1;
     }
-    assert_eq!(count, 56, "fixture must hold every recorded mistake");
+    assert_eq!(
+        count, 17,
+        "fixture must hold every surviving recorded mistake"
+    );
 }
 
 #[test]
@@ -205,7 +191,7 @@ fn v16_hidden_forms_and_aliases_are_byte_identical() {
         &["recall", "--path", "src/lib.rs", "answer"],
     );
     assert_eq!(recall.code, Some(0), "{recall:?}");
-    // Hidden `--file` alias and the `stories` command alias.
+    // Hidden `--file` alias and positional `inspect`.
     for (legacy, alias) in [
         (
             &["outline", "--path", "src/lib.rs"][..],
@@ -215,9 +201,8 @@ fn v16_hidden_forms_and_aliases_are_byte_identical() {
             &["recall", "--path", "src/lib.rs", "answer"],
             &["recall", "--file", "src/lib.rs", "answer"],
         ),
-        (&["ready"][..], &["stories"]),
         (
-            &["inspect", "--kind", "ticket", "--id", "UPD-0"][..],
+            &["inspect", "--kind", "memory", "--id", "UPD-0"][..],
             &["inspect", "UPD-0"],
         ),
     ] {
@@ -244,39 +229,25 @@ fn v16_hidden_forms_and_aliases_are_byte_identical() {
 }
 
 #[test]
-fn v16_inspect_without_kind_tries_memory_then_ticket() {
+fn v16_inspect_without_kind_defaults_to_memory() {
     let p = seeded_project();
-    // Memory wins when the id exists as a memory.
     let mem = p.assert_same(
         &["inspect", "--kind", "memory", "--id", "M-1"],
         &["inspect", "M-1"],
     );
     assert_eq!(mem.code, Some(0), "{mem:?}");
-    // Both missing: the ticket error carries the combined hint.
     let miss = p.run(&["inspect", "NOPE-9"]);
     assert_eq!(miss.code, Some(2), "{miss:?}");
     assert!(miss.stdout.contains("not_found"), "{miss:?}");
-    assert!(
-        miss.stdout.contains("ticket not found in snapshot"),
-        "{miss:?}"
-    );
-    assert!(
-        miss.stdout.contains("no memory or ticket has this id"),
-        "{miss:?}"
-    );
     // Positional and flag id together are rejected; each alone still works.
     let both = p.run(&["inspect", "UPD-0", "--id", "UPD-0"]);
     assert_eq!(both.code, Some(2), "{both:?}");
     assert!(both.stdout.contains("invalid_input"), "{both:?}");
-    let flag = p.run(&["inspect", "--kind", "ticket", "--id", "UPD-0"]);
+    let flag = p.run(&["inspect", "--kind", "memory", "--id", "UPD-0"]);
     assert_eq!(flag.code, Some(0), "{flag:?}");
-    // Explicit kind keeps its own error without the combined hint.
-    let mem_miss = p.run(&["inspect", "--kind", "memory", "--id", "UPD-0"]);
-    assert_eq!(mem_miss.code, Some(2), "{mem_miss:?}");
-    assert!(
-        !mem_miss.stdout.contains("no memory or ticket"),
-        "{mem_miss:?}"
-    );
+    // The 1.5 `--id <ID>` value name survives the positional form.
+    let help = p.run(&["inspect", "--help"]);
+    assert!(help.stdout.contains("--id <ID>"), "{help:?}");
 }
 
 #[test]
@@ -295,7 +266,7 @@ fn v16_parse_errors_keep_usage_within_bounds() {
     assert!(msg.contains("For more information"), "tail dropped: {msg}");
     // A long echoed value is cut at 1 KiB with an ellipsis; control chars become spaces.
     let long = "x\t".repeat(2048);
-    let run = p.run(&["ready", &long]);
+    let run = p.run(&["boot", &long]);
     assert_eq!(run.code, Some(2), "{run:?}");
     let env: Value = serde_json::from_str(run.stdout.trim()).expect("json");
     let msg = env["error"]["message"].as_str().expect("message");
@@ -309,7 +280,7 @@ fn v16_parse_errors_keep_usage_within_bounds() {
     assert!(!msg.contains('\t'), "control char leaked: {msg}");
     // A secret-looking argument value falls back to the fixed message.
     let secret = format!("-----BEGIN RSA PRIVATE KEY-----{}", "A".repeat(64));
-    let run = p.run(&["--budget", &secret, "ready"]);
+    let run = p.run(&["--budget", &secret, "boot"]);
     assert_eq!(run.code, Some(2), "{run:?}");
     assert!(run.stdout.contains("invalid CLI arguments"), "{run:?}");
     assert!(!run.stdout.contains("BEGIN RSA"), "{run:?}");
@@ -321,7 +292,7 @@ fn v16_parse_error_envelope_fits_argv_budget() {
     let long = "x".repeat(4096);
     // The argv byte budget caps the whole envelope; the clap text is cut, not replaced.
     for budget_arg in [&["--budget-bytes", "512"][..], &["--budget-bytes=512"]] {
-        let args = [budget_arg, &["ready", &long]].concat();
+        let args = [budget_arg, &["boot", &long]].concat();
         let run = p.run(&args);
         assert_eq!(run.code, Some(2), "{args:?}: {run:?}");
         assert!(
@@ -344,12 +315,12 @@ fn v16_parse_error_envelope_fits_argv_budget() {
     );
     assert!(run.stdout.contains("recall needs a query"), "{run:?}");
     // The argv token budget caps the envelope too.
-    let run = p.run(&["--budget", "128", "ready", &long]);
+    let run = p.run(&["--budget", "128", "boot", &long]);
     assert_eq!(run.code, Some(2), "{run:?}");
     let tokens = engram::contract::count_tokens(&run.stdout);
     assert!(tokens <= 128, "envelope {tokens} tokens > 128");
     // An unreadable budget value falls back to the default (shaped text, <= 1 KiB).
-    let run = p.run(&["--budget-bytes", "bogus", "ready", &long]);
+    let run = p.run(&["--budget-bytes", "bogus", "boot", &long]);
     assert_eq!(run.code, Some(2), "{run:?}");
     let env: Value = serde_json::from_str(run.stdout.trim()).expect("json");
     let msg = env["error"]["message"].as_str().expect("message");
@@ -357,69 +328,12 @@ fn v16_parse_error_envelope_fits_argv_budget() {
 }
 
 #[test]
-fn v16_kindless_inspect_story_view_goes_straight_to_ticket() {
-    let p = seeded_project();
-    let run = p.assert_same(
-        &[
-            "inspect", "--kind", "ticket", "--id", "UPD-0", "--view", "story",
-        ],
-        &["inspect", "UPD-0", "--view", "story"],
-    );
-    assert_eq!(run.code, Some(0), "{run:?}");
-    // A missing id under a ticket-only view is not_found, never a view validation error.
-    let miss = p.run(&["inspect", "NOPE-9", "--view", "story"]);
-    assert_eq!(miss.code, Some(2), "{miss:?}");
-    assert!(miss.stdout.contains("not_found"), "{miss:?}");
-    assert!(
-        miss.stdout.contains("ticket not found in snapshot"),
-        "{miss:?}"
-    );
-    // The 1.5 `--id <ID>` value name survives the positional form.
-    let help = p.run(&["inspect", "--help"]);
-    assert!(help.stdout.contains("--id <ID>"), "{help:?}");
-}
-
-#[test]
-fn v16_story_flag_rejects_unsafe_ids_without_echoing_them() {
-    let p = seeded_project();
-    let long = "A".repeat(65);
-    for bad in [
-        "a;echo hi $(id)`x`",
-        "HEX\n1",
-        "HEX\x1b[31m1",
-        "é-1",
-        "HEX 1",
-        long.as_str(),
-    ] {
-        let run = p.run(&["recall", "--story", bad]);
-        assert_eq!(run.code, Some(2), "{bad:?}: {run:?}");
-        assert!(run.stdout.contains("invalid_input"), "{bad:?}: {run:?}");
-        assert!(!run.stdout.contains("echo"), "{bad:?}: {run:?}");
-        assert!(!run.stdout.contains("\\u001b"), "{bad:?}: {run:?}");
-    }
-    // Existing stories succeed as `brief --story`; missing valid IDs report `not_found`.
-    let ok = p.run(&["recall", "--story", "UPD-0"]);
-    assert_eq!(ok.code, Some(0), "{ok:?}");
-    assert!(ok.stdout.contains("\"id\":\"UPD-0\""), "{ok:?}");
-
-    let miss = p.run(&["recall", "--story", "HEX-1"]);
-    assert_eq!(miss.code, Some(2), "{miss:?}");
-    assert!(miss.stdout.contains("not_found"), "{miss:?}");
-}
-
-#[test]
-fn v16_inspect_fallback_ignores_snapshot_not_found() {
+fn v16_inspect_unknown_snapshot_is_byte_identical_with_or_without_kind() {
     let p = seeded_project();
     let unknown = "f".repeat(64);
-    // An unknown snapshot is not a missing ID: no ticket retry, no combined hint.
     let run = p.run(&["inspect", "UPD-0", "--snapshot", &unknown]);
     assert_eq!(run.code, Some(2), "{run:?}");
     assert!(run.stdout.contains("snapshot not found"), "{run:?}");
-    assert!(
-        !run.stdout.contains("no memory or ticket has this id"),
-        "{run:?}"
-    );
-    // Byte-identical to the explicit-kind form (plain pass-through).
     let explicit = p.run(&[
         "inspect",
         "--kind",
@@ -430,11 +344,4 @@ fn v16_inspect_fallback_ignores_snapshot_not_found() {
         &unknown,
     ]);
     assert_eq!(run.stdout, explicit.stdout, "{run:?} vs {explicit:?}");
-    // The real missing-ID fallback still works at HEAD.
-    let miss = p.run(&["inspect", "NOPE-9"]);
-    assert_eq!(miss.code, Some(2), "{miss:?}");
-    assert!(
-        miss.stdout.contains("no memory or ticket has this id"),
-        "{miss:?}"
-    );
 }

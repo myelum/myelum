@@ -1,5 +1,5 @@
-//! Engram v1.1 conformance tests: normalized v3 cache.db + lean call_sites, `ticket.patch`,
-//! `commit --dry-run` + `applied` summary, terminal lease heartbeat audit + real v1->v2 migration,
+//! Engram v1.1 conformance tests: normalized v3 cache.db + lean call_sites,
+//! `commit --dry-run` + `applied` summary, real v1->v6 migration,
 //! higher default `outline` budget/limit, and structured session handoff clean-session loop.
 
 #![allow(
@@ -276,10 +276,10 @@ fn v11_cache_v3_normalized_call_sites_pagination_and_v2_auto_rebuild() {
 }
 
 #[test]
-fn v11_ticket_patch_dry_run_and_applied_summary() {
+fn v11_commit_dry_run_and_applied_summary() {
     let (_tmp, paths, _clock, mut disp, genesis) = open_fixture(1_795_700_000);
 
-    // Seed Epic E1 + Story S1 (todo) + Story S2 (todo)
+    // Seed initial memory M1
     let (seed, rc) = send(
         &mut disp,
         json!({
@@ -287,40 +287,19 @@ fn v11_ticket_patch_dry_run_and_applied_summary() {
             "args": {
                 "expectHead": genesis,
                 "requestId": "11110000-0000-4000-8000-000000000001",
-                "message": "seed tickets",
+                "message": "seed memory",
                 "changes": [
-                    {"type": "ticket.put", "id": "E1", "kind": "epic", "title": "Core v1.1"},
-                    {"type": "ticket.put", "id": "S1", "kind": "story", "epic": "E1", "title": "Patch support", "status": "todo", "priority": 1},
-                    {"type": "ticket.put", "id": "S2", "kind": "story", "epic": "E1", "title": "Followup", "status": "todo", "priority": 2}
+                    {"type": "memory.put", "id": "M1", "kind": "decision", "text": "Initial memory"}
                 ]
             }
         }),
     );
     assert_eq!(rc, 0, "{seed}");
-    assert_eq!(
-        seed["data"]["applied"]["tickets"].as_array().unwrap().len(),
-        3
-    );
+    assert_eq!(seed["data"]["applied"]["memoriesPut"], 1);
     assert!(seed["data"].get("dryRun").is_none());
     let head1 = seed["data"]["snapshot"].as_str().unwrap().to_owned();
 
-    // Acquire live claim on S1 to test dryRun with releaseClaim.
-    let (cl, rc) = send(
-        &mut disp,
-        json!({
-            "v": 1, "op": "claim",
-            "args": {
-                "story": "S1",
-                "requestId": "11110000-0000-4000-8000-000000000002",
-                "run": "22220000-0000-4000-8000-000000000001",
-                "turn": "t1", "session": "s1", "harness": "pi", "model": "qwen4-max"
-            }
-        }),
-    );
-    assert_eq!(rc, 0, "{cl}");
-    let claim_id = cl["data"]["claimId"].as_str().unwrap().to_owned();
-
-    // Dry-run commit (NO requestId!) with ticket.patch + memory.put + edge.add + releaseClaim.
+    // Dry-run commit (NO requestId!) with memory.put + memory.touch.
     let (dry, rc) = send(
         &mut disp,
         json!({
@@ -329,15 +308,9 @@ fn v11_ticket_patch_dry_run_and_applied_summary() {
                 "expectHead": head1,
                 "message": "dry run check",
                 "dryRun": true,
-                "releaseClaim": {
-                    "story": "S1",
-                    "claimId": claim_id,
-                    "run": "22220000-0000-4000-8000-000000000001"
-                },
                 "changes": [
-                    {"type": "memory.put", "id": "D1", "kind": "decision", "text": "Use ticket.patch for state flips"},
-                    {"type": "ticket.patch", "id": "S1", "status": "doing", "owner": "worker-1"},
-                    {"type": "edge.add", "story": "S2", "requires": "S1"}
+                    {"type": "memory.put", "id": "D1", "kind": "decision", "text": "Dry-run decision"},
+                    {"type": "memory.touch", "id": "M1"}
                 ]
             }
         }),
@@ -346,102 +319,24 @@ fn v11_ticket_patch_dry_run_and_applied_summary() {
     assert_eq!(dry["data"]["dryRun"], true);
     assert_eq!(dry["data"]["parent"], head1);
     assert_eq!(dry["data"]["applied"]["memoriesPut"], 1);
-    assert_eq!(dry["data"]["applied"]["edgesAdded"], 1);
-    assert_eq!(dry["data"]["applied"]["claimsReleased"], 1);
-    assert_eq!(dry["data"]["applied"]["tickets"][0]["action"], "patch");
-    assert_eq!(dry["data"]["applied"]["tickets"][0]["status"], "doing");
-    assert!(dry["data"].get("releasedEventId").is_none());
+    assert_eq!(dry["data"]["applied"]["memoriesTouched"], 1);
 
-    // Prove ZERO side effects after dry-run: HEAD is still head1, claim is still active, D1 does not exist!
+    // Prove ZERO side effects after dry-run: HEAD is still head1, D1 does not exist!
     let (boot_v, _) = send(&mut disp, json!({"v":1,"op":"boot","args":{}}));
     assert_eq!(boot_v["data"]["snapshot"], head1);
-    let (claims_v, _) = send(&mut disp, json!({"v":1,"op":"claims","args":{}}));
-    assert_eq!(claims_v["data"]["items"].as_array().unwrap().len(), 1);
     let (insp_missing, rc) = send(
         &mut disp,
         json!({"v":1,"op":"inspect","args":{"kind":"memory","id":"D1"}}),
     );
     assert_eq!(rc, 2);
     assert_eq!(insp_missing["error"]["code"], "not_found");
-
-    // Reject invalid ticket.patch cases: empty patch, epic status patch, doing without owner, done without acceptance.
-    let bad_empty = serde_json::to_vec(&json!({
-        "v": 1, "op": "commit",
-        "args": {"expectHead": head1, "message": "bad", "dryRun": true, "changes": [{"type":"ticket.patch","id":"S1"}]}
-    })).unwrap();
-    assert_eq!(
-        decode_and_validate_request(&bad_empty).unwrap_err().code,
-        engram::contract::ErrorCode::InvalidInput
-    );
-
-    let (bad_epic, rc) = send(
-        &mut disp,
-        json!({"v":1,"op":"commit","args":{"expectHead":head1,"message":"bad","dryRun":true,"changes":[{"type":"ticket.patch","id":"E1","status":"doing"}]}}),
-    );
-    assert_eq!(rc, 2);
-    assert_eq!(bad_epic["error"]["code"], "invalid_input");
-
-    let (bad_owner, rc) = send(
-        &mut disp,
-        json!({"v":1,"op":"commit","args":{"expectHead":head1,"message":"bad","dryRun":true,"changes":[{"type":"ticket.patch","id":"S1","status":"doing"}]}}),
-    );
-    assert_eq!(rc, 3);
-    assert_eq!(bad_owner["error"]["code"], "invalid_transition");
-
-    // Real commit via ticket.patch: S1 todo -> doing -> done, plus epic title patch!
-    let (c2, rc) = send(
-        &mut disp,
-        json!({
-            "v": 1, "op": "commit",
-            "args": {
-                "expectHead": head1,
-                "requestId": "11110000-0000-4000-8000-000000000003",
-                "message": "start S1",
-                "changes": [
-                    {"type": "ticket.patch", "id": "S1", "status": "doing", "owner": "worker-1"},
-                    {"type": "ticket.patch", "id": "E1", "title": "Core v1.1 Shipped"}
-                ]
-            }
-        }),
-    );
-    assert_eq!(rc, 0, "{c2}");
-    let head2 = c2["data"]["snapshot"].as_str().unwrap().to_owned();
-
-    // Verify S1 retained epic/title/priority while updating status+owner!
-    let (insp_s1, rc) = send(
-        &mut disp,
-        json!({"v":1,"op":"inspect","args":{"kind":"ticket","id":"S1"}}),
-    );
-    assert_eq!(rc, 0, "{insp_s1}");
-    assert_eq!(insp_s1["data"]["item"]["epic"], "E1");
-    assert_eq!(insp_s1["data"]["item"]["title"], "Patch support");
-    assert_eq!(insp_s1["data"]["item"]["priority"], 1);
-    assert_eq!(insp_s1["data"]["item"]["status"], "doing");
-    assert_eq!(insp_s1["data"]["item"]["owner"], "worker-1");
-
-    // Finish S1 via ticket.patch (only id + status + acceptance!).
-    let (c3, rc) = send(
-        &mut disp,
-        json!({
-            "v": 1, "op": "commit",
-            "args": {
-                "expectHead": head2,
-                "requestId": "11110000-0000-4000-8000-000000000004",
-                "message": "finish S1",
-                "changes": [{"type": "ticket.patch", "id": "S1", "status": "done", "acceptance": "all tests green"}]
-            }
-        }),
-    );
-    assert_eq!(rc, 0, "{c3}");
-    assert_eq!(c3["data"]["applied"]["claimsRevoked"], 1);
     assert!(disp.ledger().unwrap().deep_check().is_ok());
 
     // CLI `--dry-run` works cleanly without `--request-id`!
     let cli_changes = serde_json::to_vec(&json!([
-        {"type": "ticket.patch", "id": "S2", "priority": 0}
+        {"type": "memory.put", "id": "D2", "kind": "finding", "text": "CLI dry run"}
     ]))
     .unwrap();
-    let head3 = c3["data"]["snapshot"].as_str().unwrap();
     let (cli_dry, rc) = run_cli(
         &paths.root_path,
         &paths.data_dir,
@@ -451,137 +346,18 @@ fn v11_ticket_patch_dry_run_and_applied_summary() {
             "-m",
             "cli dry",
             "--expect-head",
-            head3,
+            &head1,
         ],
         Some(&cli_changes),
     );
     assert_eq!(rc, 0, "{cli_dry}");
     assert_eq!(cli_dry["data"]["dryRun"], true);
-    assert_eq!(cli_dry["data"]["applied"]["tickets"][0]["id"], "S2");
+    assert_eq!(cli_dry["data"]["applied"]["memoriesPut"], 1);
 }
 
 #[test]
-fn v11_terminal_lease_heartbeat_audit_and_real_v1_to_v2_migration() {
-    let (_tmp, paths, clock, mut disp, genesis) = open_fixture(1_795_700_000);
-
-    // Seed E1 + S1 + S2
-    let (seed, rc) = send(
-        &mut disp,
-        json!({
-            "v": 1, "op": "commit",
-            "args": {
-                "expectHead": genesis,
-                "requestId": "33330000-0000-4000-8000-000000000001",
-                "message": "seed",
-                "changes": [
-                    {"type": "ticket.put", "id": "E1", "kind": "epic", "title": "Audit"},
-                    {"type": "ticket.put", "id": "S1", "kind": "story", "epic": "E1", "title": "One", "status": "todo", "priority": 1},
-                    {"type": "ticket.put", "id": "S2", "kind": "story", "epic": "E1", "title": "Two", "status": "todo", "priority": 1}
-                ]
-            }
-        }),
-    );
-    assert_eq!(rc, 0, "{seed}");
-
-    // Path A: claim -> 2 heartbeats -> release => released event carries lastHeartbeatAt + beatCount=2.
-    let (c1, _) = send(
-        &mut disp,
-        json!({
-            "v": 1, "op": "claim",
-            "args": {
-                "story": "S1", "requestId": "33330000-0000-4000-8000-000000000002",
-                "run": "44440000-0000-4000-8000-000000000001",
-                "turn": "t1", "session": "s1", "harness": "pi", "model": "qwen4-max"
-            }
-        }),
-    );
-    let cid1 = c1["data"]["claimId"].as_str().unwrap().to_owned();
-    clock.set(1_795_700_030);
-    let (_, rc) = send(
-        &mut disp,
-        json!({"v":1,"op":"heartbeat","args":{"story":"S1","claimId":cid1,"run":"44440000-0000-4000-8000-000000000001","beatSeq":1,"model":"qwen4-max"}}),
-    );
-    assert_eq!(rc, 0);
-    clock.set(1_795_700_060);
-    let (_, rc) = send(
-        &mut disp,
-        json!({"v":1,"op":"heartbeat","args":{"story":"S1","claimId":cid1,"run":"44440000-0000-4000-8000-000000000001","beatSeq":2,"model":"qwen4-max"}}),
-    );
-    assert_eq!(rc, 0);
-    clock.set(1_795_700_070);
-    let (_, rc) = send(
-        &mut disp,
-        json!({"v":1,"op":"release","args":{"story":"S1","claimId":cid1,"run":"44440000-0000-4000-8000-000000000001","requestId":"33330000-0000-4000-8000-000000000003"}}),
-    );
-    assert_eq!(rc, 0);
-
-    // Path B: claim S2 -> 1 heartbeat -> expire -> takeover => expired event carries beatCount=1 + lastHeartbeatAt.
-    clock.set(1_795_700_100);
-    let (c2, _) = send(
-        &mut disp,
-        json!({
-            "v": 1, "op": "claim",
-            "args": {
-                "story": "S2", "requestId": "33330000-0000-4000-8000-000000000004",
-                "run": "44440000-0000-4000-8000-000000000002",
-                "turn": "t1", "session": "s2", "harness": "pi", "model": "qwen4-max"
-            }
-        }),
-    );
-    let cid2 = c2["data"]["claimId"].as_str().unwrap().to_owned();
-    clock.set(1_795_700_120);
-    let (_, rc) = send(
-        &mut disp,
-        json!({"v":1,"op":"heartbeat","args":{"story":"S2","claimId":cid2,"run":"44440000-0000-4000-8000-000000000002","beatSeq":1,"model":"qwen4-max"}}),
-    );
-    assert_eq!(rc, 0);
-    clock.set(1_795_700_300); // > 120 + 90
-    let (c3, rc) = send(
-        &mut disp,
-        json!({
-            "v": 1, "op": "claim",
-            "args": {
-                "story": "S2", "requestId": "33330000-0000-4000-8000-000000000005",
-                "run": "44440000-0000-4000-8000-000000000003",
-                "turn": "t2", "session": "s3", "harness": "pi", "model": "qwen4-max"
-            }
-        }),
-    );
-    assert_eq!(rc, 0, "{c3}");
-    let cid3: i64 = c3["data"]["claimId"].as_str().unwrap().parse().unwrap();
-    // Path C: operator revoke on c3 with 0 heartbeats => revoked event carries beatCount=0 + lastHeartbeatAt.
-    disp.ledger_mut()
-        .unwrap()
-        .operator_revoke("S2", cid3, &|| 1_795_700_310)
-        .unwrap();
-
-    let (act, rc) = send(
-        &mut disp,
-        json!({"v":1,"op":"activity","args":{"limit":50}}),
-    );
-    assert_eq!(rc, 0, "{act}");
-    let items = act["data"]["items"].as_array().unwrap();
-    let rel = items.iter().find(|e| e["kind"] == "released").unwrap();
-    assert_eq!(rel["beatCount"], 2);
-    assert_eq!(
-        rel["lastHeartbeatAt"],
-        engram::contract::format_utc_timestamp(1_795_700_060)
-    );
-    let exp = items.iter().find(|e| e["kind"] == "expired").unwrap();
-    assert_eq!(exp["beatCount"], 1);
-    assert_eq!(
-        exp["lastHeartbeatAt"],
-        engram::contract::format_utc_timestamp(1_795_700_120)
-    );
-    let rev = items.iter().find(|e| e["kind"] == "revoked").unwrap();
-    assert_eq!(rev["beatCount"], 0);
-    assert_eq!(
-        rev["lastHeartbeatAt"],
-        engram::contract::format_utc_timestamp(1_795_700_300)
-    );
-
-    // Real v1.0 -> v2 migration test via CLI `engram migrate`!
-    drop(disp);
+fn v11_real_v1_to_v6_migration() {
+    // Real v1.0 -> v6 migration test via CLI `engram migrate`!
     let mig_tmp = TempDir::new().unwrap();
     let mig_root = mig_tmp.path().join("v1proj");
     let mig_data = mig_tmp.path().join("v1data");
@@ -647,7 +423,6 @@ fn v11_terminal_lease_heartbeat_audit_and_real_v1_to_v2_migration() {
     let (chk, rc) = run_cli(&mig_root, &mig_data, &["check"], None);
     assert_eq!(rc, 0, "{chk}");
     assert_eq!(chk["data"]["integrity"], "ok");
-    let _ = paths;
 }
 
 #[test]
@@ -684,10 +459,10 @@ fn v11_outline_default_budget_and_limit_fit_300_line_rust_file_untruncated() {
 }
 
 #[test]
-fn v11_structured_handoff_clean_session_250k_loop_and_auto_resolve() {
+fn v11_structured_handoff_clean_session_250k_loop() {
     let (_tmp, paths, clock, mut disp, genesis) = open_fixture(1_795_700_000);
 
-    // Seed Epic E1 + Story S1 (doing)
+    // Seed one memory commit so head1 != genesis for snapshot drift & historical boot checks.
     let (seed, rc) = send(
         &mut disp,
         json!({
@@ -695,10 +470,9 @@ fn v11_structured_handoff_clean_session_250k_loop_and_auto_resolve() {
             "args": {
                 "expectHead": genesis,
                 "requestId": "55550000-0000-4000-8000-000000000001",
-                "message": "seed S1",
+                "message": "seed memory",
                 "changes": [
-                    {"type": "ticket.put", "id": "E1", "kind": "epic", "title": "Handoff Epic"},
-                    {"type": "ticket.put", "id": "S1", "kind": "story", "epic": "E1", "title": "Build feature", "status": "doing", "priority": 1, "owner": "sess-1"}
+                    {"type": "memory.put", "id": "M1", "kind": "decision", "text": "Track handoff state"}
                 ]
             }
         }),
@@ -808,7 +582,7 @@ fn v11_structured_handoff_clean_session_250k_loop_and_auto_resolve() {
     );
 
     // Fresh clean session runs `boot` (strictly <= 499 tokens) -> sees `latestHandoff` pointer!
-    let (boot_live, rc) = send(&mut disp, json!({"v":1,"op":"boot","args":{"story":"S1"}}));
+    let (boot_live, rc) = send(&mut disp, json!({"v":1,"op":"boot","args":{}}));
     assert_eq!(rc, 0, "{boot_live}");
     assert_eq!(boot_live["data"]["latestHandoff"]["id"], "1");
     assert_eq!(
@@ -856,10 +630,10 @@ fn v11_structured_handoff_clean_session_250k_loop_and_auto_resolve() {
     assert_eq!(hs2["data"]["handoffId"], "2");
     assert_eq!(hs2["data"]["supersededId"], "1");
 
-    let (boot_after_sup, _) = send(&mut disp, json!({"v":1,"op":"boot","args":{"story":"S1"}}));
+    let (boot_after_sup, _) = send(&mut disp, json!({"v":1,"op":"boot","args":{}}));
     assert_eq!(boot_after_sup["data"]["latestHandoff"]["id"], "2");
 
-    // Complete S1 via ticket.patch -> handoff #2 auto-resolves, boot is clean, drift detected on old ID!
+    // Advance HEAD via memory commit -> drift detected on prior handoff IDs; superseded #1 has resolvedAt!
     clock.set(1_795_701_200);
     let (done_c, rc) = send(
         &mut disp,
@@ -868,22 +642,21 @@ fn v11_structured_handoff_clean_session_250k_loop_and_auto_resolve() {
             "args": {
                 "expectHead": head1,
                 "requestId": "55550000-0000-4000-8000-000000000004",
-                "message": "complete S1",
-                "changes": [{"type":"ticket.patch","id":"S1","status":"done","acceptance":"wincheck green"}]
+                "message": "advance head",
+                "changes": [{"type":"memory.put","id":"M2","kind":"finding","text":"wincheck green"}]
             }
         }),
     );
     assert_eq!(rc, 0, "{done_c}");
-    assert_eq!(done_c["data"]["applied"]["handoffsResolved"], 1);
 
-    let (boot_clean, _) = send(&mut disp, json!({"v":1,"op":"boot","args":{}}));
-    assert!(boot_clean["data"].get("latestHandoff").is_none());
+    let (ho_sup, _) = send(&mut disp, json!({"v":1,"op":"handoff","args":{"id":"1"}}));
+    assert_eq!(ho_sup["data"]["items"][0]["snapshotDrifted"], true);
+    assert!(ho_sup["data"]["items"][0]["resolvedAt"].is_string());
 
     let (ho_hist, _) = send(&mut disp, json!({"v":1,"op":"handoff","args":{"id":"2"}}));
     assert_eq!(ho_hist["data"]["items"][0]["snapshotDrifted"], true);
-    assert!(ho_hist["data"]["items"][0]["resolvedAt"].is_string());
 
-    // CLI handoff-save + handoff smoke test!
+    // CLI handoff-save (superseding #2) + handoff smoke test!
     let (cli_hs, rc) = run_cli(
         &paths.root_path,
         &paths.data_dir,
@@ -899,6 +672,8 @@ fn v11_structured_handoff_clean_session_250k_loop_and_auto_resolve() {
             "Start clean session and run engram boot",
             "--file",
             "src/lib.rs",
+            "--supersedes-id",
+            "2",
         ],
         None,
     );

@@ -200,22 +200,6 @@ fn memory_commands_work_via_unified_cli() {
             .is_some_and(|arr| !arr.is_empty()),
         "expected hot memory in boot: {boot_json}"
     );
-
-    let pd = run_myelum(&repo, &data_dir, &["preflight-diff", "--base", "HEAD"]);
-    assert!(
-        pd.status.success(),
-        "preflight-diff failed: {}",
-        String::from_utf8_lossy(&pd.stdout)
-    );
-    assert_eq!(parse_stdout_json(&pd)["ok"], true);
-
-    let tel = run_myelum(&repo, &data_dir, &["telemetry", "summary"]);
-    assert!(
-        tel.status.success(),
-        "telemetry summary failed: {}",
-        String::from_utf8_lossy(&tel.stdout)
-    );
-    assert_eq!(parse_stdout_json(&tel)["ok"], true);
 }
 
 #[test]

@@ -9,7 +9,6 @@ pub(super) const ADMIN_COMMANDS: &[(&str, &str)] = &[
     ("outline", "Verified symbol outline for one source file"),
     ("memory-search", "Search ledger memory text at a snapshot"),
     ("decay", "Explain deterministic memory heat scores"),
-    ("ready", "List actionable unblocked todo stories"),
     ("index", "Refresh the derived L2 cache"),
     (
         "commit",
@@ -18,12 +17,7 @@ pub(super) const ADMIN_COMMANDS: &[(&str, &str)] = &[
     ("rollback", "Restore a prior snapshot as a new snapshot"),
     ("history", "List snapshot history newest-first"),
     ("diff", "Structural diff between two snapshots"),
-    ("claim", "Acquire an exclusive fenced claim on a story"),
-    ("heartbeat", "Renew an active fenced claim"),
-    ("release", "Release an active fenced claim"),
-    ("claims", "List current-epoch live and stale claims"),
-    ("activity", "Read ascending committed activity events"),
-    ("inspect", "Inspect a memory or ticket revision"),
+    ("inspect", "Inspect a memory revision"),
     (
         "init",
         "Initialize the ledger and register this worktree root",
@@ -33,7 +27,6 @@ pub(super) const ADMIN_COMMANDS: &[(&str, &str)] = &[
     ("backup", "Create a verified ledger-only backup"),
     ("restore", "Restore a backup into a new private directory"),
     ("migrate", "Back up and migrate the ledger schema"),
-    ("revoke", "Force-revoke an exact current claim fence"),
     ("request", "Run one JSON RequestV1 read from stdin"),
     ("mcp", "Run the stdio MCP server"),
 ];
@@ -178,12 +171,12 @@ mod tests {
                 "engram --max-bytes=5 boot",
             ),
             (
-                "engram --read-only admin claims",
-                "engram --read-only claims",
+                "engram --read-only admin history",
+                "engram --read-only history",
             ),
             (
-                "engram admin --read-only claims",
-                "engram --read-only claims",
+                "engram admin --read-only history",
+                "engram --read-only history",
             ),
             ("engram admin admin", "engram admin"),
             ("engram admin", "engram"),
@@ -201,7 +194,7 @@ mod tests {
         for input in [
             "engram",
             "engram status admin",
-            "engram boot --story admin",
+            "engram handoff --story admin",
             "engram --root admin status",
             "engram --root handoff save",
             "engram --rootx admin status",

@@ -6,11 +6,10 @@ use rusqlite::TransactionBehavior;
 
 use crate::contract::{
     DomainError, ErrorCode, EvidenceFreshness, EvidenceProbe, EvidenceRef, MatchItem, MatchReason,
-    MemoryKind, Predicate, PredicateStatus,
+    MemoryKind,
 };
-use crate::core::brief::scope_matches_story_paths;
 use crate::core::heat::compute_heat_with_outcomes;
-use crate::core::matching::MatchCandidate;
+use crate::core::matching::{MatchCandidate, scope_matches_story_paths};
 use crate::store::ledger::{LedgerStore, load_head_snapshot_tx};
 use crate::store::ledger_boot::{LiveMemory, load_live_memories};
 use crate::store::ledger_sets::{IdSetKind, StoredMemoryRev, load_id_set_map};
@@ -19,22 +18,19 @@ impl LedgerStore {
     /// Every memory of the head snapshot that speaks about `path`. As in boot, drafts, rows expired
     /// at `as_of_secs` and superseded rows are out. The read transaction ends before any file is
     /// probed.
-    pub fn match_candidates<F, P>(
+    pub fn match_candidates<F>(
         &mut self,
         path: &str,
         as_of_secs: i64,
         mut evidence_fn: F,
-        mut predicate_fn: P,
     ) -> Result<Vec<MatchCandidate>, DomainError>
     where
         F: FnMut(&EvidenceRef) -> EvidenceProbe,
-        P: FnMut(&Predicate) -> PredicateStatus,
     {
         let mut candidates = Vec::new();
         for LiveMemory { memory, .. } in self.head_live_memories(as_of_secs)? {
-            let found = match_reason(&memory, path, &mut evidence_fn, &mut predicate_fn);
-            if let Some((reason, status)) = found {
-                candidates.push(candidate(memory, reason, status, as_of_secs));
+            if let Some(reason) = match_reason(&memory, path, &mut evidence_fn) {
+                candidates.push(candidate(memory, reason, as_of_secs));
             }
         }
         Ok(candidates)
@@ -55,17 +51,15 @@ impl LedgerStore {
     }
 }
 
-/// Why a memory speaks about `path`, with the live verdict of a predicate on that path. `None`
-/// when it does not, or when it is a dead end whose code no longer stands.
-pub(crate) fn match_reason<F, P>(
+/// Why a memory speaks about `path`. `None` when it does not, or when it is a dead end whose code
+/// no longer stands.
+pub(crate) fn match_reason<F>(
     m: &StoredMemoryRev,
     path: &str,
     evidence_fn: &mut F,
-    predicate_fn: &mut P,
-) -> Option<(MatchReason, Option<PredicateStatus>)>
+) -> Option<MatchReason>
 where
     F: FnMut(&EvidenceRef) -> EvidenceProbe,
-    P: FnMut(&Predicate) -> PredicateStatus,
 {
     let anchored = m
         .evidence
@@ -80,24 +74,20 @@ where
             freshness,
             Some(EvidenceFreshness::Matching | EvidenceFreshness::Relocated)
         );
-        return stands.then_some((MatchReason::DeadEnd, None));
-    }
-    if let Some(predicate) = m.predicate.as_ref().filter(|p| p.path == path) {
-        return Some((MatchReason::Invariant, Some(predicate_fn(predicate))));
+        return stands.then_some(MatchReason::DeadEnd);
     }
     if anchored {
-        return Some((MatchReason::Anchor, None));
+        return Some(MatchReason::Anchor);
     }
     // An unscoped memory applies everywhere, so it says nothing about this one file.
     let scoped = !m.scope_paths.is_empty()
         && scope_matches_story_paths(&m.scope_paths, &BTreeSet::from([path.to_owned()]));
-    scoped.then_some((MatchReason::Scope, None))
+    scoped.then_some(MatchReason::Scope)
 }
 
 pub(crate) fn candidate(
     m: StoredMemoryRev,
     reason: MatchReason,
-    status: Option<PredicateStatus>,
     as_of_secs: i64,
 ) -> MatchCandidate {
     let heat = compute_heat_with_outcomes(m.kind, m.pinned, m.last_touch, as_of_secs, m.outcomes);
@@ -109,7 +99,6 @@ pub(crate) fn candidate(
             title: m.title,
             text: m.text,
             reason,
-            status,
         },
         heat,
     }

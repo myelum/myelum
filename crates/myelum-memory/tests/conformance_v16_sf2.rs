@@ -1,4 +1,4 @@
-//! Conformance tests for SF2: `status` reports non-default settings and draft/disputed counts.
+//! Conformance tests for SF2: `status` reports draft/expired/disputed counts.
 
 #![allow(
     clippy::unwrap_used,
@@ -11,12 +11,11 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 
-use rusqlite::Connection;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use engram::app::{AppDispatcher, Capabilities, Clock};
-use engram::contract::{ErrorCode, decode_and_validate_request, format_utc_timestamp};
+use engram::contract::{decode_and_validate_request, format_utc_timestamp};
 use engram::store::ledger::LedgerStore;
 use engram::store::{ProjectPaths, build_project_paths, compute_project_key, compute_root_id};
 
@@ -74,16 +73,6 @@ impl Project {
         assert!(resp.get("error").is_none(), "{request}: {resp}");
     }
 
-    /// Owner edit: under provisional only the operator channel may archive confirmed rows (AW4a).
-    fn commit_as_operator(&mut self, changes: &[Value]) {
-        let mut app = self.app(Capabilities::operator());
-        let request = json!({"v": 1, "op": "commit", "args": {
-            "expectHead": app.head_hash().unwrap(), "requestId": self.request_id(),
-            "message": "sf2 owner commit", "changes": changes
-        }});
-        Self::send(&mut app, &request);
-    }
-
     fn commit(&mut self, changes: &[Value]) {
         let mut app = self.app(Capabilities::full());
         let request = json!({"v": 1, "op": "commit", "args": {
@@ -91,13 +80,6 @@ impl Project {
             "message": "sf2 commit", "changes": changes
         }});
         Self::send(&mut app, &request);
-    }
-
-    fn set_policy(&mut self, key: &str, value: &str) {
-        let request = json!({"v": 1, "op": "settings_set", "args": {
-            "requestId": self.request_id(), "key": key, "value": value
-        }});
-        Self::send(&mut self.app(Capabilities::operator()), &request);
     }
 
     fn status_at(&self, as_of: i64) -> Value {
@@ -131,26 +113,15 @@ fn draft(id: &str, expires_at: i64) -> Value {
     change
 }
 
-fn draft_hints(status: &Value) -> Vec<&str> {
-    status["health"]["hints"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(Value::as_str)
-        .filter(|hint| hint.contains("await review"))
-        .collect()
-}
-
 fn assert_v15_shape(status: &Value) {
     assert!(status.get("settings").is_none(), "{status}");
     for key in V16_HEALTH_KEYS {
         assert!(status["health"].get(key).is_none(), "{key}: {status}");
     }
-    assert!(draft_hints(status).is_empty(), "{status}");
 }
 
 #[test]
-fn v16_status_reports_drafts_and_settings() {
+fn v16_status_reports_drafts_and_disputes() {
     let mut proj = Project::init();
     // An expiring or confirmed non-draft is not a draft: nothing new reaches the wire.
     let mut expiring = put("DEC-A");
@@ -163,27 +134,13 @@ fn v16_status_reports_drafts_and_settings() {
         draft("DEC-LONG", EXPIRY + 86_400),
         json!({"type": "memory.outcome", "id": "DEC-B", "outcome": "contradicted"}),
     ]);
-    proj.set_policy("agentWrites", "provisional");
-    proj.set_policy("draftTtlDays", "7");
 
     let live = proj.status_at(EXPIRY - 1);
-    assert_eq!(
-        live["settings"],
-        json!({
-            "agentWrites": "provisional", "pinPolicy": "open", "sessionWriteCap": 0,
-            "bootAgentRows": 0, "draftTtlDays": 7, "machineQuirks": "off"
-        }),
-        "{live}"
-    );
     assert_eq!(live["health"]["drafts"], 2, "{live}");
     assert!(live["health"].get("expiredDrafts").is_none(), "{live}");
     assert_eq!(live["health"]["disputedMemories"], 1, "{live}");
-    assert_eq!(
-        draft_hints(&live),
-        ["2 drafts await review: engram admin review"]
-    );
 
-    // `expiresAt <= asOf` is expired (boot's rule); an expired draft still awaits review.
+    // `expiresAt <= asOf` is expired (boot's rule).
     for as_of in [EXPIRY, EXPIRY + 1] {
         let status = proj.status_at(as_of);
         assert_eq!(status["health"]["drafts"], 2, "{status}");
@@ -193,29 +150,12 @@ fn v16_status_reports_drafts_and_settings() {
     let cli = proj.cli_status();
     assert_eq!(cli["data"]["health"]["drafts"], 2, "{cli}");
     assert_eq!(cli["data"]["health"]["disputedMemories"], 1, "{cli}");
-    assert_eq!(cli["data"]["settings"], live["settings"], "{cli}");
 
     // Archived drafts and disputes leave the counts; default values leave the wire.
-    proj.commit_as_operator(&[
+    proj.commit(&[
         json!({"type": "memory.archive", "id": "DEC-SHORT"}),
         json!({"type": "memory.archive", "id": "DEC-LONG"}),
         json!({"type": "memory.archive", "id": "DEC-B"}),
     ]);
-    proj.set_policy("agentWrites", "legacy");
-    proj.set_policy("draftTtlDays", "14");
     assert_v15_shape(&proj.status_at(EXPIRY + 1));
-}
-
-#[test]
-fn v16_status_fails_closed_on_an_invalid_stored_setting() {
-    let proj = Project::init();
-    Connection::open(&proj.paths.ledger_db)
-        .unwrap()
-        .execute(
-            "INSERT INTO settings (key, value, updated_at) VALUES ('pinPolicy', 'anyone', ?1)",
-            [T0],
-        )
-        .unwrap();
-    let store = LedgerStore::open(proj.paths.clone()).unwrap();
-    assert_eq!(store.status(T0).unwrap_err().code, ErrorCode::Corrupt);
 }

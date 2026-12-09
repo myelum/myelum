@@ -151,39 +151,6 @@ fn assert_floor_retry(cli: &Cli, args: &[&str], env: &Value, rc: i32, exact: boo
     page
 }
 
-#[test]
-fn task_brief_retry_hints_respect_both_floors() {
-    let cli = Cli::new();
-
-    // Byte-only overflow: the exact page is 525 bytes but only 79 tokens.
-    let wide = "x".repeat(470);
-    let (env, rc) = cli.run(&["--budget-bytes", "512", "brief", &wide, "--format", "json"]);
-    assert_floor_retry(&cli, &["brief", &wide, "--format", "json"], &env, rc, true);
-
-    // Token-only overflow: dense punctuation exceeds 128 tokens in under 512 bytes.
-    let dense = "!@#$%^&*()".repeat(30);
-    let (env, rc) = cli.run(&["--budget", "128", "brief", &dense, "--format", "json"]);
-    assert_floor_retry(&cli, &["brief", &dense, "--format", "json"], &env, rc, true);
-}
-
-#[test]
-fn dirty_brief_retry_hint_respects_both_floors() {
-    let cli = Cli::new();
-    let dir = format!(
-        "{}/{}/{}/{}",
-        "a".repeat(180),
-        "b".repeat(180),
-        "c".repeat(180),
-        "d".repeat(180)
-    );
-    fs::create_dir_all(cli.root.join(&dir)).unwrap();
-    for n in 0..4 {
-        fs::write(cli.root.join(&dir).join(format!("file-{n}.txt")), "new\n").unwrap();
-    }
-    let (env, rc) = cli.run(&["--budget-bytes", "512", "brief"]);
-    assert_floor_retry(&cli, &["brief"], &env, rc, true);
-}
-
 /// Seeds a project whose every read family has a single reachable "budget too small" page.
 fn seed_read_families(cli: &Cli) -> String {
     let long_path = format!(
@@ -202,30 +169,14 @@ fn seed_read_families(cli: &Cli) -> String {
     )
     .unwrap();
 
-    // Story data long enough that story brief and resume cannot fit the 128/512 floor.
+    // Memory long enough that inspect cannot fit the 128/512 floor.
     cli.commit(
         "17000000-0000-4000-8000-0000000000a1",
         json!([
-            {"type": "ticket.put", "id": "E-1", "kind": "epic", "title": "A4 epic"},
-            {"type": "ticket.put", "id": "S-1", "kind": "story", "epic": "E-1",
-             "title": format!("A4 {}", "t".repeat(150)),
-             "status": "todo", "priority": 1,
-             "acceptance": "a".repeat(3_000)},
-            {"type": "memory.put", "id": "M-LONG", "kind": "finding", "story": "S-1",
+            {"type": "memory.put", "id": "M-LONG", "kind": "finding",
              "text": "m".repeat(3_000)}
         ]),
     );
-
-    // The first activity row after the seed commit is a claim event with long optional fields.
-    let claim = json!({"v": 1, "op": "claim", "args": {
-        "story": "S-1",
-        "requestId": "17000000-0000-4000-8000-0000000000a2",
-        "run": "17000000-0000-4000-8000-0000000000a3",
-        "turn": "t".repeat(120), "session": "s".repeat(128),
-        "harness": "h".repeat(64), "model": "m".repeat(128)
-    }});
-    let (claim_env, rc) = cli.request(&claim);
-    assert_eq!(rc, 0, "claim seed failed: {claim_env}");
 
     // A second commit supplies two long-ID diff rows (one row plus its cursor exceeds 512 bytes).
     cli.commit(
@@ -255,16 +206,6 @@ fn read_family_retry_hints_converge_at_the_offered_pair() {
         .collect();
     let from = snapshots[1].to_owned();
     let to = snapshots[0].to_owned();
-
-    let (activity, rc) = cli.run(&["activity", "--limit", "100"]);
-    assert_eq!(rc, 0, "{activity}");
-    let events = activity["data"]["items"].as_array().unwrap();
-    let claim_at = events
-        .iter()
-        .position(|event| event["kind"] == "claimed")
-        .expect("seeded claim activity event");
-    assert!(claim_at > 0, "{activity}");
-    let after_claim = events[claim_at - 1]["eventId"].as_str().unwrap().to_owned();
 
     // `exact` is false where the packer measures a cursor the final payload may discard.
     let cases: Vec<(&str, Vec<String>, bool)> = vec![
@@ -299,11 +240,6 @@ fn read_family_retry_hints_converge_at_the_offered_pair() {
             ],
             false,
         ),
-        (
-            "activity",
-            vec!["activity".into(), "--after-event-id".into(), after_claim],
-            true,
-        ),
     ];
 
     for (family, tail, exact) in cases {
@@ -334,28 +270,4 @@ fn run_family_case(cli: &Cli, family: &str, tail: Vec<String>, exact: bool) -> V
         );
     }
     page
-}
-
-#[test]
-fn story_brief_retry_hint_converges_at_the_offered_pair() {
-    let cli = Cli::new();
-    seed_read_families(&cli);
-    run_family_case(
-        &cli,
-        "story_brief",
-        vec!["brief".into(), "--story".into(), "S-1".into()],
-        true,
-    );
-}
-
-#[test]
-fn story_resume_retry_hint_converges_at_the_offered_pair() {
-    let cli = Cli::new();
-    seed_read_families(&cli);
-    run_family_case(
-        &cli,
-        "story_resume",
-        vec!["resume".into(), "--story".into(), "S-1".into()],
-        true,
-    );
 }

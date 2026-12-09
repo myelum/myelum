@@ -1,4 +1,4 @@
-//! Operator CLI commands (`init`, `status`, `check`, `backup`, `restore`, `migrate`, `revoke`)
+//! Operator CLI commands (`init`, `status`, `check`, `backup`, `restore`, `migrate`)
 //! and bounded stdin/stdout helpers (never exposed over MCP, `ARCHITECTURE.md:59`).
 
 use std::fs;
@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::app::{AppDispatcher, Capabilities, Clock, SystemClock};
 use crate::contract::{
     DomainError, EnvelopeOk, ErrorCode, OperationV1, WIRE_VERSION, encode_envelope_with_lf,
-    format_error_envelope, parse_positive_decimal_id,
+    format_error_envelope,
 };
 use crate::source::git::{compute_worktree_baseline, inspect_git_worktree};
 use crate::store::ledger::LedgerStore;
@@ -28,7 +28,6 @@ pub use crate::transport::cli_io::{
     read_bounded_notes_stdin, read_bounded_stdin, read_commit_changes_stdin,
     read_handoff_save_stdin,
 };
-use crate::transport::cmdlog;
 use crate::transport::mcp::{McpBinding, run_stdio_loop};
 
 /// Writes exact bytes to stdout and flushes, propagating I/O failures.
@@ -36,7 +35,6 @@ pub fn write_stdout(text: &str) -> Result<(), io::Error> {
     let mut out = io::stdout().lock();
     out.write_all(text.as_bytes())?;
     out.flush()?;
-    cmdlog::note_output(text);
     Ok(())
 }
 
@@ -269,36 +267,6 @@ pub fn cmd_migrate(root_arg: Option<&Path>, backup_dir: &Path) -> ExitCode {
         Ok(json!({
             "appliedMigrations": applied,
             "backupPath": backup_path
-        }))
-    })();
-    match res {
-        Ok(val) => emit_ok_json(val),
-        Err(err) => emit_domain_error(&err),
-    }
-}
-
-/// Operator `engram revoke --story ID --expect-claim FENCE --confirm [--root DIR]`.
-pub fn cmd_revoke(
-    root_arg: Option<&Path>,
-    story: &str,
-    expect_claim: &str,
-    confirm: bool,
-) -> ExitCode {
-    if !confirm {
-        return emit_domain_error(&DomainError::new(
-            ErrorCode::InvalidInput,
-            "revoke requires explicit --confirm flag",
-        ));
-    }
-    let res = (|| -> Result<serde_json::Value, DomainError> {
-        let claim_id = parse_positive_decimal_id(expect_claim, "expect-claim")?;
-        let paths = resolve_bound_paths(root_arg)?;
-        let mut store = LedgerStore::open(paths)?;
-        let event_id = store.operator_revoke(story, claim_id, &|| SystemClock.now_utc_secs())?;
-        Ok(json!({
-            "eventId": event_id.to_string(),
-            "story": story,
-            "revokedClaimId": claim_id.to_string()
         }))
     })();
     match res {

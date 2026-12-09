@@ -1,8 +1,10 @@
 //! RT4a: match ranking and trimming rules.
 
+use std::collections::BTreeSet;
+
 use crate::contract::{
     DomainError, EffectiveBudget, EnvelopeOk, ErrorCode, ErrorDetails, MatchData, MatchItem,
-    MatchReason, PredicateStatus, WIRE_VERSION, encode_envelope_with_lf, fits, retry_hint,
+    MatchReason, WIRE_VERSION, encode_envelope_with_lf, fits, retry_hint,
 };
 use crate::core::boot::truncate_utf8_bytes;
 
@@ -16,6 +18,29 @@ const MAX_MATCH_TEXT_BYTES: usize = 400;
 pub struct MatchCandidate {
     pub item: MatchItem,
     pub heat: u16,
+}
+
+/// Returns `true` when a memory's `scope_paths` apply to a story's touched/tracked paths.
+/// Unscoped memories (`scope_paths.is_empty()`) are global and always match.
+#[must_use]
+pub fn scope_matches_story_paths(scope_paths: &[String], story_paths: &BTreeSet<String>) -> bool {
+    if scope_paths.is_empty() {
+        return true;
+    }
+    for scope in scope_paths {
+        let prefix = scope.trim_end_matches('/');
+        if prefix.is_empty() {
+            return true;
+        }
+        for path in story_paths {
+            if path == prefix
+                || (path.starts_with(prefix) && path.as_bytes().get(prefix.len()) == Some(&b'/'))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Drops the revisions in `exclude`, orders the rest by tier, heat and id, and keeps at most eight
@@ -39,19 +64,15 @@ pub fn rank_matches(mut candidates: Vec<MatchCandidate>, exclude: &[String]) -> 
             .map(|c| trimmed(c.item))
             .collect(),
         omitted: u32::try_from(omitted).unwrap_or(u32::MAX),
-        ..MatchData::default()
     }
 }
 
-/// Lower tiers come first: a violated invariant, a dead end, the file's own rows, then scope.
+/// Lower tiers come first: a dead end, the file's own anchored rows, then scope.
 fn tier(item: &MatchItem) -> u8 {
     match item.reason {
-        MatchReason::Invariant if item.status == Some(PredicateStatus::Violated) => 0,
-        MatchReason::DeadEnd => 1,
-        // An invariant that holds, or cannot be checked, still names this file.
-        MatchReason::Invariant | MatchReason::Anchor => 2,
-        MatchReason::Scope => 3,
-        MatchReason::Search => 4,
+        MatchReason::DeadEnd => 0,
+        MatchReason::Anchor => 1,
+        MatchReason::Scope => 2,
     }
 }
 
@@ -65,13 +86,12 @@ fn trimmed(mut item: MatchItem) -> MatchItem {
     item
 }
 
-/// Encodes the answer inside `budget`: machine quirks go first, then the lowest-ranked rows move
-/// into `omitted`. Fails when not even the first row fits, so a small budget never reads as
-/// "nothing to know". `truncated` is set for any drop, and when `incomplete` says rows may be
-/// missing.
+/// Encodes the answer inside `budget`: drops lowest-ranked rows into `omitted` as needed. Fails
+/// when not even the first row fits, so a small budget never reads as "nothing to know".
+/// `truncated` is set for any drop, and when `incomplete` says rows may be missing.
 pub fn pack_match_envelope(
     mut data: MatchData,
-    mut incomplete: bool,
+    incomplete: bool,
     budget: EffectiveBudget,
 ) -> Result<String, DomainError> {
     loop {
@@ -85,11 +105,6 @@ pub fn pack_match_envelope(
             .map_err(|_| DomainError::new(ErrorCode::InternalError, "match encode failed"))?;
         if fits(meas, budget) {
             return Ok(encoded);
-        }
-        // A quirk never displaces a memory row.
-        if data.quirks.pop().is_some() {
-            incomplete = true;
-            continue;
         }
         if data.items.len() <= 1 {
             let needed = retry_hint(meas);
@@ -110,8 +125,10 @@ pub fn pack_match_envelope(
 
 #[cfg(test)]
 mod tests {
-    use super::{MatchCandidate, rank_matches};
-    use crate::contract::{MatchData, MatchItem, MatchReason, MemoryKind, PredicateStatus};
+    use std::collections::BTreeSet;
+
+    use super::{MatchCandidate, rank_matches, scope_matches_story_paths};
+    use crate::contract::{MatchData, MatchItem, MatchReason, MemoryKind};
 
     fn row(id: &str, reason: MatchReason, heat: u16) -> MatchCandidate {
         MatchCandidate {
@@ -122,16 +139,9 @@ mod tests {
                 title: None,
                 text: format!("text {id}"),
                 reason,
-                status: None,
             },
             heat,
         }
-    }
-
-    fn checked(id: &str, status: PredicateStatus, heat: u16) -> MatchCandidate {
-        let mut c = row(id, MatchReason::Invariant, heat);
-        c.item.status = Some(status);
-        c
     }
 
     fn anchored_rows(total: usize) -> Vec<MatchCandidate> {
@@ -150,22 +160,15 @@ mod tests {
             vec![
                 row("A-SCOPE", MatchReason::Scope, 1_000),
                 row("B-ANCHOR", MatchReason::Anchor, 10),
-                checked("C-HOLDS", PredicateStatus::Holds, 20),
-                checked("D-UNKNOWN", PredicateStatus::Unknown, 20),
+                row("C-ANCHOR", MatchReason::Anchor, 20),
+                row("D-ANCHOR", MatchReason::Anchor, 20),
                 row("E-ANCHOR", MatchReason::Anchor, 30),
                 row("F-DEAD", MatchReason::DeadEnd, 1),
-                checked("G-BROKEN", PredicateStatus::Violated, 0),
             ],
             &[],
         );
         let expected = [
-            "G-BROKEN",
-            "F-DEAD",
-            "E-ANCHOR",
-            "C-HOLDS",
-            "D-UNKNOWN",
-            "B-ANCHOR",
-            "A-SCOPE",
+            "F-DEAD", "E-ANCHOR", "C-ANCHOR", "D-ANCHOR", "B-ANCHOR", "A-SCOPE",
         ];
         assert_eq!(ids(&data), expected);
     }
@@ -191,10 +194,9 @@ mod tests {
     #[test]
     fn a_memory_shows_once_at_its_best_tier_before_the_cap() {
         let mut candidates = anchored_rows(8);
-        candidates.push(row("M-0", MatchReason::Search, 5));
+        candidates.push(row("M-0", MatchReason::Scope, 5));
         candidates.push(row("M-1", MatchReason::Scope, 900));
-        candidates.push(row("Z", MatchReason::Search, 900));
-        candidates.push(row("Z", MatchReason::Scope, 1));
+        candidates.push(row("Z", MatchReason::Scope, 900));
         let data = rank_matches(candidates, &[]);
         assert_eq!(data.omitted, 1, "only Z is past the cap");
         assert!(
@@ -226,5 +228,37 @@ mod tests {
             let data = rank_matches(vec![c], &[]);
             assert_eq!(data.items[0].text, shown, "{text:?}");
         }
+    }
+
+    #[test]
+    fn scope_prefix_matching_is_segment_aware() {
+        let story_paths: BTreeSet<String> = [
+            "crates/navo-fs/src/durable_replace.rs".to_owned(),
+            "crates/navo-fs-extra/lib.rs".to_owned(),
+        ]
+        .into_iter()
+        .collect();
+
+        assert!(scope_matches_story_paths(&[], &story_paths));
+        assert!(scope_matches_story_paths(
+            &["crates/navo-fs".to_owned()],
+            &story_paths
+        ));
+        assert!(scope_matches_story_paths(
+            &["crates/navo-fs/src/durable_replace.rs".to_owned()],
+            &story_paths
+        ));
+        assert!(!scope_matches_story_paths(
+            &["crates/navo-ui".to_owned()],
+            &story_paths
+        ));
+
+        let only_extra: BTreeSet<String> = ["crates/navo-fs-extra/lib.rs".to_owned()]
+            .into_iter()
+            .collect();
+        assert!(
+            !scope_matches_story_paths(&["crates/navo-fs".to_owned()], &only_extra),
+            "prefix crates/navo-fs must not match sibling directory crates/navo-fs-extra"
+        );
     }
 }

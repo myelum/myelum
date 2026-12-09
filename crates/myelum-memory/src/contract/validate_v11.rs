@@ -1,101 +1,19 @@
-//! v1.1 wire boundary validators for `ticket.patch`, `handoff`, and `handoff_save`.
+//! v1.1 wire boundary validators for `handoff` and `handoff_save`.
 
 use crate::contract::budget::{
     MAX_BUDGET_BYTES, MAX_BUDGET_TOKENS, count_tokens, encode_envelope_with_lf,
 };
 use crate::contract::cursor::{CursorPayload, encode_cursor};
-use crate::contract::requests::{ChangeOp, HandoffArgs, HandoffSaveArgs};
-use crate::contract::responses::{HandoffData, HandoffItem};
+use crate::contract::requests::{HandoffArgs, HandoffSaveArgs};
+use crate::contract::responses_v16::{HandoffData, HandoffItem};
 use crate::contract::types::{
-    DEFAULT_HANDOFF_LIMIT, DomainError, EnvelopeOk, ErrorCode, ErrorDetails, StoryStatus,
-    TicketKind, WIRE_VERSION, limits, parse_positive_decimal_id, validate_limit_with_default,
-    validate_logical_id, validate_relative_path, validate_tagged_blob, validate_text,
-    validate_uuid,
+    DEFAULT_HANDOFF_LIMIT, DomainError, EnvelopeOk, ErrorCode, ErrorDetails, WIRE_VERSION, limits,
+    parse_positive_decimal_id, validate_limit_with_default, validate_logical_id,
+    validate_relative_path, validate_tagged_blob, validate_text, validate_uuid,
 };
 
 /// High-token placeholder 64-hex digest used to bound worst-case single-item read envelopes.
 const WORST_CASE_HEX64: &str = "9f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c5b4a39281706f5e4d3c2b1a0";
-
-/// Validates `ChangeOp::TicketPut` field rules, priority bounds, and secret screening.
-pub(super) fn validate_ticket_put(change: &ChangeOp) -> Result<(), DomainError> {
-    let ChangeOp::TicketPut {
-        id,
-        kind,
-        title,
-        epic,
-        status,
-        priority,
-        owner,
-        acceptance,
-    } = change
-    else {
-        return Ok(());
-    };
-    validate_logical_id(id, "ticket.id")?;
-    validate_text(title, "ticket.title", limits::TITLE, false, true)?;
-    match kind {
-        TicketKind::Epic => {
-            if epic.is_some()
-                || status.is_some()
-                || priority.is_some()
-                || owner.is_some()
-                || acceptance.is_some()
-            {
-                return Err(DomainError::new(
-                    ErrorCode::InvalidInput,
-                    "epics cannot carry epic, status, priority, owner, or acceptance",
-                ));
-            }
-        }
-        TicketKind::Story => {
-            let epic_id = epic
-                .as_deref()
-                .ok_or_else(|| DomainError::new(ErrorCode::InvalidInput, "story requires epic"))?;
-            validate_logical_id(epic_id, "ticket.epic")?;
-            let st = status.ok_or_else(|| {
-                DomainError::new(ErrorCode::InvalidInput, "story requires status")
-            })?;
-            let prio = priority.ok_or_else(|| {
-                DomainError::new(ErrorCode::InvalidInput, "story requires priority")
-            })?;
-            if prio > 3 {
-                return Err(DomainError::new(
-                    ErrorCode::InvalidInput,
-                    "story priority must be in 0..=3",
-                ));
-            }
-            if let Some(own) = owner {
-                validate_text(own, "ticket.owner", limits::SHORT_LABEL, false, true)?;
-            }
-            if let Some(acc) = acceptance {
-                validate_text(acc, "ticket.acceptance", limits::ACCEPTANCE, true, true)?;
-            }
-            if st == StoryStatus::Doing && owner.is_none() {
-                return Err(DomainError::new(
-                    ErrorCode::InvalidTransition,
-                    "doing story requires owner",
-                )
-                .with_transition(
-                    "status=doing, owner=none",
-                    vec!["todo".to_owned(), "doing with owner".to_owned()],
-                    Some("add --owner <name>"),
-                ));
-            }
-            if st == StoryStatus::Done && acceptance.is_none() {
-                return Err(DomainError::new(
-                    ErrorCode::InvalidTransition,
-                    "done story requires acceptance notes",
-                )
-                .with_transition(
-                    "status=done, acceptance=none",
-                    vec!["doing".to_owned(), "done with acceptance".to_owned()],
-                    Some("add --acceptance <text>"),
-                ));
-            }
-        }
-    }
-    Ok(())
-}
 
 /// Maximum completed bullet entries in one handoff checkpoint.
 pub const MAX_HANDOFF_COMPLETED: usize = 24;
@@ -109,51 +27,6 @@ pub const MAX_HANDOFF_QUESTIONS: usize = 12;
 pub const MAX_HANDOFF_CHECKS: usize = 32;
 /// Maximum tracked files per individual verification check.
 pub const MAX_CHECK_FILES: usize = 16;
-
-/// Validates `ChangeOp::TicketPatch` field constraints and secret screening.
-pub(super) fn validate_ticket_patch(change: &ChangeOp) -> Result<(), DomainError> {
-    let ChangeOp::TicketPatch {
-        id,
-        title,
-        status,
-        priority,
-        owner,
-        acceptance,
-    } = change
-    else {
-        return Ok(());
-    };
-    validate_logical_id(id, "ticket.id")?;
-    if title.is_none()
-        && status.is_none()
-        && priority.is_none()
-        && owner.is_none()
-        && acceptance.is_none()
-    {
-        return Err(DomainError::new(
-            ErrorCode::InvalidInput,
-            "ticket.patch requires at least one field to update",
-        ));
-    }
-    if let Some(t) = title {
-        validate_text(t, "ticket.title", limits::TITLE, false, true)?;
-    }
-    if let Some(prio) = priority
-        && *prio > 3
-    {
-        return Err(DomainError::new(
-            ErrorCode::InvalidInput,
-            "story priority must be in 0..=3",
-        ));
-    }
-    if let Some(own) = owner {
-        validate_text(own, "ticket.owner", limits::SHORT_LABEL, false, true)?;
-    }
-    if let Some(acc) = acceptance {
-        validate_text(acc, "ticket.acceptance", limits::ACCEPTANCE, true, true)?;
-    }
-    Ok(())
-}
 
 /// Validates `handoff` read query arguments.
 pub(super) fn validate_handoff(a: &HandoffArgs) -> Result<(), DomainError> {

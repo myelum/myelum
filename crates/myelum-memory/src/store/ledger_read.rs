@@ -13,7 +13,6 @@ use crate::core::heat::{compute_heat_with_outcomes, floor_to_minute_secs};
 use crate::store::ledger::{
     LedgerStore, SnapshotHeader, decode_hex_hash, load_head_snapshot_tx, load_snapshot_by_hash_tx,
 };
-pub use crate::store::ledger_boot::load_blocked_stories;
 pub use crate::store::ledger_page::{
     digest_filter, pack_paged_list, pack_paged_list_with_tail, validate_cursor_if_present,
 };

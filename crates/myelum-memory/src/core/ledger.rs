@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use sha2::{Digest, Sha256};
 
 use crate::contract::{
-    CanonicalValue, EvidenceRef, MemoryKind, OutcomeCounts, Predicate, StoryStatus, TicketKind,
-    VerificationStatus, canonical_obj, to_canonical_json,
+    CanonicalValue, EvidenceRef, MemoryKind, OutcomeCounts, Predicate, VerificationStatus,
+    canonical_obj, to_canonical_json,
 };
 pub use crate::core::ledger_request::{
     hash_changes, hash_commit_request, hash_handoff_save_request, hash_rollback_request,
@@ -17,10 +17,6 @@ pub const NUM_BUCKETS: usize = 32;
 
 /// Maximum active memories in a committed state (`ARCHITECTURE.md:103`).
 pub const MAX_ACTIVE_MEMORIES: usize = 4_096;
-/// Maximum unarchived tickets in a committed state.
-pub const MAX_TICKETS: usize = 2_048;
-/// Maximum dependency edges in a committed state.
-pub const MAX_EDGES: usize = 8_192;
 
 /// Snapshot hash format version tag.
 pub const SNAPSHOT_FORMAT_TAG: &str = "engram.snapshot.v1";
@@ -239,59 +235,6 @@ pub fn normalize_scope_paths(paths: &[String]) -> Vec<String> {
     out.sort();
     out.dedup();
     out
-}
-
-/// Immutable ticket revision inputs hashed into `ticket_rev.rev`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TicketRevPreimage {
-    pub id: String,
-    pub kind: TicketKind,
-    pub epic: Option<String>,
-    pub title: String,
-    pub priority: Option<u8>,
-    pub owner: Option<String>,
-    pub acceptance: Option<String>,
-    pub status: Option<StoryStatus>,
-}
-
-/// Computes canonical SHA-256 revision digest for a `ticket_rev` row.
-#[must_use]
-pub fn hash_ticket_rev(t: &TicketRevPreimage) -> [u8; 32] {
-    let val = canonical_obj([
-        (
-            "acceptance",
-            t.acceptance
-                .as_ref()
-                .map_or(CanonicalValue::Null, |s| CanonicalValue::String(s.clone())),
-        ),
-        (
-            "epic",
-            t.epic
-                .as_ref()
-                .map_or(CanonicalValue::Null, |s| CanonicalValue::String(s.clone())),
-        ),
-        ("id", CanonicalValue::String(t.id.clone())),
-        ("kind", CanonicalValue::String(t.kind.as_str().to_owned())),
-        (
-            "owner",
-            t.owner
-                .as_ref()
-                .map_or(CanonicalValue::Null, |s| CanonicalValue::String(s.clone())),
-        ),
-        (
-            "priority",
-            t.priority
-                .map_or(CanonicalValue::Null, |p| CanonicalValue::Int(i64::from(p))),
-        ),
-        (
-            "status",
-            t.status.map_or(CanonicalValue::Null, |s| {
-                CanonicalValue::String(s.as_str().to_owned())
-            }),
-        ),
-        ("title", CanonicalValue::String(t.title.clone())),
-    ]);
-    hash_domain("engram.v1.ticket_rev", &val)
 }
 
 /// Computes the deterministic bucket digest for `(id -> rev)` membership rows,

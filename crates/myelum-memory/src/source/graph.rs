@@ -556,7 +556,6 @@ mod tests {
             cursor: None,
             graph: true,
             body: true,
-            story: None,
         };
         let mut skipped = SkippedCounts::default();
         let expired = Instant::now()

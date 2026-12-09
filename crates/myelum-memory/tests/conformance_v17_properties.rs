@@ -1,10 +1,7 @@
-//! V17 pure heat and ticket-DAG property checks.
+//! V17 pure heat and envelope-measurement property checks.
 //!
-//! Domains are explicit and finite: every heat-table bin, DAGs with edges from lower to higher labels
-//! on 1–4 nodes across every Todo/Done assignment, sampled DAGs on 5–6 nodes, and every loop-free graph
-//! on three nodes including cycles and bidirectional edges. Lease/SQLite replay
-//! lives in `conformance_v17_lease_model.rs` and `conformance_v17_lease_sqlite.rs`.
-//! These tests exercise only pure functions and never reimplement product SQL.
+//! Domains are explicit and finite: every heat-table bin, outcome scaling, and LF envelope
+//! measurement boundaries. These tests exercise only pure functions and never reimplement SQL.
 
 #![allow(
     clippy::unwrap_used,
@@ -16,15 +13,11 @@
     reason = "finite model tables and assertion blocks stay linear rather than abstracted"
 )]
 
-use std::collections::{BTreeMap, BTreeSet};
-
 use engram::contract::{
-    EffectiveBudget, ErrorCode, MAX_BUDGET_BYTES, MAX_BUDGET_TOKENS, MIN_BUDGET_BYTES,
-    MIN_BUDGET_TOKENS, MemoryKind, OutcomeCounts, StoryStatus, TicketKind, count_tokens,
-    encode_envelope_if_fits, encode_envelope_with_lf,
+    EffectiveBudget, MAX_BUDGET_BYTES, MAX_BUDGET_TOKENS, MIN_BUDGET_BYTES, MIN_BUDGET_TOKENS,
+    MemoryKind, OutcomeCounts, count_tokens, encode_envelope_if_fits, encode_envelope_with_lf,
 };
 use engram::core::heat::{compute_heat, compute_heat_with_outcomes, kind_decay_params};
-use engram::core::tickets::{TicketRecord, validate_ticket_graph};
 use serde_json::json;
 
 const KINDS: [MemoryKind; 6] = [
@@ -128,280 +121,11 @@ fn v17_outcome_scaling_is_bounded_and_monotone() {
     }
 }
 
-fn record(id: &str, status: StoryStatus) -> TicketRecord {
-    TicketRecord {
-        id: id.to_owned(),
-        kind: TicketKind::Story,
-        epic: Some("E".to_owned()),
-        title: id.to_owned(),
-        priority: Some(1),
-        owner: (status != StoryStatus::Todo).then(|| "owner".to_owned()),
-        acceptance: (status == StoryStatus::Done).then(|| "accepted".to_owned()),
-        status: Some(status),
-    }
-}
-
-fn epic() -> TicketRecord {
-    TicketRecord {
-        id: "E".to_owned(),
-        kind: TicketKind::Epic,
-        epic: None,
-        title: "E".to_owned(),
-        priority: None,
-        owner: None,
-        acceptance: None,
-        status: None,
-    }
-}
-
-/// Independent least-fixpoint oracle: satisfied = done AND every prerequisite satisfied.
-fn oracle(
-    tickets: &BTreeMap<String, TicketRecord>,
-    edges: &BTreeSet<(String, String)>,
-) -> (BTreeSet<String>, BTreeSet<String>) {
-    let mut satisfied = BTreeSet::new();
-    loop {
-        let mut changed = false;
-        for (id, ticket) in tickets {
-            if ticket.kind != TicketKind::Story
-                || ticket.status != Some(StoryStatus::Done)
-                || satisfied.contains(id)
-            {
-                continue;
-            }
-            let prereqs_ok = edges
-                .iter()
-                .filter(|(story, _)| story == id)
-                .all(|(_, prereq)| satisfied.contains(prereq));
-            if prereqs_ok {
-                satisfied.insert(id.clone());
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    let mut blocked = BTreeSet::new();
-    for (id, ticket) in tickets {
-        if ticket.kind != TicketKind::Story {
-            continue;
-        }
-        let prereqs_ok = edges
-            .iter()
-            .filter(|(story, _)| story == id)
-            .all(|(_, prereq)| satisfied.contains(prereq));
-        if !prereqs_ok {
-            blocked.insert(id.clone());
-        }
-    }
-    (satisfied, blocked)
-}
-
-fn oracle_has_cycle(nodes: usize, edges: &BTreeSet<(String, String)>) -> bool {
-    let ids: Vec<String> = (0..nodes).map(|i| format!("N{i}")).collect();
-    let mut indegree: BTreeMap<&str, usize> = ids.iter().map(|id| (id.as_str(), 0)).collect();
-    for (story, _) in edges {
-        *indegree.get_mut(story.as_str()).unwrap() += 1;
-    }
-    let mut queue: Vec<&str> = indegree
-        .iter()
-        .filter(|(_, degree)| **degree == 0)
-        .map(|(id, _)| *id)
-        .collect();
-    let mut seen = 0;
-    while let Some(node) = queue.pop() {
-        seen += 1;
-        for (story, _) in edges.iter().filter(|(_, req)| req == node) {
-            let degree = indegree.get_mut(story.as_str()).unwrap();
-            *degree -= 1;
-            if *degree == 0 {
-                queue.push(story.as_str());
-            }
-        }
-    }
-    seen != nodes
-}
-
-fn check_graph(
-    tickets: &BTreeMap<String, TicketRecord>,
-    edges: &BTreeSet<(String, String)>,
-    transitioned: &BTreeSet<String>,
-    context: &str,
-) {
-    let (expected_satisfied, expected_blocked) = oracle(tickets, edges);
-    match validate_ticket_graph(tickets, edges, transitioned) {
-        Ok(got) => {
-            assert_eq!(got.satisfied_stories, expected_satisfied, "{context}");
-            assert_eq!(got.blocked_stories, expected_blocked, "{context}");
-            assert!(
-                !transitioned.iter().any(|id| expected_blocked.contains(id)),
-                "{context}: transitioned into a blocked story"
-            );
-        }
-        Err(err) => {
-            assert_eq!(err.code, ErrorCode::InvalidTransition, "{context}");
-            assert!(
-                transitioned.iter().any(|id| expected_blocked.contains(id)),
-                "{context}: rejected a satisfiable transition"
-            );
-        }
-    }
-}
-
-fn all_dags(n: usize) -> Vec<BTreeSet<(String, String)>> {
-    let pairs: Vec<(usize, usize)> = (0..n)
-        .flat_map(|i| ((i + 1)..n).map(move |j| (i, j)))
-        .collect();
-    let mut out = Vec::new();
-    for mask in 0_u64..(1_u64 << pairs.len()) {
-        let mut edges = BTreeSet::new();
-        for (bit, (story, prereq)) in pairs.iter().enumerate() {
-            if mask & (1 << bit) != 0 {
-                edges.insert((format!("N{story}"), format!("N{prereq}")));
-            }
-        }
-        out.push(edges);
-    }
-    out
-}
-
-#[test]
-fn v17_dag_oracle_matches_ordered_graphs_through_four_nodes() {
-    for n in 1..=4 {
-        for edges in all_dags(n) {
-            for status_mask in 0_u64..(1_u64 << n) {
-                let mut tickets = BTreeMap::new();
-                tickets.insert("E".to_owned(), epic());
-                for i in 0..n {
-                    let status = if status_mask & (1 << i) != 0 {
-                        StoryStatus::Done
-                    } else {
-                        StoryStatus::Todo
-                    };
-                    tickets.insert(format!("N{i}"), record(&format!("N{i}"), status));
-                }
-                let done: BTreeSet<String> = tickets
-                    .values()
-                    .filter(|t| t.status == Some(StoryStatus::Done))
-                    .map(|t| t.id.clone())
-                    .collect();
-                let (satisfied, _) = oracle(&tickets, &edges);
-                // Exercise every transition set for n<=3; sample the even sets for n=4.
-                if n <= 3 {
-                    for tmask in 0_u64..(1_u64 << n) {
-                        let transitioned: BTreeSet<String> = (0..n)
-                            .filter(|i| tmask & (1 << i) != 0)
-                            .map(|i| format!("N{i}"))
-                            .collect();
-                        check_graph(
-                            &tickets,
-                            &edges,
-                            &transitioned,
-                            &format!("n={n} edges={edges:?} status={status_mask} trans={tmask}"),
-                        );
-                    }
-                } else {
-                    check_graph(
-                        &tickets,
-                        &edges,
-                        &done.intersection(&satisfied).cloned().collect(),
-                        &format!("n={n} edges={edges:?} status={status_mask}"),
-                    );
-                }
-            }
-        }
-    }
-}
-
 fn xorshift(state: &mut u64) -> u64 {
     *state ^= *state << 13;
     *state ^= *state >> 7;
     *state ^= *state << 17;
     *state
-}
-
-#[test]
-fn v17_dag_oracle_matches_generated_graphs_up_to_six_nodes() {
-    let mut rng = 0x5eed_c0de_f00d_1234_u64;
-    for n in 5..=6 {
-        for case in 0..600 {
-            let mut tickets = BTreeMap::new();
-            tickets.insert("E".to_owned(), epic());
-            let mut edges = BTreeSet::new();
-            for i in 0..n {
-                let status = match xorshift(&mut rng) % 3 {
-                    0 => StoryStatus::Todo,
-                    1 => StoryStatus::Doing,
-                    _ => StoryStatus::Done,
-                };
-                tickets.insert(format!("N{i}"), record(&format!("N{i}"), status));
-            }
-            for i in 0..n {
-                for j in (i + 1)..n {
-                    if xorshift(&mut rng) % 3 == 0 {
-                        edges.insert((format!("N{i}"), format!("N{j}")));
-                    }
-                }
-            }
-            let transitioned: BTreeSet<String> = tickets
-                .values()
-                .filter(|_t| xorshift(&mut rng) % 2 == 0)
-                .map(|t| t.id.clone())
-                .collect();
-            check_graph(
-                &tickets,
-                &edges,
-                &transitioned,
-                &format!("generated n={n} case={case}"),
-            );
-        }
-    }
-}
-
-#[test]
-fn v17_dag_oracle_rejects_every_cycle_through_three_nodes() {
-    let n = 3;
-    let pairs = [(0, 1), (0, 2), (1, 2)];
-    for choices in 0_u64..(1_u64 << (pairs.len() * 2)) {
-        let mut edges: BTreeSet<(String, String)> = BTreeSet::new();
-        for (bit, (a, b)) in pairs.iter().enumerate() {
-            match (choices >> (bit * 2)) & 3 {
-                1 => {
-                    edges.insert((format!("N{a}"), format!("N{b}")));
-                }
-                2 => {
-                    edges.insert((format!("N{b}"), format!("N{a}")));
-                }
-                3 => {
-                    edges.insert((format!("N{a}"), format!("N{b}")));
-                    edges.insert((format!("N{b}"), format!("N{a}")));
-                }
-                _ => {}
-            }
-        }
-        let mut tickets = BTreeMap::new();
-        tickets.insert("E".to_owned(), epic());
-        for i in 0..n {
-            tickets.insert(format!("N{i}"), record(&format!("N{i}"), StoryStatus::Todo));
-        }
-        if oracle_has_cycle(n, &edges) {
-            let err = validate_ticket_graph(&tickets, &edges, &BTreeSet::new()).unwrap_err();
-            assert_eq!(err.code, ErrorCode::CycleDetected, "edges={edges:?}");
-        } else {
-            check_graph(&tickets, &edges, &BTreeSet::new(), "acyclic");
-        }
-    }
-    let mut tickets = BTreeMap::new();
-    tickets.insert("E".to_owned(), epic());
-    tickets.insert("N0".to_owned(), record("N0", StoryStatus::Todo));
-    let self_edge = BTreeSet::from([("N0".to_owned(), "N0".to_owned())]);
-    assert_eq!(
-        validate_ticket_graph(&tickets, &self_edge, &BTreeSet::new())
-            .unwrap_err()
-            .code,
-        ErrorCode::CycleDetected
-    );
 }
 
 #[test]

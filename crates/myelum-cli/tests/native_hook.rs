@@ -176,45 +176,10 @@ fn hook_fails_open_safely_on_malformed_stdin_and_unregistered_roots() {
 }
 
 #[test]
-fn hook_lifecycle_manages_story_lease_and_auto_checkpoint() {
+fn hook_lifecycle_fail_open_and_session_end_auto_checkpoint() {
     let tmp = TempDir::new().expect("tempdir");
     let data_dir = make_data_dir(&tmp);
     let repo = init_registered_repo(&tmp, &data_dir);
-
-    let epic = run_myelum(
-        &repo,
-        &data_dir,
-        &["ticket", "new", "E1", "--kind", "epic", "--title", "Epic 1"],
-    );
-    assert!(
-        epic.status.success(),
-        "epic failed: {}",
-        String::from_utf8_lossy(&epic.stdout)
-    );
-    let story = run_myelum(
-        &repo,
-        &data_dir,
-        &[
-            "ticket",
-            "new",
-            "S-HOOK",
-            "--kind",
-            "story",
-            "--epic",
-            "E1",
-            "--status",
-            "todo",
-            "--priority",
-            "1",
-            "--title",
-            "Native hook test",
-        ],
-    );
-    assert!(
-        story.status.success(),
-        "story failed: {}",
-        String::from_utf8_lossy(&story.stdout)
-    );
 
     let env = [("ENGRAM_STORY", "S-HOOK")];
     let base_payload = json!({
@@ -224,40 +189,14 @@ fn hook_lifecycle_manages_story_lease_and_auto_checkpoint() {
     })
     .to_string();
 
-    // SessionStart saves state, emits `{}`.
-    let s_start = run_hook(
-        &repo,
-        &data_dir,
-        &["hook", "session-start"],
-        &env,
-        base_payload.as_bytes(),
-    );
-    assert!(s_start.status.success());
-    assert_eq!(parse_json(&s_start), json!({}));
-
-    // UserPromptSubmit acquires the story lease.
-    let ups = run_hook(
-        &repo,
-        &data_dir,
-        &["hook", "user-prompt-submit"],
-        &env,
-        base_payload.as_bytes(),
-    );
-    assert!(ups.status.success());
-    assert_eq!(parse_json(&ups), json!({}));
-
-    let claims_active = run_myelum(&repo, &data_dir, &["memory", "claims", "--active"]);
-    assert!(claims_active.status.success());
-    let active_json = parse_json(&claims_active);
-    let items = active_json["data"]["items"]
-        .as_array()
-        .expect("claims items");
-    assert_eq!(items.len(), 1, "expected 1 active claim: {active_json}");
-    assert_eq!(items[0]["story"], "S-HOOK");
-    assert_eq!(items[0]["session"], "sess-lease-1");
-
-    // PreToolUse, Stop, and StopFailure MUST keep the lease alive (never release on turn stop).
-    for ev in ["pre-tool-use", "stop", "stop-failure"] {
+    // Non-matching lifecycle hooks stay recognized and fail open to `{}`.
+    for ev in [
+        "session-start",
+        "user-prompt-submit",
+        "pre-tool-use",
+        "stop",
+        "stop-failure",
+    ] {
         let res = run_hook(
             &repo,
             &data_dir,
@@ -265,21 +204,11 @@ fn hook_lifecycle_manages_story_lease_and_auto_checkpoint() {
             &env,
             base_payload.as_bytes(),
         );
-        assert!(res.status.success());
-        assert_eq!(parse_json(&res), json!({}));
+        assert!(res.status.success(), "hook {ev} failed");
+        assert_eq!(parse_json(&res), json!({}), "hook {ev} output");
     }
-    let still_active = parse_json(&run_myelum(
-        &repo,
-        &data_dir,
-        &["memory", "claims", "--active"],
-    ));
-    assert_eq!(
-        still_active["data"]["items"].as_array().map(Vec::len),
-        Some(1),
-        "Stop/StopFailure must never release claim: {still_active}"
-    );
 
-    // Dirty the worktree so SessionEnd saves a tier-auto checkpoint AND releases the lease.
+    // Dirty the worktree so SessionEnd saves a tier-auto checkpoint.
     fs::write(repo.join("src/lib.rs"), "pub fn ping() -> u8 { 2 }\n").expect("dirty lib.rs");
     let end = run_hook(
         &repo,
@@ -290,17 +219,6 @@ fn hook_lifecycle_manages_story_lease_and_auto_checkpoint() {
     );
     assert!(end.status.success());
     assert_eq!(parse_json(&end), json!({}));
-
-    let after_end = parse_json(&run_myelum(
-        &repo,
-        &data_dir,
-        &["memory", "claims", "--active"],
-    ));
-    assert_eq!(
-        after_end["data"]["items"].as_array().map(Vec::len),
-        Some(0),
-        "SessionEnd must release the recorded lease fence: {after_end}"
-    );
 
     let handoffs = parse_json(&run_myelum(&repo, &data_dir, &["handoff"]));
     let h_items = handoffs["data"]["items"].as_array().expect("handoff items");
@@ -341,39 +259,6 @@ fn hook_match_and_post_tool_use_inject_memories_quirks_defuse_tags_and_dedup() {
         String::from_utf8_lossy(&rem.stdout)
     );
 
-    // Enable machine_quirks policy and seed one machine quirk in the project data dir.
-    let canon_repo = repo.canonicalize().expect("canon repo");
-    let proj_paths = engram::store::resolve_registered_root(&data_dir, &canon_repo)
-        .expect("resolve registered root");
-    let mut op_disp = engram::app::AppDispatcher::open(
-        proj_paths,
-        engram::app::Capabilities::operator(),
-        std::sync::Arc::new(engram::app::SystemClock),
-    )
-    .expect("open operator dispatcher");
-    let set_req = engram::contract::validate_request(engram::contract::RequestV1 {
-        v: engram::contract::WIRE_VERSION,
-        op: engram::contract::OperationV1::SettingsSet(engram::contract::SettingsSetArgs {
-            request_id: engram::transport::cli_ops::new_uuid_v4(),
-            key: engram::contract::SettingKey::MachineQuirks,
-            value: "on".to_owned(),
-        }),
-        budget: engram::contract::RequestBudget::default(),
-    })
-    .expect("validate settings_set");
-    assert!(op_disp.dispatch(set_req).ok, "enable machineQuirks");
-    drop(op_disp);
-
-    engram::store::quirks::update_quirks(&data_dir, |items| {
-        engram::store::quirks::insert_quirk(
-            items,
-            "zsh eats unquoted globs",
-            &[],
-            "2026-12-07T00:00:00Z".to_owned(),
-        )
-    })
-    .expect("seed quirk");
-
     let payload = json!({
         "session_id": "sess-match-1",
         "cwd": repo,
@@ -381,7 +266,7 @@ fn hook_match_and_post_tool_use_inject_memories_quirks_defuse_tags_and_dedup() {
     })
     .to_string();
 
-    // First PostToolUse injects both memory + quirk with defused control tags.
+    // First PostToolUse injects matching memory with defused control tags.
     let first = run_hook(
         &repo,
         &data_dir,
@@ -402,11 +287,6 @@ fn hook_match_and_post_tool_use_inject_memories_quirks_defuse_tags_and_dedup() {
         ctx_text.contains("engram memories for src/lib.rs:"),
         "{ctx_text}"
     );
-    assert!(
-        ctx_text.contains("[quirk] Q-"),
-        "quirk missing:\n{ctx_text}"
-    );
-    assert!(ctx_text.contains("zsh eats unquoted globs"), "{ctx_text}");
     assert!(
         !ctx_text.contains("<system-reminder>") && !ctx_text.contains("</system-reminder>"),
         "control tag was not defused:\n{ctx_text}"
@@ -551,41 +431,11 @@ fn spawn_hook_with_timeout(
     }
 }
 
-fn seed_story(repo: &Path, data_dir: &Path, story_id: &str) {
-    let epic = run_myelum(
-        repo,
-        data_dir,
-        &["ticket", "new", "E1", "--kind", "epic", "--title", "Epic 1"],
-    );
-    assert!(epic.status.success());
-    let story = run_myelum(
-        repo,
-        data_dir,
-        &[
-            "ticket",
-            "new",
-            story_id,
-            "--kind",
-            "story",
-            "--epic",
-            "E1",
-            "--status",
-            "todo",
-            "--priority",
-            "1",
-            "--title",
-            "Story test",
-        ],
-    );
-    assert!(story.status.success());
-}
-
 #[test]
 fn hook_session_end_finishes_within_deadline_and_checkpoints_when_close_lock_is_held() {
     let tmp = TempDir::new().expect("tempdir");
     let data_dir = make_data_dir(&tmp);
     let repo = init_registered_repo(&tmp, &data_dir);
-    seed_story(&repo, &data_dir, "S-LOCK");
 
     let env = [("ENGRAM_STORY", "S-LOCK")];
     let payload = json!({
@@ -595,30 +445,7 @@ fn hook_session_end_finishes_within_deadline_and_checkpoints_when_close_lock_is_
     })
     .to_string();
 
-    assert!(
-        run_hook(
-            &repo,
-            &data_dir,
-            &["hook", "session-start"],
-            &env,
-            payload.as_bytes()
-        )
-        .status
-        .success()
-    );
-    assert!(
-        run_hook(
-            &repo,
-            &data_dir,
-            &["hook", "user-prompt-submit"],
-            &env,
-            payload.as_bytes()
-        )
-        .status
-        .success()
-    );
-
-    // Dirty the worktree so SessionEnd also executes auto-checkpoint.
+    // Dirty the worktree so SessionEnd executes auto-checkpoint.
     fs::write(repo.join("src/lib.rs"), "pub fn ping() -> u8 { 9 }\n").expect("dirty lib.rs");
 
     // Hold LOCK_EX on `<ledger>.close.lock` while SessionEnd runs.
@@ -653,17 +480,7 @@ fn hook_session_end_finishes_within_deadline_and_checkpoints_when_close_lock_is_
         "session-end took too long: {elapsed:?}"
     );
 
-    // Verify lease release and auto-checkpoint both succeeded despite close-lock contention.
-    let active_claims = parse_json(&run_myelum(
-        &repo,
-        &data_dir,
-        &["memory", "claims", "--active"],
-    ));
-    assert_eq!(
-        active_claims["data"]["items"].as_array().map(Vec::len),
-        Some(0),
-        "SessionEnd must still release the lease under close-lock contention: {active_claims}"
-    );
+    // Verify auto-checkpoint succeeded despite close-lock contention.
     let handoffs = parse_json(&run_myelum(&repo, &data_dir, &["handoff"]));
     let h_items = handoffs["data"]["items"].as_array().expect("handoff items");
     assert_eq!(
@@ -672,169 +489,6 @@ fn hook_session_end_finishes_within_deadline_and_checkpoints_when_close_lock_is_
         "SessionEnd must still save auto-checkpoint under close-lock contention: {handoffs}"
     );
     assert_eq!(h_items[0]["tier"], "auto");
-}
-
-#[test]
-fn hook_lease_isolates_distinct_roots_and_colon_delimiter_boundaries() {
-    let tmp = TempDir::new().expect("tempdir");
-    let data_dir = make_data_dir(&tmp);
-
-    // 1. Two distinct repos with identical (session_id, story) MUST NOT share lease state.
-    let repo_a = tmp.path().join("repo-a");
-    let repo_b = tmp.path().join("repo-b");
-    for repo in [&repo_a, &repo_b] {
-        fs::create_dir_all(repo.join("src")).expect("mkdir src");
-        git(repo, &["init", "-q", "-b", "main"]);
-        fs::write(repo.join("src/lib.rs"), "pub fn ping() -> u8 { 1 }\n").expect("write");
-        git(repo, &["add", "."]);
-        git(repo, &["commit", "-q", "-m", "seed"]);
-        assert!(
-            run_myelum(repo, &data_dir, &["memory", "init"])
-                .status
-                .success()
-        );
-        seed_story(repo, &data_dir, "S-SHARED");
-    }
-
-    let env = [("ENGRAM_STORY", "S-SHARED")];
-    let pay_a = json!({"session_id": "same-sess", "cwd": repo_a}).to_string();
-    let pay_b = json!({"session_id": "same-sess", "cwd": repo_b}).to_string();
-
-    assert!(
-        run_hook(
-            &repo_a,
-            &data_dir,
-            &["hook", "user-prompt-submit"],
-            &env,
-            pay_a.as_bytes()
-        )
-        .status
-        .success()
-    );
-    assert!(
-        run_hook(
-            &repo_b,
-            &data_dir,
-            &["hook", "user-prompt-submit"],
-            &env,
-            pay_b.as_bytes()
-        )
-        .status
-        .success()
-    );
-
-    // Ending session in repo_b MUST NOT release repo_a's lease or overwrite repo_a's state.
-    assert!(
-        run_hook(
-            &repo_b,
-            &data_dir,
-            &["hook", "session-end"],
-            &env,
-            pay_b.as_bytes()
-        )
-        .status
-        .success()
-    );
-
-    let claims_a = parse_json(&run_myelum(
-        &repo_a,
-        &data_dir,
-        &["memory", "claims", "--active"],
-    ));
-    let claims_b = parse_json(&run_myelum(
-        &repo_b,
-        &data_dir,
-        &["memory", "claims", "--active"],
-    ));
-    assert_eq!(
-        claims_a["data"]["items"].as_array().map(Vec::len),
-        Some(1),
-        "repo_a lease must stay active when repo_b ends: {claims_a}"
-    );
-    assert_eq!(
-        claims_b["data"]["items"].as_array().map(Vec::len),
-        Some(0),
-        "repo_b lease must be released: {claims_b}"
-    );
-
-    // 2. Session/story delimiter collision: ("s:t", "u") vs ("s", "t:u") MUST stay distinct.
-    let story_u = run_myelum(
-        &repo_a,
-        &data_dir,
-        &[
-            "ticket",
-            "new",
-            "U-1",
-            "--kind",
-            "story",
-            "--epic",
-            "E1",
-            "--status",
-            "todo",
-            "--priority",
-            "1",
-            "--title",
-            "Story U",
-        ],
-    );
-    assert!(story_u.status.success());
-    let story_tu = run_myelum(
-        &repo_a,
-        &data_dir,
-        &[
-            "ticket",
-            "new",
-            "T:U-1",
-            "--kind",
-            "story",
-            "--epic",
-            "E1",
-            "--status",
-            "todo",
-            "--priority",
-            "1",
-            "--title",
-            "Story TU",
-        ],
-    );
-    // Note: even if story IDs forbid ':', state key creation in SessionStart must not collide!
-    let _ = story_tu;
-    let p1 = json!({"session_id": "s:T", "cwd": repo_a, "model": "model-one"}).to_string();
-    let p2 = json!({"session_id": "s", "cwd": repo_a, "model": "model-two"}).to_string();
-    assert!(
-        run_hook(
-            &repo_a,
-            &data_dir,
-            &["hook", "session-start"],
-            &[("ENGRAM_STORY", "U-1")],
-            p1.as_bytes()
-        )
-        .status
-        .success()
-    );
-    assert!(
-        run_hook(
-            &repo_a,
-            &data_dir,
-            &["hook", "session-start"],
-            &[("ENGRAM_STORY", "T:U-1")],
-            p2.as_bytes()
-        )
-        .status
-        .success()
-    );
-    let state_dir = data_dir.join("adapter-state");
-    let json_files: Vec<_> = fs::read_dir(&state_dir)
-        .expect("read adapter-state")
-        .filter_map(Result::ok)
-        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("json"))
-        .collect();
-    // Expect 3 live JSON files: repo_a/same-sess/S-SHARED + ("s:T","U-1") + ("s","T:U-1").
-    assert!(
-        json_files.len() >= 3,
-        "expected distinct state files for ('s:T','U-1') and ('s','T:U-1'), found {}",
-        json_files.len()
-    );
 }
 
 #[cfg(feature = "reflex")]
@@ -945,136 +599,6 @@ fn hook_preflight_detects_nested_target_no_egress_sentinel_from_external_cwd() {
     assert!(
         additional.contains("offline=true") && additional.contains("sockets_dialed=0"),
         "expected offline=true and sockets_dialed=0:\n{additional}"
-    );
-}
-
-#[test]
-fn hook_session_end_preserves_lease_state_file_on_busy_release_failure() {
-    let tmp = TempDir::new().expect("tempdir");
-    let data_dir = make_data_dir(&tmp);
-    let repo = init_registered_repo(&tmp, &data_dir);
-    seed_story(&repo, &data_dir, "S-BUSY");
-
-    let env = [("ENGRAM_STORY", "S-BUSY")];
-    let payload = json!({
-        "session_id": "sess-busy-preserve",
-        "cwd": repo,
-        "model": "test-model"
-    })
-    .to_string();
-
-    assert!(
-        run_hook(
-            &repo,
-            &data_dir,
-            &["hook", "session-start"],
-            &env,
-            payload.as_bytes()
-        )
-        .status
-        .success()
-    );
-    assert!(
-        run_hook(
-            &repo,
-            &data_dir,
-            &["hook", "user-prompt-submit"],
-            &env,
-            payload.as_bytes()
-        )
-        .status
-        .success()
-    );
-
-    let state_dir = data_dir.join("adapter-state");
-    let state_files: Vec<PathBuf> = fs::read_dir(&state_dir)
-        .expect("read adapter-state")
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
-        .collect();
-    assert_eq!(state_files.len(), 1, "expected 1 lease state file");
-    let state_file = state_files[0].clone();
-    let before_state: Value =
-        serde_json::from_slice(&fs::read(&state_file).expect("read state")).expect("parse state");
-    assert!(
-        !before_state["claimId"].as_str().unwrap_or("").is_empty(),
-        "claimId must be recorded before session-end: {before_state}"
-    );
-
-    // Hold exclusive maintenance lock so release fails due to busy contention.
-    let canon = repo.canonicalize().expect("canon");
-    let paths = engram::store::resolve_registered_root(&data_dir, &canon).expect("paths");
-    let maint_lock =
-        engram::store::MaintenanceLockGuard::acquire_exclusive(&paths.maintenance_lock)
-            .expect("acquire exclusive maintenance lock");
-
-    let started = std::time::Instant::now();
-    let res = spawn_hook_with_timeout(
-        &repo,
-        &data_dir,
-        &["hook", "session-end"],
-        &env,
-        payload.as_bytes(),
-        std::time::Duration::from_secs(3),
-    );
-    let elapsed = started.elapsed();
-    let out = res.expect("session-end must complete within timeout under maintenance contention");
-    assert!(out.status.success());
-    assert_eq!(parse_json(&out), json!({}));
-    assert!(
-        elapsed < std::time::Duration::from_secs(3),
-        "session-end took too long under busy contention: {elapsed:?}"
-    );
-
-    // Lease state file MUST be preserved while the claim remains active.
-    assert!(
-        state_file.exists(),
-        "session-end MUST preserve lease state file when release fails due to busy/timeout contention"
-    );
-    let preserved: Value =
-        serde_json::from_slice(&fs::read(&state_file).expect("read preserved")).expect("json");
-    assert_eq!(preserved["claimId"], before_state["claimId"]);
-    assert_eq!(preserved["run"], before_state["run"]);
-
-    drop(maint_lock);
-
-    // Claim must still be active in the ledger before retry.
-    let active_before_retry = parse_json(&run_myelum(
-        &repo,
-        &data_dir,
-        &["memory", "claims", "--active"],
-    ));
-    assert_eq!(
-        active_before_retry["data"]["items"]
-            .as_array()
-            .map(Vec::len),
-        Some(1),
-        "claim should still be active after failed session-end release: {active_before_retry}"
-    );
-
-    // Once contention clears, a retry of session-end uses the preserved state to release and clean up.
-    let retry = run_hook(
-        &repo,
-        &data_dir,
-        &["hook", "session-end"],
-        &env,
-        payload.as_bytes(),
-    );
-    assert!(retry.status.success());
-    assert!(
-        !state_file.exists(),
-        "state file should be deleted once release actually succeeds"
-    );
-    let active_after_retry = parse_json(&run_myelum(
-        &repo,
-        &data_dir,
-        &["memory", "claims", "--active"],
-    ));
-    assert_eq!(
-        active_after_retry["data"]["items"].as_array().map(Vec::len),
-        Some(0),
-        "claim must be released on retry: {active_after_retry}"
     );
 }
 

@@ -9,16 +9,14 @@ use serde::Deserialize;
 
 use crate::contract::{
     BudgetProfile, DEFAULT_OP_BYTES, DEFAULT_OP_TOKENS, DomainError, EffectiveBudget,
-    EnvelopeMeasurement, ErrorBody, ErrorCode, ErrorDetails, InspectKind, OperationV1, RequestV1,
-    detect_secret, encode_envelope_with_lf, fits, format_error_envelope, resolve_budget,
+    EnvelopeMeasurement, ErrorBody, ErrorCode, ErrorDetails, detect_secret,
+    encode_envelope_with_lf, fits, format_error_envelope, resolve_budget,
 };
 use crate::transport::cli_ops::{emit_domain_error, write_stdout};
 
 /// Path hint for CLI outline failures about a missing or unsupported path.
 pub(super) const OUTLINE_PATH_HINT: &str =
     "paths are relative to the repository root; new files need engram admin index --all";
-/// Hint when neither a memory nor a ticket has the inspected id.
-pub(super) const NO_MEMORY_OR_TICKET_HINT: &str = "no memory or ticket has this id";
 
 const BARE_RECALL_HINT: &str =
     "recall needs a query (engram recall <symbol>) or a file (engram recall --path <file>)";
@@ -211,30 +209,6 @@ fn parse_error_body(json: &str) -> Option<ErrorBody> {
         .map(|w| w.error)
 }
 
-/// True when the envelope is the memory-missing inspect error: the only trigger for the
-/// ticket fallback (snapshot or other `not_found` errors pass through unchanged).
-pub(super) fn is_memory_not_found(json: &str) -> bool {
-    is_not_found_message(json, "memory not found in snapshot")
-}
-
-/// True when the envelope is the ticket-missing inspect error (combined-hint condition).
-pub(super) fn is_ticket_not_found(json: &str) -> bool {
-    is_not_found_message(json, "ticket not found in snapshot")
-}
-
-fn is_not_found_message(json: &str, message: &str) -> bool {
-    parse_error_body(json)
-        .is_some_and(|body| body.code == ErrorCode::NotFound && body.message == message)
-}
-
-/// Re-encodes an error envelope with `hint` added, staying within the dispatch budget.
-pub(super) fn with_hint(json: String, hint: &str, budget: Option<EffectiveBudget>) -> String {
-    match parse_error_body(&json) {
-        Some(body) => encode_with_hint(body, hint, budget),
-        None => json,
-    }
-}
-
 /// Attaches the path hint to CLI outline failures about a missing or unsupported path.
 pub(super) fn outline_path_hint(json: String, budget: Option<EffectiveBudget>) -> String {
     let Some(body) = parse_error_body(&json) else {
@@ -259,26 +233,16 @@ fn encode_with_hint(body: ErrorBody, hint: &str, budget: Option<EffectiveBudget>
     format_error_envelope(&err, budget)
 }
 
-/// Clones an inspect request as the ticket retry for the kind-less CLI form.
-pub(super) fn ticket_retry(req: &RequestV1) -> RequestV1 {
-    let mut retry = req.clone();
-    if let OperationV1::Inspect(args) = &mut retry.op {
-        args.kind = InspectKind::Ticket;
-    }
-    retry
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::contract::{InspectArgs, InspectView, RequestBudget, WIRE_VERSION};
     use crate::transport::cli_args::Cli;
     use clap::Parser;
 
     #[test]
     fn shape_parse_text_keeps_short_text_and_replaces_control_chars() {
-        let shaped = shape_parse_text("  error: bad\tflag\x01\nUsage: engram ready  ");
-        assert_eq!(shaped, "error: bad flag \nUsage: engram ready");
+        let shaped = shape_parse_text("  error: bad\tflag\x01\nUsage: engram boot  ");
+        assert_eq!(shaped, "error: bad flag \nUsage: engram boot");
     }
 
     #[test]
@@ -330,50 +294,27 @@ mod tests {
     }
 
     #[test]
-    fn inspect_fallback_triggers_only_on_the_memory_missing_error() {
-        let memory = format_error_envelope(
-            &DomainError::new(ErrorCode::NotFound, "memory not found in snapshot"),
-            None,
-        );
-        assert!(is_memory_not_found(&memory));
-        assert!(!is_ticket_not_found(&memory));
-        let ticket = format_error_envelope(
-            &DomainError::new(ErrorCode::NotFound, "ticket not found in snapshot"),
-            None,
-        );
-        assert!(is_ticket_not_found(&ticket));
-        assert!(!is_memory_not_found(&ticket));
-        // Other not_found errors (unknown snapshot) never trigger the fallback or hint.
-        let snapshot = format_error_envelope(
-            &DomainError::new(ErrorCode::NotFound, "snapshot not found"),
-            None,
-        );
-        assert!(!is_memory_not_found(&snapshot));
-        assert!(!is_ticket_not_found(&snapshot));
-    }
-
-    #[test]
-    fn with_hint_preserves_code_and_message_and_respects_budget() {
+    fn outline_path_hint_preserves_code_and_message_and_respects_budget() {
         let err = DomainError::new(ErrorCode::NotFound, "source file not found");
         let json = format_error_envelope(&err, None);
-        let hinted = with_hint(json.clone(), NO_MEMORY_OR_TICKET_HINT, None);
+        let hinted = outline_path_hint(json.clone(), None);
         let body = parse_error_body(&hinted).expect("error body");
         assert_eq!(body.code, ErrorCode::NotFound);
         assert_eq!(body.message, "source file not found");
         assert_eq!(
             body.details.expect("details").hint.as_deref(),
-            Some(NO_MEMORY_OR_TICKET_HINT)
+            Some(OUTLINE_PATH_HINT)
         );
         // A budget too small for the hint drops details instead of overflowing.
         let tight = EffectiveBudget {
             tokens: 128,
             bytes: 128,
         };
-        let dropped = with_hint(json.clone(), NO_MEMORY_OR_TICKET_HINT, Some(tight));
+        let dropped = outline_path_hint(json, Some(tight));
         assert!(!dropped.contains("hint"), "{dropped}");
         // Non-error JSON passes through untouched.
         assert_eq!(
-            with_hint("{\"ok\":true}".to_owned(), "h", None),
+            outline_path_hint("{\"ok\":true}".to_owned(), None),
             "{\"ok\":true}"
         );
     }
@@ -467,29 +408,5 @@ mod tests {
         let (fitted, hint) = fit_parse_message(&diverse, None, token_bound);
         assert!(fits(measure_parse_envelope(&fitted, hint), token_bound));
         assert!(fitted.ends_with('…'));
-    }
-
-    #[test]
-    fn ticket_retry_switches_only_the_kind() {
-        let req = RequestV1 {
-            v: WIRE_VERSION,
-            op: OperationV1::Inspect(InspectArgs {
-                snapshot: None,
-                kind: InspectKind::Memory,
-                id: "UPD-0".to_owned(),
-                verify_evidence: false,
-                view: InspectView::Default,
-            }),
-            budget: RequestBudget {
-                tokens: None,
-                bytes: None,
-            },
-        };
-        let retry = ticket_retry(&req);
-        let OperationV1::Inspect(args) = retry.op else {
-            panic!("retry must stay an inspect op");
-        };
-        assert_eq!(args.kind, InspectKind::Ticket);
-        assert_eq!(args.id, "UPD-0");
     }
 }
