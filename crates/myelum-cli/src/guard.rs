@@ -1,4 +1,4 @@
-//! Offline deterministic safety guard subcommands (`myelum guard antibodies`).
+//! Offline deterministic safety guard subcommands (`myelum guard antibodies`, `loop-check`).
 //!
 //! Strictly read-only, zero-egress, zero-unsafe, bounded input reads.
 
@@ -10,6 +10,7 @@ use std::process::ExitCode;
 use serde_json::json;
 
 use crate::guard_antibodies::{AntibodyHit, scan_repo_root, scan_unified_diff};
+use crate::guard_loop::{LoopVerdict, evaluate_trajectory, parse_trajectory};
 
 /// Maximum stdin payload accepted by `myelum guard` subcommands (2 MiB).
 pub(crate) const MAX_GUARD_STDIN_BYTES: u64 = 2 * 1024 * 1024;
@@ -20,9 +21,11 @@ myelum guard - Deterministic offline safety invariants (zero-egress, zero-ML)
 USAGE:
   myelum guard antibodies --stdin [--json]
   myelum guard antibodies --root <PATH> [--json]
+  myelum guard loop-check --stdin [--json]
 
 SUBCOMMANDS:
   antibodies   Screen unified diffs or repository source trees for safety-invariant regressions
+  loop-check   Detect edit doom loops via alpha-renamed patch IoR and integer CBF barriers
 ";
 
 const ANTIBODIES_HELP: &str = "\
@@ -31,6 +34,13 @@ myelum guard antibodies - Screen diffs or repo trees for safety-invariant violat
 USAGE:
   myelum guard antibodies --stdin [--json]
   myelum guard antibodies --root <PATH> [--json]
+";
+
+const LOOP_CHECK_HELP: &str = "\
+myelum guard loop-check - Detect agent edit doom loops from a JSON trajectory on stdin
+
+USAGE:
+  myelum guard loop-check --stdin [--json]
 ";
 
 /// Entrypoint for `myelum guard <subcmd> ...`.
@@ -45,6 +55,7 @@ pub fn run(args: &[OsString]) -> ExitCode {
             ExitCode::SUCCESS
         }
         "antibodies" => run_antibodies(&args[1..]),
+        "loop-check" => run_loop_check(&args[1..]),
         other => emit_error(&format!(
             "unknown guard subcommand '{other}'; run `myelum guard --help`"
         )),
@@ -96,6 +107,51 @@ fn run_antibodies(args: &[OsString]) -> ExitCode {
     };
 
     emit_antibodies_json(&hits)
+}
+
+fn run_loop_check(args: &[OsString]) -> ExitCode {
+    let mut use_stdin = false;
+    for arg in args {
+        let Some(tok) = arg.to_str() else {
+            return emit_error("non-UTF-8 argument passed to `myelum guard loop-check`");
+        };
+        match tok {
+            "-h" | "--help" => {
+                let _ = io::stdout().write_all(LOOP_CHECK_HELP.as_bytes());
+                return ExitCode::SUCCESS;
+            }
+            "--stdin" => use_stdin = true,
+            "--json" => {}
+            other => {
+                return emit_error(&format!(
+                    "unknown flag '{other}' for `myelum guard loop-check`"
+                ));
+            }
+        }
+    }
+    if !use_stdin {
+        return emit_error("`myelum guard loop-check` requires --stdin");
+    }
+    let raw = match read_bounded_stdin(MAX_GUARD_STDIN_BYTES) {
+        Ok(text) => text,
+        Err(msg) => return emit_error(&msg),
+    };
+    let traj = match parse_trajectory(&raw) {
+        Ok(t) => t,
+        Err(msg) => return emit_error(&msg),
+    };
+    let verdict = evaluate_trajectory(&traj);
+    emit_loop_json(&verdict)
+}
+
+fn emit_loop_json(verdict: &LoopVerdict) -> ExitCode {
+    let payload = json!({
+        "v": 1,
+        "ok": true,
+        "data": verdict,
+    });
+    let _ = writeln!(io::stdout(), "{payload}");
+    ExitCode::SUCCESS
 }
 
 pub(crate) fn read_bounded_stdin(limit: u64) -> Result<String, String> {
