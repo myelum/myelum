@@ -128,7 +128,6 @@ fn resolve_hook_preflight_context(
         explicit_config: None,
         cli_offline: ctx.cli_offline || ctx.loaded.config.offline,
         cli_no_reflex: ctx.cli_no_reflex || !ctx.loaded.config.reflex_enabled,
-        cli_enable_visual: ctx.cli_enable_visual,
     };
 
     let mut forced_offline = false;

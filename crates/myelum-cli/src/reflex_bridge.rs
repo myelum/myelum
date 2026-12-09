@@ -260,12 +260,6 @@ fn build_field_sources(ctx: &RuntimeContext) -> BTreeMap<String, String> {
     if ctx.cli_no_reflex {
         out.insert("reflex.enabled".to_owned(), "cli:--no-reflex".to_owned());
     }
-    if ctx.cli_enable_visual {
-        out.insert(
-            "visual.enabled".to_owned(),
-            "cli:--enable-visual".to_owned(),
-        );
-    }
     if std::env::var("DECIDE_BASE_URL")
         .ok()
         .is_some_and(|v| !v.trim().is_empty())

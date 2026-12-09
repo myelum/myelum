@@ -41,15 +41,6 @@ save() {
   save_flags "$1" "$2" --session sess-1 --token-count 250000
 }
 
-# Creates epic E1 with story S1 in repository `$1`.
-add_story() {
-  "$ENGRAM_BIN" --root "$1" commit --message story \
-    --expect-head "$("$ENGRAM_BIN" --root "$1" boot | jq -r .data.snapshot)" >/dev/null <<'EOF'
-[{"type":"ticket.put","id":"E1","kind":"epic","title":"Work"},
- {"type":"ticket.put","id":"S1","kind":"story","epic":"E1","title":"One","status":"todo","priority":1}]
-EOF
-}
-
 # Applies jq filter `$2` to all handoffs of repository `$1`, resolved ones included, newest first.
 handoffs() {
   "$ENGRAM_BIN" --root "$1" --read-only handoff --include-resolved --limit 100 \
@@ -249,7 +240,6 @@ test_supersedes_only_marked_same_branch() {
 test_supersedes_only_own_session() {
   local repo="$tmp/own" file="$tmp/own.md" out
   new_repo "$repo"
-  add_story "$repo"
   write_handoff "$file" "Goal." "1. a [safe]"
   save_flags "$file" "$repo" --session A >/dev/null || fail "first save"
   out="$(save_flags "$file" "$repo" --session B)"
@@ -323,9 +313,8 @@ test_story() {
   local repo="$tmp/story" out
   new_repo "$repo"
   write_handoff "$tmp/story.md" "Goal." "1. a [safe]"
-  out="$(ENGRAM_STORY=NOPE save "$tmp/story.md" "$repo")" || fail "unknown story: $out"
-  [[ "$out" == *"only after not_found" ]] || fail "unknown story line: $out"
-  add_story "$repo"
+  out="$(ENGRAM_STORY='bad story;rm' save "$tmp/story.md" "$repo")" || fail "invalid story: $out"
+  [[ "$out" == *"only after invalid_input" ]] || fail "invalid story line: $out"
   ENGRAM_STORY=S1 save "$tmp/story.md" "$repo" >/dev/null || fail "story save"
   [[ "$(handoffs "$repo" '.[0].story')" == S1 ]] || fail "story not linked"
 }

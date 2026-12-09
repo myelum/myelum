@@ -283,9 +283,6 @@ test_story_boot() {
   new_repo "$repo"
   commit_changes "$repo" <<'EOF'
 [
-  {"type":"ticket.put","id":"E1","kind":"epic","title":"Sessions"},
-  {"type":"ticket.put","id":"S1","kind":"story","epic":"E1","title":"Story One","status":"todo","priority":1},
-  {"type":"ticket.put","id":"S2","kind":"story","epic":"E1","title":"Story Two","status":"todo","priority":2},
   {"type":"memory.put","id":"M-s1","kind":"finding","text":"Memory only for S1.","story":"S1"},
   {"type":"memory.put","id":"M-s2","kind":"finding","text":"Memory only for S2.","story":"S2"}
 ]
@@ -295,7 +292,7 @@ EOF
   "$ENGRAM_BIN" --root "$repo" handoff-save --story S2 --summary "Handoff for story S2." \
     --next-step "Finish S2" >/dev/null
 
-  # Handoff-start scoped by ENGRAM_STORY.
+  # Handoff-start scoped by ENGRAM_STORY via `engram handoff --story`.
   ctx="$(context_of "$(ENGRAM_STORY=S1 hook "$HANDOFF_HOOK" "$repo")")"
   [[ "$ctx" == *"Handoff for story S1."* && "$ctx" != *"Handoff for story S2."* ]] \
     || fail "handoff-start ENGRAM_STORY=S1 got wrong handoff: $ctx"
@@ -303,10 +300,10 @@ EOF
   [[ "$ctx" == *"Handoff for story S2."* && "$ctx" != *"Handoff for story S1."* ]] \
     || fail "handoff-start ENGRAM_STORY=S2 got wrong handoff: $ctx"
 
-  # Context hook scoped by ENGRAM_STORY (H4).
+  # Context hook ignores ENGRAM_STORY (boot --story removed) and still returns a valid boot packet.
   ctx="$(context_of "$(ENGRAM_STORY=S1 hook "$CONTEXT_HOOK" "$repo")")"
-  [[ "$ctx" == *"M-s1"* && "$ctx" != *"M-s2"* && "$ctx" == *"Handoff for story S1."* ]] \
-    || fail "context hook ENGRAM_STORY=S1 did not scope boot: $ctx"
+  [[ "$ctx" == *"M-s1"* && "$ctx" == *"M-s2"* && "$ctx" == *"Handoff for story S2."* ]] \
+    || fail "context hook failed with ENGRAM_STORY=S1: $ctx"
 
   # Invalid ENGRAM_STORY is ignored safely (unscoped boot returns newest handoff S2).
   ctx="$(context_of "$(ENGRAM_STORY='bad story;rm' hook "$HANDOFF_HOOK" "$repo")")"

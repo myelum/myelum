@@ -20,7 +20,6 @@ readonly MAX_STDIN_BYTES=65536
 lib_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 engram_bin="${ENGRAM_BIN:-engram}"
 deadline=$((SECONDS + TOTAL_DEADLINE_SECS))
-story=""
 engram_log_payload=""
 log_harness="${ENGRAM_HARNESS:-unknown}"
 boot_env=""
@@ -52,7 +51,6 @@ run_boot() {
   boot_reason=""
   if ! limit="$(step_limit "$BOOT_TIMEOUT_SECS")"; then boot_reason="timeout"; return 1; fi
   args=(--root "$1" --read-only boot --budget "$2")
-  [[ -z "$story" ]] || args+=(--story "$story")
   boot_env="$(timeout -k "$KILL_AFTER_SECS" "$limit" "$engram_bin" "${args[@]}" \
     2>/dev/null </dev/null)" || rc=$?
   if ((rc == 124 || rc == 137)); then boot_env=""; boot_reason="timeout"; return 1; fi
@@ -123,7 +121,6 @@ main() {
   cwd="$(jq -r '.cwd // "" | strings' <<<"$payload" 2>/dev/null)" || emit_empty "error:bad_stdin"
   [[ -n "$cwd" ]] || cwd="$PWD"
   [[ -d "$cwd" ]] || emit_empty "error:bad_cwd"
-  [[ ! "${ENGRAM_STORY:-}" =~ ^[A-Za-z0-9._-]{1,64}$ ]] || story="$ENGRAM_STORY"
   # Claude Code and Grok Build register a second hook for the whole handoff. Other callers
   # keep the summary in this block even when ENGRAM_HANDOFF_START=on (the Pi tests require that).
   if [[ "$harness" == "claude-code" || "$harness" == "grok-build" ]] \

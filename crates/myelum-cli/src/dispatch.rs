@@ -22,7 +22,6 @@ pub struct RuntimeContext {
     pub explicit_config: Option<PathBuf>,
     pub cli_offline: bool,
     pub cli_no_reflex: bool,
-    pub cli_enable_visual: bool,
 }
 
 impl RuntimeContext {
@@ -38,10 +37,10 @@ impl RuntimeContext {
         cfg!(feature = "reflex") && self.loaded.config.reflex_enabled && !self.cli_no_reflex
     }
 
-    /// True when closed-world multimodal `visual-check` / `--media` is explicitly enabled.
+    /// True when legacy `[visual] enabled = true` is configured in `myelum.toml`.
     #[must_use]
     pub fn effective_visual_enabled(&self) -> bool {
-        self.loaded.config.visual_enabled || self.cli_enable_visual
+        self.loaded.config.visual_enabled
     }
 
     /// Scrubbed list of active zero-egress offline reasons (including `--offline`).
@@ -116,7 +115,6 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
         explicit_config: flags.config,
         cli_offline: flags.offline,
         cli_no_reflex: flags.no_reflex,
-        cli_enable_visual: flags.enable_visual,
     };
 
     dispatch_subcommand(subcmd, subargs, &ctx)
@@ -176,7 +174,6 @@ fn load_compat_context(anchor_root: Option<&Path>) -> Result<RuntimeContext, Str
         explicit_config: None,
         cli_offline: false,
         cli_no_reflex: false,
-        cli_enable_visual: false,
     })
 }
 
@@ -306,7 +303,6 @@ TOP-LEVEL FLAGS:
   --config <PATH>     Load configuration from explicit myelum.toml path
   --offline           Enforce zero-egress offline mode (no outbound HTTP)
   --no-reflex         Disable System-1 reflex commands (fail closed)
-  --enable-visual     Explicitly opt into closed-world visual-check / --media
   -V, --version       Print version
   -h, --help          Print this help message
 

@@ -10,36 +10,17 @@ engram error.
 | `claude-code/engram-elr-context.py` | Claude Code | standalone portable ELR boot hook (optional `decide rerank-engram`, zero-egress guards, verification rule) | only with `ENGRAM_AUTO_INIT=on` |
 | `claude-code/engram-handoff-start.sh` | Claude Code | whole latest handoff at session start | no |
 | `claude-code/engram-match.sh` | Claude Code | notes about the file just read or edited | no |
-| `claude-code/engram-hook.sh` | Claude Code | story leases; auto checkpoint at session end | yes |
+| `claude-code/engram-hook.sh` | Claude Code | auto checkpoint at session end | yes |
 | `pi/engram-match.ts` | Pi | file notes; auto checkpoint at shutdown | yes |
-| `pi/engram-lease.ts` | Pi | story leases | yes |
 | `antigravity/` | Antigravity | file notes, auto checkpoint, auto-init | yes |
-| `grok-build/` | Grok Build | Agents Window boot block and file notes; leases; auto checkpoint. Terminal UI: leases and auto checkpoint (its passive events ignore stdout) | yes |
+| `grok-build/` | Grok Build | Agents Window boot block and file notes; auto checkpoint. Terminal UI: auto checkpoint (its passive events ignore stdout) | yes |
 | `lib/engram-handoff.sh` | any | saves a handoff file as a checkpoint | yes |
 
 All of them accept `ENGRAM_BIN` (path to `engram`; default: `engram` on `PATH`).
 
-## Leases
-
-Leases are a **strict no-op** unless `ENGRAM_STORY` is exported by the operator or orchestrator:
-
-```sh
-ENGRAM_STORY=S42 claude
-ENGRAM_STORY=S42 pi
-ENGRAM_STORY=S42 grok
-```
-
-- `claude-code/engram-hook.sh`: event mode (`600s` TTL) on `SessionStart`, `UserPromptSubmit`,
-  `PreToolUse`, `PostToolUse`, `Stop`, `StopFailure` and `SessionEnd`. Register it for each event.
-- `pi/engram-lease.ts`: timer mode (`90s` TTL, `20s` in-process heartbeat).
-- `grok-build/engram-hook.sh`: the same event-mode lease as Claude Code, after normalizing Terminal UI and Agents Window payloads. The claim's harness is `grok-build`.
-- `ENGRAM_ROOT` names the registered worktree root (default: the hook's `cwd`).
-
-Only leases need `ENGRAM_STORY`. The file notes and the auto checkpoint run without it.
-
-The Claude Code hook needs the `timeout` command. Without it the hook sends no claim, heartbeat or
-release, and saves no checkpoint; a held lease expires by its TTL. On macOS, install coreutils and put its
-unprefixed `gnubin` directory on `PATH`, because the hook looks for `timeout`, not `gtimeout`.
+The Claude Code and Grok Build `SessionEnd` hooks need the `timeout` command. Without it no
+checkpoint is saved. On macOS, install coreutils and put its unprefixed `gnubin` directory on
+`PATH`, because the hook looks for `timeout`, not `gtimeout`.
 
 ## Claude Code
 
@@ -122,7 +103,6 @@ Symlink the extensions into Pi's extension directory (or list their absolute pat
 ```sh
 ln -s /path/to/engram/adapters/pi/engram-context.ts ~/.pi/agent/extensions/engram-context.ts
 ln -s /path/to/engram/adapters/pi/engram-match.ts ~/.pi/agent/extensions/engram-match.ts
-ln -s /path/to/engram/adapters/pi/engram-lease.ts ~/.pi/agent/extensions/engram-lease.ts
 ```
 
 - `engram-context.ts` adds the boot block and the whole handoff as hidden custom messages, once per
@@ -141,14 +121,13 @@ agy plugin enable engram
 - `engram` must be on `agy`'s `PATH`, or set `ENGRAM_BIN`.
 - `PostToolUse` queues file paths, `PreInvocation` adds the notes, `Stop` (fully idle) saves the
   checkpoint. The queue needs `PLUGIN_DATA`.
-- It never claims or releases leases (Antigravity has no session-end event).
 - With `ENGRAM_AUTO_INIT=on` it registers the first workspace once per conversation, without a note.
   `ENGRAM_MATCH=off` turns that off too.
 - The checkpoint root is `ENGRAM_ROOT`, else the first workspace.
 
 ## Grok Build
 
-`ENGRAM_HARNESS=grok-build`. The scripts reuse `adapters/lib` (boot block, whole handoff, file notes) and the Claude Code lifecycle hook for leases and the auto checkpoint. Replace `/path/to/engram` in the JSON with your checkout. A hook never blocks the session on an engram error.
+`ENGRAM_HARNESS=grok-build`. The scripts reuse `adapters/lib` (boot block, whole handoff, file notes) and the Claude Code `SessionEnd` hook for the auto checkpoint. Replace `/path/to/engram` in the JSON with your checkout. A hook never blocks the session on an engram error.
 
 Two hook configs, because the surfaces are not the same shape ([Terminal UI hooks](https://docs.grok.com/build/features/hooks), [Agents Window hooks](https://docs.grok.com/build/agents-window/hooks)):
 
@@ -157,9 +136,9 @@ Two hook configs, because the surfaces are not the same shape ([Terminal UI hook
 | Terminal UI (`grok`) | `~/.grok/hooks/engram.json` or `<repo>/.grok/hooks/engram.json` from [hooks.tui.json](grok-build/hooks.tui.json) | Stdout on passive events is ignored, so there is no boot block and no file note. `SessionEnd` still writes the checkpoint. |
 | Agents Window | `~/.cursor/hooks.json` or `<repo>/.cursor/hooks.json` from [hooks.agents.json](grok-build/hooks.agents.json) | One `sessionStart` command returns a single `additional_context` (boot block, then the whole handoff) and `env` (`ENGRAM_HARNESS=grok-build`, `ENGRAM_SESSION`). `postToolUse` on `Read` or `Write` returns file notes as `additional_context`. |
 
-`SessionEnd` on the Terminal UI defaults to **1.5 seconds**, and a value above 60 seconds is clipped to 60. Both JSON files set **15 seconds**, which covers the checkpoint (5s) and a lease release without being clipped. The Agents Window `sessionStart` script runs the boot block and the handoff one after the other (each capped near 8s), so that hook's timeout is 30s. Every command in both files sets `timeout`.
+`SessionEnd` on the Terminal UI defaults to **1.5 seconds**, and a value above 60 seconds is clipped to 60. Both JSON files set **15 seconds**, which covers the checkpoint (5s) without being clipped. The Agents Window `sessionStart` script runs the boot block and the handoff one after the other (each capped near 8s), so that hook's timeout is 30s. Every command in both files sets `timeout`.
 
-The boot block points at the whole handoff in the same `additional_context`. With `ENGRAM_HANDOFF_START=off`, the adapter omits the whole handoff but keeps the boot block and its handoff summary. `ENGRAM_CONTEXT=off` suppresses both context blocks. The separate lease hook returns `{}` and does not replace `additional_context`.
+The boot block points at the whole handoff in the same `additional_context`. With `ENGRAM_HANDOFF_START=off`, the adapter omits the whole handoff but keeps the boot block and its handoff summary. `ENGRAM_CONTEXT=off` suppresses both context blocks. The `sessionEnd` hook returns `{}` and does not replace `additional_context`.
 
 A project hook in the Terminal UI does not run until the repo is trusted (`/hooks-trust`, or `grok --trust`). The decision is stored in `~/.grok/trusted_folders.toml`.
 

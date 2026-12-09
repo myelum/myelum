@@ -84,6 +84,12 @@ impl SourceEngine {
             ])
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_OPTIONAL_LOCKS", "0")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -531,5 +537,77 @@ mod tests {
         assert_eq!(capped.branch.as_deref(), Some("main"));
         assert_eq!(capped.modified, vec!["src/a.rs"]);
         assert!(t1.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn dirty_state_ignores_inherited_git_env_vars() {
+        if let Some(repo_raw) = std::env::var_os("ENGRAM_DIRTY_ENV_TEST_REPO") {
+            let repo = std::path::PathBuf::from(repo_raw);
+            let cache =
+                std::path::PathBuf::from(std::env::var_os("ENGRAM_DIRTY_ENV_TEST_CACHE").unwrap());
+            let engine = open_engine(&repo, &cache);
+            let state = engine.dirty_state().unwrap();
+            assert_eq!(
+                state.branch.as_deref(),
+                Some("dirty-branch"),
+                "inherited GIT_* env hijacked branch: {state:?}"
+            );
+            assert_eq!(
+                state.modified,
+                vec!["src/a.rs"],
+                "inherited GIT_* env hid dirty worktree modifications: {state:?}"
+            );
+            return;
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let clean_repo = tmp.path().join("clean");
+        fs::create_dir_all(&clean_repo).unwrap();
+        git(
+            &clean_repo,
+            tmp.path(),
+            &["-c", "init.defaultBranch=clean-branch", "init", "-q"],
+        );
+        fs::write(clean_repo.join("clean.txt"), "clean\n").unwrap();
+        git(&clean_repo, tmp.path(), &["add", "clean.txt"]);
+        git(&clean_repo, tmp.path(), &["commit", "-q", "-m", "clean"]);
+
+        let dirty_repo = tmp.path().join("dirty");
+        fs::create_dir_all(dirty_repo.join("src")).unwrap();
+        git(
+            &dirty_repo,
+            tmp.path(),
+            &["-c", "init.defaultBranch=dirty-branch", "init", "-q"],
+        );
+        fs::write(dirty_repo.join("src/a.rs"), "fn a() {}\n").unwrap();
+        git(&dirty_repo, tmp.path(), &["add", "src/a.rs"]);
+        git(&dirty_repo, tmp.path(), &["commit", "-q", "-m", "init"]);
+        fs::write(dirty_repo.join("src/a.rs"), "fn a() { /* dirty */ }\n").unwrap();
+
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "source::dirty::tests::dirty_state_ignores_inherited_git_env_vars",
+                "--nocapture",
+            ])
+            .env("ENGRAM_DIRTY_ENV_TEST_REPO", &dirty_repo)
+            .env("ENGRAM_DIRTY_ENV_TEST_CACHE", tmp.path().join("cache.db"))
+            .env("GIT_DIR", clean_repo.join(".git"))
+            .env("GIT_WORK_TREE", &clean_repo)
+            .env("GIT_INDEX_FILE", clean_repo.join(".git/index"))
+            .env("GIT_COMMON_DIR", clean_repo.join(".git"))
+            .env("GIT_OBJECT_DIRECTORY", clean_repo.join(".git/objects"))
+            .env(
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                clean_repo.join(".git/objects"),
+            )
+            .output()
+            .unwrap();
+        assert!(
+            status.status.success(),
+            "dirty_state failed under inherited GIT_* env:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&status.stdout),
+            String::from_utf8_lossy(&status.stderr)
+        );
     }
 }

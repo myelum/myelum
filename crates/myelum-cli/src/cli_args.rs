@@ -8,7 +8,6 @@ pub(crate) struct TopFlags {
     pub(crate) config: Option<PathBuf>,
     pub(crate) offline: bool,
     pub(crate) no_reflex: bool,
-    pub(crate) enable_visual: bool,
     pub(crate) help: bool,
     pub(crate) version: bool,
 }
@@ -207,10 +206,6 @@ pub(crate) fn parse_top_flags(raw: &[OsString]) -> Result<(TopFlags, Vec<OsStrin
             }
             "--no-reflex" => {
                 flags.no_reflex = true;
-                i += 1;
-            }
-            "--enable-visual" => {
-                flags.enable_visual = true;
                 i += 1;
             }
             "--config" => {

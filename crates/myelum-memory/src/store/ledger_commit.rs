@@ -120,7 +120,7 @@ pub fn apply_commit_changes(
             "active memory count exceeds 4096 limit",
         ));
     }
-    validate_pins_on_commit(tx, &active_map)?;
+    validate_pins_on_commit(tx, &head.active_memory_set, &active_map)?;
 
     let active_root = if touched_active.is_empty() {
         head.active_memory_set

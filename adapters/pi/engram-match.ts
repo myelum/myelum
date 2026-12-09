@@ -122,7 +122,7 @@ async function logHook(lib: string, cwd: string, hook: string, bytes: number, re
 		"engram-pi", join(lib, "engram-log.sh"), hook, String(bytes), reason], { cwd, signal: AbortSignal.timeout(2_000) });
 }
 
-/** Register independent match and checkpoint hooks; neither claims nor releases a lease. */
+/** Register independent match and checkpoint hooks. */
 export default function (pi: ExtensionAPI) {
 	process.env.ENGRAM_HARNESS = "pi";
 	const lib = join(dirname(realpathSync(fileURLToPath(import.meta.url))), "..", "lib");

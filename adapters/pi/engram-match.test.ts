@@ -217,37 +217,18 @@ test.each(["timeout", "abort", "overflow"])("match kills the TERM-ignoring grand
 	await expectDescendantKilled();
 }, 10_000);
 
-test("match opt-out still checkpoints on shutdown and leaves fenced release active", async () => {
+test("match opt-out still checkpoints on shutdown", async () => {
 	process.env.ENGRAM_MATCH = "off";
 	process.env.ENGRAM_STORY = "story-test";
 	stubScript("ENGRAM_MATCH_SCRIPT", "printf 'should not match'");
-	stubScript("ENGRAM_BIN", `
-		if [[ "$*" == *request ]]; then
-			request=$(cat)
-			printf '%s\\n' "$request" >> "$2/lease.ndjson"
-			printf '%s\\n' '{"ok":true,"data":{"claimId":"test-fence"}}'
-		else
-			printf '%s\\n' "$ENGRAM_HARNESS" "$ENGRAM_SESSION" "$@" >> checkpoint
-		fi`);
-	// The unchanged lease extension reads ENGRAM_BIN at module load.
-	const leaseModule = new URL("./engram-lease.ts", import.meta.url);
-	leaseModule.searchParams.set("fixture", cwd);
-	const { default: leaseExtension } = await import(leaseModule.href);
+	stubScript("ENGRAM_BIN", `printf '%s\\n' "$ENGRAM_HARNESS" "$ENGRAM_SESSION" "$@" >> checkpoint`);
 	const runner = fakePi();
 	matchExtension(runner.pi);
-	leaseExtension(runner.pi);
-	try {
-		await runner.emit("session_start");
-		await runner.emit("agent_start");
-		expect(await runner.emit("tool_result", fileResult("read", "a"))).toEqual([]);
-	} finally {
-		await runner.emit("session_shutdown");
-	}
+	await runner.emit("session_start");
+	await runner.emit("agent_start");
+	expect(await runner.emit("tool_result", fileResult("read", "a"))).toEqual([]);
 	await runner.emit("session_shutdown");
-	const lease = readFileSync(join(cwd, "lease.ndjson"), "utf8").trim().split("\n")
-		.map((line) => JSON.parse(line)).filter(({ op }) => op === "claim" || op === "release");
-	expect(lease.map(({ op }) => op)).toEqual(["claim", "release"]);
-	expect(lease[1].args).toMatchObject({ claimId: "test-fence", story: "story-test", run: lease[0].args.run });
+	await runner.emit("session_shutdown");
 	expect(readFileSync(join(cwd, "checkpoint"), "utf8").trim().split("\n")).toEqual([
 		"pi", session, "handoff", "save", "--auto", "--session", session,
 	]);

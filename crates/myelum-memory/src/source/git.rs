@@ -34,6 +34,21 @@ pub struct TrackedIndexHint {
     pub index_mtime_secs: i64,
 }
 
+/// Open options that deny inherited `GIT_*` repo-redirection env vars (`GIT_DIR`,
+/// `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY`, etc.) so `gix` always inspects
+/// the explicitly bound root while preserving user/system `safe.directory` configuration.
+fn root_bound_open_options() -> gix::open::Options {
+    let mut perms = gix::open::Permissions::all();
+    perms.config.env = false;
+    perms.env.git_prefix = gix::sec::Permission::Deny;
+    perms.env.objects = gix::sec::Permission::Deny;
+    gix::open::Options::default().permissions(perms)
+}
+
+fn discover_root_bound(path: &Path) -> Option<gix::Repository> {
+    gix::discover_opts(path, Default::default(), root_bound_open_options()).ok()
+}
+
 /// Discovers Git metadata in-process using `gix` (no external `git` subprocess).
 /// Only attaches `git_dir` / `common_dir` when `canonical_root` matches the repository's canonical
 /// worktree root; subdirectories nested inside a Git repo are treated as non-Git roots so
@@ -45,7 +60,7 @@ pub fn inspect_git_worktree(canonical_root: &Path) -> GitWorktreeInfo {
         git_dir: None,
         blob_alg: BlobHashAlg::Sha256,
     };
-    let Ok(repo) = gix::discover(canonical_root) else {
+    let Some(repo) = discover_root_bound(canonical_root) else {
         return non_git();
     };
     let is_worktree_root = repo
@@ -76,7 +91,7 @@ pub fn inspect_git_worktree(canonical_root: &Path) -> GitWorktreeInfo {
 #[must_use]
 pub fn discover_worktree_top(path: &Path) -> Option<(PathBuf, PathBuf)> {
     let canonical = fs::canonicalize(path).ok()?;
-    let repo = gix::discover(&canonical).ok()?;
+    let repo = discover_root_bound(&canonical)?;
     let top = fs::canonicalize(repo.workdir()?).ok()?;
     if !canonical.starts_with(&top) {
         return None;
@@ -111,7 +126,7 @@ pub fn hash_working_blob(alg: BlobHashAlg, bytes: &[u8]) -> String {
 /// (returns `None` outside Git, on unborn HEAD, or if discovery fails).
 #[must_use]
 pub fn read_git_head_hex(canonical_root: &Path) -> Option<String> {
-    let repo = gix::discover(canonical_root).ok()?;
+    let repo = discover_root_bound(canonical_root)?;
     let is_worktree_root = repo
         .workdir()
         .and_then(|w| fs::canonicalize(w).ok())
@@ -129,7 +144,7 @@ pub fn read_git_head_hex(canonical_root: &Path) -> Option<String> {
 pub fn compute_worktree_baseline(root: &Path, git: &GitWorktreeInfo) -> String {
     let mut h = Sha256::new();
     if let Some(git_dir) = &git.git_dir {
-        if let Ok(repo) = gix::open(root)
+        if let Ok(repo) = gix::open_opts(root, root_bound_open_options())
             && let Ok(head_id) = repo.head_id()
         {
             h.update(head_id.to_hex().to_string().as_bytes());
@@ -149,7 +164,7 @@ pub fn compute_worktree_baseline(root: &Path, git: &GitWorktreeInfo) -> String {
 /// Returns `None` outside Git repositories or if the index cannot be opened.
 #[must_use]
 pub fn read_git_index_hints(root: &Path) -> Option<BTreeMap<String, TrackedIndexHint>> {
-    let repo = gix::open(root).ok()?;
+    let repo = gix::open_opts(root, root_bound_open_options()).ok()?;
     let index = repo.index_or_empty().ok()?;
     Some(collect_index_hints(&index))
 }

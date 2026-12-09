@@ -420,7 +420,7 @@ class EngramElrContextTest(unittest.TestCase):
                 self.assertNotIn("reranked via `decide rerank-engram`", ctx)
                 self.assertIn(raw_boot, ctx)
 
-    def test_emits_non_blocking_wal_telemetry_and_fails_open(self) -> None:
+    def test_boot_omits_removed_story_flag_and_rerank_skips_dead_telemetry(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             fake_engram = pathlib.Path(tmpdir) / "engram"
             fake_engram.write_text("#!/bin/sh\n", encoding="utf-8")
@@ -443,15 +443,18 @@ class EngramElrContextTest(unittest.TestCase):
                     },
                 }
             )
+            calls: list[list[str]] = []
+
+            def fake_run(cmd: list[str], **_kwargs: object) -> mock.Mock:
+                calls.append(cmd)
+                if "boot" in cmd:
+                    return mock.Mock(returncode=0, stdout=raw_boot, stderr="")
+                return mock.Mock(returncode=0, stdout=rr_stdout, stderr="")
+
             with (
-                mock.patch.dict(os.environ, {}, clear=True),
-                mock.patch.object(self.mod, "_run_engram_boot", return_value=(0, raw_boot)),
+                mock.patch.dict(os.environ, {"ENGRAM_STORY": "S1"}, clear=True),
                 mock.patch.object(self.mod, "git_dirty_context", return_value=([], 0)),
-                mock.patch.object(
-                    self.mod.subprocess,
-                    "run",
-                    return_value=mock.Mock(returncode=0, stdout=rr_stdout, stderr=""),
-                ),
+                mock.patch.object(self.mod.subprocess, "run", side_effect=fake_run),
                 mock.patch.object(self.mod.subprocess, "Popen") as popen_mock,
             ):
                 out = self.mod.build_claude_hook_output(
@@ -459,35 +462,13 @@ class EngramElrContextTest(unittest.TestCase):
                     engram_bin=str(fake_engram),
                     decide_bin="/usr/bin/decide",
                 )
+
             self.assertIn("reranked via `decide rerank-engram`", out["hookSpecificOutput"]["additionalContext"])
-            popen_mock.assert_called_once()
-            tel_cmd = popen_mock.call_args.args[0]
-            self.assertEqual(tel_cmd[0], str(fake_engram))
-            self.assertIn("telemetry", tel_cmd)
-            self.assertIn("record", tel_cmd)
-            self.assertIn("rerank", tel_cmd)
-            self.assertIn("perplexity/pplx-decider-v1.3:free", tel_cmd)
-
-            # ENGRAM_TELEMETRY_DISABLE=1 skips telemetry cleanly.
-            with (
-                mock.patch.dict(os.environ, {"ENGRAM_TELEMETRY_DISABLE": "1"}, clear=True),
-                mock.patch.object(self.mod.subprocess, "Popen") as popen_disabled,
-            ):
-                self.mod._emit_telemetry_async(
-                    str(fake_engram), tmpdir, kind="rerank", backend="openrouter",
-                    model=None, raw_tokens=100, emitted_tokens=20, latency_ms=10,
-                )
-            popen_disabled.assert_not_called()
-
-            # Popen OSError fails open without raising.
-            with (
-                mock.patch.dict(os.environ, {}, clear=True),
-                mock.patch.object(self.mod.subprocess, "Popen", side_effect=OSError("spawn failed")),
-            ):
-                self.mod._emit_telemetry_async(
-                    str(fake_engram), tmpdir, kind="rerank", backend="openrouter",
-                    model=None, raw_tokens=100, emitted_tokens=20, latency_ms=10,
-                )
+            boot_cmds = [c for c in calls if "boot" in c]
+            self.assertEqual(len(boot_cmds), 1)
+            self.assertNotIn("--story", boot_cmds[0])
+            popen_mock.assert_not_called()
+            self.assertFalse(hasattr(self.mod, "_emit_telemetry_async"))
 
     def test_main_fails_safe_on_malformed_stdin_and_missing_binaries(self) -> None:
         for bad_stdin in ("{not valid json", "[]", ""):

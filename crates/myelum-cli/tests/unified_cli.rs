@@ -561,15 +561,27 @@ fn myelum_toml_parsing_precedence_and_duplicate_rejection() {
     // CLI override precedence: local `myelum.toml` has `offline = false`, CLI `--offline` overrides it.
     let mut f = fs::File::create(tmp.path().join("myelum.toml")).expect("create myelum.toml");
     writeln!(f, "offline = false\nvisual.enabled = false").expect("write");
-    let cli_override = run_myelum(
-        tmp.path(),
-        &data_dir,
-        &["--offline", "--enable-visual", "config", "show"],
-    );
+    let cli_override = run_myelum(tmp.path(), &data_dir, &["--offline", "config", "show"]);
     assert!(cli_override.status.success());
     let ov = parse_stdout_json(&cli_override);
     assert_eq!(ov["effective"]["offline"], true);
-    assert_eq!(ov["effective"]["visual_enabled"], true);
+    assert_eq!(ov["effective"]["visual_enabled"], false);
+
+    // Removed `--enable-visual` top-level flag fails closed with exit 2.
+    let removed_visual = run_myelum(
+        tmp.path(),
+        &data_dir,
+        &["--enable-visual", "config", "show"],
+    );
+    assert_eq!(removed_visual.status.code(), Some(2));
+    let removed_err = parse_stderr_json(&removed_visual);
+    assert_eq!(removed_err["ok"], false);
+    assert!(
+        removed_err["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("--enable-visual")
+    );
 
     // Duplicate key rejection
     let dup_path = tmp.path().join("dup.toml");
