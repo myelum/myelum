@@ -1366,7 +1366,7 @@ fn impact_batches_33_valid_targets_across_context_and_preflight_pack() {
         "preflight".to_owned(),
         "--offline".to_owned(),
         "--path".to_owned(),
-        "src/bad:path".to_owned(),
+        "src/bad:1".to_owned(),
     ];
     for f in &files {
         pre_invalid_args.push("--path".to_owned());
@@ -1387,7 +1387,7 @@ fn impact_batches_33_valid_targets_across_context_and_preflight_pack() {
         .as_array()
         .expect("data.failed array");
     assert_eq!(failed.len(), 1, "{pre_invalid}");
-    assert_eq!(failed[0]["path"], "src/bad:path");
+    assert_eq!(failed[0]["path"], "src/bad:1");
     assert_eq!(failed[0]["code"], "invalid_input");
 
     // `preflight` (without `--pack`) isolates a secret-screened path in batch 1 without
@@ -2501,5 +2501,78 @@ fn preflight_screens_secret_brief_before_dialing_reflex() {
         hits.load(Ordering::SeqCst),
         0,
         "preflight MUST NOT dial reflex when brief contains secrets; bodies:\n{seen}"
+    );
+}
+
+#[test]
+fn context_embeds_cfg_gates_and_targeted_tests_in_blast_radius() {
+    let tmp = TempDir::new().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    let data_dir = make_data_dir(&tmp);
+    fs::create_dir_all(repo.join("src")).expect("mkdir src");
+    fs::create_dir_all(repo.join("tests")).expect("mkdir tests");
+    fs::create_dir_all(repo.join(".config")).expect("mkdir .config");
+    git(&repo, &["init", "-q", "-b", "main"]);
+
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"platdemo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("Cargo.toml");
+    fs::write(repo.join(".config/nextest.toml"), "[profile.default]\n").expect("nextest.toml");
+    fs::write(repo.join("src/lib.rs"), "pub mod win_ops;\n").expect("lib.rs");
+    fs::write(
+        repo.join("src/win_ops.rs"),
+        "#[cfg(windows)]\npub fn win_sync(x: i32) -> i32 {\n    x + 1\n}\n\n\
+         pub fn cross_entry(x: i32) -> i32 {\n    x + 2\n}\n",
+    )
+    .expect("win_ops.rs");
+    fs::write(
+        repo.join("tests/win_it.rs"),
+        "#[test]\nfn checks_cross_entry() {\n    let _ = platdemo::win_ops::cross_entry(3);\n}\n",
+    )
+    .expect("win_it.rs");
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "init"]);
+
+    assert!(
+        run_myelum(&repo, &data_dir, &["memory", "init"])
+            .status
+            .success()
+    );
+    assert!(
+        run_myelum(&repo, &data_dir, &["admin", "index", "--all"])
+            .status
+            .success()
+    );
+
+    let out = run_myelum(
+        &repo,
+        &data_dir,
+        &["--offline", "context", "--path", "src/win_ops.rs"],
+    );
+    assert!(
+        out.status.success(),
+        "context failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("## Blast Radius"),
+        "missing Blast Radius:\n{text}"
+    );
+    assert!(
+        text.contains("cfg=[") && text.contains("#[cfg(windows)]"),
+        "expected cfg_gates in Blast Radius:\n{text}"
+    );
+    if !cfg!(windows) {
+        assert!(
+            text.contains("UNTESTED_ON_HOST"),
+            "expected UNTESTED_ON_HOST marker on non-Windows host:\n{text}"
+        );
+    }
+    assert!(
+        text.contains("targeted_tests:") && text.contains("checks_cross_entry"),
+        "expected targeted_tests in Blast Radius:\n{text}"
     );
 }

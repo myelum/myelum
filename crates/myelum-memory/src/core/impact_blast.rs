@@ -407,6 +407,11 @@ fn trim_one_blast_entry(data: &mut ImpactData) -> bool {
             return true;
         }
     }
+    for item in data.items.iter_mut().rev() {
+        if item.targeted_tests.pop().is_some() || item.cfg_gates.pop().is_some() {
+            return true;
+        }
+    }
     false
 }
 

@@ -188,7 +188,11 @@ impl ImpactArgs {
             ));
         }
         for path in &self.paths {
-            validate_relative_path(path, "paths")?;
+            if self.blast && !self.reverse {
+                let _ = crate::core::impact_tests_cfg::parse_impact_target_spec(path)?;
+            } else {
+                validate_relative_path(path, "paths")?;
+            }
         }
         if self.error_symbols.len() > MAX_IMPACT_ERROR_SYMBOLS {
             return Err(DomainError::new(

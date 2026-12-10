@@ -253,6 +253,36 @@ impl SourceEngine {
         stat_confined_regular_file(&self.root, rel).is_ok()
     }
 
+    /// Literal-filename-first probe for Unix files whose name contains `:` (no symlink following).
+    pub(crate) fn literal_colon_file_exists(&self, rel: &str) -> bool {
+        if !rel.contains(':') || rel.contains('\0') || rel.contains('\\') || rel.starts_with('/') {
+            return false;
+        }
+        let parts: Vec<&str> = rel.split('/').collect();
+        if parts.is_empty()
+            || parts
+                .iter()
+                .any(|s| s.is_empty() || *s == "." || *s == "..")
+        {
+            return false;
+        }
+        let mut cur = self.root.path().to_path_buf();
+        for (idx, seg) in parts.iter().enumerate() {
+            cur.push(seg);
+            let Ok(meta) = std::fs::symlink_metadata(&cur) else {
+                return false;
+            };
+            let is_leaf = idx + 1 == parts.len();
+            if is_leaf {
+                return meta.is_file();
+            }
+            if !meta.is_dir() {
+                return false;
+            }
+        }
+        false
+    }
+
     /// Lockfiles live at the manifest directory or at the root (monorepo workspaces).
     fn lockfile_exists(&self, dir: &str, name: &str) -> bool {
         self.confined_exists(&join_rel(dir, name))

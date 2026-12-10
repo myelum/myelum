@@ -4,7 +4,7 @@
 //! closed on missing WAL sidecars without creating them, excludes target self-calls in SQL, and
 //! live-validates every cross-file caller against its cached blob and parser version.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::time::Instant;
 
 use crate::contract::{ImpactCacheStatus, ImpactCaller, ImpactSymbol};
@@ -13,6 +13,7 @@ use crate::core::impact_blast::{
     select_blast_symbols,
 };
 use crate::core::impact_heat::CompactFileGraph;
+use crate::core::impact_tests_cfg::{count_distinct_callers, rank_symbol_scoped_callers};
 use crate::source::cursors::{fast_stat_matches, verify_live_blob};
 use crate::source::git::hash_working_blob;
 pub use crate::source::impact_git::{
@@ -81,8 +82,6 @@ impl CallerValidator {
         }
     }
 
-    /// Fetches up to `CALLERS_PER_SYMBOL_FETCH + 1` cross-file call sites excluding `exclude_path`
-    /// in SQL so self-calls never consume the fetch quota.
     fn cached_sites(
         &mut self,
         cache: &WorktreeCache,
@@ -90,16 +89,17 @@ impl CallerValidator {
         exclude_path: &str,
     ) -> Option<&[CachedSymbolRow]> {
         let key = (sym_name.to_owned(), exclude_path.to_owned());
+        let cap = CALLERS_PER_SYMBOL_FETCH + 1;
         self.call_cache
             .entry(key)
             .or_insert_with(|| {
-                cache
-                    .graph_call_sites_excluding(
-                        sym_name,
-                        exclude_path,
-                        CALLERS_PER_SYMBOL_FETCH + 1,
-                    )
-                    .ok()
+                if exclude_path.is_empty() {
+                    cache.graph_call_sites(sym_name, cap).ok()
+                } else {
+                    cache
+                        .graph_call_sites_excluding(sym_name, exclude_path, cap)
+                        .ok()
+                }
             })
             .as_deref()
     }
@@ -170,7 +170,8 @@ impl SourceEngine {
         targets: &[(String, Option<&LiveFileBlastInfo>)],
         deadline: Instant,
     ) -> (Vec<CacheFileBlast>, bool) {
-        let (out, _graph, incomplete) = self.collect_cache_blast_with_graph(targets, &[], deadline);
+        let (out, _graph, incomplete) =
+            self.collect_cache_blast_with_graph(targets, &[], &[], deadline);
         (out, incomplete)
     }
 
@@ -180,6 +181,7 @@ impl SourceEngine {
     pub fn collect_cache_blast_with_graph(
         &self,
         targets: &[(String, Option<&LiveFileBlastInfo>)],
+        symbol_filters: &[Option<String>],
         extra_query_hashes: &[u64],
         deadline: Instant,
     ) -> (Vec<CacheFileBlast>, Option<CompactFileGraph>, bool) {
@@ -193,9 +195,10 @@ impl SourceEngine {
         let mut validator = CallerValidator::new(targets);
         let mut out = Vec::with_capacity(targets.len());
         let mut incomplete = false;
-        for (_, info) in targets {
+        for (idx, (_, info)) in targets.iter().enumerate() {
+            let sym = symbol_filters.get(idx).and_then(Option::as_deref);
             let (entry, item_inc) =
-                self.collect_one_file_blast(&cache, *info, &mut validator, deadline);
+                self.collect_one_file_blast(&cache, *info, sym, &mut validator, deadline);
             incomplete |= item_inc;
             out.push(entry);
         }
@@ -293,6 +296,7 @@ impl SourceEngine {
         &self,
         cache: &WorktreeCache,
         info: Option<&LiveFileBlastInfo>,
+        symbol_filter: Option<&str>,
         validator: &mut CallerValidator,
         deadline: Instant,
     ) -> (CacheFileBlast, bool) {
@@ -320,11 +324,27 @@ impl SourceEngine {
             })
             .collect();
         let symbols = select_blast_symbols(&raw_syms);
-        let query_names = caller_query_names(&symbols, MAX_CALLER_QUERY_SYMBOLS);
+        let query_names = match symbol_filter {
+            Some(sym) => vec![sym.to_owned()],
+            None => caller_query_names(&symbols, MAX_CALLER_QUERY_SYMBOLS),
+        };
+        let exclude = if symbol_filter.is_some() {
+            ""
+        } else {
+            live.path_key.as_str()
+        };
         let outcome =
-            self.fetch_verified_callers(cache, &live.path_key, &query_names, validator, deadline);
+            self.fetch_verified_callers(cache, exclude, &query_names, validator, deadline);
         let distinct_verified = count_distinct_callers(&outcome.raw_callers);
-        let callers = rank_blast_callers(&live.path_key, outcome.raw_callers);
+        let callers = match symbol_filter {
+            Some(sym) => rank_symbol_scoped_callers(
+                &live.path_key,
+                sym,
+                Some(&live.text),
+                outcome.raw_callers,
+            ),
+            None => rank_blast_callers(&live.path_key, outcome.raw_callers),
+        };
         let truncated = outcome.degraded || outcome.capped || distinct_verified > MAX_BLAST_CALLERS;
         let cache_status = if outcome.degraded {
             ImpactCacheStatus::Stale
@@ -405,13 +425,6 @@ impl SourceEngine {
         }
         (false, had_stale)
     }
-}
-
-fn count_distinct_callers(raw: &[RawCaller]) -> usize {
-    raw.iter()
-        .map(|c| (c.path.as_str(), c.symbol.as_str(), c.line))
-        .collect::<BTreeSet<_>>()
-        .len()
 }
 
 fn empty_cache_blast(status: ImpactCacheStatus) -> CacheFileBlast {

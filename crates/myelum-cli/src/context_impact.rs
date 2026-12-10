@@ -439,7 +439,7 @@ mod tests {
     fn batched_impact_isolates_invalid_paths_into_data_failed() {
         let (_dir, mut dispatcher) = open_caller_fixture();
         let mixed = vec![
-            "src/bad:path".to_owned(),
+            "src/bad:1".to_owned(),
             "src/a.rs".to_owned(),
             "src/b.rs".to_owned(),
         ];
@@ -455,7 +455,7 @@ mod tests {
         assert_eq!(ok_paths, ["src/a.rs", "src/b.rs"], "{partial}");
         let failed = partial["data"]["failed"].as_array().expect("failed");
         assert_eq!(failed.len(), 1, "{partial}");
-        assert_eq!(failed[0]["path"], "src/bad:path");
+        assert_eq!(failed[0]["path"], "src/bad:1");
         assert_eq!(failed[0]["code"], "invalid_input");
     }
 

@@ -171,6 +171,17 @@ pub struct ImpactGate {
     pub command: Option<String>,
 }
 
+/// One detected `#[cfg(...)]` or path-inferred platform gate on an impact target file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImpactCfgGate {
+    pub target_platform: String,
+    pub gate: String,
+    pub active_on_host: bool,
+    pub start_line: usize,
+    pub end_line: usize,
+}
+
 /// Fixed-template test command suggestion (and optional `--blast` radar) for one changed path in `impact`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -200,6 +211,10 @@ pub struct ImpactItem {
     pub memories: Option<Vec<MatchItem>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gates: Option<Vec<ImpactGate>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub targeted_tests: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cfg_gates: Vec<ImpactCfgGate>,
 }
 
 impl ImpactItem {
@@ -226,6 +241,8 @@ impl ImpactItem {
             ranked_blast: None,
             memories: None,
             gates: None,
+            targeted_tests: Vec::new(),
+            cfg_gates: Vec::new(),
         }
     }
 }

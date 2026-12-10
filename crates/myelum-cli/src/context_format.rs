@@ -150,6 +150,28 @@ fn append_blast_item_lines(item: &Value, lines: &mut Vec<String>) -> bool {
     {
         let _ = write!(line, " index={}", safe_blast_text(status));
     }
+    let cfg_gates: Vec<String> = array_at(Some(item), "/cfgGates")
+        .filter_map(|g| {
+            let gate = g.get("gate").and_then(Value::as_str)?;
+            let active = g
+                .get("activeOnHost")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let safe_gate = safe_blast_text(gate);
+            if active {
+                Some(safe_gate)
+            } else {
+                Some(format!("{safe_gate} UNTESTED_ON_HOST"))
+            }
+        })
+        .collect();
+    let targeted_tests: Vec<String> = array_at(Some(item), "/targetedTests")
+        .filter_map(Value::as_str)
+        .map(safe_blast_text)
+        .collect();
+    if !cfg_gates.is_empty() {
+        let _ = write!(line, " cfg=[{}]", capped_list(&cfg_gates, 3));
+    }
     if !co_changed.is_empty() {
         let _ = write!(
             line,
@@ -163,6 +185,12 @@ fn append_blast_item_lines(item: &Value, lines: &mut Vec<String>) -> bool {
         lines.push(format!(
             "  callers: {}",
             capped_list(&refs, MAX_CALLER_REFS)
+        ));
+    }
+    if !targeted_tests.is_empty() {
+        lines.push(format!(
+            "  targeted_tests: {}",
+            capped_list(&targeted_tests, 3)
         ));
     }
     callers.len() > MAX_CALLER_REFS || co_changed.len() > MAX_CO_CHANGED

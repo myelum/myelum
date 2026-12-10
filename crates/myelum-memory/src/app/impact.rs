@@ -3,6 +3,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use myelum_core::HostTarget;
+
 use crate::app::match_op::Probes;
 use crate::app::{AppDispatcher, Capabilities, Clock};
 use crate::contract::{DomainError, EffectiveBudget, ImpactArgs, ImpactData, ImpactItem};
@@ -14,6 +16,9 @@ use crate::core::impact_fault::{
     CandidateLiveText, ReverseFaultInput, compute_reverse_fault_candidates,
 };
 use crate::core::impact_heat::{compute_ranked_blast, fnv1a64};
+use crate::core::impact_tests_cfg::{
+    compute_impact_cfg_gates, parse_impact_target_spec, symbol_leaf_name, synthesize_targeted_tests,
+};
 use crate::source::impact_blast::{LiveFileBlastInfo, empty_co_changed, empty_weighted_co_changed};
 use crate::source::{L2_SERVICE_DEADLINE, SourceEngine};
 use crate::store::ProjectPaths;
@@ -176,7 +181,7 @@ impl AppDispatcher {
         budget: EffectiveBudget,
     ) -> Result<String, DomainError> {
         let deadline = Instant::now() + L2_SERVICE_DEADLINE;
-        let (mut items, unknown) = self.resolve_blast_items(&args.paths);
+        let (mut items, symbol_filters, unknown) = self.resolve_blast_items(&args.paths);
 
         let confined_paths: Vec<String> = items.iter().map(|i| i.path.clone()).collect();
         // Spawn bounded read-only git log first so it overlaps local SQLite and file reads.
@@ -194,7 +199,7 @@ impl AppDispatcher {
             .collect();
         let (cache_results, graph_input, cache_incomplete) = self
             .source
-            .collect_cache_blast_with_graph(&cache_targets, &[], deadline);
+            .collect_cache_blast_with_graph(&cache_targets, &symbol_filters, &[], deadline);
 
         let as_of_secs = floor_to_minute_secs(self.clock.now_utc_secs());
         let stored_live: Vec<StoredMemoryRev> = self
@@ -261,25 +266,41 @@ impl AppDispatcher {
         )
     }
 
-    fn resolve_blast_items(&self, paths: &[String]) -> (Vec<ImpactItem>, Vec<String>) {
+    fn resolve_blast_items(
+        &self,
+        paths: &[String],
+    ) -> (Vec<ImpactItem>, Vec<Option<String>>, Vec<String>) {
         let mut items = Vec::with_capacity(paths.len());
+        let mut filters = Vec::with_capacity(paths.len());
         let mut unknown = Vec::new();
-        for path in paths {
-            if let Some(item) = self.source.resolve_impact_item(path) {
+        for raw in paths {
+            // Literal-filename-first precedence: existing files containing `:` are not split.
+            if raw.contains(':') && self.source.literal_colon_file_exists(raw) {
+                unknown.push(raw.clone());
+                continue;
+            }
+            let Ok((file_path, opt_sym)) = parse_impact_target_spec(raw) else {
+                unknown.push(raw.clone());
+                continue;
+            };
+            let sym_leaf = opt_sym.map(|s| symbol_leaf_name(s).to_owned());
+            if let Some(item) = self.source.resolve_impact_item(file_path) {
                 items.push(item);
-            } else if self.source.path_chain_confined(path) {
+                filters.push(sym_leaf);
+            } else if self.source.path_chain_confined(file_path) {
                 items.push(ImpactItem::basic(
-                    path.clone(),
+                    file_path.to_owned(),
                     None,
                     None,
                     Vec::new(),
                     false,
                 ));
+                filters.push(sym_leaf);
             } else {
-                unknown.push(path.clone());
+                unknown.push(raw.clone());
             }
         }
-        (items, unknown)
+        (items, filters, unknown)
     }
 }
 
@@ -331,6 +352,16 @@ fn populate_blast_item(item: &mut ImpactItem, inp: BlastItemInputs<'_>) {
         has_no_egress_sentinel: inp.signals.has_no_egress_sentinel,
         wincheck_script: inp.signals.wincheck_script.as_deref(),
     });
+    let targeted_tests = synthesize_targeted_tests(
+        item.manifest.as_deref(),
+        item.ecosystem.as_deref(),
+        &item.commands,
+        &inp.cache.callers,
+        &inp.co_changed,
+    );
+    let cfg_gates = inp.live.map_or_else(Vec::new, |info| {
+        compute_impact_cfg_gates(&item.path, &info.text, HostTarget::current())
+    });
     let ranked = compute_ranked_blast(&item.path, inp.graph_input, inp.weighted_co, inp.imports);
     item.line_budget = line_budget;
     item.cache_status = Some(inp.cache.cache_status);
@@ -340,6 +371,8 @@ fn populate_blast_item(item: &mut ImpactItem, inp: BlastItemInputs<'_>) {
     item.ranked_blast = (!ranked.is_empty()).then_some(ranked);
     item.memories = Some(rank_blast_memories(inp.mem_candidates));
     item.gates = Some(gates);
+    item.targeted_tests = targeted_tests;
+    item.cfg_gates = cfg_gates;
 }
 
 #[cfg(test)]

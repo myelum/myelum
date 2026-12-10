@@ -947,3 +947,127 @@ fn v18_impact_blast_non_git_repo_gracefully_empty_cochanged() {
     assert_eq!(item["coChanged"], json!([]));
     assert_eq!(item["lineBudget"]["status"], "OK");
 }
+
+#[test]
+fn v18_impact_blast_symbol_scoped_callers_and_targeted_tests() {
+    let (_tmp, root, data) = build_git_fixture();
+    write_file(
+        &root,
+        "src/core.rs",
+        "pub fn compute_score(x: i32) -> i32 {\n    x + 1\n}\n\n\
+         pub fn other_metric(x: i32) -> i32 {\n    x * 2\n}\n\n\
+         #[cfg(test)]\nmod tests {\n    use super::compute_score;\n\n\
+         \x20   #[test]\n    fn inline_score_test() {\n        let _ = compute_score(5);\n    }\n}\n",
+    );
+    write_file(
+        &root,
+        "src/other_caller.rs",
+        "use crate::core::other_metric;\n\npub fn use_other() -> i32 {\n    other_metric(7)\n}\n",
+    );
+    let (idx, idx_code) = run_json(&root, &data, &["index", "--all"], None);
+    assert_eq!(idx_code, 0, "index failed: {idx}");
+
+    let (resp, code) = run_json(
+        &root,
+        &data,
+        &[
+            "--read-only",
+            "impact",
+            "--blast",
+            "src/core.rs:compute_score",
+        ],
+        None,
+    );
+    assert_eq!(code, 0, "resp={resp}");
+    let item = &resp["data"]["items"][0];
+    assert_eq!(item["path"], "src/core.rs");
+    let callers = item["callers"].as_array().expect("callers");
+    assert!(callers.iter().any(|c| c["path"] == "src/caller.rs"));
+    assert!(callers.iter().any(|c| c["path"] == "tests/core_test.rs"));
+    assert!(
+        callers
+            .iter()
+            .any(|c| c["path"] == "src/core.rs" && c["isTest"] == true),
+        "expected inline #[cfg(test)] same-file caller: {callers:?}"
+    );
+    assert!(
+        !callers.iter().any(|c| c["path"] == "src/other_caller.rs"),
+        "symbol-scoped blast must exclude other_metric callers: {callers:?}"
+    );
+
+    let targeted = item["targetedTests"].as_array().expect("targetedTests");
+    assert!(
+        targeted.iter().any(|t| {
+            t.as_str().is_some_and(|s| {
+                s.contains("cargo nextest run -p radar --test core_test -E 'test(verifies_score)'")
+            })
+        }),
+        "expected nextest targeted command for core_test: {targeted:?}"
+    );
+    assert!(
+        targeted.iter().any(|t| {
+            t.as_str()
+                .is_some_and(|s| s.contains("--lib -E 'test(inline_score_test)'"))
+        }),
+        "expected nextest --lib targeted command for inline_score_test: {targeted:?}"
+    );
+}
+
+#[test]
+fn v18_impact_blast_cfg_gates_and_colon_literal_precedence() {
+    let (_tmp, root, data) = build_git_fixture();
+    write_file(
+        &root,
+        "src/durable_replace_windows.rs",
+        "#[cfg(windows)]\npub fn replace_win() -> i32 {\n    1\n}\n",
+    );
+    let (win_resp, win_code) = run_json(
+        &root,
+        &data,
+        &[
+            "--read-only",
+            "impact",
+            "--blast",
+            "src/durable_replace_windows.rs",
+        ],
+        None,
+    );
+    assert_eq!(win_code, 0, "win_resp={win_resp}");
+    let cfg_gates = win_resp["data"]["items"][0]["cfgGates"]
+        .as_array()
+        .expect("cfgGates");
+    assert!(
+        cfg_gates.iter().any(|g| {
+            g["targetPlatform"] == "windows"
+                && g["gate"].as_str().is_some_and(|s| s.contains("windows"))
+                && g["activeOnHost"] == cfg!(windows)
+        }),
+        "expected windows cfgGate: {cfg_gates:?}"
+    );
+
+    #[cfg(unix)]
+    {
+        write_file(&root, "a", "pub fn foo() {}\n");
+        write_file(&root, "a:foo", "literal colon file\n");
+        let (lit_resp, lit_code) = run_json(
+            &root,
+            &data,
+            &["--read-only", "impact", "--blast", "a:foo"],
+            None,
+        );
+        assert_eq!(lit_code, 0, "lit_resp={lit_resp}");
+        assert!(
+            lit_resp["data"].get("items").is_none(),
+            "literal colon file must not be resolved as a split item: {lit_resp}"
+        );
+        assert_eq!(lit_resp["data"]["unknown"], json!(["a:foo"]));
+    }
+
+    let (def_resp, def_code) =
+        run_json(&root, &data, &["impact", "src/core.rs:compute_score"], None);
+    assert_ne!(
+        def_code, 0,
+        "default impact must reject path:symbol: {def_resp}"
+    );
+    assert_eq!(def_resp["error"]["code"], "invalid_input");
+}
