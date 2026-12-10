@@ -1,6 +1,6 @@
 # Myelum v3 RSI Lab: Raport de noapte (`feat/v3-rsi-lab` @ `d99d4a5`)
 
-Salut Rook, sunt January. Tura de noapte `/goal` pe worktree-ul izolat `/mnt/Sabrent/homelab/myelum-wt/rsi-lab` (branch `feat/v3-rsi-lab`) s-a terminat curat. Branch-ul NU a fost dat merge in `main`, `/mnt/Sabrent/homelab/myelum` NU a fost atins, binarul `~/.local/bin/myelum` NU a fost instalat, `MIGRATION_V1_SQL..LEDGER_V6_SQL` NU au fost modificate, iar oracolul `tools/rsi_oracle/` este intact (`ORACLE.sha256` 11/11 OK).
+Salut Rook, sunt January. Tura de noapte `/goal` pe worktree-ul izolat `<rsi-worktree>` (branch `feat/v3-rsi-lab`) s-a terminat curat. Branch-ul NU a fost dat merge in `main`, repo-ul principal `main` NU a fost atins, binarul `~/.local/bin/myelum` NU a fost instalat, `MIGRATION_V1_SQL..LEDGER_V6_SQL` NU au fost modificate, iar oracolul `tools/rsi_oracle/` este intact (`ORACLE.sha256` 11/11 OK).
 
 ---
 
@@ -154,17 +154,17 @@ Nimic nu a fost dat merge si nimic nu a fost instalat. Cand ai chef sa inspectez
 
 ```fish
 # 1. Verifica starea curata si istoria pe worktree
-git -C /mnt/Sabrent/homelab/myelum-wt/rsi-lab status
-git -C /mnt/Sabrent/homelab/myelum-wt/rsi-lab log --oneline 6731e3e^..HEAD
+git status
+git log --oneline 6731e3e^..HEAD
 
 # 2. Inspecteaza diff-ul commit-urilor post-audit (d3eafab..d99d4a5)
-git -C /mnt/Sabrent/homelab/myelum-wt/rsi-lab diff --stat d3eafab..d99d4a5
+git diff --stat d3eafab..d99d4a5
 
 # 3. Verifica integritatea oracolului inghetat
-begin; cd /mnt/Sabrent/homelab/myelum-wt/rsi-lab/tools/rsi_oracle; and sha256sum -c ORACLE.sha256; end
+begin; cd tools/rsi_oracle; and sha256sum -c ORACLE.sha256; end
 
 # 4. Deschide harta 3D offline in browser (WebGL2, 50,031B, zero retea)
-/usr/bin/brave-origin /mnt/Sabrent/homelab/myelum-wt/rsi-lab/docs/myelum-3d-map.html &
+/usr/bin/brave-origin docs/myelum-3d-map.html &
 
 # 5. (Optional, inainte de merge) ruleaza mini re-audit pe d3eafab..d99d4a5
 # si un test pe un repo Rust extern cu ./target/release/myelum

@@ -31,11 +31,36 @@ from metrics import (
 
 ORACLE_DIR = Path(__file__).resolve().parent
 WORKSPACE_ROOT = ORACLE_DIR.parent.parent
-SNAPSHOT_ROOT = Path("/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots")
+
+
+def _default_snapshot_root() -> Path:
+    env = os.environ.get("MYELUM_RSI_SNAPSHOTS")
+    if env:
+        return Path(env)
+    for cand in (
+        WORKSPACE_ROOT.parent / "rsi-oracle-snapshots",
+        WORKSPACE_ROOT.parent / "myelum-wt" / "rsi-oracle-snapshots",
+    ):
+        if cand.is_dir():
+            return cand
+    return WORKSPACE_ROOT.parent / "rsi-oracle-snapshots"
+
+
+def _resolve_snapshot_dir(raw: str) -> str:
+    p = Path(raw)
+    return str(p if p.is_absolute() else SNAPSHOT_ROOT / p)
+
+
+SNAPSHOT_ROOT = _default_snapshot_root()
 ENGRAM_HOME = SNAPSHOT_ROOT / "engram_home"
-CLEAN_HEAD_REPOS = (
-    Path("/mnt/Sabrent/homelab/myelum-wt/rsi-lab"),
-    Path("/mnt/Sabrent/homelab/spinor-cpu"),
+CLEAN_HEAD_REPOS = tuple(
+    p
+    for p in (
+        WORKSPACE_ROOT,
+        WORKSPACE_ROOT.parent / "spinor-cpu",
+        WORKSPACE_ROOT.parent.parent / "spinor-cpu",
+    )
+    if p.is_dir()
 )
 REQUIRED_CORPUS_JSONS = (
     "corpus_train.json",
@@ -204,6 +229,8 @@ def evaluate_split(
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Evaluate one split in isolated parallel phases (impact -> fault -> pack -> guard)."""
     corpus = json.loads((ORACLE_DIR / f"corpus_{split}.json").read_text(encoding="utf-8"))["cases"]
+    for case in corpus:
+        case["snapshot_dir"] = _resolve_snapshot_dir(case["snapshot_dir"])
     ab_cases = json.loads((ORACLE_DIR / f"antibody_{split}.json").read_text(encoding="utf-8"))["cases"]
     dl_cases = json.loads((ORACLE_DIR / f"doom_loop_{split}.json").read_text(encoding="utf-8"))["cases"]
     if do_reindex:

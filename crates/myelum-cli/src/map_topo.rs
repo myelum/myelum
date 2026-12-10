@@ -119,14 +119,17 @@ pub(crate) fn compute_altitudes(
     let intra_rank = compute_intra_scc_ranks(files, rev_adj, scc_of, scc_n);
 
     let max_dag = dag_rank.iter().copied().max().unwrap_or(0).max(1);
-    let mut raw_z = vec![0u64; n];
-    for i in 0..n {
-        let sid = scc_of[i] as usize;
-        raw_z[i] = u64::from(band[sid])
-            .saturating_mul(u64::from(max_dag + 1) * 16)
-            .saturating_add(u64::from(dag_rank[sid]).saturating_mul(16))
-            .saturating_add(u64::from(intra_rank[i]).min(15));
-    }
+    let raw_z: Vec<u64> = scc_of
+        .iter()
+        .zip(intra_rank.iter())
+        .map(|(&sid_u32, &intra)| {
+            let sid = sid_u32 as usize;
+            u64::from(band[sid])
+                .saturating_mul(u64::from(max_dag + 1) * 16)
+                .saturating_add(u64::from(dag_rank[sid]).saturating_mul(16))
+                .saturating_add(u64::from(intra).min(15))
+        })
+        .collect();
 
     let max_z = raw_z.iter().copied().max().unwrap_or(1).max(1);
     let z_q15 = raw_z
@@ -267,15 +270,15 @@ pub(crate) fn compute_blast_heat(
 
     for _ in 0..4 {
         let mut next = heat.clone();
-        for u in 0..n {
-            if adj[u].is_empty() {
+        for ((neighbors, &hu), dst) in adj.iter().zip(heat.iter()).zip(next.iter_mut()) {
+            if neighbors.is_empty() {
                 continue;
             }
-            let sum: u32 = adj[u]
+            let sum: u32 = neighbors
                 .iter()
                 .map(|&v| heat[v])
                 .fold(0u32, u32::saturating_add);
-            next[u] = ((heat[u] * 3 + sum / (adj[u].len() as u32)) / 4).min(65_535);
+            *dst = ((hu * 3 + sum / (neighbors.len() as u32)) / 4).min(65_535);
         }
         heat = next;
     }

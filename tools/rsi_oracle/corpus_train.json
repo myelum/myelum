@@ -8,7 +8,7 @@
       "commit_sha": "28dcc7f7355c4f192f2fc22feb83cf8bbe8bc220",
       "parent_sha": "4b08246a9563aa76a5d6c7f8852bf83dff8334f5",
       "commit_ts": 1796082613,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/engram_4b08246a9563",
+      "snapshot_dir": "engram_4b08246a9563",
       "seed_file": "src/core/boot.rs",
       "target_files": [
         "src/contract/types_v16.rs",
@@ -73,7 +73,7 @@
       "commit_sha": "1dacb1c85cff9cd58447207c91ca35d5388c9ae8",
       "parent_sha": "28dcc7f7355c4f192f2fc22feb83cf8bbe8bc220",
       "commit_ts": 1796083112,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/engram_28dcc7f7355c",
+      "snapshot_dir": "engram_28dcc7f7355c",
       "seed_file": "src/source/commits.rs",
       "target_files": [
         "src/app/capture.rs",
@@ -125,7 +125,7 @@
       "commit_sha": "b6cd250bfa2a03f6f391bc9e5fe2f6bc8fdc8d83",
       "parent_sha": "1dacb1c85cff9cd58447207c91ca35d5388c9ae8",
       "commit_ts": 1796083150,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/engram_1dacb1c85cff",
+      "snapshot_dir": "engram_1dacb1c85cff",
       "seed_file": "src/store/commit_memory.rs",
       "target_files": [
         "src/store/commit_v16.rs",
@@ -182,7 +182,7 @@
       "commit_sha": "667d8661ede5883e1f0fe7ecbce817f0a79fdade",
       "parent_sha": "b6cd250bfa2a03f6f391bc9e5fe2f6bc8fdc8d83",
       "commit_ts": 1796083227,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/engram_b6cd250bfa2a",
+      "snapshot_dir": "engram_b6cd250bfa2a",
       "seed_file": "src/store/claim_rules.rs",
       "target_files": [
         "src/contract/types.rs",
@@ -242,7 +242,7 @@
       "commit_sha": "c46185539ea5189419294ec77891e312087efcf3",
       "parent_sha": "667d8661ede5883e1f0fe7ecbce817f0a79fdade",
       "commit_ts": 1796083465,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/engram_667d8661ede5",
+      "snapshot_dir": "engram_667d8661ede5",
       "seed_file": "src/source/graph.rs",
       "target_files": [
         "src/contract/requests.rs",
@@ -334,7 +334,7 @@
       "commit_sha": "47c3056143e78d6adadb1027c8cf553d1bf3191a",
       "parent_sha": "c46185539ea5189419294ec77891e312087efcf3",
       "commit_ts": 1796083559,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/engram_c46185539ea5",
+      "snapshot_dir": "engram_c46185539ea5",
       "seed_file": "src/transport/cli_admin_ops.rs",
       "target_files": [
         "src/transport/cli.rs",
@@ -384,7 +384,7 @@
       "commit_sha": "d86a6825a68957567d420284708003fc7faa577d",
       "parent_sha": "47c3056143e78d6adadb1027c8cf553d1bf3191a",
       "commit_ts": 1796083904,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/engram_47c3056143e7",
+      "snapshot_dir": "engram_47c3056143e7",
       "seed_file": "src/store/commit_v16.rs",
       "target_files": [
         "src/contract/responses.rs",
@@ -442,7 +442,7 @@
       "commit_sha": "306879a6b7fc60404e290236f69f08ddd0747e5b",
       "parent_sha": "d86a6825a68957567d420284708003fc7faa577d",
       "commit_ts": 1796083942,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/engram_d86a6825a689",
+      "snapshot_dir": "engram_d86a6825a689",
       "seed_file": "src/store/status_v16.rs",
       "target_files": [
         "src/contract/responses_activity.rs",
@@ -503,7 +503,7 @@
       "commit_sha": "d2f8c0fb062159d7e8d93f5e99229f76995fd6f0",
       "parent_sha": "306879a6b7fc60404e290236f69f08ddd0747e5b",
       "commit_ts": 1796083942,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/engram_306879a6b7fc",
+      "snapshot_dir": "engram_306879a6b7fc",
       "seed_file": "src/core/heat.rs",
       "target_files": [
         "src/core/boot_rank.rs",
@@ -556,7 +556,7 @@
       "commit_sha": "5c749eebf34485e3e0c22124673131e2b4709d22",
       "parent_sha": "d2f8c0fb062159d7e8d93f5e99229f76995fd6f0",
       "commit_ts": 1796083951,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/engram_d2f8c0fb0621",
+      "snapshot_dir": "engram_d2f8c0fb0621",
       "seed_file": "src/core/activity.rs",
       "target_files": [
         "src/store/claim_rules.rs",
@@ -610,7 +610,7 @@
       "commit_sha": "d0598e78d4d1c29f1f2cb37757a58a003ca66b02",
       "parent_sha": "81c5b563b2d208454bda9418def0a4169eba854f",
       "commit_ts": 1796084082,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/engram_81c5b563b2d2",
+      "snapshot_dir": "engram_81c5b563b2d2",
       "seed_file": "src/store/ledger_boot.rs",
       "target_files": [
         "src/store/mod.rs"
@@ -658,7 +658,7 @@
       "commit_sha": "bdcb8a92d37a1d1ca09111ca5d482e570c79304e",
       "parent_sha": "d0598e78d4d1c29f1f2cb37757a58a003ca66b02",
       "commit_ts": 1796084718,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/engram_d0598e78d4d1",
+      "snapshot_dir": "engram_d0598e78d4d1",
       "seed_file": "src/transport/cli_init.rs",
       "target_files": [
         "src/source/git.rs",
@@ -721,7 +721,7 @@
       "commit_sha": "72cc8c65db84b128b2a3edc007c8f2c221201bc8",
       "parent_sha": "bdcb8a92d37a1d1ca09111ca5d482e570c79304e",
       "commit_ts": 1796085214,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/engram_bdcb8a92d37a",
+      "snapshot_dir": "engram_bdcb8a92d37a",
       "seed_file": "src/store/review_store.rs",
       "target_files": [
         "src/app/review.rs"
@@ -766,7 +766,7 @@
       "commit_sha": "a4867ad0080cc0c5bfe1ffe27e060a10c145af1c",
       "parent_sha": "fae6801456e917a0a477ac7e69e988d5e6802893",
       "commit_ts": 1796085478,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/engram_fae6801456e9",
+      "snapshot_dir": "engram_fae6801456e9",
       "seed_file": "src/transport/cli_remember.rs",
       "target_files": [
         "src/source/anchor.rs",
@@ -819,7 +819,7 @@
       "commit_sha": "fae6801456e917a0a477ac7e69e988d5e6802893",
       "parent_sha": "72cc8c65db84b128b2a3edc007c8f2c221201bc8",
       "commit_ts": 1796085478,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/engram_72cc8c65db84",
+      "snapshot_dir": "engram_72cc8c65db84",
       "seed_file": "src/source/dirty.rs",
       "target_files": [
         "src/app/handoff_ops.rs",
@@ -876,7 +876,7 @@
       "commit_sha": "887a7a01e91bf2e6014a56293fd19b656c3e46d1",
       "parent_sha": "a4867ad0080cc0c5bfe1ffe27e060a10c145af1c",
       "commit_ts": 1796085627,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/engram_a4867ad0080c",
+      "snapshot_dir": "engram_a4867ad0080c",
       "seed_file": "src/store/commit_memory.rs",
       "target_files": [
         "src/contract/validate_ops.rs",
@@ -943,7 +943,7 @@
       "commit_sha": "3ea310bdb16bf1bc87db99e796b399fe1719e0f2",
       "parent_sha": "887a7a01e91bf2e6014a56293fd19b656c3e46d1",
       "commit_ts": 1796085959,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/engram_887a7a01e91b",
+      "snapshot_dir": "engram_887a7a01e91b",
       "seed_file": "src/core/matching.rs",
       "target_files": [
         "src/app/match_op.rs",
@@ -1001,7 +1001,7 @@
       "commit_sha": "6a38832ea5f88182c0b63d551d5e2853a3964d93",
       "parent_sha": "3ea310bdb16bf1bc87db99e796b399fe1719e0f2",
       "commit_ts": 1796086256,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/engram_3ea310bdb16b",
+      "snapshot_dir": "engram_3ea310bdb16b",
       "seed_file": "src/transport/cli_args.rs",
       "target_files": [
         "src/transport/cli_map.rs"
@@ -1050,7 +1050,7 @@
       "commit_sha": "742fb5d00e24bd4a0006ee180105dc8611a31d53",
       "parent_sha": "6a38832ea5f88182c0b63d551d5e2853a3964d93",
       "commit_ts": 1796086536,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/engram_6a38832ea5f8",
+      "snapshot_dir": "engram_6a38832ea5f8",
       "seed_file": "src/transport/cli_ticket.rs",
       "target_files": [
         "src/transport/cli.rs",
@@ -1100,7 +1100,7 @@
       "commit_sha": "c737951413c506a96eac9581c9901cfc0241572a",
       "parent_sha": "b543353ab82f761072bdc39f696ee57a5124edc9",
       "commit_ts": 1796088677,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/engram_b543353ab82f",
+      "snapshot_dir": "engram_b543353ab82f",
       "seed_file": "src/core/task_brief.rs",
       "target_files": [
         "src/transport/cli.rs",
@@ -1165,7 +1165,7 @@
       "commit_sha": "61ff0844c75cf5d0f5de196c9fd3364956fed004",
       "parent_sha": "c737951413c506a96eac9581c9901cfc0241572a",
       "commit_ts": 1796089567,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/engram_c737951413c5",
+      "snapshot_dir": "engram_c737951413c5",
       "seed_file": "src/app/task.rs",
       "target_files": [
         "src/app/mod.rs",
@@ -1268,7 +1268,7 @@
       "commit_sha": "47818387d445e1d052adf3bde389e04c1f72695e",
       "parent_sha": "c60cd2b5d45e23cfa8da5ac739c6f513051969d7",
       "commit_ts": 1796090741,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/engram_c60cd2b5d45e",
+      "snapshot_dir": "engram_c60cd2b5d45e",
       "seed_file": "src/app/match_op.rs",
       "target_files": [
         "src/app/mod.rs",
@@ -1385,7 +1385,7 @@
       "commit_sha": "3eca82dfbd408d34a6f54d1d6f893506e7097899",
       "parent_sha": "1df988cf67ebd4d8b295579c3045885a0cfbe167",
       "commit_ts": 1796093492,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/engram_1df988cf67eb",
+      "snapshot_dir": "engram_1df988cf67eb",
       "seed_file": "src/app/capture.rs",
       "target_files": [
         "src/contract/responses.rs",
@@ -1439,7 +1439,7 @@
       "commit_sha": "4f9eaa34f6c73f0a230214bb383f35d7a459b0a6",
       "parent_sha": "a9b65be86e7abb8024922a241609f5e65b8173a9",
       "commit_ts": 1796094667,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/engram_a9b65be86e7a",
+      "snapshot_dir": "engram_a9b65be86e7a",
       "seed_file": "src/app/task.rs",
       "target_files": [
         "src/contract/responses_v16.rs",
@@ -1506,7 +1506,7 @@
       "commit_sha": "e41b27e4cb40f4f499f0bbeb5ac082d4fc04b9ae",
       "parent_sha": "75a7dbaa0459346878dbddd51805d0ac09bb3849",
       "commit_ts": 1796641258,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/myelum_75a7dbaa0459",
+      "snapshot_dir": "myelum_75a7dbaa0459",
       "seed_file": "crates/myelum-core/src/egress_fs.rs",
       "target_files": [
         "crates/myelum-core/src/config.rs",
@@ -1605,7 +1605,7 @@
       "commit_sha": "a0acab601da3400c35a822b1d0d282db02ef2bbb",
       "parent_sha": "e41b27e4cb40f4f499f0bbeb5ac082d4fc04b9ae",
       "commit_ts": 1796641538,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/myelum_e41b27e4cb40",
+      "snapshot_dir": "myelum_e41b27e4cb40",
       "seed_file": "crates/myelum-core/src/redact.rs",
       "target_files": [
         "crates/myelum-core/src/config.rs"
@@ -1661,7 +1661,7 @@
       "commit_sha": "66e6314d85886670d6704b12115471b438041234",
       "parent_sha": "5a846202f070116cff59dba905d28a60d14f35b6",
       "commit_ts": 1796642475,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/myelum_5a846202f070",
+      "snapshot_dir": "myelum_5a846202f070",
       "seed_file": "crates/myelum-memory/src/store/sidecars.rs",
       "target_files": [
         "crates/myelum-cli/src/context.rs",
@@ -1816,7 +1816,7 @@
       "commit_sha": "c922d9272710273bbad71562f6085e9c3a92bb1e",
       "parent_sha": "66e6314d85886670d6704b12115471b438041234",
       "commit_ts": 1796642475,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/myelum_66e6314d8588",
+      "snapshot_dir": "myelum_66e6314d8588",
       "seed_file": "crates/myelum-memory/src/store/sidecars.rs",
       "target_files": [
         "crates/myelum-memory/src/store/sidecar_restore.rs"
@@ -1849,7 +1849,7 @@
       "commit_sha": "cc39068b44e23705372d171e8661c35e511fd5f9",
       "parent_sha": "c922d9272710273bbad71562f6085e9c3a92bb1e",
       "commit_ts": 1796642748,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/myelum_c922d9272710",
+      "snapshot_dir": "myelum_c922d9272710",
       "seed_file": "crates/myelum-lens/src/pack/args.rs",
       "target_files": [
         "crates/myelum-memory/src/source/impact_git.rs",
@@ -1880,7 +1880,7 @@
       "commit_sha": "43718d9b27db9724d87f91dc10304c151dfd2c14",
       "parent_sha": "6a7779be8068d19ad47c50f0934ef1803d8f910d",
       "commit_ts": 1796646638,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/myelum_6a7779be8068",
+      "snapshot_dir": "myelum_6a7779be8068",
       "seed_file": "crates/myelum-memory/src/core/boot.rs",
       "target_files": [
         "crates/myelum-memory/src/contract/budget.rs",
@@ -1947,7 +1947,7 @@
       "commit_sha": "01120effa9a8d03b1807ed815b621783b85e74ad",
       "parent_sha": "43718d9b27db9724d87f91dc10304c151dfd2c14",
       "commit_ts": 1796647114,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/myelum_43718d9b27db",
+      "snapshot_dir": "myelum_43718d9b27db",
       "seed_file": "crates/myelum-memory/src/core/boot_pack.rs",
       "target_files": [
         "crates/myelum-memory/src/contract/cl100k.rs",
@@ -2017,7 +2017,7 @@
       "commit_sha": "4b538a7f7529c9f21a937a19333ec5d36c7647bc",
       "parent_sha": "01120effa9a8d03b1807ed815b621783b85e74ad",
       "commit_ts": 1796647275,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/myelum_01120effa9a8",
+      "snapshot_dir": "myelum_01120effa9a8",
       "seed_file": "crates/myelum-memory/src/core/boot_pack.rs",
       "target_files": [
         "crates/myelum-memory/src/source/cache_session.rs"
@@ -2054,7 +2054,7 @@
       "commit_sha": "ad5b0529de416d04821bed90ce9ad8ae6ff566cb",
       "parent_sha": "b3384b24f688a33fda3de8148d896e7d33a9be5b",
       "commit_ts": 1796653525,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/myelum_b3384b24f688",
+      "snapshot_dir": "myelum_b3384b24f688",
       "seed_file": "crates/myelum-cli/src/context_format.rs",
       "target_files": [
         "crates/myelum-cli/src/context.rs",
@@ -2151,7 +2151,7 @@
       "commit_sha": "c2943a16ddf9bbf03d65c909740b8072c2deca98",
       "parent_sha": "ad5b0529de416d04821bed90ce9ad8ae6ff566cb",
       "commit_ts": 1796653655,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/myelum_ad5b0529de41",
+      "snapshot_dir": "myelum_ad5b0529de41",
       "seed_file": "crates/myelum-cli/src/context_pack.rs",
       "target_files": [
         "crates/myelum-lens/src/pack/budget.rs",
@@ -2224,7 +2224,7 @@
       "commit_sha": "1380c12e6cc36027d4495553b12e1b5b1228d934",
       "parent_sha": "c2943a16ddf9bbf03d65c909740b8072c2deca98",
       "commit_ts": 1796654199,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/myelum_c2943a16ddf9",
+      "snapshot_dir": "myelum_c2943a16ddf9",
       "seed_file": "crates/myelum-lens/src/pack/clip.rs",
       "target_files": [
         "crates/myelum-cli/src/context_build.rs",
@@ -2315,7 +2315,7 @@
       "commit_sha": "bc6e8a18c93c6b93acda6de5f4155482b343bdef",
       "parent_sha": "b8764a780cdecc2a7a79b1d0dd5b8c4b9bb3bd16",
       "commit_ts": 1796656774,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/myelum_b8764a780cde",
+      "snapshot_dir": "myelum_b8764a780cde",
       "seed_file": "crates/myelum-lens/src/pack/lexical.rs",
       "target_files": [
         "crates/myelum-cli/src/context.rs",
@@ -2379,7 +2379,7 @@
       "commit_sha": "49476252f5627164b0aabc4ccdbe90e0fac58e6e",
       "parent_sha": "bc6e8a18c93c6b93acda6de5f4155482b343bdef",
       "commit_ts": 1796657074,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/myelum_bc6e8a18c93c",
+      "snapshot_dir": "myelum_bc6e8a18c93c",
       "seed_file": "crates/myelum-lens/src/pack/lexical.rs",
       "target_files": [
         "crates/myelum-cli/src/context_hints.rs"
@@ -2430,7 +2430,7 @@
       "commit_sha": "470cdbcb973cb0891e2582db1381c7eb6ca2ba71",
       "parent_sha": "49476252f5627164b0aabc4ccdbe90e0fac58e6e",
       "commit_ts": 1796657551,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/myelum_49476252f562",
+      "snapshot_dir": "myelum_49476252f562",
       "seed_file": "crates/myelum-cli/src/context_hints.rs",
       "target_files": [
         "crates/myelum-cli/src/context.rs",
@@ -2501,7 +2501,7 @@
       "commit_sha": "b50a80bf952969ee83d4d5d662f6938a240eec67",
       "parent_sha": "470cdbcb973cb0891e2582db1381c7eb6ca2ba71",
       "commit_ts": 1796658071,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/myelum_470cdbcb973c",
+      "snapshot_dir": "myelum_470cdbcb973c",
       "seed_file": "crates/myelum-cli/src/context.rs",
       "target_files": [
         "crates/myelum-cli/src/context_build.rs",
@@ -2594,7 +2594,7 @@
       "commit_sha": "2a1785eed7c550ce0166ae6a1730e1deaff7207d",
       "parent_sha": "b50a80bf952969ee83d4d5d662f6938a240eec67",
       "commit_ts": 1796658723,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/myelum_b50a80bf9529",
+      "snapshot_dir": "myelum_b50a80bf9529",
       "seed_file": "crates/myelum-cli/src/context.rs",
       "target_files": [
         "crates/myelum-cli/src/context_hints.rs",
@@ -2671,7 +2671,7 @@
       "commit_sha": "f2285c4f79a84d6bdccd42cbc80189526d4c571f",
       "parent_sha": "2a1785eed7c550ce0166ae6a1730e1deaff7207d",
       "commit_ts": 1796659858,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/myelum_2a1785eed7c5",
+      "snapshot_dir": "myelum_2a1785eed7c5",
       "seed_file": "crates/myelum-cli/src/context.rs",
       "target_files": [
         "crates/myelum-cli/src/context_build.rs",
@@ -2755,7 +2755,7 @@
       "commit_sha": "23bcd72705d391740401d2dce71e46f29776b5ab",
       "parent_sha": "f2285c4f79a84d6bdccd42cbc80189526d4c571f",
       "commit_ts": 1796660679,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/myelum_f2285c4f79a8",
+      "snapshot_dir": "myelum_f2285c4f79a8",
       "seed_file": "crates/myelum-cli/src/context_format.rs",
       "target_files": [
         "crates/myelum-cli/src/context.rs",
@@ -2845,7 +2845,7 @@
       "commit_sha": "209b5ecf22955e14498c789e64c641625a7becff",
       "parent_sha": "23bcd72705d391740401d2dce71e46f29776b5ab",
       "commit_ts": 1796661220,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/myelum_23bcd72705d3",
+      "snapshot_dir": "myelum_23bcd72705d3",
       "seed_file": "crates/myelum-lens/src/pack/hint.rs",
       "target_files": [
         "crates/myelum-cli/src/context.rs",
@@ -2976,7 +2976,7 @@
       "commit_sha": "ada79c86ca347593a403d18548aa004123c08ce6",
       "parent_sha": "209b5ecf22955e14498c789e64c641625a7becff",
       "commit_ts": 1796661944,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/myelum_209b5ecf2295",
+      "snapshot_dir": "myelum_209b5ecf2295",
       "seed_file": "crates/myelum-memory/src/contract/secrets.rs",
       "target_files": [
         "crates/myelum-cli/src/context.rs",
@@ -3095,7 +3095,7 @@
       "commit_sha": "9957c8e429a5eb341a324f5bac2439c194f187f7",
       "parent_sha": "850802c65495d5a264606f9a920c0d42c5f82e9c",
       "commit_ts": 1796662541,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/myelum_850802c65495",
+      "snapshot_dir": "myelum_850802c65495",
       "seed_file": "crates/myelum-cli/src/context_hints.rs",
       "target_files": [
         "crates/myelum-cli/src/context.rs",
@@ -3166,7 +3166,7 @@
       "commit_sha": "222d08bec02f712224e7eb330c04a63ade41a202",
       "parent_sha": "40321a8c8abd10c8f0357a51ffcce7d23104615b",
       "commit_ts": 1796756194,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/spinor-cpu_40321a8c8abd",
+      "snapshot_dir": "spinor-cpu_40321a8c8abd",
       "seed_file": "src/diff/tests.rs",
       "target_files": [
         "src/diff.rs",
@@ -3228,7 +3228,7 @@
       "commit_sha": "5b07ba451ccd80eaa679c72bb8a12f73b5b759cc",
       "parent_sha": "222d08bec02f712224e7eb330c04a63ade41a202",
       "commit_ts": 1796756332,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/spinor-cpu_222d08bec02f",
+      "snapshot_dir": "spinor-cpu_222d08bec02f",
       "seed_file": "src/arena/training.rs",
       "target_files": [
         "src/arena.rs",
@@ -3321,7 +3321,7 @@
       "commit_sha": "7be9f701970e6670ecf44f16f80ae5ef3a32603b",
       "parent_sha": "5b07ba451ccd80eaa679c72bb8a12f73b5b759cc",
       "commit_ts": 1796756695,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/spinor-cpu_5b07ba451ccd",
+      "snapshot_dir": "spinor-cpu_5b07ba451ccd",
       "seed_file": "src/arena/shapley.rs",
       "target_files": [
         "src/arena.rs"
@@ -3370,7 +3370,7 @@
       "commit_sha": "e4b89ddff1b222c11df72f453c26baf8083c3ed1",
       "parent_sha": "ebceeee3a73dd9427f9844d55ee67aca1570bdb4",
       "commit_ts": 1796756695,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/spinor-cpu_ebceeee3a73d",
+      "snapshot_dir": "spinor-cpu_ebceeee3a73d",
       "seed_file": "src/bin/bench.rs",
       "target_files": [
         "src/arena/tests.rs"
@@ -3400,7 +3400,7 @@
       "commit_sha": "ebceeee3a73dd9427f9844d55ee67aca1570bdb4",
       "parent_sha": "7be9f701970e6670ecf44f16f80ae5ef3a32603b",
       "commit_ts": 1796756695,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/spinor-cpu_7be9f701970e",
+      "snapshot_dir": "spinor-cpu_7be9f701970e",
       "seed_file": "src/diff/lexer.rs",
       "target_files": [
         "src/arena/training.rs",
@@ -3459,7 +3459,7 @@
       "commit_sha": "b68212b3eb8828ae7da910429d865b0438dd2f47",
       "parent_sha": "e4b89ddff1b222c11df72f453c26baf8083c3ed1",
       "commit_ts": 1796757325,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/spinor-cpu_e4b89ddff1b2",
+      "snapshot_dir": "spinor-cpu_e4b89ddff1b2",
       "seed_file": "src/diff/tests.rs",
       "target_files": [
         "src/diff.rs",
@@ -3538,7 +3538,7 @@
       "commit_sha": "f9a5c4843a87833ade91bfd3ec293906f779a5d0",
       "parent_sha": "88c03c440662f6f654ab3b6d33459539148765ce",
       "commit_ts": 1796758147,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/spinor-cpu_88c03c440662",
+      "snapshot_dir": "spinor-cpu_88c03c440662",
       "seed_file": "src/diff/tests.rs",
       "target_files": [
         "src/diff.rs"
@@ -3611,7 +3611,7 @@
       "commit_sha": "0e8d227eef9e0f23a8cc6629c3c0303432a885f7",
       "parent_sha": "8df1df87a9bd6cea8cfa445a0a16c6b972f9dd5a",
       "commit_ts": 1796764214,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/spinor-cpu_8df1df87a9bd",
+      "snapshot_dir": "spinor-cpu_8df1df87a9bd",
       "seed_file": "src/diff/ast/tests.rs",
       "target_files": [
         "src/diff/ast.rs",
@@ -3676,7 +3676,7 @@
       "commit_sha": "11ea76449c52013577c32cae825cd0108653610d",
       "parent_sha": "ca659e94f80efea42369642671f34590d8b2eee2",
       "commit_ts": 1796764214,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/spinor-cpu_ca659e94f80e",
+      "snapshot_dir": "spinor-cpu_ca659e94f80e",
       "seed_file": "src/diff/ast/tests.rs",
       "target_files": [
         "src/diff/ast/assertions.rs",
@@ -3737,7 +3737,7 @@
       "commit_sha": "4ab7a5e0b1d28aedc98ccea33a1393a42a958239",
       "parent_sha": "27f8d0449e18a1300e3d180db978a8f3f3bae7d5",
       "commit_ts": 1796764214,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/spinor-cpu_27f8d0449e18",
+      "snapshot_dir": "spinor-cpu_27f8d0449e18",
       "seed_file": "src/diff.rs",
       "target_files": [
         "src/diff/classify.rs",
@@ -3856,7 +3856,7 @@
       "commit_sha": "86e5abf4095e75b322203aef8b43d0cf65b6a2c5",
       "parent_sha": "4ab7a5e0b1d28aedc98ccea33a1393a42a958239",
       "commit_ts": 1796764214,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/spinor-cpu_4ab7a5e0b1d2",
+      "snapshot_dir": "spinor-cpu_4ab7a5e0b1d2",
       "seed_file": "src/diff.rs",
       "target_files": [
         "src/diff/lines.rs"
@@ -3886,7 +3886,7 @@
       "commit_sha": "8df1df87a9bd6cea8cfa445a0a16c6b972f9dd5a",
       "parent_sha": "e6bfab83740aa6e9d93410a7c46819b62e0c67b5",
       "commit_ts": 1796764214,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/spinor-cpu_e6bfab83740a",
+      "snapshot_dir": "spinor-cpu_e6bfab83740a",
       "seed_file": "src/diff/ast/sites.rs",
       "target_files": [
         "src/diff/ast/tests.rs"
@@ -3921,7 +3921,7 @@
       "commit_sha": "ca659e94f80efea42369642671f34590d8b2eee2",
       "parent_sha": "38e027172f48f6b92b1183a1cdf710590a59db57",
       "commit_ts": 1796764214,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/spinor-cpu_38e027172f48",
+      "snapshot_dir": "spinor-cpu_38e027172f48",
       "seed_file": "src/diff/ast/tests.rs",
       "target_files": [
         "src/diff/ast/classify.rs",
@@ -3973,7 +3973,7 @@
       "commit_sha": "e6bfab83740aa6e9d93410a7c46819b62e0c67b5",
       "parent_sha": "11ea76449c52013577c32cae825cd0108653610d",
       "commit_ts": 1796764214,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/spinor-cpu_11ea76449c52",
+      "snapshot_dir": "spinor-cpu_11ea76449c52",
       "seed_file": "src/diff/ast/tests.rs",
       "target_files": [
         "src/diff/ast.rs",
@@ -4056,7 +4056,7 @@
       "commit_sha": "1fb45cfa78c1b8b2aff5e8fb8c0aa2158cfbe996",
       "parent_sha": "f52661fd69b713a18725715a10f24bb3b79db878",
       "commit_ts": 1796773246,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/spinor-cpu_f52661fd69b7",
+      "snapshot_dir": "spinor-cpu_f52661fd69b7",
       "seed_file": "src/arena.rs",
       "target_files": [
         "src/arena/coalition.rs",
@@ -4161,7 +4161,7 @@
       "commit_sha": "7f279f4fc3db4dc918767c7ad91083b11f375162",
       "parent_sha": "fe679e07e94445b224a8637820988a568bc014ef",
       "commit_ts": 1796773246,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/spinor-cpu_fe679e07e944",
+      "snapshot_dir": "spinor-cpu_fe679e07e944",
       "seed_file": "src/diff/history/tests.rs",
       "target_files": [
         "src/diff.rs",
@@ -4250,7 +4250,7 @@
       "commit_sha": "fe679e07e94445b224a8637820988a568bc014ef",
       "parent_sha": "17e0f2b46b09181cf724148f3fa805626cda83ba",
       "commit_ts": 1796773246,
-      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/spinor-cpu_17e0f2b46b09",
+      "snapshot_dir": "spinor-cpu_17e0f2b46b09",
       "seed_file": "src/diff.rs",
       "target_files": [
         "src/diff/assemble.rs",

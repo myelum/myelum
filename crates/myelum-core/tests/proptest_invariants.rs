@@ -242,18 +242,18 @@ fn inv_core_8_9_10_secret_detection_catches_prefixed_env_uris_and_bearer_variant
 
 #[test]
 fn inv_core_11_12_home_scrub_and_url_redaction_boundaries() {
-    let env = |name: &str| (name == "HOME").then(|| "/home/alice".to_owned());
+    let env = |name: &str| (name == "HOME").then(|| "/home/user".to_owned());
 
     // INV-CORE-11: trailing punctuation/delimiters scrubbed, mid-path never corrupted.
-    assert_eq!(scrub_home_paths_with_env("in /home/alice.", env), "in ~.");
-    assert_eq!(scrub_home_paths_with_env("`/home/alice`", env), "`~`");
+    assert_eq!(scrub_home_paths_with_env("in /home/user.", env), "in ~.");
+    assert_eq!(scrub_home_paths_with_env("`/home/user`", env), "`~`");
     assert_eq!(
-        scrub_home_paths_with_env("<url=/home/alice>", env),
+        scrub_home_paths_with_env("<url=/home/user>", env),
         "<url=~>"
     );
     assert_eq!(
-        scrub_home_paths_with_env("/tmp/home/alice/data", env),
-        "/tmp/home/alice/data"
+        scrub_home_paths_with_env("/tmp/home/user/data", env),
+        "/tmp/home/user/data"
     );
 
     // INV-CORE-12: apostrophe in userinfo + non-HTTP credential URIs redacted.

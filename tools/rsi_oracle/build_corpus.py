@@ -19,13 +19,16 @@ from typing import Any
 from suites import build_frozen_suites
 
 ORACLE_DIR = Path(__file__).resolve().parent
-SNAPSHOT_ROOT = Path("/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots")
+WORKSPACE_ROOT = ORACLE_DIR.parent.parent
+SNAPSHOT_ROOT = Path(
+    os.environ.get("MYELUM_RSI_SNAPSHOTS", str(WORKSPACE_ROOT.parent / "myelum-wt" / "rsi-oracle-snapshots"))
+)
 ENGRAM_HOME = SNAPSHOT_ROOT / "engram_home"
 
 SOURCE_REPOS: list[tuple[str, Path, int]] = [
-    ("engram", Path("/mnt/Sabrent/homelab/engram"), 35),
-    ("myelum", Path("/mnt/Sabrent/homelab/myelum"), 30),
-    ("spinor-cpu", Path("/mnt/Sabrent/homelab/spinor-cpu"), 25),
+    ("engram", Path(os.environ.get("MYELUM_RSI_ENGRAM_REPO", str(WORKSPACE_ROOT.parent / "engram"))), 35),
+    ("myelum", WORKSPACE_ROOT, 30),
+    ("spinor-cpu", Path(os.environ.get("MYELUM_RSI_SPINOR_REPO", str(WORKSPACE_ROOT.parent / "spinor-cpu"))), 25),
 ]
 FROZEN_JSON_FILES = (
     "corpus_train.json",
@@ -348,7 +351,7 @@ def enrich_case(raw: dict[str, Any], snap_dir: Path) -> dict[str, Any]:
         "commit_sha": sha,
         "parent_sha": parent,
         "commit_ts": raw["commit_ts"],
-        "snapshot_dir": str(snap_dir),
+        "snapshot_dir": snap_dir.name,
         "seed_file": seed_file,
         "target_files": target_files,
         "edited_symbols": edited_symbols,

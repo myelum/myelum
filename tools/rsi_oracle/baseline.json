@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "binary": "/mnt/Sabrent/homelab/myelum-wt/rsi-lab/target/release/myelum",
+  "binary": "target/release/myelum",
   "capabilities": {
     "reverse_impact": false,
     "guard_antibodies": false,

@@ -82,26 +82,28 @@ pub(crate) fn diffuse_ppr_q16(
 
     for _ in 0..steps {
         next.fill(0);
-        for u in 0..n {
-            let hu = heat[u];
-            let sum = csr.row_sums[u];
+        for ((&hu, &sum), off) in heat
+            .iter()
+            .zip(csr.row_sums.iter())
+            .zip(csr.offsets.windows(2))
+        {
             if hu == 0 || sum == 0 {
                 continue;
             }
-            for e in csr.offsets[u]..csr.offsets[u + 1] {
+            for e in off[0]..off[1] {
                 let v = csr.targets[e] as usize;
                 let flow = (u128::from(hu) * u128::from(csr.weights[e])) / u128::from(sum);
                 next[v] = next[v].saturating_add(u64::try_from(flow).unwrap_or(u64::MAX));
             }
         }
-        for v in 0..n {
-            let restart = if seed_dist[v] == 0 {
+        for (nv, &sd) in next.iter_mut().zip(seed_dist.iter()) {
+            let restart = if sd == 0 {
                 0
             } else {
-                (u128::from(restart_alpha_q16) * u128::from(seed_dist[v])) / u128::from(Q16_ONE)
+                (u128::from(restart_alpha_q16) * u128::from(sd)) / u128::from(Q16_ONE)
             };
-            let prop = (u128::from(gamma) * u128::from(next[v])) / u128::from(Q16_ONE);
-            next[v] = u64::try_from(restart + prop).unwrap_or(u64::MAX);
+            let prop = (u128::from(gamma) * u128::from(*nv)) / u128::from(Q16_ONE);
+            *nv = u64::try_from(restart + prop).unwrap_or(u64::MAX);
         }
         std::mem::swap(&mut heat, &mut next);
     }
