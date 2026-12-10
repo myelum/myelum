@@ -12,9 +12,11 @@ import stat
 import subprocess
 import tempfile
 import unittest
+from typing import Any
 from unittest import mock
 
 HOOK_PATH = pathlib.Path(__file__).resolve().parent / "engram-elr-context.py"
+CLAUDE_CODE_LIMIT = 10_000
 
 
 def _load_hook():
@@ -482,6 +484,183 @@ class EngramElrContextTest(unittest.TestCase):
                 rc = self.mod.main()
             self.assertEqual(rc, 0)
             self.assertEqual(json.loads(stdout.getvalue()), {})
+
+
+def _utf16_units(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _limit_row(prefix: str, index: int, kind: str, *, size: int = 300, pinned: bool = False) -> dict[str, Any]:
+    row: dict[str, Any] = {"id": f"{prefix}-{index:08x}", "kind": kind, "text": "x" * size, "heat": 900}
+    if pinned:
+        row["pinned"] = True
+    return row
+
+
+def _limit_boot(
+    hot: list[dict[str, Any]],
+    handoff: dict[str, Any] | None = None,
+    *,
+    focus: dict[str, Any] | None = None,
+    ready: list[dict[str, Any]] | None = None,
+    indent: int | None = None,
+) -> str:
+    data: dict[str, Any] = {
+        "snapshot": "0" * 64,
+        "asOf": "2026-01-01T00:00:00Z",
+        "hot": hot,
+        "ready": ready or [],
+    }
+    if focus is not None:
+        data["focus"] = focus
+    if handoff:
+        data["latestHandoff"] = handoff
+    envelope = {"v": 1, "ok": True, "data": data, "truncated": False}
+    if indent is not None:
+        return json.dumps(envelope, indent=indent, ensure_ascii=False)
+    return json.dumps(envelope, separators=(",", ":"), ensure_ascii=False)
+
+
+def _large_ledger() -> tuple[str, list[str]]:
+    """60 memories where the ones that matter most sit at the end of the list."""
+    pins = [_limit_row("PIN", i, "decision", pinned=True) for i in range(3)]
+    decisions = [_limit_row("DEC", i, "decision") for i in range(52)]
+    invariants = [_limit_row("INV", i, "invariant") for i in range(5)]
+    handoff = {
+        "id": "20",
+        "at": "2026-01-01T00:00:00Z",
+        "summary": "s" * 6_000,
+        "nextSteps": ["n" * 900, "m" * 900, "o" * 900],
+    }
+    must_keep = [row["id"] for row in pins + invariants]
+    return _limit_boot(pins + decisions + invariants, handoff), must_keep
+
+
+class ContextLimitTest(unittest.TestCase):
+    """The SessionStart block must reach the model whole within Claude Code's 10k UTF-16 cap."""
+
+    def setUp(self) -> None:
+        self.mod = _load_hook()
+
+    def _run(self, raw_boot: str) -> str:
+        """Run the real entrypoint offline and return the delivered `additionalContext`."""
+        stdout = io.StringIO()
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch.dict(os.environ, {"DECIDE_OFFLINE": "1"}, clear=True),
+            mock.patch.object(self.mod, "find_engram_bin", return_value="/usr/bin/engram"),
+            mock.patch.object(self.mod, "find_decide_bin", return_value=None),
+            mock.patch.object(self.mod, "git_dirty_context", return_value=([], 0)),
+            mock.patch.object(self.mod, "_run_engram_boot", return_value=(0, raw_boot)),
+            mock.patch.object(self.mod.sys, "stdin", io.StringIO(json.dumps({"cwd": tmpdir}))),
+            contextlib.redirect_stdout(stdout),
+        ):
+            self.assertEqual(self.mod.main(), 0)
+        out = json.loads(stdout.getvalue())
+        self.assertEqual(out["hookSpecificOutput"]["hookEventName"], "SessionStart")
+        return out["hookSpecificOutput"]["additionalContext"]
+
+    def _packet(self, context: str) -> dict[str, Any]:
+        return json.loads(context.split("\n")[-1])
+
+    def test_large_ledger_fits_and_keeps_pins_and_invariants(self) -> None:
+        raw_boot, must_keep = _large_ledger()
+        self.assertGreater(_utf16_units(raw_boot), 15_000)
+
+        context = self._run(raw_boot)
+
+        self.assertLessEqual(_utf16_units(context), CLAUDE_CODE_LIMIT)
+        self.assertIn(self.mod.VERIFICATION_RULE, context)
+        packet = self._packet(context)
+        self.assertIs(packet["truncated"], True)
+        kept = [row["id"] for row in packet["data"]["hot"]]
+        self.assertEqual(kept[: len(must_keep)], must_keep)
+        self.assertLess(len(kept), 60)
+        self.assertIn(f"{len(kept)} of 60 hot memories", context)
+        self.assertIn("--read-only boot", context)
+        self.assertNotIn("Omitted pinned or invariant", context)
+        handoff = packet["data"]["latestHandoff"]
+        self.assertEqual(handoff["id"], "20")
+        self.assertLess(len(handoff["summary"]), 6_000)
+
+    def test_small_ledger_is_delivered_unchanged(self) -> None:
+        raw_boot = _limit_boot([_limit_row("DEC", i, "decision") for i in range(4)])
+
+        context = self._run(raw_boot)
+
+        self.assertTrue(context.endswith("\n" + raw_boot))
+        self.assertNotIn("Packet trimmed", context)
+
+    def test_pins_larger_than_the_limit_are_named_when_left_out(self) -> None:
+        pins = [_limit_row("PIN", i, "invariant", size=2_000, pinned=True) for i in range(40)]
+
+        context = self._run(_limit_boot(pins))
+
+        self.assertLessEqual(_utf16_units(context), CLAUDE_CODE_LIMIT)
+        self.assertIn(self.mod.VERIFICATION_RULE, context)
+        kept = {row["id"] for row in self._packet(context)["data"]["hot"]}
+        self.assertTrue(kept)
+        omitted = [row["id"] for row in pins if row["id"] not in kept]
+        self.assertIn(f"Omitted pinned or invariant: {omitted[0]}", context)
+        self.assertIn(" more)", context)
+
+    def test_limit_counts_utf16_units_not_code_points(self) -> None:
+        rows = [{**_limit_row("DEC", i, "decision"), "text": "\U0001d54f\u0219" * 200} for i in range(40)]
+
+        context = self._run(_limit_boot(rows))
+
+        self.assertLessEqual(_utf16_units(context), CLAUDE_CODE_LIMIT)
+        self.assertTrue(self._packet(context)["data"]["hot"])
+
+    def test_fit_boot_packet_compacts_pretty_json_without_trimming(self) -> None:
+        pretty = _limit_boot([_limit_row("DEC", i, "decision", size=40) for i in range(4)], indent=2)
+        compact = json.dumps(json.loads(pretty), separators=(",", ":"), ensure_ascii=False)
+        room = _utf16_units(compact) + 10
+        self.assertGreater(_utf16_units(pretty), room)
+
+        note, packet_text = self.mod.fit_boot_packet(pretty, room, "/tmp/repo")
+
+        self.assertEqual(note, "")
+        self.assertEqual(packet_text, compact)
+
+    def test_fit_boot_packet_clips_handoff_and_preserves_focus_and_ready(self) -> None:
+        summary = "a" * 2_000 + "\nFull handoff: .engram/handoffs/h-20.md"
+        step_owner = "run destructive migration " + ("z" * 500) + " [safe] [owner]"
+        step_safe = "run read-only check " + ("y" * 500) + " [safe]"
+        raw_boot = _limit_boot(
+            [_limit_row("PIN", 0, "decision", size=120, pinned=True)]
+            + [_limit_row("DEC", i, "decision", size=600) for i in range(25)],
+            handoff={"id": "20", "at": "2026-01-01T00:00:00Z", "summary": summary, "nextSteps": [step_owner, step_safe]},
+            focus={"story": "S-1"},
+            ready=[{"id": "S-2", "title": "Ready story"}],
+        )
+
+        note, packet_text = self.mod.fit_boot_packet(raw_boot, 4_500, "/tmp/repo")
+
+        self.assertIn("Packet trimmed to fit the hook limit", note)
+        self.assertLessEqual(_utf16_units(note) + 1 + _utf16_units(packet_text), 4_500)
+        packet = json.loads(packet_text)
+        self.assertEqual(packet["data"]["focus"], {"story": "S-1"})
+        self.assertEqual(packet["data"]["ready"], [{"id": "S-2", "title": "Ready story"}])
+        handoff = packet["data"]["latestHandoff"]
+        self.assertTrue(handoff["summary"].endswith("\nFull handoff: .engram/handoffs/h-20.md"))
+        self.assertIn("[...cut]", handoff["summary"])
+        self.assertTrue(handoff["nextSteps"][0].endswith("[...cut] [owner]"))
+        self.assertTrue(handoff["nextSteps"][1].endswith("[...cut] [safe]"))
+
+    def test_fit_boot_packet_falls_back_to_minimal_handoff_and_empty_packet_when_tiny(self) -> None:
+        raw_boot = _limit_boot(
+            [_limit_row("DEC", i, "decision", size=500) for i in range(10)],
+            handoff={"id": "99", "at": "2026-01-01T00:00:00Z", "summary": "s" * 1_400},
+        )
+        note, packet_text = self.mod.fit_boot_packet(raw_boot, 700, "/tmp/repo")
+        self.assertIn("Packet trimmed to fit the hook limit", note)
+        packet = json.loads(packet_text)
+        self.assertEqual(packet["data"]["latestHandoff"], {"id": "99", "at": "2026-01-01T00:00:00Z"})
+
+        tiny_note, tiny_packet = self.mod.fit_boot_packet(raw_boot, 100, "/tmp/repo")
+        self.assertIn("Packet trimmed to fit the hook limit", tiny_note)
+        self.assertEqual(tiny_packet, "")
 
 
 if __name__ == "__main__":

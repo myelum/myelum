@@ -89,6 +89,13 @@ Wire the standalone hook in `~/.claude/settings.json`:
 `engram-elr-context.py` discovers `engram` and optional `decide` on `PATH` (falling back to
 `~/.local/bin` and `~/.cargo/bin`, or `ENGRAM_BIN` / `DECIDE_BIN`).
 
+**Size cap**: Claude Code keeps a hook's `additionalContext` whole only up to 10,000 characters
+(UTF-16 units); past that the model gets a 2,000 character preview and a file path. The hook keeps
+its whole block within 9,600. A larger boot packet is trimmed entry by entry (pinned, invariants,
+focus, ready stories, a shortened handoff, then other memories), stays valid JSON with
+`truncated: true`, and a line above it says what to run for the rest. `ENGRAM_BOOT_MAX_TOKENS`
+cannot raise this cap.
+
 **Zero-egress / offline controls** (skip `decide` cleanly with no warning or network traffic):
 
 - Per-repo sentinel: create `.engram/no-egress` in a repository root (`mkdir -p .engram && touch .engram/no-egress`). Any session started inside that repository or its subdirectories skips `decide`.

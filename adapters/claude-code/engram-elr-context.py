@@ -32,6 +32,16 @@ MAX_STDIN_BYTES = 65536
 MAX_WARNING_DETAIL_CHARS = 200
 FALLBACK_SUFFIX = "; fell back to unpruned engram boot"
 
+# Claude Code keeps a hook's `additionalContext` whole up to 10,000 UTF-16 code units. A longer
+# string is saved to a file and the model only gets a 2,000 character preview, with no setting to
+# raise the cap (hooks reference, "JSON output"). The whole block, wrapper included, stays under it.
+MAX_CONTEXT_UNITS = 9_600
+HANDOFF_SUMMARY_CHARS = 1_500
+HANDOFF_STEP_CHARS = 400
+MAX_NAMED_OMISSIONS = 8
+MAX_NAMED_ID_CHARS = 32
+VERDICT_TAG_RE = re.compile(r"`?\[(safe|owner)\b[^\]]*\]`?", re.IGNORECASE)
+
 VERIFICATION_RULE = (
     "Verification rule: memories are leads, not live truth — verify exact file paths, "
     "line numbers, symbols, and specific test names in source (`engram outline`/`rg`) "
@@ -319,6 +329,112 @@ def maybe_rerank_boot(
     return json.dumps(packet, separators=(",", ":")), meta
 
 
+def utf16_len(text: str) -> int:
+    """Length as Claude Code measures it (a JavaScript string length)."""
+    return len(text.encode("utf-16-le", errors="surrogatepass")) // 2
+
+
+def _compact_json(value: Any) -> str:
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+
+
+def _clip_summary(text: str) -> str:
+    """Shorten a handoff summary, keeping a trailing `Full handoff: <path>` line."""
+    if len(text) <= HANDOFF_SUMMARY_CHARS:
+        return text
+    last = text.rstrip().rsplit("\n", 1)[-1]
+    tail = f"\n{last}" if last.startswith("Full handoff: ") and len(last) < HANDOFF_STEP_CHARS else ""
+    return text[: HANDOFF_SUMMARY_CHARS - len(tail)] + " [...cut]" + tail
+
+
+def _clip_step(text: str) -> str:
+    """Shorten a next step without losing its verdict tag (`[owner]` wins over `[safe]`)."""
+    if len(text) <= HANDOFF_STEP_CHARS:
+        return text
+    verdicts = {verdict.lower() for verdict in VERDICT_TAG_RE.findall(text)}
+    tag = " [owner]" if "owner" in verdicts else " [safe]" if verdicts else ""
+    return VERDICT_TAG_RE.sub("", text).strip()[:HANDOFF_STEP_CHARS] + " [...cut]" + tag
+
+
+def _clip_handoff(handoff: dict[str, Any]) -> dict[str, Any]:
+    clipped = dict(handoff)
+    if isinstance(clipped.get("summary"), str):
+        clipped["summary"] = _clip_summary(clipped["summary"])
+    if isinstance(clipped.get("nextSteps"), list):
+        clipped["nextSteps"] = [_clip_step(str(step)) for step in clipped["nextSteps"]]
+    return clipped
+
+
+def _trim_note(root: str, shown: int, total: int, missing_ids: list[str]) -> str:
+    note = (
+        f"Packet trimmed to fit the hook limit: {shown} of {total} hot memories shown, pinned and "
+        f"invariant first. Run `engram --root {root} --read-only boot` to read what was left out."
+    )
+    if missing_ids:
+        names = ", ".join(item[:MAX_NAMED_ID_CHARS] for item in missing_ids[:MAX_NAMED_OMISSIONS])
+        extra = len(missing_ids) - MAX_NAMED_OMISSIONS
+        note += f" Omitted pinned or invariant: {names}{f' (+{extra} more)' if extra > 0 else ''}."
+    return note
+
+
+def fit_boot_packet(packet_text: str, room: int, root: str) -> tuple[str, str]:
+    """Return `(note, packet)` that together take at most `room` UTF-16 units.
+
+    A packet that fits is returned untouched. Otherwise entries are admitted whole in order of
+    importance: pinned memories, invariants, focus, ready stories, the latest handoff (shortened),
+    then the other memories as engram ranked them. The result stays a valid engram envelope.
+    """
+    if utf16_len(packet_text) <= room:
+        return "", packet_text
+    packet = json.loads(packet_text)
+    compact = _compact_json(packet)
+    if utf16_len(compact) <= room:
+        return "", compact
+
+    data = packet["data"]
+    hot = [row for row in data.get("hot") or [] if isinstance(row, dict)]
+    pinned = [row for row in hot if row.get("pinned") is True]
+    invariants = [row for row in hot if row.get("pinned") is not True and row.get("kind") == "invariant"]
+    others = [row for row in hot if row.get("pinned") is not True and row.get("kind") != "invariant"]
+
+    kept = {key: value for key, value in data.items() if key not in ("focus", "latestHandoff")}
+    kept["hot"], kept["ready"] = [], []
+    trimmed = {**packet, "data": kept, "truncated": True}
+    longest_note = _trim_note(root, len(hot), len(hot), ["x" * MAX_NAMED_ID_CHARS] * len(pinned + invariants))
+    packet_room = room - utf16_len(longest_note) - 1
+
+    def fits() -> bool:
+        return utf16_len(_compact_json(trimmed)) <= packet_room
+
+    def append(key: str, item: Any) -> None:
+        kept[key].append(item)
+        if not fits():
+            kept[key].pop()
+
+    def put(key: str, value: Any) -> bool:
+        kept[key] = value
+        if fits():
+            return True
+        del kept[key]
+        return False
+
+    for row in pinned + invariants:
+        append("hot", row)
+    if "focus" in data:
+        put("focus", data["focus"])
+    for story in data.get("ready") or []:
+        append("ready", story)
+    handoff = data.get("latestHandoff")
+    if isinstance(handoff, dict) and not put("latestHandoff", _clip_handoff(handoff)):
+        put("latestHandoff", {key: handoff[key] for key in ("id", "at") if key in handoff})
+    for row in others:
+        append("hot", row)
+
+    missing = [str(row.get("id")) for row in pinned + invariants if row not in kept["hot"]]
+    note = _trim_note(root, len(kept["hot"]), len(hot), missing)
+    return note, _compact_json(trimmed) if fits() else ""
+
+
 def export_claude_session_env(payload: dict[str, Any]) -> None:
     """Write validated ENGRAM_SESSION & ENGRAM_HARNESS=claude-code to CLAUDE_ENV_FILE."""
     env_file = os.environ.get("CLAUDE_ENV_FILE", "")
@@ -416,10 +532,12 @@ def build_claude_hook_output(
         mode_note = f"generated via `engram --root {cwd} --read-only boot --max-tokens {budget}`"
 
     warning_line = f"{rr_meta['warning']}\n" if rr_meta.get("warning") else ""
-    context_text = (
+    header = (
         f"Myelum ELR SessionStart boot packet for `{cwd}`{init_note} ({mode_note}).\n"
-        f"{warning_line}{VERIFICATION_RULE}\n{pruned_boot}"
+        f"{warning_line}{VERIFICATION_RULE}\n"
     )
+    trim_note, packet_text = fit_boot_packet(pruned_boot, MAX_CONTEXT_UNITS - utf16_len(header), cwd)
+    context_text = header + (f"{trim_note}\n" if trim_note else "") + packet_text
     return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": context_text}}
 
 
