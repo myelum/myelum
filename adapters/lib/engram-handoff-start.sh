@@ -132,7 +132,6 @@ run_boot() {
   if ! limit="$(step_limit "$BOOT_TIMEOUT_SECS")"; then boot_reason="timeout"; return 1; fi
   args=(--root "$1" --read-only boot)
   [[ -z "${2:-}" ]] || args+=(--budget "$2")
-  [[ -z "$story" ]] || args+=(--story "$story")
   boot_env="$(run_timed "$limit" "$KILL_AFTER_SECS" "$engram_bin" "${args[@]}")" || rc=$?
   if ((rc == 124 || rc == 137)); then boot_env=""; boot_reason="timeout"; return 1; fi
   if [[ -z "$boot_env" ]]; then boot_reason="error:exit_${rc}"; return 1; fi
@@ -162,6 +161,19 @@ read_handoff() {
   if ! limit="$(step_limit "$HANDOFF_TIMEOUT_SECS")"; then handoff_reason="timeout"; return 1; fi
   handoff_env="$(run_timed "$limit" "$KILL_AFTER_SECS" "$engram_bin" --root "$1" \
     --read-only handoff --id "$2" --budget "$MAX_BUDGET_TOKENS" \
+    --budget-bytes "$MAX_BUDGET_BYTES")" || rc=$?
+  if ((rc == 124 || rc == 137)); then handoff_env=""; handoff_reason="timeout"; return 1; fi
+  if [[ -z "$handoff_env" ]]; then handoff_reason="error:exit_${rc}"; return 1; fi
+}
+
+# Reads the newest open handoff for validated story `$2` from root `$1`.
+read_handoff_by_story() {
+  local limit rc=0
+  handoff_env=""
+  handoff_reason=""
+  if ! limit="$(step_limit "$HANDOFF_TIMEOUT_SECS")"; then handoff_reason="timeout"; return 1; fi
+  handoff_env="$(run_timed "$limit" "$KILL_AFTER_SECS" "$engram_bin" --root "$1" \
+    --read-only handoff --story "$2" --limit 1 --budget "$MAX_BUDGET_TOKENS" \
     --budget-bytes "$MAX_BUDGET_BYTES")" || rc=$?
   if ((rc == 124 || rc == 137)); then handoff_env=""; handoff_reason="timeout"; return 1; fi
   if [[ -z "$handoff_env" ]]; then handoff_reason="error:exit_${rc}"; return 1; fi
@@ -204,26 +216,44 @@ main() {
   [[ ! "${ENGRAM_STORY:-}" =~ ^[A-Za-z0-9._-]{1,64}$ ]] || story="$ENGRAM_STORY"
 
   root="$cwd"
-  boot_with_retry "$root" || emit_empty "$boot_reason"
-  code="$(jq -r '.error.code // ""' <<<"$boot_env" 2>/dev/null)" || emit_empty "error:invalid_json"
-  if [[ "$code" == "unregistered_root" ]]; then
-    command -v git >/dev/null 2>&1 || emit_empty "unregistered"
-    pair="$(main_worktree_of "$cwd")" || { ((SECONDS >= deadline)) && emit_empty "timeout"; emit_empty "unregistered"; }
-    root="${pair%%$'\n'*}"
+  if [[ -n "$story" ]]; then
+    read_handoff_by_story "$root" "$story" || emit_empty "$handoff_reason"
+    code="$(jq -r '.error.code // ""' <<<"$handoff_env" 2>/dev/null)" || emit_empty "error:invalid_json"
+    if [[ "$code" == "unregistered_root" ]]; then
+      command -v git >/dev/null 2>&1 || emit_empty "unregistered"
+      pair="$(main_worktree_of "$cwd")" || { ((SECONDS >= deadline)) && emit_empty "timeout"; emit_empty "unregistered"; }
+      root="${pair%%$'\n'*}"
+      read_handoff_by_story "$root" "$story" || emit_empty "$handoff_reason"
+    fi
+
+    jq -ce 'select(.ok == true and (.data | type) == "object")' <<<"$handoff_env" >/dev/null 2>&1 \
+      || emit_empty "$(classify_err "$handoff_env")"
+    jq -ce 'select((.data.items | type) == "array" and (.data.items | length) > 0)' <<<"$handoff_env" >/dev/null 2>&1 \
+      || emit_empty "no_data"
+    id="$(jq -r '.data.items[0].handoffId // "" | strings' <<<"$handoff_env" 2>/dev/null)" || emit_empty "error:bad_handoff_id"
+    [[ "$id" =~ ^[0-9]{1,20}$ ]] || emit_empty "error:bad_handoff_id"
+  else
     boot_with_retry "$root" || emit_empty "$boot_reason"
+    code="$(jq -r '.error.code // ""' <<<"$boot_env" 2>/dev/null)" || emit_empty "error:invalid_json"
+    if [[ "$code" == "unregistered_root" ]]; then
+      command -v git >/dev/null 2>&1 || emit_empty "unregistered"
+      pair="$(main_worktree_of "$cwd")" || { ((SECONDS >= deadline)) && emit_empty "timeout"; emit_empty "unregistered"; }
+      root="${pair%%$'\n'*}"
+      boot_with_retry "$root" || emit_empty "$boot_reason"
+    fi
+
+    jq -ce 'select(.ok == true and (.data | type) == "object")' <<<"$boot_env" >/dev/null 2>&1 \
+      || emit_empty "$(classify_err "$boot_env")"
+    if jq -ce '.data.latestHandoff == null' <<<"$boot_env" >/dev/null 2>&1; then emit_empty "no_data"; fi
+    id="$(jq -r '.data.latestHandoff.id // "" | strings' <<<"$boot_env" 2>/dev/null)" || emit_empty "error:bad_handoff_id"
+    [[ "$id" =~ ^[0-9]{1,20}$ ]] || emit_empty "error:bad_handoff_id"
+
+    read_handoff "$root" "$id" || emit_empty "$handoff_reason"
+    jq -ce 'select(.ok == true and (.data | type) == "object")' <<<"$handoff_env" >/dev/null 2>&1 \
+      || emit_empty "$(classify_err "$handoff_env")"
+    jq -ce 'select((.data.items | type) == "array" and (.data.items | length) > 0)' <<<"$handoff_env" >/dev/null 2>&1 \
+      || emit_empty "no_data"
   fi
-
-  jq -ce 'select(.ok == true and (.data | type) == "object")' <<<"$boot_env" >/dev/null 2>&1 \
-    || emit_empty "$(classify_err "$boot_env")"
-  if jq -ce '.data.latestHandoff == null' <<<"$boot_env" >/dev/null 2>&1; then emit_empty "no_data"; fi
-  id="$(jq -r '.data.latestHandoff.id // "" | strings' <<<"$boot_env" 2>/dev/null)" || emit_empty "error:bad_handoff_id"
-  [[ "$id" =~ ^[0-9]{1,20}$ ]] || emit_empty "error:bad_handoff_id"
-
-  read_handoff "$root" "$id" || emit_empty "$handoff_reason"
-  jq -ce 'select(.ok == true and (.data | type) == "object")' <<<"$handoff_env" >/dev/null 2>&1 \
-    || emit_empty "$(classify_err "$handoff_env")"
-  jq -ce 'select((.data.items | type) == "array" and (.data.items | length) > 0)' <<<"$handoff_env" >/dev/null 2>&1 \
-    || emit_empty "no_data"
   out="$(jq -c --arg id "$id" --argjson max_bytes "$MAX_BLOCK_BYTES" \
     -f "$lib_dir/engram-handoff-start.jq" <<<"$handoff_env" 2>/dev/null)" || emit_empty "error:render"
   [[ "$out" != "{}" ]] || emit_empty "no_data"

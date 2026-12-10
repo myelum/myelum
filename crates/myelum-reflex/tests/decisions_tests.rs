@@ -7,24 +7,19 @@ use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use engram_reflex::secret::{expand_tilde_with_env, load_api_key_with_env, parse_env_file};
 use engram_reflex::{
     Client, Config, DECIDE_ALLOW_CUSTOM_BASE_URL_ENV, DECIDE_BASE_URL_ENV,
-    DECIDE_CUSTOM_API_KEY_ENV, DECIDE_OFFLINE_ENV, DecisionRequest, ENGRAM_RERANK_OFFLINE_ENV,
-    Provider, Question, RerankResult, SecretString, WorkflowOptions, check_ui,
-    find_no_egress_sentinel, rerank_engram, review_risk, triage_memory, validate_base_url,
-    validate_base_url_with_policy,
+    DECIDE_CUSTOM_API_KEY_ENV, DECIDE_OFFLINE_ENV, DEFAULT_RERANK_FALLBACK_MODEL,
+    DEFAULT_RERANK_MODEL, DecisionRequest, ENGRAM_RERANK_OFFLINE_ENV, Provider, Question,
+    RerankResult, SecretString, SentinelCheck, WorkflowOptions, check_no_egress_sentinel,
+    find_no_egress_sentinel, rerank_engram, validate_base_url, validate_base_url_with_policy,
 };
-
-const SAMPLE_PNG_B64: &str =
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 
 #[derive(Debug, Clone)]
 struct CapturedRequest {
@@ -237,10 +232,6 @@ fn sample_boot_packet() -> Value {
     })
 }
 
-fn sample_png_bytes() -> Vec<u8> {
-    STANDARD.decode(SAMPLE_PNG_B64).expect("decode sample png")
-}
-
 #[test]
 fn secret_string_always_redacts_in_debug_and_display() {
     let secret = SecretString::new("sk-or-v1-never-print-this-123456");
@@ -407,10 +398,10 @@ fn openrouter_schema_criteria_normalization_and_noul_confidence_synthesis() {
 }
 
 #[test]
-fn gemini_multimodal_routing_usage_and_block_reason() {
+fn gemini_direct_routing_usage_and_block_reason() {
     let server = MockServer::start(2, |req| {
         let payload: Value = serde_json::from_str(&req.body).expect("json");
-        if payload["input"].is_array() {
+        if payload["input"].as_str() == Some("Check status") {
             MockReply::ok_json(json!({
                 "answers": {
                     "blank": { "type": "noul", "noul": 0.04, "confidence": 0.96 }
@@ -427,10 +418,6 @@ fn gemini_multimodal_routing_usage_and_block_reason() {
         }
     });
 
-    let tmp = TempDir::new().expect("tempdir");
-    let img_path = tmp.path().join("shot.png");
-    std::fs::write(&img_path, sample_png_bytes()).expect("write png");
-
     let client = Client::new(Config::default())
         .expect("client")
         .with_endpoints(server.url("/openrouter"), server.url("/gemini"))
@@ -439,8 +426,8 @@ fn gemini_multimodal_routing_usage_and_block_reason() {
     let mut q = BTreeMap::new();
     q.insert("blank".to_owned(), Question::noul("Is it blank?"));
     let req = DecisionRequest {
-        text: "Check screenshot".to_owned(),
-        media_paths: vec![img_path],
+        text: "Check status".to_owned(),
+        provider: Some(Provider::Gemini),
         questions: q,
         ..Default::default()
     };
@@ -456,7 +443,7 @@ fn gemini_multimodal_routing_usage_and_block_reason() {
     let mut q2 = BTreeMap::new();
     q2.insert("q".to_owned(), Question::noul("ok?"));
     let blocked = client.decide(&DecisionRequest {
-        text: "test".to_owned(),
+        text: "blocked-case".to_owned(),
         provider: Some(Provider::Gemini),
         questions: q2,
         ..Default::default()
@@ -474,12 +461,7 @@ fn gemini_multimodal_routing_usage_and_block_reason() {
         Some("gm-test-key-123456")
     );
     let sent: Value = serde_json::from_str(&captured[0].body).expect("json");
-    assert_eq!(
-        sent["input"][0],
-        json!({ "type": "text", "text": "Check screenshot" })
-    );
-    assert_eq!(sent["input"][1]["type"], "image");
-    assert_eq!(sent["input"][1]["mime_type"], "image/png");
+    assert_eq!(sent["input"], "Check status");
 }
 
 #[test]
@@ -663,79 +645,6 @@ fn rerank_engram_dry_run_makes_zero_http_calls() {
 }
 
 #[test]
-fn triage_review_and_check_ui_workflows() {
-    let server = MockServer::start(3, |req| {
-        let payload: Value = serde_json::from_str(&req.body).expect("json");
-        let q = payload["questions"].as_object().expect("questions");
-        let ans = if q.contains_key("worth_remembering") {
-            json!({
-                "worth_remembering": { "type": "noul", "noul": 0.95 },
-                "kind": { "type": "choice", "choice": "invariant", "probabilities": { "invariant": 0.9, "noise": 0.1 }, "confidence": 0.9 },
-                "secret_risk": { "type": "noul", "noul": 0.02 }
-            })
-        } else if q.contains_key("risk_level") {
-            json!({
-                "risk_level": { "type": "score", "score": 2.4, "probabilities": { "2": 0.6, "3": 0.4 }, "confidence": 0.6 },
-                "touches_security_or_data_safety": { "type": "noul", "noul": 0.88 },
-                "review_tier": { "type": "choice", "choice": "deep_cross_model", "probabilities": { "deep_cross_model": 0.85, "fast": 0.15 }, "confidence": 0.85 }
-            })
-        } else {
-            json!({
-                "blank_or_crashed": { "type": "noul", "noul": 0.02, "confidence": 0.98 },
-                "clipped_or_overlapping_text": { "type": "noul", "noul": 0.87, "confidence": 0.87 },
-                "broken_layout_or_theme": { "type": "noul", "noul": 0.05, "confidence": 0.95 },
-                "has_header": { "type": "noul", "noul": 0.94, "confidence": 0.94 }
-            })
-        };
-        MockReply::ok_json(json!({ "answers": ans, "usage": { "input_tokens": 50, "cost": 0 } }))
-    });
-
-    let client = Client::new(Config::default())
-        .expect("client")
-        .with_endpoints(server.url("/openrouter"), server.url("/gemini"))
-        .with_api_key(
-            Provider::OpenRouter,
-            SecretString::new("or-test-key-123456"),
-        )
-        .with_api_key(Provider::Gemini, SecretString::new("gm-test-key-123456"));
-
-    let tri = triage_memory(
-        &client,
-        "SidecarKeeper invariant",
-        &WorkflowOptions::default(),
-    )
-    .expect("triage");
-    assert!(tri.ok);
-    assert_eq!(tri.answers["worth_remembering"].as_bool(), Some(true));
-    assert_eq!(tri.answers["kind"].as_str(), Some("invariant"));
-    assert_eq!(tri.answers["secret_risk"].as_bool(), Some(false));
-
-    let rev = review_risk(
-        &client,
-        "ALTER TABLE ledger ADD COLUMN x",
-        &WorkflowOptions::default(),
-    )
-    .expect("review");
-    assert!(rev.response.ok);
-    assert!(!rev.truncated);
-    assert_eq!(
-        rev.response.answers["review_tier"].as_str(),
-        Some("deep_cross_model")
-    );
-
-    let tmp = TempDir::new().expect("tempdir");
-    let img = tmp.path().join("ui.png");
-    std::fs::write(&img, sample_png_bytes()).expect("write png");
-    let mut custom = BTreeMap::new();
-    custom.insert("has_header".to_owned(), "Is a header visible?".to_owned());
-    let ui = check_ui(&client, &img, Some(&custom), &WorkflowOptions::default()).expect("check_ui");
-    assert_eq!(ui.response.provider, Provider::Gemini);
-    assert!(!ui.passed);
-    assert_eq!(ui.defects_detected, vec!["clipped_or_overlapping_text"]);
-    assert_eq!(ui.response.answers["has_header"].as_bool(), Some(true));
-}
-
-#[test]
 fn decide_binary_dry_run_and_bad_config_refusal() {
     let bin = PathBuf::from(env!("CARGO_BIN_EXE_decide"));
     let tmp = TempDir::new().expect("tempdir");
@@ -859,47 +768,6 @@ fn rerank_incomplete_answer_fails_open_and_empty_candidates_skips_http() {
     assert_eq!(stats.candidates, 0);
     assert_eq!(stats.pinned, 1);
     assert_eq!(server.captured().len(), 1);
-}
-
-#[test]
-fn review_risk_truncates_oversized_diffs_and_media_rejects_invalid_files() {
-    let server = MockServer::start(1, |req| {
-        let payload: Value = serde_json::from_str(&req.body).expect("json");
-        assert_eq!(
-            payload["state"].as_str().expect("state").chars().count(),
-            64_000
-        );
-        MockReply::ok_json(json!({
-            "answers": {
-                "risk_level": { "type": "score", "score": 1.0, "probabilities": { "1": 1.0 }, "confidence": 1.0 },
-                "touches_security_or_data_safety": { "type": "noul", "noul": 0.1 },
-                "review_tier": { "type": "choice", "choice": "fast", "probabilities": { "fast": 1.0 }, "confidence": 1.0 }
-            },
-            "usage": { "input_tokens": 900, "cost": 0 }
-        }))
-    });
-
-    let client = Client::new(Config::default())
-        .expect("client")
-        .with_endpoints(server.url("/openrouter"), server.url("/gemini"))
-        .with_api_key(
-            Provider::OpenRouter,
-            SecretString::new("or-test-key-123456"),
-        );
-
-    let big_diff = "a".repeat(70_000);
-    let rev = review_risk(&client, &big_diff, &WorkflowOptions::default()).expect("review");
-    assert!(rev.response.ok);
-    assert!(rev.truncated);
-
-    let tmp = TempDir::new().expect("tempdir");
-    let empty_png = tmp.path().join("empty.png");
-    std::fs::write(&empty_png, b"").expect("write");
-    assert!(engram_reflex::build_media_block(&empty_png).is_err());
-
-    let unknown_ext = tmp.path().join("blob.bin");
-    std::fs::write(&unknown_ext, b"abc").expect("write");
-    assert!(engram_reflex::build_media_block(&unknown_ext).is_err());
 }
 
 fn heavy_noise_boot_packet() -> Value {
@@ -1183,53 +1051,6 @@ fn decide_binary_emits_stderr_warning_when_protected_exceed_top_k() {
     assert!(
         stderr.contains("protected memories") && stderr.contains("top_k"),
         "expected stderr budget warning, got: {stderr:?}"
-    );
-}
-
-#[test]
-fn decide_binary_non_rerank_commands_preserve_stdout_error_envelope() {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_decide"));
-    let tmp = TempDir::new().expect("tempdir");
-    let bad_cfg = tmp.path().join("bad.json");
-    std::fs::write(&bad_cfg, r#"{"secrets_file":"/tmp/anthropic.env"}"#).expect("write");
-
-    let ask_out = std::process::Command::new(&bin)
-        .args([
-            "--compact",
-            "--config",
-            bad_cfg.to_str().expect("utf8"),
-            "ask",
-            "--input",
-            "hello",
-            "--noul",
-            "q=Is ok?",
-        ])
-        .output()
-        .expect("run decide ask bad config");
-    assert!(!ask_out.status.success());
-    let ask_json: Value =
-        serde_json::from_slice(&ask_out.stdout).expect("ask error json on stdout");
-    assert_eq!(ask_json["ok"], false);
-    assert!(
-        ask_json["error"]
-            .as_str()
-            .unwrap_or("")
-            .contains("anthropic.env")
-    );
-
-    let review_out = std::process::Command::new(&bin)
-        .args(["--compact", "review-risk"])
-        .output()
-        .expect("run decide review-risk without input");
-    assert!(!review_out.status.success());
-    let review_json: Value =
-        serde_json::from_slice(&review_out.stdout).expect("review-risk error json on stdout");
-    assert_eq!(review_json["ok"], false);
-    assert!(
-        review_json["error"]
-            .as_str()
-            .unwrap_or("")
-            .contains("--input or --repo")
     );
 }
 
@@ -1592,35 +1413,35 @@ fn decide_binary_no_egress_sentinel_and_offline_fail_closed() {
             .contains("no-egress")
     );
 
-    let sentinel_ask = std::process::Command::new(&bin)
+    // Also verify --boot-json inside sentinel repo blocks egress even from an external CWD.
+    let ext_cwd = tmp.path().join("outside-repo");
+    std::fs::create_dir_all(ext_cwd.join(".git")).expect("mkdir outside .git");
+    let protected_boot = work_sub.join("boot.json");
+    std::fs::write(&protected_boot, boot.to_string()).expect("write protected boot");
+    let sentinel_boot = std::process::Command::new(&bin)
         .env("OPENROUTER_API_KEY", "or-live-key-should-not-be-used")
         .env(DECIDE_BASE_URL_ENV, &gw_url)
         .env(DECIDE_ALLOW_CUSTOM_BASE_URL_ENV, "1")
         .env_remove(DECIDE_OFFLINE_ENV)
         .env_remove(ENGRAM_RERANK_OFFLINE_ENV)
-        .current_dir(&work_sub)
+        .current_dir(&ext_cwd)
         .args([
             "--compact",
             "--config",
             cfg_str,
-            "ask",
-            "--input",
-            "proprietary work snippet",
-            "--noul",
-            "ok=Is this safe?",
+            "rerank-engram",
+            "--boot-json",
+            protected_boot.to_str().expect("utf8"),
+            "--task",
+            "Fix billing bug",
         ])
         .output()
-        .expect("run decide ask in sentinel repo");
-    assert!(!sentinel_ask.status.success());
-    let ask_json: Value = serde_json::from_slice(&sentinel_ask.stdout).expect("parse ask json");
-    assert_eq!(ask_json["ok"], false);
-    assert_eq!(ask_json["offline"], true);
-    assert!(
-        ask_json["error"]
-            .as_str()
-            .unwrap_or("")
-            .contains("no-egress")
-    );
+        .expect("run decide with sentinel boot_json");
+    assert!(sentinel_boot.status.success());
+    let sb_json: Value =
+        serde_json::from_slice(&sentinel_boot.stdout).expect("parse sentinel json");
+    assert_eq!(sb_json["stats"]["offline"], true);
+    assert_eq!(sb_json["stats"]["fallback_used"], true);
 
     assert_zero_tcp_connections(&listener);
 }
@@ -1663,7 +1484,9 @@ fn decide_binary_routes_to_custom_decide_base_url_gateway() {
         MockReply::ok_json(json!({
             "model": "corp/decider-internal",
             "answers": {
-                "ready": { "type": "noul", "noul": 0.91, "confidence": 0.91 }
+                "m_0": { "type": "score", "score": 0.2, "confidence": 0.9 },
+                "m_1": { "type": "score", "score": 0.1, "confidence": 0.9 },
+                "m_2": { "type": "score", "score": 2.8, "confidence": 0.95 }
             },
             "usage": { "input_tokens": 42, "cost": 0.0 }
         }))
@@ -1675,6 +1498,8 @@ fn decide_binary_routes_to_custom_decide_base_url_gateway() {
     std::fs::create_dir_all(tmp.path().join(".git")).expect("mkdir .git");
     let empty_cfg = tmp.path().join("empty.json");
     std::fs::write(&empty_cfg, "{}").expect("write cfg");
+    let boot_path = tmp.path().join("boot.json");
+    std::fs::write(&boot_path, sample_boot_packet().to_string()).expect("write boot");
 
     let output = std::process::Command::new(&bin)
         .env(DECIDE_CUSTOM_API_KEY_ENV, "corp-gw-token-123456")
@@ -1688,11 +1513,11 @@ fn decide_binary_routes_to_custom_decide_base_url_gateway() {
             "--compact",
             "--config",
             empty_cfg.to_str().expect("utf8"),
-            "ask",
-            "--input",
-            "deployment checklist complete",
-            "--noul",
-            "ready=Ready to deploy?",
+            "rerank-engram",
+            "--boot-json",
+            boot_path.to_str().expect("utf8"),
+            "--task",
+            "Fix WAL locking",
         ])
         .output()
         .expect("run decide against custom gateway");
@@ -1705,8 +1530,9 @@ fn decide_binary_routes_to_custom_decide_base_url_gateway() {
     );
     let parsed: Value = serde_json::from_slice(&output.stdout).expect("parse stdout");
     assert_eq!(parsed["ok"], true);
-    assert_eq!(parsed["model"], "corp/decider-internal");
-    assert_eq!(parsed["answers"]["ready"]["value"], true);
+    assert_eq!(parsed["stats"]["model"], "corp/decider-internal");
+    assert_eq!(parsed["stats"]["fallback_used"], false);
+    assert_eq!(parsed["stats"]["dropped"], 2);
 
     let captured = server.captured();
     assert_eq!(captured.len(), 1);
@@ -1714,5 +1540,248 @@ fn decide_binary_routes_to_custom_decide_base_url_gateway() {
     assert_eq!(
         captured[0].headers.get("authorization").map(String::as_str),
         Some("Bearer corp-gw-token-123456")
+    );
+}
+
+#[test]
+fn rerank_429_and_505_failover_chains_report_fallback_used_true() {
+    for status in [429u16, 505u16] {
+        let server = MockServer::start(2, move |req| {
+            let body: Value = serde_json::from_str(&req.body).expect("json");
+            if body["model"] == DEFAULT_RERANK_MODEL {
+                MockReply::status_json(status, json!({"error": {"message": "transient upstream"}}))
+            } else {
+                assert_eq!(body["model"], DEFAULT_RERANK_FALLBACK_MODEL);
+                MockReply::ok_json(json!({
+                    "model": DEFAULT_RERANK_FALLBACK_MODEL,
+                    "answers": {
+                        "m_0": { "type": "score", "score": 2.5, "confidence": 0.9 }
+                    }
+                }))
+            }
+        });
+        let client = Client::new(Config::default())
+            .expect("client")
+            .with_endpoints(server.url("/api/alpha/decisions"), server.url("/gemini"))
+            .with_api_key(
+                Provider::OpenRouter,
+                SecretString::new("or-test-key-abcdef"),
+            );
+
+        let boot = json!({"v":1,"ok":true,"data":{"hot":[{"id":"DEC-1","kind":"decision","text":"WAL","heat":500}]}});
+        let res = rerank_engram(&client, &boot, "WAL", 5, 1.0, &WorkflowOptions::default())
+            .expect("rerank failover");
+        let RerankResult::Filtered { ok, stats, .. } = res else {
+            panic!("expected filtered");
+        };
+        assert!(ok);
+        assert!(
+            stats.fallback_used,
+            "HTTP {status} failover must set fallback_used"
+        );
+        assert_eq!(stats.model.as_deref(), Some(DEFAULT_RERANK_FALLBACK_MODEL));
+        assert_eq!(server.captured().len(), 2);
+    }
+}
+
+#[test]
+fn shared_wall_clock_deadline_skips_failover_when_budget_exhausted() {
+    let server = MockServer::start(1, |_req| MockReply {
+        status: 503,
+        body: json!({"error": {"message": "slow 503"}}).to_string(),
+        delay: Duration::from_millis(160),
+    });
+    let client = Client::new(Config::default())
+        .expect("client")
+        .with_endpoints(server.url("/api/alpha/decisions"), server.url("/gemini"))
+        .with_api_key(
+            Provider::OpenRouter,
+            SecretString::new("or-test-key-abcdef"),
+        );
+
+    let boot = json!({"v":1,"ok":true,"data":{"hot":[{"id":"DEC-1","kind":"decision","text":"WAL","heat":500}]}});
+    let started = Instant::now();
+    let res = rerank_engram(
+        &client,
+        &boot,
+        "Fix WAL",
+        5,
+        1.0,
+        &WorkflowOptions {
+            timeout_ms: Some(100),
+            ..WorkflowOptions::default()
+        },
+    )
+    .expect("fail-open after deadline");
+    assert!(started.elapsed() < Duration::from_millis(300));
+    assert_eq!(
+        server.captured().len(),
+        1,
+        "must skip failover once deadline is exhausted"
+    );
+    let RerankResult::Filtered { ok, stats, .. } = res else {
+        panic!("expected filtered");
+    };
+    assert!(ok && stats.fallback_used);
+}
+
+#[test]
+fn custom_gateway_refuses_openrouter_api_key_without_decide_custom_api_key() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
+    let gw_url = format!(
+        "http://{}/api/alpha/decisions",
+        listener.local_addr().expect("addr")
+    );
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_decide"));
+    let tmp = TempDir::new().expect("tempdir");
+    std::fs::create_dir_all(tmp.path().join(".git")).expect("git");
+    let boot_path = tmp.path().join("boot.json");
+    std::fs::write(&boot_path, sample_boot_packet().to_string()).expect("write boot");
+    let empty_cfg = tmp.path().join("empty.json");
+    std::fs::write(&empty_cfg, "{}").expect("write cfg");
+
+    let out = std::process::Command::new(&bin)
+        .current_dir(tmp.path())
+        .env(DECIDE_BASE_URL_ENV, &gw_url)
+        .env(DECIDE_ALLOW_CUSTOM_BASE_URL_ENV, "1")
+        .env("OPENROUTER_API_KEY", "sk-or-must-not-leak-123456")
+        .env_remove(DECIDE_CUSTOM_API_KEY_ENV)
+        .env_remove(DECIDE_OFFLINE_ENV)
+        .env_remove(ENGRAM_RERANK_OFFLINE_ENV)
+        .args([
+            "--compact",
+            "--config",
+            empty_cfg.to_str().expect("utf8"),
+            "rerank-engram",
+            "--boot-json",
+            boot_path.to_str().expect("utf8"),
+            "--task",
+            "Check custom key isolation",
+        ])
+        .output()
+        .expect("run decide custom gw");
+    assert!(out.status.success());
+    let parsed: Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(parsed["stats"]["fallback_used"], true);
+    assert!(
+        parsed["stats"]["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("DECIDE_CUSTOM_API_KEY")
+    );
+    assert_zero_tcp_connections(&listener);
+}
+
+#[test]
+fn library_client_enforces_env_and_sentinel_even_after_with_offline_false() {
+    let root = TempDir::new().expect("tempdir");
+    let protected = root.path().join("prot");
+    std::fs::create_dir_all(protected.join(".git")).expect("git");
+    std::fs::create_dir_all(protected.join(".engram")).expect("engram");
+    std::fs::write(protected.join(".engram/no-egress"), "").expect("sentinel");
+
+    let client = Client::new(Config::default())
+        .expect("client")
+        .with_offline(false);
+
+    let env_reason = client.effective_offline_reason_with(
+        |name| (name == DECIDE_OFFLINE_ENV).then(|| "1".to_owned()),
+        Some(root.path()),
+    );
+    assert!(env_reason.is_some());
+
+    let cwd_reason = client.effective_offline_reason_with(|_| None, Some(&protected));
+    assert!(cwd_reason.is_some());
+}
+
+#[test]
+fn http_redirects_disabled_for_openrouter_and_gemini() {
+    let target_listener = TcpListener::bind("127.0.0.1:0").expect("bind target");
+    let target_url = format!(
+        "http://{}/steal",
+        target_listener.local_addr().expect("addr")
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind redirector");
+    let addr = listener.local_addr().expect("addr");
+    let redirect_handle = thread::spawn(move || {
+        for _ in 0..2 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let _ = read_http_request(&mut stream);
+            let raw = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {target_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(raw.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let client = Client::new(Config::default())
+        .expect("client")
+        .with_endpoints(
+            format!("http://{addr}/api/alpha/decisions"),
+            format!("http://{addr}/gemini"),
+        )
+        .with_api_key(Provider::OpenRouter, SecretString::new("or-key-123456"))
+        .with_api_key(Provider::Gemini, SecretString::new("gem-key-123456"));
+
+    let mut questions = BTreeMap::new();
+    questions.insert("ok".to_owned(), Question::noul("Ok?"));
+    let or_resp = client.decide(&DecisionRequest {
+        text: "hello".to_owned(),
+        questions: questions.clone(),
+        provider: Some(Provider::OpenRouter),
+        ..DecisionRequest::default()
+    });
+    assert!(!or_resp.ok);
+    assert_eq!(
+        or_resp.error.as_deref(),
+        Some("provider returned unexpected redirect")
+    );
+    assert!(
+        !or_resp.error.as_deref().unwrap_or("").contains("302"),
+        "redirect diagnostic must not interpolate status code"
+    );
+
+    let gem_resp = client.decide(&DecisionRequest {
+        text: "hello".to_owned(),
+        questions,
+        provider: Some(Provider::Gemini),
+        ..DecisionRequest::default()
+    });
+    assert!(!gem_resp.ok);
+    assert_eq!(
+        gem_resp.error.as_deref(),
+        Some("provider returned unexpected redirect")
+    );
+
+    let _ = redirect_handle.join();
+    assert_zero_tcp_connections(&target_listener);
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_before_dotdot_resolves_through_protected_repo() {
+    use std::os::unix::fs::symlink;
+    let root = TempDir::new().expect("tempdir");
+    let outside = root.path().join("outside");
+    let protected = root.path().join("protected");
+    let protected_sub = protected.join("subdir");
+    std::fs::create_dir_all(outside.join(".git")).expect("outside git");
+    std::fs::create_dir_all(protected.join(".git")).expect("prot git");
+    std::fs::create_dir_all(protected.join(".engram")).expect("engram");
+    std::fs::write(protected.join(".engram/no-egress"), "").expect("sentinel");
+    std::fs::create_dir_all(&protected_sub).expect("subdir");
+    std::fs::write(protected.join("secret.txt"), "top-secret").expect("secret");
+
+    let link = outside.join("link");
+    symlink(&protected_sub, &link).expect("symlink");
+    let tricky = link.join("..").join("secret.txt");
+    assert!(
+        matches!(check_no_egress_sentinel(&tricky), SentinelCheck::Found(_)),
+        "symlink-before-.. must detect protected sentinel: {}",
+        tricky.display()
     );
 }

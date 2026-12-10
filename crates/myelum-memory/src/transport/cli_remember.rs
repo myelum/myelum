@@ -11,12 +11,10 @@ use uuid::Uuid;
 use crate::app::{AppDispatcher, Capabilities, DispatchResult, SystemClock};
 use crate::contract::{
     ChangeOp, CommitArgs, DomainError, ErrorCode, EvidenceRef, MemoryKind, MemoryOutcome,
-    OperationV1, Predicate, PredicateKind, RequestBudget, RequestV1, VerificationStatus,
-    WIRE_VERSION, limits, resolve_budget, validate_logical_id, validate_relative_path,
-    validate_request, validate_text,
+    OperationV1, RequestBudget, RequestV1, VerificationStatus, WIRE_VERSION, limits,
+    validate_logical_id, validate_relative_path, validate_request, validate_text,
 };
 use crate::transport::cli_args::CliRememberArgs;
-use crate::transport::cli_hints::with_hint;
 use crate::transport::cli_ops::{
     emit_domain_error, new_uuid_v4, read_bounded_memory_text_file, resolve_bound_paths,
     write_stdout,
@@ -57,7 +55,6 @@ fn run_unpin(
     validate_logical_id(&id, "memory.id")?;
     let paths = resolve_bound_paths(root_arg)?;
     let mut dispatcher = AppDispatcher::open(paths, Capabilities::full(), Arc::new(SystemClock))?;
-    let pin_hint = format!("pins need the owner: ask the owner to run engram admin pin {id} --off");
     let header = CommitHeader {
         expect_head,
         request_id,
@@ -65,7 +62,7 @@ fn run_unpin(
     };
     let change = ChangeOp::MemoryPin { id, pinned: false };
     let req = commit_request(&dispatcher, header, change, budget)?;
-    Ok(dispatch_put(&mut dispatcher, req, Some(&pin_hint)))
+    Ok(dispatcher.dispatch(req))
 }
 
 /// CLI shorthand `engram remember`: validates inputs, resolves live evidence blobs and HEAD when
@@ -135,8 +132,6 @@ fn run_put(
     let clean_tags = parse_remember_tags(&args.tags)?;
     let parsed_ev = parse_all_evidence_specs(&args.evidence)?;
     let anchor = args.anchor.as_deref().map(parse_anchor_spec).transpose()?;
-    let predicate = args.predicate.as_deref().map(parse_predicate_spec);
-    let predicate = predicate.transpose()?;
     let session = session_label(args.session)?;
     let id = match args.id {
         Some(explicit) => {
@@ -150,12 +145,6 @@ fn run_put(
     let mut dispatcher = AppDispatcher::open(paths, Capabilities::full(), Arc::new(SystemClock))?;
     let (primary_evidence, extra_evidence, verification_status) =
         resolve_put_evidence(&dispatcher, anchor, &parsed_ev)?;
-    // The refused put wrote nothing, so the owner can pin only after an unpinned rerun.
-    let pin_hint = args.pin.then(|| {
-        format!(
-            "pins need the owner: rerun without --pin, then the owner runs engram admin pin {id}"
-        )
-    });
     let default_message = || format!("remember {id}: {title}");
     let header = CommitHeader {
         expect_head: args.expect_head,
@@ -179,10 +168,9 @@ fn run_put(
         draft: false,
         expires_at: None,
         session,
-        predicate,
     };
     let req = commit_request(&dispatcher, header, change, budget)?;
-    Ok(dispatch_put(&mut dispatcher, req, pin_hint.as_deref()))
+    Ok(dispatcher.dispatch(req))
 }
 
 /// The commit fields every `remember` form takes from its flags.
@@ -212,36 +200,9 @@ fn commit_request(
             message: header.message,
             actor: None,
             changes: vec![change],
-            release_claim: None,
             dry_run: false,
         }),
         budget,
-    })
-}
-
-/// Dispatches a put; a `pinPolicy=owner` refusal of `--pin` also names the owner command.
-fn dispatch_put(
-    dispatcher: &mut AppDispatcher,
-    req: RequestV1,
-    pin_hint: Option<&str>,
-) -> DispatchResult {
-    let profile = req.op.budget_profile();
-    let hint_budget = resolve_budget(req.budget.tokens, req.budget.bytes, profile).ok();
-    let mut res = dispatcher.dispatch(req);
-    if let Some(hint) = pin_hint
-        && is_pin_policy_refusal(&res.json_with_lf)
-    {
-        res.json_with_lf = with_hint(res.json_with_lf, hint, hint_budget);
-    }
-    res
-}
-
-/// True for the pin-policy refusal only; other `permission_denied` causes get no pin hint.
-fn is_pin_policy_refusal(json: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(json).is_ok_and(|envelope| {
-        envelope["error"]["message"]
-            .as_str()
-            .is_some_and(|message| message.starts_with("pinPolicy=owner:"))
     })
 }
 
@@ -286,34 +247,6 @@ fn parse_anchor_spec(raw: &str) -> Result<AnchorSpec<'_>, DomainError> {
         Some((symbol, line)) => Ok((path, symbol, Some(parse_positive_line_number(line)?))),
         None => Ok((path, rest, None)),
     }
-}
-
-/// Splits `--predicate TYPE:PATH[#SYMBOL]`, or `literal_absent:PATH=LITERAL`, into an inert
-/// predicate; request validation applies the per-type field rules.
-fn parse_predicate_spec(raw: &str) -> Result<Predicate, DomainError> {
-    let malformed = || {
-        DomainError::new(
-            ErrorCode::InvalidInput,
-            "predicate must use TYPE:PATH[#SYMBOL] or literal_absent:PATH=LITERAL",
-        )
-    };
-    let (kind, target) = raw.split_once(':').ok_or_else(malformed)?;
-    let kind = PredicateKind::parse_str(kind)?;
-    let (path, symbol, literal) = if kind == PredicateKind::LiteralAbsent {
-        let (path, literal) = target.split_once('=').ok_or_else(malformed)?;
-        (path, None, Some(literal))
-    } else {
-        match target.split_once('#') {
-            Some((path, symbol)) => (path, Some(symbol), None),
-            None => (target, None, None),
-        }
-    };
-    Ok(Predicate {
-        kind,
-        path: path.to_owned(),
-        symbol: symbol.map(str::to_owned),
-        literal: literal.map(str::to_owned),
-    })
 }
 
 /// Resolves the live pointers: an `--anchor` span leads, and every `--evidence` spec follows it.

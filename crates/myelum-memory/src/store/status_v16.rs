@@ -1,29 +1,85 @@
-//! SF2 + v1.6.2 `status` inputs: draft/dispute counts, pin-budget token count, L2 cache
-//! readiness, and effective project settings.
+//! `status` inputs: draft/dispute counts, pin-budget token count, health hints, and L2 cache
+//! readiness.
 
 use std::collections::BTreeMap;
 
 use rusqlite::{Connection, params};
 
 use crate::contract::{
-    BootHotItem, DomainError, ErrorCode, MemoryKind, Settings, StatusData, VerificationStatus,
-    count_tokens,
+    BootHotItem, DEFAULT_BOOT_TOKENS, DomainError, ErrorCode, MemoryKind, StatusData, StatusHealth,
+    VerificationStatus, count_tokens,
 };
-use crate::core::activity::{ReviewQueueCounts, StatusHealthInput, compute_status_health};
 use crate::core::boot::BootCandidate;
 use crate::core::boot_rank::hot_row;
 use crate::core::heat::PIN_HEAT;
-use crate::store::activity_read::load_claim_activity_counts_tx;
 use crate::store::cache::WorktreeCache;
 use crate::store::handoff_store::{count_open_handoffs_tx, latest_handoff_at_tx};
 use crate::store::ledger::{LedgerStore, load_current_epoch_tx, load_head_snapshot_tx};
 use crate::store::ledger_init::sidecar_path;
-use crate::store::ledger_sets::{IdSetKind, load_edge_set, load_id_set_map, load_memory_rev};
-use crate::store::settings_store::load_settings_tx;
+use crate::store::ledger_sets::{IdSetKind, load_id_set_map, load_memory_rev};
 use crate::store::{ProjectPaths, file_size_or_zero, map_sqlite_read_err};
 
+/// Pin-budget warning threshold (`2048` tokens = 50% of default `4096` boot budget).
+const BOOT_PIN_WARNING_THRESHOLD_TOKENS: u64 = (DEFAULT_BOOT_TOKENS / 2) as u64;
+
+/// Draft and dispute counts over HEAD's active memories.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ReviewQueueCounts {
+    /// All active drafts, expired ones included.
+    pub(crate) drafts: u64,
+    /// Drafts already expired at the status time.
+    pub(crate) expired_drafts: u64,
+    pub(crate) disputed_memories: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StatusHealthInput {
+    active_memories: u64,
+    pinned_memories: u64,
+    pinned_tokens: u64,
+    open_handoffs: u64,
+    latest_handoff_at: Option<i64>,
+    queue: ReviewQueueCounts,
+}
+
+fn compute_status_health(input: StatusHealthInput) -> StatusHealth {
+    let mut hints = Vec::new();
+    if input.active_memories < 5 {
+        hints.push(
+            "Low memory capture (<5 active memories): use 'engram remember' to persist findings and decisions."
+                .to_owned(),
+        );
+    }
+    if input.open_handoffs == 0 {
+        hints.push(
+            "No open handoff checkpoint: run 'engram handoff-save --notes ...' before session resets."
+                .to_owned(),
+        );
+    }
+    let boot_budget_tokens = DEFAULT_BOOT_TOKENS as u64;
+    if input.pinned_tokens > BOOT_PIN_WARNING_THRESHOLD_TOKENS {
+        hints.push(format!(
+            "Pinned memories use {}/{boot_budget_tokens} tokens (>50% of default boot budget): unpin stale findings/blockers with 'engram unpin --id <ID>'.",
+            input.pinned_tokens
+        ));
+    }
+    StatusHealth {
+        active_memories: input.active_memories,
+        pinned_memories: input.pinned_memories,
+        pinned_count: input.pinned_memories,
+        pinned_tokens: input.pinned_tokens,
+        boot_budget_tokens,
+        open_handoffs: input.open_handoffs,
+        latest_handoff_at: input.latest_handoff_at,
+        hints,
+        drafts: input.queue.drafts,
+        expired_drafts: input.queue.expired_drafts,
+        disputed_memories: input.queue.disputed_memories,
+    }
+}
+
 impl LedgerStore {
-    /// Operator `status`: sizes, HEAD, entity counts, active claims, and registered roots.
+    /// Operator `status`: sizes, HEAD, memory counts, open handoffs, and registered roots.
     pub fn status(&self, now_secs: i64) -> Result<StatusData, DomainError> {
         self.status_with_baseline(now_secs, None)
     }
@@ -42,36 +98,24 @@ impl LedgerStore {
             IdSetKind::ArchivedMemory,
             &head.archived_memory_set,
         )?;
-        let (ticket_map, _) = load_id_set_map(&self.conn, IdSetKind::Ticket, &head.ticket_set)?;
-        let (edges, _) = load_edge_set(&self.conn, &head.edge_set)?;
 
         let snapshots: i64 = self
             .conn
             .query_row("SELECT COUNT(*) FROM snapshots", [], |r| r.get(0))
             .map_err(|_| DomainError::new(ErrorCode::Corrupt, "failed counting snapshots"))?;
         let epoch = load_current_epoch_tx(&self.conn)?;
-        let active_claims: i64 = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM claim_heads WHERE epoch = ?1 AND expires_at > ?2",
-                params![epoch, now_secs],
-                |r| r.get(0),
-            )
-            .map_err(|_| DomainError::new(ErrorCode::Corrupt, "failed counting active claims"))?;
 
         let open_handoffs = count_open_handoffs_tx(&self.conn, epoch)?;
         let active_memories = active_map.len() as u64;
         let (pinned_memories, pinned_tokens) = measure_pinned_budget_tx(&self.conn, &active_map)?;
         let latest_handoff_at = latest_handoff_at_tx(&self.conn)?;
-        let claim_counts = load_claim_activity_counts_tx(&self.conn)?;
-        let (queue, settings) = load_v16_status_tx(&self.conn, now_secs)?;
+        let queue = load_v16_status_tx(&self.conn, now_secs)?;
         let health = compute_status_health(StatusHealthInput {
             active_memories,
             pinned_memories,
             pinned_tokens,
             open_handoffs,
             latest_handoff_at,
-            claims: claim_counts,
             queue,
         });
         let (indexed_files, cache_stale) =
@@ -88,9 +132,6 @@ impl LedgerStore {
             snapshots: u64::try_from(snapshots).unwrap_or(0),
             active_memories,
             archived_memories: archived_map.len() as u64,
-            tickets: ticket_map.len() as u64,
-            edges: edges.len() as u64,
-            active_claims: u64::try_from(active_claims).unwrap_or(0),
             open_handoffs,
             registered_roots: roots.len() as u64,
             ledger_bytes: file_size_or_zero(&self.paths.ledger_db),
@@ -101,7 +142,6 @@ impl LedgerStore {
             cache_stale,
             roots,
             health,
-            settings,
         })
     }
 }
@@ -122,12 +162,12 @@ fn list_registered_roots(conn: &Connection) -> Result<BTreeMap<String, String>, 
     Ok(roots)
 }
 
-/// Counts HEAD's active drafts and disputed memories and loads the effective settings.
+/// Counts HEAD's active drafts and disputed memories.
 /// Expiry is judged at `as_of` with boot's rule (`expiresAt <= asOf`).
 pub(crate) fn load_v16_status_tx(
     conn: &Connection,
     as_of: i64,
-) -> Result<(ReviewQueueCounts, Settings), DomainError> {
+) -> Result<ReviewQueueCounts, DomainError> {
     let head = load_head_snapshot_tx(conn)?;
     let (active, _) = load_id_set_map(conn, IdSetKind::ActiveMemory, &head.active_memory_set)?;
     let mut stmt = conn
@@ -152,7 +192,7 @@ pub(crate) fn load_v16_status_tx(
         counts.expired_drafts += u64::from(draft && expired);
         counts.disputed_memories += u64::from(disputed);
     }
-    Ok((counts, load_settings_tx(conn)?))
+    Ok(counts)
 }
 
 /// Counts active pinned memories at HEAD and measures their exact `cl100k_base` reference tokens.
@@ -175,7 +215,6 @@ pub(crate) fn measure_pinned_budget_tx(
             text: m.text,
             pinned: true,
             last_touch: m.last_touch,
-            story: m.story,
             evidence_path: path.clone(),
             title: m.title,
             origin: m.origin,
@@ -212,4 +251,53 @@ pub(crate) fn probe_cache_readiness(
         live_baseline.is_some_and(|lb| !r.baseline_id.is_empty() && r.baseline_id != lb);
     let stale = r.indexed_files == 0 || r.full_index_at.is_none() || baseline_drifted;
     (r.indexed_files, stale)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_health_emits_low_memory_handoff_draft_and_pin_budget_hints() {
+        let empty = compute_status_health(StatusHealthInput {
+            active_memories: 4,
+            pinned_memories: 1,
+            pinned_tokens: 40,
+            open_handoffs: 0,
+            latest_handoff_at: None,
+            queue: ReviewQueueCounts::default(),
+        });
+        assert_eq!(empty.hints.len(), 2);
+
+        let healthy = compute_status_health(StatusHealthInput {
+            active_memories: 5,
+            pinned_memories: 2,
+            pinned_tokens: 2048,
+            open_handoffs: 1,
+            latest_handoff_at: Some(1_795_800_000),
+            queue: ReviewQueueCounts::default(),
+        });
+        assert!(healthy.hints.is_empty());
+
+        let over_pin = compute_status_health(StatusHealthInput {
+            active_memories: 5,
+            pinned_memories: 2,
+            pinned_tokens: 2049,
+            open_handoffs: 1,
+            latest_handoff_at: Some(1_795_800_000),
+            queue: ReviewQueueCounts {
+                drafts: 3,
+                expired_drafts: 1,
+                disputed_memories: 2,
+            },
+        });
+        assert_eq!(over_pin.pinned_count, 2);
+        assert_eq!(over_pin.pinned_tokens, 2049);
+        assert_eq!(over_pin.boot_budget_tokens, 4096);
+        assert_eq!(over_pin.drafts, 3);
+        assert_eq!(over_pin.expired_drafts, 1);
+        assert_eq!(over_pin.disputed_memories, 2);
+        assert_eq!(over_pin.hints.len(), 1);
+        assert!(over_pin.hints[0].contains("engram unpin --id <ID>"));
+    }
 }

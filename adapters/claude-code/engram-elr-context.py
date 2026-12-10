@@ -28,7 +28,6 @@ TINY_DIFF_TOP_K = 4
 RERANK_TIMEOUT_MS = 2500
 
 SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
-STORY_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 MAX_STDIN_BYTES = 65536
 MAX_WARNING_DETAIL_CHARS = 200
 FALLBACK_SUFFIX = "; fell back to unpruned engram boot"
@@ -338,10 +337,8 @@ def export_claude_session_env(payload: dict[str, Any]) -> None:
         pass
 
 
-def _run_engram_boot(engram_bin: str, root: str, budget: str, story: str | None = None) -> tuple[int, str]:
+def _run_engram_boot(engram_bin: str, root: str, budget: str) -> tuple[int, str]:
     cmd = [engram_bin, "--root", root, "--read-only", "boot", "--max-tokens", budget]
-    if story:
-        cmd.extend(["--story", story])
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False)
     except (OSError, subprocess.SubprocessError):
@@ -365,44 +362,6 @@ def _try_auto_init(engram_bin: str, root: str) -> bool:
         return False
 
 
-def _emit_telemetry_async(
-    engram_bin: str,
-    root: str,
-    *,
-    kind: str,
-    backend: str,
-    model: str | None,
-    raw_tokens: int,
-    emitted_tokens: int,
-    latency_ms: int,
-) -> None:
-    """Emit best-effort non-blocking WAL telemetry without slowing down or failing the hook."""
-    if os.environ.get("ENGRAM_TELEMETRY_DISABLE") == "1":
-        return
-    if not _is_executable_file(pathlib.Path(engram_bin)):
-        return
-    cmd = [
-        engram_bin, "--root", root, "telemetry", "record",
-        "--kind", kind,
-        "--backend", backend[:64] or "unknown",
-        "--raw-tokens", str(max(0, raw_tokens)),
-        "--emitted-tokens", str(max(0, emitted_tokens)),
-        "--latency-ms", str(max(0, latency_ms)),
-    ]
-    if model:
-        cmd.extend(["--model", model[:128]])
-    try:
-        subprocess.Popen(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-    except OSError:
-        pass
-
-
 def build_claude_hook_output(
     payload: dict[str, Any], *, engram_bin: str | None = None, decide_bin: str | None = None,
 ) -> dict[str, Any]:
@@ -417,11 +376,9 @@ def build_claude_hook_output(
     if not pathlib.Path(cwd).is_dir():
         return {}
 
-    raw_story = os.environ.get("ENGRAM_STORY", "")
-    story = raw_story if STORY_RE.match(raw_story) else None
     budget = str(_parse_env_int("ENGRAM_BOOT_MAX_TOKENS", 4096, minimum=256))
 
-    rc, raw_boot = _run_engram_boot(engram, cwd, budget, story)
+    rc, raw_boot = _run_engram_boot(engram, cwd, budget)
     init_note = ""
     if rc != 0 and raw_boot:
         try:
@@ -429,7 +386,7 @@ def build_claude_hook_output(
         except json.JSONDecodeError:
             err_code = ""
         if err_code == "unregistered_root" and _try_auto_init(engram, cwd):
-            rc, raw_boot = _run_engram_boot(engram, cwd, budget, story)
+            rc, raw_boot = _run_engram_boot(engram, cwd, budget)
             init_note = f" (auto-initialized `{cwd}`)"
     if rc != 0 or not raw_boot:
         return {}
@@ -451,16 +408,6 @@ def build_claude_hook_output(
     )
     boot_tokens = max(1, len(pruned_boot) // 4) if rr_meta["reranked"] else raw_tokens
     if rr_meta["reranked"]:
-        _emit_telemetry_async(
-            engram,
-            cwd,
-            kind="rerank",
-            backend=str(rr_meta.get("backend") or "openrouter"),
-            model=rr_meta.get("model"),
-            raw_tokens=raw_tokens,
-            emitted_tokens=boot_tokens,
-            latency_ms=int(rr_meta.get("rerank_ms") or 0),
-        )
         mode_note = (
             f"reranked via `decide rerank-engram`: {rr_meta['hot_kept']}/{rr_meta['hot_total']} hot "
             f"in {rr_meta['rerank_ms']}ms, ~{boot_tokens} tok down from ~{raw_tokens} tok"

@@ -8,7 +8,6 @@ pub(crate) struct TopFlags {
     pub(crate) config: Option<PathBuf>,
     pub(crate) offline: bool,
     pub(crate) no_reflex: bool,
-    pub(crate) enable_visual: bool,
     pub(crate) help: bool,
     pub(crate) version: bool,
 }
@@ -87,10 +86,7 @@ pub(crate) fn has_offline_flag(subargs: &[OsString]) -> bool {
     scan_bool_flag(subargs, "--offline")
 }
 
-pub(crate) fn has_enable_visual_flag(subargs: &[OsString]) -> bool {
-    scan_bool_flag(subargs, "--enable-visual")
-}
-
+#[cfg(any(feature = "reflex", test))]
 fn scan_bool_flag(subargs: &[OsString], target: &str) -> bool {
     let mut i = 0usize;
     while i < subargs.len() {
@@ -113,99 +109,24 @@ fn scan_bool_flag(subargs: &[OsString], target: &str) -> bool {
     false
 }
 
-/// Detect whether reflex `subargs` request `visual-check`, `check-ui`, or `ask --media <file>`.
-pub(crate) fn requests_visual_command(subargs: &[OsString]) -> bool {
-    let mut i = 0usize;
-    while i < subargs.len() {
-        let Some(s) = subargs[i].to_str() else {
-            if subargs[i].as_encoded_bytes().starts_with(b"-") {
-                i += 1;
-                continue;
-            }
-            return false;
-        };
-        if s == "--" {
-            return false;
-        }
-        if s == "--config" {
-            i += 2;
-            continue;
-        }
-        if s.starts_with("--config=") || s.starts_with('-') {
-            i += 1;
-            continue;
-        }
-        return match s {
-            "visual-check" | "check-ui" => true,
-            "ask" => ask_subargs_has_media(&subargs[i + 1..]),
-            _ => false,
-        };
-    }
-    false
-}
-
-fn ask_subargs_has_media(rest: &[OsString]) -> bool {
-    let mut i = 0usize;
-    while i < rest.len() {
-        if rest[i].as_encoded_bytes().starts_with(b"--media=") {
-            return true;
-        }
-        let Some(s) = rest[i].to_str() else {
-            i += 1;
-            continue;
-        };
-        if s == "--" {
-            break;
-        }
-        if s == "--media" {
-            return true;
-        }
-        if flag_takes_separate_value(s) {
-            i += 2;
-            continue;
-        }
-        i += 1;
-    }
-    false
-}
-
 fn flag_takes_separate_value(flag: &str) -> bool {
     matches!(
         flag,
         "--config"
             | "--root"
             | "--repo"
-            | "--base"
-            | "--input"
-            | "--media"
-            | "--noul"
-            | "--choice"
-            | "--score"
-            | "--questions-json"
             | "--provider"
             | "--model"
-            | "--fallback-model"
             | "--timeout-ms"
             | "--boot-json"
             | "--task"
             | "--max-tokens"
             | "--top-k"
             | "--min-score"
-            | "--min-hot"
-            | "--image"
             | "--check"
-            | "--threshold"
-            | "--schema"
             | "--file"
             | "--brief"
-            | "--role"
-            | "--context"
             | "--path"
-            | "--tier"
-            | "--manifest"
-            | "--playbooks-dir"
-            | "--roles"
-            | "--max-playbooks"
             | "--budget"
             | "--budget-bytes"
     )
@@ -287,10 +208,6 @@ pub(crate) fn parse_top_flags(raw: &[OsString]) -> Result<(TopFlags, Vec<OsStrin
                 flags.no_reflex = true;
                 i += 1;
             }
-            "--enable-visual" => {
-                flags.enable_visual = true;
-                i += 1;
-            }
             "--config" => {
                 let Some(val) = raw.get(i + 1) else {
                     return Err("--config requires a path argument".to_owned());
@@ -320,90 +237,51 @@ mod tests {
     #[test]
     fn resolves_lens_subcommand_past_global_flags() {
         assert_eq!(
-            resolve_lens_subcommand(&os(&["http", "--loopback", "http://127.0.0.1:1/"])),
-            Some((0, "http"))
+            resolve_lens_subcommand(&os(&["log", "--budget", "400"])),
+            Some((0, "log"))
         );
         assert_eq!(
             resolve_lens_subcommand(&os(&[
                 "--timeout-ms",
                 "1000",
                 "--max-bytes=4096",
-                "http-probe",
-                "--loopback"
+                "ci-slice",
+                "--format",
+                "ir"
             ])),
-            Some((3, "http-probe"))
+            Some((3, "ci-slice"))
         );
-        assert_eq!(resolve_lens_subcommand(&os(&["--", "http-probe"])), None);
-    }
-
-    #[test]
-    fn detects_visual_command_including_ask_media_past_value_flags() {
-        assert!(requests_visual_command(&os(&[
-            "--config",
-            "/nonexistent.json",
-            "visual-check",
-            "--image",
-            "/tmp/x.png"
-        ])));
-        assert!(requests_visual_command(&os(&[
-            "--compact",
-            "--config=/nonexistent.json",
-            "check-ui",
-            "--image",
-            "/tmp/x.png"
-        ])));
-        assert!(requests_visual_command(&os(&[
-            "ask",
-            "--media",
-            "/tmp/x.png",
-            "--noul",
-            "ok=Ok?"
-        ])));
-        assert!(requests_visual_command(&os(&[
-            "ask",
-            "--input",
-            "hi",
-            "--media=/tmp/x.png",
-            "--noul",
-            "ok=Ok?"
-        ])));
-        assert!(!requests_visual_command(&os(&[
-            "ask", "--input", "--media", "--noul", "ok=Ok?"
-        ])));
-        assert!(!requests_visual_command(&os(&[
-            "--config",
-            "visual-check",
-            "route",
-            "--brief",
-            "hi"
-        ])));
-        assert!(!requests_visual_command(&os(&["--", "visual-check"])));
+        assert_eq!(resolve_lens_subcommand(&os(&["--", "ci-slice"])), None);
     }
 
     #[test]
     fn has_offline_and_anchor_root_ignore_flag_values_and_post_double_dash() {
-        assert!(has_offline_flag(&os(&["--offline", "route"])));
+        assert!(has_offline_flag(&os(&["--offline", "rerank-engram"])));
         assert!(has_offline_flag(&os(&[
-            "route",
+            "rerank-engram",
             "--offline",
-            "--brief",
+            "--task",
             "x"
         ])));
         assert!(!has_offline_flag(&os(&[
             "--config",
             "--offline",
-            "route",
-            "--brief",
+            "rerank-engram",
+            "--task",
             "x"
         ])));
-        assert!(!has_offline_flag(&os(&["route", "--", "--offline"])));
+        assert!(!has_offline_flag(&os(&[
+            "rerank-engram",
+            "--",
+            "--offline"
+        ])));
 
         assert_eq!(
             extract_anchor_root(&os(&["--root", "/other/repo", "boot"]), false),
             Some(PathBuf::from("/other/repo"))
         );
         assert_eq!(
-            extract_anchor_root(&os(&["review-risk", "--repo=/other/repo"]), true),
+            extract_anchor_root(&os(&["rerank-engram", "--repo=/other/repo"]), true),
             Some(PathBuf::from("/other/repo"))
         );
         assert_eq!(
@@ -414,20 +292,9 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn non_utf8_config_eq_flag_does_not_bypass_visual_or_top_flags() {
+    fn non_utf8_config_eq_flag_parses_in_top_flags() {
         use std::os::unix::ffi::OsStrExt;
         let non_utf8_cfg = OsStr::from_bytes(b"--config=/tmp/\xff.json").to_os_string();
-        assert!(requests_visual_command(&[
-            non_utf8_cfg.clone(),
-            OsString::from("visual-check"),
-            OsString::from("--image"),
-            OsString::from("/tmp/x.png"),
-        ]));
-        let non_utf8_media = OsStr::from_bytes(b"--media=/tmp/\xff.png").to_os_string();
-        assert!(requests_visual_command(&[
-            OsString::from("ask"),
-            non_utf8_media,
-        ]));
         let (flags, rest) =
             parse_top_flags(&[non_utf8_cfg, OsString::from("doctor")]).expect("parse top flags");
         assert_eq!(

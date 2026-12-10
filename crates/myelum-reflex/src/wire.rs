@@ -6,7 +6,6 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::config::Provider;
-use crate::media::{ContentBlock, build_media_block};
 use crate::types::{Answer, AnswerValue, DecisionRequest, DecisionResponse, Question};
 
 const KNOWN_BLOCK_REASONS: [&str; 8] = [
@@ -21,10 +20,13 @@ const KNOWN_BLOCK_REASONS: [&str; 8] = [
 ];
 
 #[derive(Serialize)]
-#[serde(untagged)]
-pub(crate) enum WireInput {
-    Text(String),
-    Blocks(Vec<ContentBlock>),
+#[serde(transparent)]
+pub(crate) struct WireInput(String);
+
+impl WireInput {
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 #[derive(Serialize)]
@@ -42,22 +44,10 @@ pub(crate) struct GeminiPayload<'a> {
 }
 
 pub(crate) fn build_input_content(req: &DecisionRequest) -> Result<WireInput, String> {
-    let mut blocks = Vec::new();
-    if !req.text.trim().is_empty() {
-        blocks.push(ContentBlock::Text {
-            text: req.text.clone(),
-        });
+    if req.text.trim().is_empty() {
+        return Err("input cannot be empty".to_owned());
     }
-    for media_path in &req.media_paths {
-        blocks.push(build_media_block(media_path)?);
-    }
-    if blocks.is_empty() {
-        return Err("input cannot be empty; provide text and/or media".to_owned());
-    }
-    if blocks.len() == 1 && matches!(blocks[0], ContentBlock::Text { .. }) {
-        return Ok(WireInput::Text(req.text.clone()));
-    }
-    Ok(WireInput::Blocks(blocks))
+    Ok(WireInput(req.text.clone()))
 }
 
 /// Format a strictly static, allowlisted diagnostic category for an upstream non-2xx HTTP status.

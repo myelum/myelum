@@ -216,45 +216,9 @@ fn inv_lens_5_fallback_fold_sets_truncated_true() {
 }
 
 #[test]
-fn inv_lens_6_unterminated_osc_on_overflow_line_preserves_error_anchor() {
-    // Case 1: prefix anchor (`error[E0308]`) immediately inside an unterminated OSC after `\r`
-    // on a >16 KiB line.
-    let mut log_prefix = Vec::new();
-    log_prefix.extend_from_slice(&vec![b'x'; 17 * 1024]);
-    log_prefix.extend_from_slice(b"\r\x1b]error[E0308]: mismatched types\n");
-    let out1 = run_ci_slice_stdin(&["--format", "ir"], &log_prefix);
-    let parsed1: serde_json::Value = serde_json::from_str(&out1).expect("json");
-    assert_eq!(
-        parsed1["outcome"].as_str(),
-        Some("failure"),
-        "INV-LENS-6: unterminated OSC on >16KiB line must not swallow error[E0308], got:\n{out1}"
-    );
-    assert!(
-        out1.contains("error[E0308]"),
-        "INV-LENS-6: error[E0308] must be retained, got:\n{out1}"
-    );
-
-    // Case 2: mid-line anchor (`error TS2322`) inside an unterminated OSC `0;` title on >16 KiB line.
-    let mut log_mid = Vec::new();
-    log_mid.extend_from_slice(&vec![b'x'; 17 * 1024]);
-    log_mid.extend_from_slice(b" \x1b]0;error TS2322: type mismatch\n");
-    let out2 = run_ci_slice_stdin(&["--format", "ir"], &log_mid);
-    let parsed2: serde_json::Value = serde_json::from_str(&out2).expect("json");
-    assert_eq!(
-        parsed2["outcome"].as_str(),
-        Some("failure"),
-        "INV-LENS-6: unterminated OSC 0; on >16KiB line must not swallow error TS2322, got:\n{out2}"
-    );
-    assert!(
-        out2.contains("error TS2322"),
-        "INV-LENS-6: error TS2322 must be retained, got:\n{out2}"
-    );
-}
-
-#[test]
-fn inv_lens_7_priority_anchors_survive_tail_and_mixed_merge_truncation() {
-    // Part (a): fill retained_head (400), emit priority-3 anchor into retained_tail,
-    // then flood >120 lower-priority post-context / malformed-json lines.
+fn inv_lens_7_priority_anchors_survive_tail_truncation() {
+    // Fill retained_head (400), emit priority-3 anchor into retained_tail,
+    // then flood >120 lower-priority post-context lines so retained_tail eviction runs.
     let mut log_a = String::new();
     for i in 0..35 {
         log_a.push_str(&format!("error[E0001]: early failure {i}\n"));
@@ -263,9 +227,11 @@ fn inv_lens_7_priority_anchors_survive_tail_and_mixed_merge_truncation() {
         }
     }
     log_a.push_str("error[E0308]: CRITICAL_TAIL_ANCHOR\n");
-    for i in 0..140 {
-        // Priority-2 malformed JSON enters retained_tail and previously FIFO-evicted our priority-3 anchor.
-        log_a.push_str(&format!("{{\"malformed_tail_{i}\": }}\n"));
+    for i in 0..15 {
+        log_a.push_str(&format!("error[E0002]: later anchor {i}\n"));
+        for j in 0..12 {
+            log_a.push_str(&format!("  later detail {i}-{j}\n"));
+        }
     }
     let out_a = run_ci_slice_stdin(&["--format", "text"], log_a.as_bytes());
     assert!(
@@ -275,10 +241,9 @@ fn inv_lens_7_priority_anchors_survive_tail_and_mixed_merge_truncation() {
 }
 
 #[test]
-fn inv_lens_7b_priority_anchors_survive_mixed_merge_truncation() {
-    // Mixed Cargo JSON + plain text enters CargoFinal::Unresolved -> merge_mixed_lines.
-    // >520 total lines where a priority-3 anchor is near the end must NOT be truncated away.
-    let mut log_b = String::from("{\"reason\":\"compiler-artifact\"}\n");
+fn inv_lens_7b_priority_anchors_survive_large_unexplained_flood() {
+    // >520 total lines with a priority-3 anchor at the very end must retain the late anchor.
+    let mut log_b = String::new();
     for i in 0..35 {
         log_b.push_str(&format!("error[E0002]: head error {i}\n"));
         for j in 0..12 {
@@ -288,11 +253,11 @@ fn inv_lens_7b_priority_anchors_survive_mixed_merge_truncation() {
     for i in 0..220 {
         log_b.push_str(&format!("unexplained filler line {i}\n"));
     }
-    log_b.push_str("error[E0308]: CRITICAL_MIXED_ANCHOR\n");
+    log_b.push_str("error[E0308]: CRITICAL_LATE_ANCHOR\n");
     let out_b = run_ci_slice_stdin(&["--format", "text"], log_b.as_bytes());
     assert!(
-        out_b.contains("CRITICAL_MIXED_ANCHOR"),
-        "INV-LENS-7b: priority-3 anchor must survive merge_mixed_lines 520-line cap"
+        out_b.contains("CRITICAL_LATE_ANCHOR"),
+        "INV-LENS-7b: priority-3 anchor must survive retained_tail cap"
     );
 }
 

@@ -12,9 +12,12 @@ use crate::core::impact_blast::{
     MAX_BLAST_CALLERS, RawCaller, RawSymbol, caller_query_names, rank_blast_callers,
     select_blast_symbols,
 };
-use crate::source::cursors::verify_live_blob;
+use crate::core::impact_heat::CompactFileGraph;
+use crate::source::cursors::{fast_stat_matches, verify_live_blob};
 use crate::source::git::hash_working_blob;
-pub use crate::source::impact_git::{GitCoChangeHandle, empty_co_changed};
+pub use crate::source::impact_git::{
+    GitCoChangeHandle, empty_co_changed, empty_weighted_co_changed,
+};
 use crate::source::parser::PARSER_VERSION;
 use crate::source::paths::read_confined_file;
 use crate::source::{MAX_FILE_VALIDATIONS_PER_PAGE, SourceEngine};
@@ -26,6 +29,12 @@ const MAX_CALLER_QUERY_SYMBOLS: usize = 16;
 const FILE_SYMBOLS_FETCH: usize = 64;
 /// Bounded cross-file call-site cap per queried symbol name (fetched as `+ 1` to detect truncation).
 const CALLERS_PER_SYMBOL_FETCH: usize = 16;
+/// Row bounds when loading the repo-wide file/symbol/call graph from `cache.db`.
+const MAX_GRAPH_FILES: usize = 4_096;
+const MAX_GRAPH_DECLS: usize = 65_536;
+const MAX_GRAPH_CALLS: usize = 131_072;
+/// Bounded live-blob fallback reads when a non-target file's stat differs from `cache.db`.
+const MAX_GRAPH_BLOB_FALLBACKS: usize = 64;
 
 /// Root-confined repository sentinel flags passed into pure gate calculation.
 #[derive(Debug, Clone, Default)]
@@ -81,13 +90,18 @@ impl CallerValidator {
         exclude_path: &str,
     ) -> Option<&[CachedSymbolRow]> {
         let key = (sym_name.to_owned(), exclude_path.to_owned());
-        if !self.call_cache.contains_key(&key) {
-            let fetched = cache
-                .graph_call_sites_excluding(sym_name, exclude_path, CALLERS_PER_SYMBOL_FETCH + 1)
-                .ok();
-            self.call_cache.insert(key.clone(), fetched);
-        }
-        self.call_cache.get(&key).and_then(|v| v.as_deref())
+        self.call_cache
+            .entry(key)
+            .or_insert_with(|| {
+                cache
+                    .graph_call_sites_excluding(
+                        sym_name,
+                        exclude_path,
+                        CALLERS_PER_SYMBOL_FETCH + 1,
+                    )
+                    .ok()
+            })
+            .as_deref()
     }
 
     /// True iff `site` matches the current parser version and the live working file's blob digest.
@@ -105,7 +119,7 @@ impl CallerValidator {
         }
         self.live_blobs
             .get(&site.path_key)
-            .and_then(|b| b.as_deref())
+            .and_then(Option::as_deref)
             == Some(site.blob_id.as_str())
     }
 }
@@ -120,13 +134,13 @@ impl SourceEngine {
     /// Probes root-confined repository sentinel files used by deterministic gate recipes.
     #[must_use]
     pub fn repo_gate_signals(&self) -> RepoGateSignals {
-        let wincheck_script = if self.confined_exists("wincheck.sh") {
-            Some("./wincheck.sh".to_owned())
-        } else if self.confined_exists("scripts/wincheck.sh") {
-            Some("scripts/wincheck.sh".to_owned())
-        } else {
-            None
-        };
+        let wincheck_script = [
+            ("wincheck.sh", "./wincheck.sh"),
+            ("scripts/wincheck.sh", "scripts/wincheck.sh"),
+        ]
+        .into_iter()
+        .find(|(probe, _)| self.confined_exists(probe))
+        .map(|(_, cmd)| cmd.to_owned());
         RepoGateSignals {
             has_no_egress_sentinel: self.confined_exists(".engram/no-egress"),
             wincheck_script,
@@ -156,45 +170,123 @@ impl SourceEngine {
         targets: &[(String, Option<&LiveFileBlastInfo>)],
         deadline: Instant,
     ) -> (Vec<CacheFileBlast>, bool) {
-        let opened = WorktreeCache::open_strict_read_only_until(
+        let (out, _graph, incomplete) = self.collect_cache_blast_with_graph(targets, &[], deadline);
+        (out, incomplete)
+    }
+
+    /// Strictly read-only `cache.db` blast pass that also loads the bounded compact symbol/call
+    /// graph once on the same open handle for Q16 directed heat-kernel ranking.
+    #[must_use]
+    pub fn collect_cache_blast_with_graph(
+        &self,
+        targets: &[(String, Option<&LiveFileBlastInfo>)],
+        extra_query_hashes: &[u64],
+        deadline: Instant,
+    ) -> (Vec<CacheFileBlast>, Option<CompactFileGraph>, bool) {
+        let cache = match self.open_cache_read_only(deadline) {
+            Ok(c) => c,
+            Err((status, inc)) => {
+                let empty = targets.iter().map(|_| empty_cache_blast(status)).collect();
+                return (empty, None, inc);
+            }
+        };
+        let mut validator = CallerValidator::new(targets);
+        let mut out = Vec::with_capacity(targets.len());
+        let mut incomplete = false;
+        for (_, info) in targets {
+            let (entry, item_inc) =
+                self.collect_one_file_blast(&cache, *info, &mut validator, deadline);
+            incomplete |= item_inc;
+            out.push(entry);
+        }
+        let (graph, graph_inc) =
+            self.load_verified_compact_graph(&cache, targets, extra_query_hashes, deadline);
+        (out, graph, incomplete || graph_inc)
+    }
+
+    /// Fast strictly read-only graph-only loader used by `impact --reverse` so candidate fault
+    /// ranking avoids per-file caller validation round-trips while live-validating cached files.
+    #[must_use]
+    pub fn load_compact_graph_read_only(
+        &self,
+        live_targets: &[(String, Option<&LiveFileBlastInfo>)],
+        extra_query_hashes: &[u64],
+        deadline: Instant,
+    ) -> (Option<CompactFileGraph>, bool) {
+        match self.open_cache_read_only(deadline) {
+            Ok(cache) => {
+                self.load_verified_compact_graph(&cache, live_targets, extra_query_hashes, deadline)
+            }
+            Err((_, inc)) => (None, inc),
+        }
+    }
+
+    fn open_cache_read_only(
+        &self,
+        deadline: Instant,
+    ) -> Result<WorktreeCache, (ImpactCacheStatus, bool)> {
+        match WorktreeCache::open_strict_read_only_until(
             &self.cache_db_path,
             &self.project_id,
             &self.root_id,
             Some(deadline),
-        );
-        let cache = match opened {
-            Ok(CacheOpenResult::Ready(c)) => c,
+        ) {
+            Ok(CacheOpenResult::Ready(c)) => Ok(c),
+            Ok(CacheOpenResult::NeedsRebuild) => Err((ImpactCacheStatus::Missing, false)),
             Ok(CacheOpenResult::Busy | CacheOpenResult::Unreadable(_)) | Err(_) => {
-                return (
-                    targets
-                        .iter()
-                        .map(|_| empty_cache_blast(ImpactCacheStatus::Stale))
-                        .collect(),
-                    true,
-                );
+                Err((ImpactCacheStatus::Stale, true))
             }
-            Ok(CacheOpenResult::NeedsRebuild) => {
-                return (
-                    targets
-                        .iter()
-                        .map(|_| empty_cache_blast(ImpactCacheStatus::Missing))
-                        .collect(),
-                    false,
-                );
-            }
-        };
-
-        let mut validator = CallerValidator::new(targets);
-        let mut out = Vec::with_capacity(targets.len());
-        let mut incomplete = false;
-
-        for (_, info) in targets {
-            let (entry, item_incomplete) =
-                self.collect_one_file_blast(&cache, *info, &mut validator, deadline);
-            incomplete |= item_incomplete;
-            out.push(entry);
         }
-        (out, incomplete)
+    }
+
+    fn load_verified_compact_graph(
+        &self,
+        cache: &WorktreeCache,
+        live_targets: &[(String, Option<&LiveFileBlastInfo>)],
+        extra_query_hashes: &[u64],
+        deadline: Instant,
+    ) -> (Option<CompactFileGraph>, bool) {
+        if Instant::now() >= deadline {
+            return (None, true);
+        }
+        let live_blobs: BTreeMap<&str, Option<&str>> = live_targets
+            .iter()
+            .map(|(p, info)| (p.as_str(), info.map(|i| i.blob_id.as_str())))
+            .collect();
+        let (mut blob_fallbacks, mut deadline_hit) = (0_usize, false);
+        let loaded = cache.load_compact_file_graph(
+            extra_query_hashes,
+            MAX_GRAPH_FILES,
+            MAX_GRAPH_DECLS,
+            MAX_GRAPH_CALLS,
+            |meta| {
+                if deadline_hit || Instant::now() >= deadline {
+                    deadline_hit = true;
+                    return false;
+                }
+                if meta.state != "ok" || meta.parser_version != PARSER_VERSION {
+                    return false;
+                }
+                if let Some(live) = live_blobs.get(meta.path_key) {
+                    return *live == Some(meta.blob_id);
+                }
+                if fast_stat_matches(&self.root, meta) {
+                    return true;
+                }
+                if blob_fallbacks >= MAX_GRAPH_BLOB_FALLBACKS {
+                    return false;
+                }
+                blob_fallbacks += 1;
+                verify_live_blob(&self.root, &self.git, meta.path_key)
+                    .ok()
+                    .as_deref()
+                    == Some(meta.blob_id)
+            },
+        );
+        match loaded {
+            Ok(res) => (Some(res.graph), res.truncated || deadline_hit),
+            Err(_) => (None, true),
+        }
     }
 
     fn collect_one_file_blast(
@@ -262,32 +354,23 @@ impl SourceEngine {
         let mut capped = false;
         for sym_name in query_names {
             if Instant::now() >= deadline {
-                return CallerFetchOutcome {
-                    raw_callers,
-                    degraded: true,
-                    capped,
-                };
+                degraded = true;
+                break;
             }
-            let sites = validator
+            let Some(sites) = validator
                 .cached_sites(cache, sym_name, target_path_key)
-                .map(<[CachedSymbolRow]>::to_vec);
-            let Some(sites) = sites else {
+                .map(<[CachedSymbolRow]>::to_vec)
+            else {
                 degraded = true;
                 continue;
             };
-            if sites.len() > CALLERS_PER_SYMBOL_FETCH {
-                capped = true;
-            }
+            capped |= sites.len() > CALLERS_PER_SYMBOL_FETCH;
             let bounded = &sites[..sites.len().min(CALLERS_PER_SYMBOL_FETCH)];
             let (hit_deadline, had_stale) =
                 self.append_verified_sites(bounded, validator, deadline, &mut raw_callers);
             degraded |= had_stale || hit_deadline;
             if hit_deadline {
-                return CallerFetchOutcome {
-                    raw_callers,
-                    degraded: true,
-                    capped,
-                };
+                break;
             }
         }
         CallerFetchOutcome {
@@ -325,11 +408,10 @@ impl SourceEngine {
 }
 
 fn count_distinct_callers(raw: &[RawCaller]) -> usize {
-    let mut seen = BTreeSet::new();
-    for c in raw {
-        seen.insert((c.path.as_str(), c.symbol.as_str(), c.line));
-    }
-    seen.len()
+    raw.iter()
+        .map(|c| (c.path.as_str(), c.symbol.as_str(), c.line))
+        .collect::<BTreeSet<_>>()
+        .len()
 }
 
 fn empty_cache_blast(status: ImpactCacheStatus) -> CacheFileBlast {
@@ -413,6 +495,49 @@ mod tests {
         assert!(
             elapsed < Duration::from_millis(250),
             "collect_cache_blast blocked past service deadline ({elapsed:?})"
+        );
+    }
+
+    #[test]
+    fn load_compact_graph_read_only_marks_incomplete_when_deadline_expired() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("repo");
+        let data = tmp.path().join("data");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/lib.rs"), "pub fn alpha() {}\n").unwrap();
+        let root_canon = fs::canonicalize(&root).unwrap();
+        let fs_id = path_fs_identity(&root_canon).unwrap();
+        let project_key = compute_project_key(None, &root_canon);
+        let root_id = compute_root_id(&root_canon);
+        let paths = build_project_paths(data, project_key, root_id.clone(), root_canon.clone());
+        let (project_id, _head, _created) =
+            LedgerStore::init_or_register_root(&paths, 1_795_700_000).unwrap();
+        drop(
+            WorktreeCache::open_or_rebuild_quiesced(&paths.cache_db, &project_id, &root_id)
+                .unwrap(),
+        );
+
+        let engine =
+            SourceEngine::new(root_canon, paths.cache_db, project_id, root_id, fs_id).unwrap();
+        let expired = Instant::now()
+            .checked_sub(Duration::from_millis(1))
+            .unwrap_or_else(Instant::now);
+        let cache = match WorktreeCache::open_strict_read_only_until(
+            &engine.cache_db_path,
+            &engine.project_id,
+            &engine.root_id,
+            None,
+        )
+        .unwrap()
+        {
+            CacheOpenResult::Ready(c) => c,
+            _ => panic!("expected ready cache"),
+        };
+        let (graph, incomplete) = engine.load_verified_compact_graph(&cache, &[], &[], expired);
+        assert!(graph.is_none(), "expired deadline must skip loading graph");
+        assert!(
+            incomplete,
+            "expired deadline on ready cache must mark result incomplete"
         );
     }
 }

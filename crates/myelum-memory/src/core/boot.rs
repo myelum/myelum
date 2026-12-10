@@ -1,11 +1,9 @@
 //! Pure budget-packed `boot` packet assembly and graceful `latestHandoff` degradation.
 
-use std::collections::BTreeSet;
-
 use crate::contract::{
-    BootData, BootFocus, BootHandoffHint, BootHotItem, BootReadyItem, DomainError, EffectiveBudget,
-    ErrorCode, ErrorDetails, HandoffTier, MIN_BUDGET_BYTES, MIN_BUDGET_TOKENS, MemoryKind,
-    OutcomeCounts, VerificationStatus, format_utc_timestamp,
+    BootData, BootHandoffHint, BootHotItem, DomainError, EffectiveBudget, ErrorCode, ErrorDetails,
+    HandoffTier, MIN_BUDGET_BYTES, MIN_BUDGET_TOKENS, MemoryKind, OutcomeCounts,
+    VerificationStatus, format_utc_timestamp,
 };
 use crate::core::boot_pack::{PreparedHotCache, measure_boot, pack_ordinary_hot, try_fit_boot};
 pub use crate::core::boot_rank::truncate_utf8_bytes;
@@ -13,8 +11,6 @@ use crate::core::boot_rank::{
     build_handoff_tiers, cap_agent_rows, hint_within_cap, partition_and_rank,
 };
 
-/// Maximum ready stories offered to global/epic `boot` (`v1.2`).
-pub const BOOT_MAX_READY_STORIES: usize = 5;
 /// Maximum reference tokens permitted for the `latestHandoff` hint inside `boot`.
 pub const BOOT_HANDOFF_MAX_TOKENS: usize = 1_536;
 /// Maximum UTF-8 bytes permitted for the `latestHandoff` hint inside `boot`.
@@ -36,7 +32,6 @@ pub struct BootCandidate {
     pub text: String,
     pub pinned: bool,
     pub last_touch: i64,
-    pub story: Option<String>,
     pub evidence_path: Option<String>,
     pub title: Option<String>,
     pub origin: String,
@@ -47,19 +42,6 @@ pub struct BootCandidate {
     pub expires_at: Option<i64>,
     pub outcomes: OutcomeCounts,
     pub contradicted_by: Vec<String>,
-}
-
-/// Optional boot scope resolved against the selected snapshot.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BootScope {
-    Global,
-    Story {
-        story_id: String,
-    },
-    Epic {
-        epic_id: String,
-        story_ids: BTreeSet<String>,
-    },
 }
 
 /// Live unresolved handoff fields fetched for the single winning row before budget packing.
@@ -80,10 +62,7 @@ pub struct BootHandoffCandidate {
 pub struct BootPackInput {
     pub snapshot: String,
     pub as_of_secs: i64,
-    pub scope: BootScope,
-    pub focus: Option<BootFocus>,
     pub latest_handoff: Option<BootHandoffCandidate>,
-    pub ready_stories: Vec<BootReadyItem>,
     pub active_memories: Vec<BootCandidate>,
     /// `bootAgentRows`: most rows from unpinned `agent` memories; 0 disables the cap.
     pub agent_row_cap: u16,
@@ -98,33 +77,27 @@ pub(crate) struct PackState {
 }
 
 struct OptionalInputs<'a> {
-    focus: Option<BootFocus>,
-    ready_stories: Vec<BootReadyItem>,
     latest_handoff: Option<&'a BootHandoffCandidate>,
     ordinary: &'a [BootHotItem],
     early_exit_on_truncate: bool,
 }
 
 /// Packs the deterministic `boot` envelope in strict priority order under exact token/byte caps:
-/// mandatory pins -> focus -> first ready story -> live `latestHandoff` -> remaining ready -> hot.
+/// mandatory pins -> live `latestHandoff` -> hot.
 pub fn pack_boot_envelope(input: BootPackInput) -> Result<String, DomainError> {
     let as_of = format_utc_timestamp(input.as_of_secs);
     let (pins, mut ordinary, scoped_omitted) =
-        partition_and_rank(&input.active_memories, &input.scope, input.as_of_secs);
+        partition_and_rank(&input.active_memories, input.as_of_secs);
     let agent_rows_omitted =
         cap_agent_rows(&mut ordinary, &input.active_memories, input.agent_row_cap);
     let pin_count = pins.len();
-    let has_optional = input.focus.is_some()
-        || !input.ready_stories.is_empty()
-        || input.latest_handoff.is_some()
-        || !ordinary.is_empty();
+    let has_optional = input.latest_handoff.is_some() || !ordinary.is_empty();
 
     let base = BootData {
         snapshot: input.snapshot,
         as_of,
         hot: Vec::new(),
         ready: Vec::new(),
-        focus: None,
         latest_handoff: None,
         scoped_omitted,
         agent_rows_omitted,
@@ -135,8 +108,6 @@ pub fn pack_boot_envelope(input: BootPackInput) -> Result<String, DomainError> {
     let fallbacks = pack_optional_items(
         &mut st,
         OptionalInputs {
-            focus: input.focus.clone(),
-            ready_stories: input.ready_stories.clone(),
             latest_handoff: input.latest_handoff.as_ref(),
             ordinary: &ordinary,
             early_exit_on_truncate: !init_truncated,
@@ -173,8 +144,6 @@ pub fn pack_boot_envelope(input: BootPackInput) -> Result<String, DomainError> {
     let fallbacks = pack_optional_items(
         &mut final_st,
         OptionalInputs {
-            focus: input.focus,
-            ready_stories: input.ready_stories,
             latest_handoff: input.latest_handoff.as_ref(),
             ordinary: &ordinary,
             early_exit_on_truncate: false,
@@ -194,36 +163,10 @@ fn pack_optional_items(
     opts: OptionalInputs<'_>,
     hot_cache: &mut PreparedHotCache,
 ) -> Result<Vec<BootHandoffHint>, DomainError> {
-    if let Some(focus) = opts.focus {
-        st.data.focus = Some(focus);
-        if let Some(enc) = try_fit_boot(&st.data, st.truncated, st.budget)? {
-            st.best_encoded = enc;
-        } else {
-            st.data.focus = None;
-            st.truncated = true;
-            if opts.early_exit_on_truncate {
-                return Ok(Vec::new());
-            }
-        }
-    }
-
-    let mut ready_iter = opts.ready_stories.into_iter();
-    if let Some(first_ready) = ready_iter.next() {
-        try_push_ready(st, first_ready)?;
-        if opts.early_exit_on_truncate && st.truncated {
-            return Ok(Vec::new());
-        }
-    }
     let handoff_fallbacks =
         pack_handoff_hint(st, opts.latest_handoff, opts.early_exit_on_truncate)?;
     if opts.early_exit_on_truncate && st.truncated {
         return Ok(Vec::new());
-    }
-    for ready in ready_iter {
-        try_push_ready(st, ready)?;
-        if opts.early_exit_on_truncate && st.truncated {
-            return Ok(Vec::new());
-        }
     }
     pack_ordinary_hot(st, opts.ordinary, hot_cache, opts.early_exit_on_truncate)?;
     Ok(handoff_fallbacks)
@@ -310,17 +253,6 @@ fn init_mandatory_pack(
     Err(pins_over_budget_error(meas.tokens, meas.bytes))
 }
 
-fn try_push_ready(st: &mut PackState, item: BootReadyItem) -> Result<(), DomainError> {
-    st.data.ready.push(item);
-    if let Some(enc) = try_fit_boot(&st.data, st.truncated, st.budget)? {
-        st.best_encoded = enc;
-    } else {
-        st.data.ready.pop();
-        st.truncated = true;
-    }
-    Ok(())
-}
-
 fn pack_handoff_hint(
     st: &mut PackState,
     candidate: Option<&BootHandoffCandidate>,
@@ -371,12 +303,6 @@ fn finalize_truncated_boot(
             return Ok(enc);
         }
     }
-    while data.ready.len() > 1 {
-        data.ready.pop();
-        if let Some(enc) = try_fit_boot(&data, true, budget)? {
-            return Ok(enc);
-        }
-    }
     if data.latest_handoff.is_some() {
         for fb in handoff_fallbacks {
             if !hint_within_cap(&fb)? {
@@ -392,25 +318,12 @@ fn finalize_truncated_boot(
             return Ok(enc);
         }
     }
-    if !data.ready.is_empty() {
-        data.ready.clear();
-        if let Some(enc) = try_fit_boot(&data, true, budget)? {
-            return Ok(enc);
-        }
-    }
-    if data.focus.is_some() {
-        data.focus = None;
-        if let Some(enc) = try_fit_boot(&data, true, budget)? {
-            return Ok(enc);
-        }
-    }
     let meas = measure_boot(&data, true)?;
     let empty = BootData {
         snapshot: data.snapshot,
         as_of: data.as_of,
         hot: Vec::new(),
         ready: Vec::new(),
-        focus: None,
         latest_handoff: None,
         scoped_omitted: data.scoped_omitted,
         agent_rows_omitted: data.agent_rows_omitted,
@@ -448,7 +361,7 @@ fn pins_over_budget_error(needed_tokens: usize, needed_bytes: usize) -> DomainEr
 mod tests {
     use super::*;
     use crate::contract::{
-        EnvelopeOk, MIN_BUDGET_BYTES, MIN_BUDGET_TOKENS, TicketKind, WIRE_VERSION, count_tokens,
+        EnvelopeOk, MIN_BUDGET_BYTES, MIN_BUDGET_TOKENS, WIRE_VERSION, count_tokens,
         encode_envelope_with_lf,
     };
     use proptest::prelude::*;
@@ -457,10 +370,7 @@ mod tests {
         BootPackInput {
             snapshot: "a".repeat(64),
             as_of_secs: 1_795_700_000,
-            scope: BootScope::Global,
-            focus: None,
             latest_handoff: None,
-            ready_stories: Vec::new(),
             active_memories: Vec::new(),
             agent_row_cap: 0,
             budget: EffectiveBudget {
@@ -477,7 +387,6 @@ mod tests {
             text,
             pinned: true,
             last_touch: 1_795_700_000,
-            story: None,
             evidence_path: None,
             title: None,
             origin: "agent".to_owned(),
@@ -490,19 +399,13 @@ mod tests {
         }
     }
 
-    fn ordinary_candidate(
-        id: &str,
-        kind: MemoryKind,
-        text: &str,
-        story: Option<String>,
-    ) -> BootCandidate {
+    fn ordinary_candidate(id: &str, kind: MemoryKind, text: &str) -> BootCandidate {
         BootCandidate {
             id: id.to_owned(),
             kind,
             text: text.to_owned(),
             pinned: false,
             last_touch: 1_795_700_000,
-            story,
             evidence_path: None,
             title: None,
             origin: "agent".to_owned(),
@@ -521,7 +424,6 @@ mod tests {
             as_of: as_of.to_owned(),
             hot: Vec::new(),
             ready: Vec::new(),
-            focus: None,
             latest_handoff: None,
             scoped_omitted: 0,
             agent_rows_omitted: 0,
@@ -553,10 +455,9 @@ mod tests {
         };
         assert!(pack_boot_envelope(retry).is_ok());
 
-        // Token-only overflow: dense punctuation pin overflows a 128-token cap while its
-        // measured byte need stays below the 512-byte wire floor.
+        // Token-only overflow: pin overflows a 128-token cap while staying under the 2,000-byte cap.
         let mut token_only = base_input();
-        token_only.active_memories = vec![pin_candidate("!@#$%^&*()".repeat(26))];
+        token_only.active_memories = vec![pin_candidate("!@#$%^&*()".repeat(40))];
         token_only.budget = EffectiveBudget {
             tokens: 128,
             bytes: 2_000,
@@ -609,51 +510,7 @@ mod tests {
         let snapshot = "a".repeat(64);
         let as_of = format_utc_timestamp(t0);
 
-        // Focus: fits with truncated:true but exceeds the cap by exactly 1 byte with false.
-        let focus = BootFocus {
-            kind: TicketKind::Story,
-            id: "S1".to_owned(),
-            title: "Boundary focus story".to_owned(),
-        };
-        let with_focus = BootData {
-            focus: Some(focus.clone()),
-            ..empty_boot_data(&snapshot, &as_of)
-        };
-        let mut input = base_input();
-        input.focus = Some(focus);
-        input.budget = true_flag_boundary_budget(&with_focus);
-        let enc = pack_boot_envelope(input).unwrap();
-        let v: serde_json::Value = serde_json::from_str(&enc).unwrap();
-        assert_eq!(v["truncated"], true);
-        assert_eq!(
-            v["data"]["focus"]["id"], "S1",
-            "focus failing by 1 byte under truncated:false must be kept under final true: {enc}"
-        );
-        assert_eq!(enc.len(), true_flag_boundary_budget(&with_focus).bytes);
-
-        // First ready story: same 1-byte boundary.
-        let ready = BootReadyItem {
-            id: "S2".to_owned(),
-            title: "Boundary ready story".to_owned(),
-            epic: "E1".to_owned(),
-            priority: 2,
-        };
-        let with_ready = BootData {
-            ready: vec![ready.clone()],
-            ..empty_boot_data(&snapshot, &as_of)
-        };
-        let mut input = base_input();
-        input.ready_stories = vec![ready];
-        input.budget = true_flag_boundary_budget(&with_ready);
-        let enc = pack_boot_envelope(input).unwrap();
-        let v: serde_json::Value = serde_json::from_str(&enc).unwrap();
-        assert_eq!(v["truncated"], true);
-        assert_eq!(
-            v["data"]["ready"][0]["id"], "S2",
-            "first ready failing by 1 byte under false must be kept under final true: {enc}"
-        );
-
-        // Rich handoff hint: same 1-byte boundary.
+        // Rich handoff hint: fits with truncated:true but exceeds the cap by 1 byte with false.
         let cand = BootHandoffCandidate {
             id: "7".to_owned(),
             at: as_of.clone(),
@@ -679,58 +536,7 @@ mod tests {
             v["data"]["latestHandoff"]["id"], "7",
             "rich hint failing by 1 byte under false must be kept under final true: {enc}"
         );
-    }
-
-    #[test]
-    fn boot_story_scope_excludes_other_stories_and_enforces_exact_budget() {
-        let t0 = 1_795_700_000;
-        let input = BootPackInput {
-            snapshot: "a".repeat(64),
-            as_of_secs: t0,
-            scope: BootScope::Story {
-                story_id: "S42".to_owned(),
-            },
-            focus: Some(BootFocus {
-                kind: TicketKind::Story,
-                id: "S42".to_owned(),
-                title: "Test same-size edits".to_owned(),
-            }),
-            latest_handoff: None,
-            ready_stories: Vec::new(),
-            active_memories: vec![
-                {
-                    let mut inv1 = pin_candidate("Never drop user data".to_owned());
-                    inv1.id = "INV1".to_owned();
-                    inv1.last_touch = t0 - 86_400 * 500;
-                    inv1
-                },
-                ordinary_candidate(
-                    "D_OTHER",
-                    MemoryKind::Decision,
-                    "Belongs to another story",
-                    Some("S99".to_owned()),
-                ),
-                ordinary_candidate(
-                    "D_S42",
-                    MemoryKind::Decision,
-                    "Verify live bytes even when size and mtime match",
-                    Some("S42".to_owned()),
-                ),
-                ordinary_candidate("D_GLOBAL", MemoryKind::Decision, "Global decision", None),
-            ],
-            agent_row_cap: 0,
-            budget: EffectiveBudget {
-                tokens: 500,
-                bytes: 2_048,
-            },
-        };
-        let encoded = pack_boot_envelope(input).unwrap();
-        assert!(encoded.contains("INV1"));
-        assert!(encoded.contains("D_S42"));
-        assert!(encoded.contains("D_GLOBAL"));
-        assert!(!encoded.contains("D_OTHER"));
-        assert!(count_tokens(&encoded) <= 500);
-        assert!(encoded.len() <= 2_048);
+        assert_eq!(v["data"]["ready"], serde_json::json!([]));
     }
 
     #[test]
@@ -740,10 +546,7 @@ mod tests {
         let tiny_empty = BootPackInput {
             snapshot: "a".repeat(64),
             as_of_secs: t0,
-            scope: BootScope::Global,
-            focus: None,
             latest_handoff: None,
-            ready_stories: Vec::new(),
             active_memories: Vec::new(),
             agent_row_cap: 0,
             budget: EffectiveBudget {
@@ -757,10 +560,7 @@ mod tests {
         let retry_empty = pack_boot_envelope(BootPackInput {
             snapshot: "a".repeat(64),
             as_of_secs: t0,
-            scope: BootScope::Global,
-            focus: None,
             latest_handoff: None,
-            ready_stories: Vec::new(),
             active_memories: Vec::new(),
             agent_row_cap: 0,
             budget: EffectiveBudget {
@@ -773,17 +573,13 @@ mod tests {
         let pin_input = BootPackInput {
             snapshot: "a".repeat(64),
             as_of_secs: t0,
-            scope: BootScope::Global,
-            focus: None,
             latest_handoff: None,
-            ready_stories: Vec::new(),
             active_memories: vec![BootCandidate {
                 id: "P1".to_owned(),
                 kind: MemoryKind::Invariant,
                 text: "W".repeat(400),
                 pinned: true,
                 last_touch: t0,
-                story: None,
                 evidence_path: None,
                 title: None,
                 origin: "agent".to_owned(),
@@ -814,12 +610,10 @@ mod tests {
     #[test]
     fn hint_cap_1536_tokens_degrades_oversize_rich_hint_even_under_max_budget() {
         let t0 = 1_795_700_000;
-        let dense_summary = "a!b@".repeat(1_024); // 4,096 B, >2,000 tokens
+        let dense_summary = "a!b@".repeat(1_600); // 6,400 B -> >1,536 bytes/4 tokens, <12,288 B
         let encoded = pack_boot_envelope(BootPackInput {
             snapshot: "a".repeat(64),
             as_of_secs: t0,
-            scope: BootScope::Global,
-            focus: None,
             latest_handoff: Some(BootHandoffCandidate {
                 id: "1".to_owned(),
                 at: format_utc_timestamp(t0),
@@ -830,7 +624,6 @@ mod tests {
                 verification: Some("ok".to_owned()),
                 tier: HandoffTier::Rich,
             }),
-            ready_stories: Vec::new(),
             active_memories: Vec::new(),
             agent_row_cap: 0,
             budget: EffectiveBudget {
@@ -862,7 +655,6 @@ mod tests {
                 text: "b".repeat(500),
                 pinned: false,
                 last_touch: input.as_of_secs,
-                story: None,
                 evidence_path: None,
                 title: None,
                 origin: "agent".to_owned(),
@@ -880,7 +672,6 @@ mod tests {
             text: "tiny".to_owned(),
             pinned: false,
             last_touch: input.as_of_secs,
-            story: None,
             evidence_path: None,
             title: None,
             origin: "agent".to_owned(),
@@ -908,7 +699,6 @@ mod tests {
                 legacy_text: None,
             }],
             ready: Vec::new(),
-            focus: None,
             latest_handoff: None,
             scoped_omitted: 0,
             agent_rows_omitted: 0,
@@ -945,7 +735,7 @@ mod tests {
         for id in ["F1", "F2", "F3"] {
             input
                 .active_memories
-                .push(ordinary_candidate(id, MemoryKind::Finding, &text, None));
+                .push(ordinary_candidate(id, MemoryKind::Finding, &text));
         }
         input.agent_row_cap = 2;
         input.budget = EffectiveBudget {
@@ -986,7 +776,6 @@ mod tests {
             as_of: format_utc_timestamp(t0),
             hot: vec![rich_row.clone()],
             ready: Vec::new(),
-            focus: None,
             latest_handoff: None,
             scoped_omitted: 0,
             agent_rows_omitted: 0,
@@ -1065,9 +854,9 @@ mod tests {
             c
         };
 
-        let p1 = make_global("P1", 4_096);
-        let p2 = make_global("P2", 4_096);
-        let p3 = make_global("P3", 3_765);
+        let p1 = make_global("P1", 2_000);
+        let p2 = make_global("P2", 2_000);
+        let p3 = make_global("P3", 1_813);
         let mut scoped_pin = pin_candidate("Scoped pin note".to_owned());
         scoped_pin.id = "PS1".to_owned();
         scoped_pin.scoped = true;
@@ -1091,7 +880,7 @@ mod tests {
             })
             .collect();
         let over = check_pin_admission(&v15_pins).unwrap_err();
-        assert!(over.bytes > PIN_ADMISSION_MAX_BYTES);
+        assert!(over.tokens > PIN_ADMISSION_MAX_TOKENS);
 
         let mut input = base_input();
         input.active_memories = vec![p1, p2, p3, scoped_pin];
@@ -1103,22 +892,24 @@ mod tests {
             bytes: PIN_ADMISSION_MAX_BYTES,
         };
         let encoded = pack_boot_envelope(input.clone()).expect("legacy pins must fit boot");
-        assert_eq!(encoded.len(), PIN_ADMISSION_MAX_BYTES - 1);
+        let degraded_bytes = PIN_ADMISSION_MAX_TOKENS * 4 - 1;
+        assert_eq!(encoded.len(), degraded_bytes);
         assert!(count_tokens(&encoded) <= PIN_ADMISSION_MAX_TOKENS);
         let parsed: serde_json::Value = serde_json::from_str(&encoded).unwrap();
         assert_eq!(parsed["truncated"], true, "{parsed}");
         assert_eq!(parsed["data"]["hot"].as_array().unwrap().len(), 3);
         assert!(parsed["data"].get("scopedOmitted").is_none());
 
-        // 1 byte below the degraded floor: error hint reports the exact 12,287-byte degraded floor.
+        // 1 token below the degraded floor: error hint reports the exact degraded floor.
         input.budget = EffectiveBudget {
-            tokens: PIN_ADMISSION_MAX_TOKENS,
-            bytes: PIN_ADMISSION_MAX_BYTES - 2,
+            tokens: PIN_ADMISSION_MAX_TOKENS - 1,
+            bytes: PIN_ADMISSION_MAX_BYTES,
         };
         let err = pack_boot_envelope(input.clone()).unwrap_err();
         assert_eq!(err.code, ErrorCode::PinsOverBudget);
         let details = err.details.expect("retry details");
-        assert_eq!(details.needed_bytes, Some(PIN_ADMISSION_MAX_BYTES - 1));
+        assert_eq!(details.needed_tokens, Some(PIN_ADMISSION_MAX_TOKENS));
+        assert_eq!(details.needed_bytes, Some(degraded_bytes));
         input.budget = EffectiveBudget {
             tokens: details.needed_tokens.unwrap(),
             bytes: details.needed_bytes.unwrap(),
@@ -1221,7 +1012,6 @@ mod tests {
                     &format!("ORD{idx}"),
                     MemoryKind::Finding,
                     "ordinary candidate",
-                    None,
                 ));
             }
             if check_pin_admission(&v15_pins).is_ok() {
@@ -1253,7 +1043,6 @@ mod tests {
                 text,
                 pinned: true,
                 last_touch: t0,
-                story: None,
                 evidence_path: None,
                 title: None,
                 origin: "agent".to_owned(),
@@ -1271,7 +1060,6 @@ mod tests {
                     text: "Optional memory candidate".to_owned(),
                     pinned: false,
                     last_touch: t0,
-                    story: None,
                     evidence_path: None,
                     title: None,
                     origin: "agent".to_owned(),
@@ -1286,10 +1074,7 @@ mod tests {
             let input = BootPackInput {
                 snapshot: "a".repeat(64),
                 as_of_secs: t0,
-                scope: BootScope::Global,
-                focus: None,
                 latest_handoff: None,
-                ready_stories: Vec::new(),
                 active_memories: active,
                 agent_row_cap: 0,
                 budget: EffectiveBudget {
@@ -1322,9 +1107,7 @@ mod tests {
     }
 
     fn ref_count_tokens(s: &str) -> usize {
-        static REF_BPE: std::sync::LazyLock<tiktoken_rs::CoreBPE> =
-            std::sync::LazyLock::new(|| tiktoken_rs::cl100k_base().expect("ref cl100k"));
-        REF_BPE.encode_ordinary(s).len()
+        s.len().div_ceil(4)
     }
 
     fn ref_fit_boot(data: &BootData, truncated: bool, budget: EffectiveBudget) -> Option<String> {
@@ -1374,40 +1157,12 @@ mod tests {
         Vec::new()
     }
 
-    fn ref_push_ready(st: &mut PackState, item: BootReadyItem) {
-        st.data.ready.push(item);
-        if let Some(enc) = ref_fit_boot(&st.data, st.truncated, st.budget) {
-            st.best_encoded = enc;
-        } else {
-            st.data.ready.pop();
-            st.truncated = true;
-        }
-    }
-
     fn ref_pack_optional(
         st: &mut PackState,
-        focus: Option<BootFocus>,
-        ready_stories: Vec<BootReadyItem>,
         latest_handoff: Option<&BootHandoffCandidate>,
         ordinary: &[BootHotItem],
     ) -> Vec<BootHandoffHint> {
-        if let Some(focus) = focus {
-            st.data.focus = Some(focus);
-            if let Some(enc) = ref_fit_boot(&st.data, st.truncated, st.budget) {
-                st.best_encoded = enc;
-            } else {
-                st.data.focus = None;
-                st.truncated = true;
-            }
-        }
-        let mut ready_iter = ready_stories.into_iter();
-        if let Some(first) = ready_iter.next() {
-            ref_push_ready(st, first);
-        }
         let fallbacks = ref_pack_handoff(st, latest_handoff);
-        for ready in ready_iter {
-            ref_push_ready(st, ready);
-        }
         for item in ordinary {
             st.data.hot.push(item.clone());
             if let Some(enc) = ref_fit_boot(&st.data, st.truncated, st.budget) {
@@ -1420,38 +1175,28 @@ mod tests {
         fallbacks
     }
 
-    /// Verbatim reference naive O(N^2) boot packer using `tiktoken_rs::cl100k_base()` directly
+    /// Verbatim reference naive O(N^2) boot packer using `bytes/4` directly
     /// to prove byte-for-byte equivalence of the optimized incremental packer.
     fn reference_naive_pack_boot(input: BootPackInput) -> Result<String, DomainError> {
         let as_of = format_utc_timestamp(input.as_of_secs);
         let (pins, mut ordinary, scoped_omitted) =
-            partition_and_rank(&input.active_memories, &input.scope, input.as_of_secs);
+            partition_and_rank(&input.active_memories, input.as_of_secs);
         let agent_rows_omitted =
             cap_agent_rows(&mut ordinary, &input.active_memories, input.agent_row_cap);
         let pin_count = pins.len();
-        let has_optional = input.focus.is_some()
-            || !input.ready_stories.is_empty()
-            || input.latest_handoff.is_some()
-            || !ordinary.is_empty();
+        let has_optional = input.latest_handoff.is_some() || !ordinary.is_empty();
         let base = BootData {
             snapshot: input.snapshot,
             as_of,
             hot: Vec::new(),
             ready: Vec::new(),
-            focus: None,
             latest_handoff: None,
             scoped_omitted,
             agent_rows_omitted,
         };
         let mut st = init_mandatory_pack(base.clone(), pins, has_optional, input.budget)?;
         let init_truncated = st.truncated;
-        let fallbacks = ref_pack_optional(
-            &mut st,
-            input.focus.clone(),
-            input.ready_stories.clone(),
-            input.latest_handoff.as_ref(),
-            &ordinary,
-        );
+        let fallbacks = ref_pack_optional(&mut st, input.latest_handoff.as_ref(), &ordinary);
         if !st.truncated {
             return Ok(st.best_encoded);
         }
@@ -1473,13 +1218,7 @@ mod tests {
             truncated: true,
             budget: input.budget,
         };
-        let fallbacks = ref_pack_optional(
-            &mut final_st,
-            input.focus,
-            input.ready_stories,
-            input.latest_handoff.as_ref(),
-            &ordinary,
-        );
+        let fallbacks = ref_pack_optional(&mut final_st, input.latest_handoff.as_ref(), &ordinary);
         finalize_truncated_boot(final_st.data, pin_count, fallbacks, input.budget)
     }
 
@@ -1504,7 +1243,6 @@ mod tests {
                     id,
                     MemoryKind::Finding,
                     &format!("ordinary item {idx} {}", "xyz ".repeat(idx * 8 + 1)),
-                    None,
                 )
             };
             c.id = id.to_owned();
@@ -1550,8 +1288,6 @@ mod tests {
                 ),
                 0..=18,
             ),
-            has_focus in any::<bool>(),
-            ready_count in 0usize..=4,
             has_handoff in any::<bool>(),
             handoff_len in 10usize..=160,
             agent_cap in prop_oneof![Just(0u16), 1u16..=6],
@@ -1570,7 +1306,6 @@ mod tests {
                     &format!("M{i:02}"),
                     if i % 2 == 0 { MemoryKind::Finding } else { MemoryKind::Decision },
                     &text,
-                    None,
                 );
                 c.last_touch = t0 - (i as i64) * 3_600;
                 c.title = title;
@@ -1582,19 +1317,6 @@ mod tests {
                 }
                 active.push(c);
             }
-            let ready_stories = (0..ready_count)
-                .map(|i| BootReadyItem {
-                    id: format!("S{i}"),
-                    title: format!("Ready story {i}"),
-                    epic: "E1".to_owned(),
-                    priority: (i as u8) + 1,
-                })
-                .collect();
-            let focus = has_focus.then(|| BootFocus {
-                kind: TicketKind::Story,
-                id: "S0".to_owned(),
-                title: "Focused story".to_owned(),
-            });
             let latest_handoff = has_handoff.then(|| BootHandoffCandidate {
                 id: "7".to_owned(),
                 at: format_utc_timestamp(t0),
@@ -1608,10 +1330,7 @@ mod tests {
             let input = BootPackInput {
                 snapshot: "a".repeat(64),
                 as_of_secs: t0,
-                scope: BootScope::Global,
-                focus,
                 latest_handoff,
-                ready_stories,
                 active_memories: active,
                 agent_row_cap: agent_cap,
                 budget: EffectiveBudget {

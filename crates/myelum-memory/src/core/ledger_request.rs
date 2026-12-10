@@ -3,12 +3,9 @@
 use std::collections::BTreeMap;
 
 use crate::contract::{
-    CanonicalValue, ChangeOp, CommitArgs, HandoffSaveArgs, HandoffTier, ReleaseClaimSpec,
-    RollbackArgs, canonical_obj,
+    CanonicalValue, ChangeOp, CommitArgs, HandoffSaveArgs, HandoffTier, RollbackArgs, canonical_obj,
 };
-use crate::core::ledger::{
-    evidence_canonical, hash_domain, normalize_scope_paths, predicate_canonical,
-};
+use crate::core::ledger::{evidence_canonical, hash_domain, normalize_scope_paths};
 
 /// Computes canonical ordered changes digest for `commit.changes[]`.
 #[must_use]
@@ -17,13 +14,9 @@ pub fn hash_changes(changes: &[ChangeOp]) -> [u8; 32] {
     hash_domain("engram.v1.changes", &CanonicalValue::Array(arr))
 }
 
-/// Computes canonical semantic request digest for `commit` (includes `releaseClaim`, excludes budget/transport).
+/// Computes canonical semantic request digest for `commit` (keeps `releaseClaim: null` for v6 parity).
 #[must_use]
 pub fn hash_commit_request(args: &CommitArgs, actor: &str) -> [u8; 32] {
-    let rc = args
-        .release_claim
-        .as_ref()
-        .map_or(CanonicalValue::Null, release_claim_canonical);
     let val = canonical_obj([
         ("actor", CanonicalValue::String(actor.to_owned())),
         (
@@ -36,7 +29,7 @@ pub fn hash_commit_request(args: &CommitArgs, actor: &str) -> [u8; 32] {
         ),
         ("message", CanonicalValue::String(args.message.clone())),
         ("op", CanonicalValue::String("commit".to_owned())),
-        ("releaseClaim", rc),
+        ("releaseClaim", CanonicalValue::Null),
     ]);
     hash_domain("engram.v1.request", &val)
 }
@@ -172,14 +165,6 @@ fn handoff_check_canonical(check: &crate::contract::HandoffCheck) -> CanonicalVa
     ])
 }
 
-fn release_claim_canonical(rc: &ReleaseClaimSpec) -> CanonicalValue {
-    canonical_obj([
-        ("claimId", CanonicalValue::String(rc.claim_id.clone())),
-        ("run", CanonicalValue::String(rc.run.clone())),
-        ("story", CanonicalValue::String(rc.story.clone())),
-    ])
-}
-
 fn change_to_canonical(c: &ChangeOp) -> CanonicalValue {
     match c {
         ChangeOp::MemoryPut { .. } => memory_put_canonical(c),
@@ -211,22 +196,6 @@ fn change_to_canonical(c: &ChangeOp) -> CanonicalValue {
         ChangeOp::MemoryPromote { id } => canonical_obj([
             ("id", CanonicalValue::String(id.clone())),
             ("type", CanonicalValue::String("memory.promote".to_owned())),
-        ]),
-        ChangeOp::TicketPut { .. } => ticket_put_canonical(c),
-        ChangeOp::TicketPatch { .. } => ticket_patch_canonical(c),
-        ChangeOp::TicketArchive { id } => canonical_obj([
-            ("id", CanonicalValue::String(id.clone())),
-            ("type", CanonicalValue::String("ticket.archive".to_owned())),
-        ]),
-        ChangeOp::EdgeAdd { story, requires } => canonical_obj([
-            ("requires", CanonicalValue::String(requires.clone())),
-            ("story", CanonicalValue::String(story.clone())),
-            ("type", CanonicalValue::String("edge.add".to_owned())),
-        ]),
-        ChangeOp::EdgeRemove { story, requires } => canonical_obj([
-            ("requires", CanonicalValue::String(requires.clone())),
-            ("story", CanonicalValue::String(story.clone())),
-            ("type", CanonicalValue::String("edge.remove".to_owned())),
         ]),
     }
 }
@@ -311,7 +280,6 @@ fn insert_put_v16_keys(map: &mut BTreeMap<String, CanonicalValue>, c: &ChangeOp)
         draft,
         expires_at,
         session,
-        predicate,
         ..
     } = c
     else {
@@ -333,104 +301,6 @@ fn insert_put_v16_keys(map: &mut BTreeMap<String, CanonicalValue>, c: &ChangeOp)
     if let Some(sess) = session {
         map.insert("session".to_owned(), CanonicalValue::String(sess.clone()));
     }
-    if let Some(pred) = predicate {
-        map.insert("predicate".to_owned(), predicate_canonical(pred));
-    }
-}
-
-fn ticket_put_canonical(c: &ChangeOp) -> CanonicalValue {
-    let ChangeOp::TicketPut {
-        id,
-        kind,
-        title,
-        epic,
-        status,
-        priority,
-        owner,
-        acceptance,
-    } = c
-    else {
-        return CanonicalValue::Null;
-    };
-    canonical_obj([
-        (
-            "acceptance",
-            acceptance
-                .as_ref()
-                .map_or(CanonicalValue::Null, |s| CanonicalValue::String(s.clone())),
-        ),
-        (
-            "epic",
-            epic.as_ref()
-                .map_or(CanonicalValue::Null, |s| CanonicalValue::String(s.clone())),
-        ),
-        ("id", CanonicalValue::String(id.clone())),
-        ("kind", CanonicalValue::String(kind.as_str().to_owned())),
-        (
-            "owner",
-            owner
-                .as_ref()
-                .map_or(CanonicalValue::Null, |s| CanonicalValue::String(s.clone())),
-        ),
-        (
-            "priority",
-            priority.map_or(CanonicalValue::Null, |p| CanonicalValue::Int(i64::from(p))),
-        ),
-        (
-            "status",
-            status.map_or(CanonicalValue::Null, |s| {
-                CanonicalValue::String(s.as_str().to_owned())
-            }),
-        ),
-        ("title", CanonicalValue::String(title.clone())),
-        ("type", CanonicalValue::String("ticket.put".to_owned())),
-    ])
-}
-
-fn ticket_patch_canonical(c: &ChangeOp) -> CanonicalValue {
-    let ChangeOp::TicketPatch {
-        id,
-        title,
-        status,
-        priority,
-        owner,
-        acceptance,
-    } = c
-    else {
-        return CanonicalValue::Null;
-    };
-    canonical_obj([
-        (
-            "acceptance",
-            acceptance
-                .as_ref()
-                .map_or(CanonicalValue::Null, |s| CanonicalValue::String(s.clone())),
-        ),
-        ("id", CanonicalValue::String(id.clone())),
-        (
-            "owner",
-            owner
-                .as_ref()
-                .map_or(CanonicalValue::Null, |s| CanonicalValue::String(s.clone())),
-        ),
-        (
-            "priority",
-            priority.map_or(CanonicalValue::Null, |p| CanonicalValue::Int(i64::from(p))),
-        ),
-        (
-            "status",
-            status.map_or(CanonicalValue::Null, |s| {
-                CanonicalValue::String(s.as_str().to_owned())
-            }),
-        ),
-        (
-            "title",
-            title
-                .as_ref()
-                .map_or(CanonicalValue::Null, |s| CanonicalValue::String(s.clone())),
-        ),
-        ("type", CanonicalValue::String("ticket.patch".to_owned())),
-    ])
 }
 
 #[cfg(test)]

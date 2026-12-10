@@ -91,10 +91,9 @@ pub fn seed_story(disp: &mut AppDispatcher, genesis: &str) {
             "args": {
                 "expectHead": genesis,
                 "requestId": "169a0000-0000-4000-8000-000000000001",
-                "message": "seed stories",
+                "message": "seed memory",
                 "changes": [
-                    {"type": "ticket.put", "id": "E1", "kind": "epic", "title": "Tier epic"},
-                    {"type": "ticket.put", "id": "S1", "kind": "story", "epic": "E1", "title": "One", "status": "doing", "priority": 1, "owner": "admin"}
+                    {"type": "memory.put", "id": "M1", "kind": "decision", "text": "Tier handoff seed"}
                 ]
             }
         }),

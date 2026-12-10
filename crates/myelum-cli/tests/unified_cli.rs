@@ -200,22 +200,6 @@ fn memory_commands_work_via_unified_cli() {
             .is_some_and(|arr| !arr.is_empty()),
         "expected hot memory in boot: {boot_json}"
     );
-
-    let pd = run_myelum(&repo, &data_dir, &["preflight-diff", "--base", "HEAD"]);
-    assert!(
-        pd.status.success(),
-        "preflight-diff failed: {}",
-        String::from_utf8_lossy(&pd.stdout)
-    );
-    assert_eq!(parse_stdout_json(&pd)["ok"], true);
-
-    let tel = run_myelum(&repo, &data_dir, &["telemetry", "summary"]);
-    assert!(
-        tel.status.success(),
-        "telemetry summary failed: {}",
-        String::from_utf8_lossy(&tel.stdout)
-    );
-    assert_eq!(parse_stdout_json(&tel)["ok"], true);
 }
 
 #[test]
@@ -292,107 +276,89 @@ fn reflex_commands_gates_and_no_egress_enforcement() {
     let no_reflex = run_myelum(
         tmp.path(),
         &data_dir,
-        &["--no-reflex", "route", "--brief", "fix parser"],
+        &["--no-reflex", "rerank", "--task", "fix parser"],
     );
     assert!(!no_reflex.status.success());
     let no_reflex_err = parse_stderr_json(&no_reflex);
     assert_eq!(no_reflex_err["ok"], false);
 
-    // `visual-check` is strictly blocked unless `--enable-visual` (or config visual.enabled = true).
-    let img_path = tmp.path().join("ui.png");
-    fs::write(&img_path, b"not-a-real-png").expect("write dummy png");
-    let vis_blocked = run_myelum(
+    // Removed reflex subcommands (`visual-check`, `route`, `extract`) fail closed with exit 2.
+    let removed = run_myelum(
         tmp.path(),
         &data_dir,
         &["visual-check", "--image", "ui.png"],
     );
-    assert!(!vis_blocked.status.success());
-    let vis_err = parse_stderr_json(&vis_blocked);
-    assert_eq!(vis_err["ok"], false);
+    assert_eq!(removed.status.code(), Some(2));
+    let removed_err = parse_stderr_json(&removed);
+    assert_eq!(removed_err["ok"], false);
+
+    let boot_file = tmp.path().join("boot.json");
+    fs::write(
+        &boot_file,
+        r#"{"v":1,"ok":true,"data":{"hot":[{"id":"DEC-1","kind":"decision","text":"Keep parser pure"}]},"truncated":false}"#,
+    )
+    .expect("write boot.json");
 
     #[cfg(feature = "reflex")]
     {
-        assert!(
-            vis_err["error"]
-                .as_str()
-                .unwrap_or("")
-                .contains("strictly opt-in"),
-            "unexpected visual-check error: {vis_err}"
-        );
-
-        let route = run_myelum(
-            tmp.path(),
-            &data_dir,
-            &["route", "--offline", "--brief", "fix rust parser bug"],
-        );
-        assert!(
-            route.status.success(),
-            "route --offline failed: stdout={} stderr={}",
-            String::from_utf8_lossy(&route.stdout),
-            String::from_utf8_lossy(&route.stderr)
-        );
-        let route_json = parse_stdout_json(&route);
-        assert_eq!(route_json["ok"], true);
-        assert_eq!(route_json["offline"], true);
-
-        let boot_file = tmp.path().join("boot.json");
-        fs::write(
-            &boot_file,
-            r#"{"v":1,"ok":true,"data":{"hot":[]},"truncated":false}"#,
-        )
-        .expect("write boot.json");
-        let bp = run_myelum(
+        let rr = run_myelum(
             tmp.path(),
             &data_dir,
             &[
-                "batch-preflight",
+                "rerank",
                 "--offline",
                 "--boot-json",
                 "boot.json",
-                "--brief",
-                "refactor router",
+                "--task",
+                "fix rust parser bug",
             ],
         );
         assert!(
-            bp.status.success(),
-            "batch-preflight --offline failed: {}",
-            String::from_utf8_lossy(&bp.stdout)
+            rr.status.success(),
+            "rerank --offline failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&rr.stdout),
+            String::from_utf8_lossy(&rr.stderr)
         );
-        let bp_json = parse_stdout_json(&bp);
-        assert_eq!(bp_json["ok"], true);
-        assert_eq!(bp_json["offline"], true);
+        let rr_json = parse_stdout_json(&rr);
+        assert_eq!(rr_json["ok"], true);
+        assert_eq!(rr_json["stats"]["offline"], true);
 
-        // `.engram/no-egress` hard-blocks `visual-check` even with `--enable-visual` with 0 sockets!
+        // `.engram/no-egress` keeps `rerank-engram` offline with zero outbound sockets.
         fs::create_dir_all(tmp.path().join(".engram")).expect("mkdir .engram");
         fs::write(tmp.path().join(".engram/no-egress"), "").expect("write no-egress");
-        let vis_no_egress = run_myelum(
+        let rr_no_egress = run_myelum(
             tmp.path(),
             &data_dir,
-            &["--enable-visual", "visual-check", "--image", "ui.png"],
+            &[
+                "rerank-engram",
+                "--boot-json",
+                "boot.json",
+                "--task",
+                "must stay offline",
+            ],
         );
-        assert!(!vis_no_egress.status.success());
-        let vis_json = parse_stdout_json(&vis_no_egress);
-        assert_eq!(vis_json["ok"], false);
-        assert_eq!(vis_json["sockets_dialed"], 0);
-        assert_eq!(vis_json["offline"], true);
+        assert!(rr_no_egress.status.success());
+        let ne_json = parse_stdout_json(&rr_no_egress);
+        assert_eq!(ne_json["ok"], true);
+        assert_eq!(ne_json["stats"]["offline"], true);
     }
 
     #[cfg(not(feature = "reflex"))]
     {
-        assert!(
-            vis_err["error"]
-                .as_str()
-                .unwrap_or("")
-                .contains("air-gapped"),
-            "expected air-gapped error: {vis_err}"
-        );
-        let route = run_myelum(
+        let rr = run_myelum(
             tmp.path(),
             &data_dir,
-            &["route", "--offline", "--brief", "fix rust parser bug"],
+            &[
+                "rerank",
+                "--offline",
+                "--boot-json",
+                "boot.json",
+                "--task",
+                "fix rust parser bug",
+            ],
         );
-        assert!(!route.status.success());
-        let err = parse_stderr_json(&route);
+        assert!(!rr.status.success());
+        let err = parse_stderr_json(&rr);
         assert_eq!(err["ok"], false);
         assert!(err["error"].as_str().unwrap_or("").contains("air-gapped"));
     }
@@ -513,9 +479,22 @@ fn multicall_argv0_symlinks_dispatch_engram_lens_and_decide() {
     assert!(lens_read.status.success());
     assert!(String::from_utf8_lossy(&lens_read.stdout).contains("line1"));
 
+    let boot_file = tmp.path().join("boot.json");
+    fs::write(
+        &boot_file,
+        r#"{"v":1,"ok":true,"data":{"hot":[{"id":"DEC-1","kind":"decision","text":"check symlink"}]},"truncated":false}"#,
+    )
+    .expect("write boot.json");
     let decide_out = Command::new(bin_dir.join("decide"))
         .current_dir(tmp.path())
-        .args(["route", "--offline", "--brief", "check symlink"])
+        .args([
+            "rerank-engram",
+            "--offline",
+            "--boot-json",
+            "boot.json",
+            "--task",
+            "check symlink",
+        ])
         .env("HOME", &data_dir)
         .output()
         .expect("run decide symlink");
@@ -524,7 +503,7 @@ fn multicall_argv0_symlinks_dispatch_engram_lens_and_decide() {
         assert!(decide_out.status.success());
         let dj = parse_stdout_json(&decide_out);
         assert_eq!(dj["ok"], true);
-        assert_eq!(dj["offline"], true);
+        assert_eq!(dj["stats"]["offline"], true);
     }
     #[cfg(not(feature = "reflex"))]
     {
@@ -582,15 +561,27 @@ fn myelum_toml_parsing_precedence_and_duplicate_rejection() {
     // CLI override precedence: local `myelum.toml` has `offline = false`, CLI `--offline` overrides it.
     let mut f = fs::File::create(tmp.path().join("myelum.toml")).expect("create myelum.toml");
     writeln!(f, "offline = false\nvisual.enabled = false").expect("write");
-    let cli_override = run_myelum(
-        tmp.path(),
-        &data_dir,
-        &["--offline", "--enable-visual", "config", "show"],
-    );
+    let cli_override = run_myelum(tmp.path(), &data_dir, &["--offline", "config", "show"]);
     assert!(cli_override.status.success());
     let ov = parse_stdout_json(&cli_override);
     assert_eq!(ov["effective"]["offline"], true);
-    assert_eq!(ov["effective"]["visual_enabled"], true);
+    assert_eq!(ov["effective"]["visual_enabled"], false);
+
+    // Removed `--enable-visual` top-level flag fails closed with exit 2.
+    let removed_visual = run_myelum(
+        tmp.path(),
+        &data_dir,
+        &["--enable-visual", "config", "show"],
+    );
+    assert_eq!(removed_visual.status.code(), Some(2));
+    let removed_err = parse_stderr_json(&removed_visual);
+    assert_eq!(removed_err["ok"], false);
+    assert!(
+        removed_err["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("--enable-visual")
+    );
 
     // Duplicate key rejection
     let dup_path = tmp.path().join("dup.toml");
@@ -635,12 +626,12 @@ fn myelum_toml_parsing_precedence_and_duplicate_rejection() {
 }
 
 #[test]
-fn lens_http_and_http_probe_fail_closed_in_offline_mode() {
+fn lens_http_and_http_probe_are_rejected_fail_closed() {
     let tmp = TempDir::new().expect("tempdir");
     let data_dir = make_data_dir(&tmp);
     fs::create_dir_all(tmp.path().join(".git")).expect("mkdir .git");
 
-    // 1. CLI `--offline` blocks `myelum lens http` fail-closed with exit 2 (never calling curl).
+    // Removed `lens http` and `lens http-probe` fail closed with exit 2 (never dialing network).
     let cli_offline = run_myelum(
         tmp.path(),
         &data_dir,
@@ -653,14 +644,7 @@ fn lens_http_and_http_probe_fail_closed_in_offline_mode() {
         ],
     );
     assert_eq!(cli_offline.status.code(), Some(2));
-    let cli_err = parse_stderr_json(&cli_offline);
-    assert_eq!(cli_err["ok"], false);
-    assert!(
-        cli_err["error"].as_str().unwrap_or("").contains("offline"),
-        "expected offline reason: {cli_err}"
-    );
 
-    // 2. `myelum.toml` `offline = true` blocks `myelum lens --timeout-ms 1000 http-probe` with exit 2.
     fs::write(tmp.path().join("myelum.toml"), "offline = true\n").expect("write myelum.toml");
     let cfg_offline = run_myelum(
         tmp.path(),
@@ -675,19 +659,10 @@ fn lens_http_and_http_probe_fail_closed_in_offline_mode() {
         ],
     );
     assert_eq!(cfg_offline.status.code(), Some(2));
-    let cfg_err = parse_stderr_json(&cfg_offline);
-    assert_eq!(cfg_err["ok"], false);
-    assert!(
-        cfg_err["error"]
-            .as_str()
-            .unwrap_or("")
-            .contains("offline mode enabled via config"),
-        "expected config offline reason: {cfg_err}"
-    );
 }
 
 #[test]
-fn decide_visual_check_opt_in_cannot_be_bypassed_by_preceding_config_flag() {
+fn decide_removed_visual_check_is_rejected_past_preceding_config_flag() {
     let tmp = TempDir::new().expect("tempdir");
     let data_dir = make_data_dir(&tmp);
     fs::create_dir_all(tmp.path().join(".git")).expect("mkdir .git");
@@ -705,13 +680,6 @@ fn decide_visual_check_opt_in_cannot_be_bypassed_by_preceding_config_flag() {
         ],
     );
     assert_eq!(blocked.status.code(), Some(2));
-    let err = parse_stderr_json(&blocked);
-    assert_eq!(err["ok"], false);
-    #[cfg(feature = "reflex")]
-    assert!(
-        err["error"].as_str().unwrap_or("").contains("opt-in"),
-        "expected opt-in gate error: {err}"
-    );
 }
 
 #[cfg(feature = "reflex")]
@@ -1231,7 +1199,7 @@ timeout_ms = 4000
         "myelum trust must succeed"
     );
 
-    // 1. `myelum preflight` uses [reflex] from myelum.toml!
+    // 1. `myelum preflight` uses [reflex] from myelum.toml to rerank hot memories!
     let pf = run_cli(&[
         "preflight",
         "--brief",
@@ -1246,49 +1214,44 @@ timeout_ms = 4000
     );
     let pf_json = parse_stdout_json(&pf);
     assert_eq!(pf_json["sockets_dialed"], 1);
-    assert_eq!(pf_json["route"]["backend"], "openai_compatible");
-    assert_eq!(pf_json["route"]["model"], "local-model-v1");
+    assert_eq!(pf_json["route"]["stats"]["provider"], "openai-compatible");
+    assert_eq!(pf_json["route"]["stats"]["model"], "local-model-v1");
 
-    // 2. `myelum route` uses [reflex] from myelum.toml!
-    let rt = run_cli(&["route", "--brief", "update alpha function"]);
-    assert!(
-        rt.status.success(),
-        "stderr={}",
-        String::from_utf8_lossy(&rt.stderr)
-    );
-    let rt_json = parse_stdout_json(&rt);
-    assert_eq!(rt_json["backend"], "openai_compatible");
-    assert_eq!(rt_json["model"], "local-model-v1");
-
-    // 3. `myelum extract` uses `extract_model` from myelum.toml!
-    let ext = run_cli(&[
-        "extract",
-        "--schema",
-        "failure.v1",
-        "--input",
-        "error[E0308]: mismatched types in src/lib.rs:2",
+    // 2. `myelum rerank-engram` uses [reflex] from myelum.toml directly!
+    let boot_path = repo.join("boot_packet.json");
+    fs::write(
+        &boot_path,
+        r#"{"v":1,"ok":true,"data":{"hot":[{"id":"DEC-1","kind":"decision","text":"Keep alpha pure"}]},"truncated":false}"#,
+    )
+    .expect("write boot_packet.json");
+    let rr = run_cli(&[
+        "rerank-engram",
+        "--boot-json",
+        "boot_packet.json",
+        "--task",
+        "update alpha function",
     ]);
     assert!(
-        ext.status.success(),
+        rr.status.success(),
         "stderr={}",
-        String::from_utf8_lossy(&ext.stderr)
+        String::from_utf8_lossy(&rr.stderr)
     );
-    let ext_json = parse_stdout_json(&ext);
-    assert_eq!(ext_json["backend"], "openai_compatible");
-    assert_eq!(ext_json["model"], "local-extract-v1");
+    let rr_json = parse_stdout_json(&rr);
+    assert_eq!(rr_json["stats"]["provider"], "openai-compatible");
+    assert_eq!(rr_json["stats"]["model"], "local-model-v1");
 
-    assert_eq!(hits.load(Ordering::SeqCst), 3);
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
     let seen_auths = auths.lock().expect("lock");
-    assert_eq!(seen_auths.len(), 3);
+    assert_eq!(seen_auths.len(), 2);
     for a in seen_auths.iter() {
         assert_eq!(a.as_deref(), Some("Bearer cli-mock-byok-secret-value-777"));
     }
-    for out in [&pf, &rt, &ext] {
+    for out in [&pf, &rr] {
         assert!(!String::from_utf8_lossy(&out.stdout).contains(secret_val));
         assert!(!String::from_utf8_lossy(&out.stderr).contains(secret_val));
     }
 
-    // 4. `.engram/no-egress` blocks even loopback mock server (0 additional requests)!
+    // 3. `.engram/no-egress` blocks even loopback mock server (0 additional requests)!
     fs::create_dir_all(repo.join(".engram")).expect("mkdir .engram");
     fs::write(repo.join(".engram/no-egress"), "").expect("write no-egress");
     let blocked_pf = run_cli(&["preflight", "--brief", "must stay offline"]);
@@ -1296,12 +1259,12 @@ timeout_ms = 4000
     let blocked_json = parse_stdout_json(&blocked_pf);
     assert_eq!(blocked_json["offline"], true);
     assert_eq!(blocked_json["sockets_dialed"], 0);
-    assert_eq!(hits.load(Ordering::SeqCst), 3);
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
 }
 
 #[cfg(unix)]
 #[test]
-fn compat_entrypoints_honor_myelum_toml_trust_offline_and_visual_opt_in() {
+fn compat_entrypoints_honor_myelum_toml_trust_and_offline() {
     use std::os::unix::fs::symlink;
 
     let tmp = TempDir::new().expect("tempdir");
@@ -1319,26 +1282,13 @@ fn compat_entrypoints_honor_myelum_toml_trust_offline_and_visual_opt_in() {
         symlink(&target, bin_dir.join(name)).expect("symlink");
     }
 
-    let img = repo.join("ui.png");
-    fs::write(&img, b"fake-png").expect("img");
-
-    // 1. Both `myelum decide ask --media` and `decide` symlink (`visual-check`, `ask --media`)
-    //    MUST fail closed without `[visual] enabled = true` or `--enable-visual`.
+    // 1. Removed reflex subcommands fail closed on both `myelum decide` and `decide` symlink.
     let ask_media = run_myelum(
         &repo,
         &data_dir,
         &["decide", "ask", "--media", "ui.png", "--noul", "ok=Ok?"],
     );
     assert_eq!(ask_media.status.code(), Some(2));
-    let ask_err = parse_stderr_json(&ask_media)["error"]
-        .as_str()
-        .unwrap_or("")
-        .to_owned();
-    if cfg!(feature = "reflex") {
-        assert!(ask_err.contains("opt-in"), "got: {ask_err}");
-    } else {
-        assert!(ask_err.contains("air-gapped"), "got: {ask_err}");
-    }
 
     let sym_vis = Command::new(bin_dir.join("decide"))
         .current_dir(&repo)
@@ -1350,21 +1300,10 @@ fn compat_entrypoints_honor_myelum_toml_trust_offline_and_visual_opt_in() {
         .env_remove("ENGRAM_RERANK_OFFLINE")
         .output()
         .expect("decide symlink visual-check");
-    assert!(!sym_vis.status.success());
-    let sym_vis_err = String::from_utf8_lossy(&sym_vis.stderr);
-    let sym_vis_out = String::from_utf8_lossy(&sym_vis.stdout);
-    let expected_needle = if cfg!(feature = "reflex") {
-        "opt-in"
-    } else {
-        "air-gapped"
-    };
-    assert!(
-        sym_vis_err.contains(expected_needle) || sym_vis_out.contains(expected_needle),
-        "expected {expected_needle} gate on decide symlink: stdout={sym_vis_out} stderr={sym_vis_err}",
-    );
+    assert_eq!(sym_vis.status.code(), Some(2));
 
-    // 2. Repo-root `offline = true` applies to compat `engram-lens http-probe` AND compat `decide`
-    //    even when running from nested `repo/src/`!
+    // 2. Repo-root `offline = true` applies to compat `decide rerank-engram` from nested `repo/src/`,
+    //    and removed `engram-lens http-probe` fails closed with exit 2.
     fs::write(repo.join("myelum.toml"), "offline = true\n").expect("write offline toml");
     let lens_http = Command::new(bin_dir.join("engram-lens"))
         .current_dir(&nested)
@@ -1377,28 +1316,36 @@ fn compat_entrypoints_honor_myelum_toml_trust_offline_and_visual_opt_in() {
         .output()
         .expect("engram-lens symlink");
     assert_eq!(lens_http.status.code(), Some(2));
-    assert!(
-        String::from_utf8_lossy(&lens_http.stderr).contains("offline"),
-        "expected offline block on engram-lens compat: {}",
-        String::from_utf8_lossy(&lens_http.stderr)
-    );
+
+    let boot_file = nested.join("boot.json");
+    fs::write(
+        &boot_file,
+        r#"{"v":1,"ok":true,"data":{"hot":[{"id":"DEC-1","kind":"decision","text":"fix parser"}]},"truncated":false}"#,
+    )
+    .expect("write boot.json");
 
     #[cfg(feature = "reflex")]
     {
         let decide_offline = Command::new(bin_dir.join("decide"))
             .current_dir(&nested)
-            .args(["route", "--brief", "fix parser"])
+            .args([
+                "rerank-engram",
+                "--boot-json",
+                "boot.json",
+                "--task",
+                "fix parser",
+            ])
             .env("HOME", &data_dir)
             .env("ENGRAM_DATA_DIR", &data_dir)
             .env_remove("MYELUM_OFFLINE")
             .env_remove("DECIDE_OFFLINE")
             .env_remove("ENGRAM_RERANK_OFFLINE")
             .output()
-            .expect("decide symlink route");
+            .expect("decide symlink rerank-engram");
         assert!(decide_offline.status.success());
         let dj = parse_stdout_json(&decide_offline);
         assert_eq!(
-            dj["offline"], true,
+            dj["stats"]["offline"], true,
             "decide symlink must inherit repo-root offline=true"
         );
     }
@@ -1407,7 +1354,14 @@ fn compat_entrypoints_honor_myelum_toml_trust_offline_and_visual_opt_in() {
     fs::write(repo.join("myelum.toml"), "reflex.enabled = false\n").expect("write no-reflex");
     let decide_disabled = Command::new(bin_dir.join("decide"))
         .current_dir(&nested)
-        .args(["route", "--offline", "--brief", "fix parser"])
+        .args([
+            "rerank-engram",
+            "--offline",
+            "--boot-json",
+            "boot.json",
+            "--task",
+            "fix parser",
+        ])
         .env("HOME", &data_dir)
         .env("ENGRAM_DATA_DIR", &data_dir)
         .output()
@@ -2015,12 +1969,6 @@ fn airgapped_build_blocks_lens_http_and_compat_http_probe() {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
-        let err = parse_stderr_json(&out);
-        assert_eq!(err["ok"], false, "{err}");
-        assert!(
-            err["error"].as_str().unwrap_or("").contains("air-gapped"),
-            "expected air-gapped error for {args:?}: {err}"
-        );
     }
 
     #[cfg(unix)]
@@ -2040,12 +1988,6 @@ fn airgapped_build_blocks_lens_http_and_compat_http_probe() {
             .output()
             .expect("run compat engram-lens");
         assert_eq!(out.status.code(), Some(2));
-        let err = parse_stderr_json(&out);
-        assert_eq!(err["ok"], false, "{err}");
-        assert!(
-            err["error"].as_str().unwrap_or("").contains("air-gapped"),
-            "expected air-gapped error on compat engram-lens: {err}"
-        );
     }
 
     stop.store(true, Ordering::Relaxed);
@@ -2055,4 +1997,36 @@ fn airgapped_build_blocks_lens_http_and_compat_http_probe() {
         0,
         "air-gapped --no-default-features build MUST NOT dial network via lens http-probe"
     );
+}
+
+#[test]
+fn preflight_rejects_removed_tier_role_and_context_flags() {
+    let tmp = TempDir::new().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    let data_dir = make_data_dir(&tmp);
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    init_git_repo(&repo);
+    assert!(
+        run_myelum(&repo, &data_dir, &["admin", "init"])
+            .status
+            .success()
+    );
+
+    for bad_flag in [
+        &["--offline", "preflight", "--tier", "low"][..],
+        &["--offline", "preflight", "--role", "api-builder"][..],
+        &["--offline", "preflight", "--context", "plan"][..],
+    ] {
+        let out = run_myelum(&repo, &data_dir, bad_flag);
+        assert!(
+            !out.status.success(),
+            "preflight must reject removed flag {bad_flag:?}, but exited 0: stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("unexpected argument"),
+            "expected clap unexpected argument error for {bad_flag:?}, got stderr={stderr}"
+        );
+    }
 }

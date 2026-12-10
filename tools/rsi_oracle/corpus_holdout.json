@@ -1,0 +1,2292 @@
+{
+  "version": 1,
+  "split": "holdout",
+  "cases": [
+    {
+      "id": "engram_925b6eb7b90f",
+      "repo": "engram",
+      "commit_sha": "925b6eb7b90f44b5bd9c1b9a59d47bea4db95d55",
+      "parent_sha": "bacce8179874a62c5c314147546df3f8c25857d5",
+      "commit_ts": 1796098853,
+      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/engram_bacce8179874",
+      "seed_file": "src/store/mod.rs",
+      "target_files": [
+        "src/contract/mod.rs"
+      ],
+      "edited_symbols": [
+        "format_error_envelope",
+        "verify_private_path"
+      ],
+      "seed_edited_symbols": [
+        "verify_private_path"
+      ],
+      "target_edited_symbols": [
+        "format_error_envelope"
+      ],
+      "fault_probe": {
+        "error_symbols": [
+          "verify_private_path",
+          "format_error_envelope"
+        ],
+        "candidate_files": [
+          "tests/conformance_v16_rt6.rs",
+          "src/store/mod.rs",
+          "src/source/impact.rs",
+          "src/app/task.rs",
+          "src/contract/mod.rs",
+          "tests/conformance_v16_rt8.rs",
+          "src/contract/responses_v16.rs",
+          "src/core/task_brief.rs"
+        ],
+        "touched_test": true
+      },
+      "pack_distractor_callers": [
+        "src/source/impact.rs",
+        "tests/conformance_v16_rt8.rs",
+        "src/app/task.rs",
+        "src/contract/responses_v16.rs",
+        "src/core/task_brief.rs",
+        "tests/conformance_v16_rt6.rs",
+        "tests/conformance_v16_rt9b.rs",
+        "src/core/query.rs"
+      ]
+    },
+    {
+      "id": "engram_4306b987045a",
+      "repo": "engram",
+      "commit_sha": "4306b987045aa603536417c350b0722e0268d916",
+      "parent_sha": "af382504dd08e08330ac88a8d7beb6fd0a437ff3",
+      "commit_ts": 1796098909,
+      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/engram_af382504dd08",
+      "seed_file": "src/transport/cli_ticket.rs",
+      "target_files": [
+        "src/transport/cli_values.rs"
+      ],
+      "edited_symbols": [
+        "CliHandoffSaveArgs",
+        "TicketRead",
+        "commit_with_retry",
+        "into_op"
+      ],
+      "seed_edited_symbols": [
+        "TicketRead",
+        "commit_with_retry",
+        "into_op"
+      ],
+      "target_edited_symbols": [
+        "CliHandoffSaveArgs"
+      ],
+      "fault_probe": {
+        "error_symbols": [
+          "message",
+          "commit",
+          "CliHandoffSaveArgs"
+        ],
+        "candidate_files": [
+          "src/core/query.rs",
+          "src/source/recall.rs",
+          "tests/conformance_v16_fr2a.rs",
+          "src/store/mod.rs",
+          "src/contract/mod.rs",
+          "src/source/recall_pack.rs",
+          "src/transport/cli_values.rs",
+          "src/transport/cli_ticket.rs"
+        ],
+        "touched_test": true
+      },
+      "pack_distractor_callers": [
+        "src/core/query.rs",
+        "src/source/recall.rs",
+        "src/source/recall_pack.rs",
+        "tests/conformance_v16_fr2a.rs",
+        "src/contract/mod.rs",
+        "src/store/mod.rs",
+        "tests/conformance_v16_gm8.rs",
+        "src/source/impact.rs"
+      ]
+    },
+    {
+      "id": "engram_af382504dd08",
+      "repo": "engram",
+      "commit_sha": "af382504dd08e08330ac88a8d7beb6fd0a437ff3",
+      "parent_sha": "925b6eb7b90f44b5bd9c1b9a59d47bea4db95d55",
+      "commit_ts": 1796098909,
+      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/engram_925b6eb7b90f",
+      "seed_file": "src/core/query.rs",
+      "target_files": [
+        "src/source/recall.rs",
+        "src/source/recall_pack.rs"
+      ],
+      "edited_symbols": [
+        "relaxed_terms",
+        "verify_recall_candidates"
+      ],
+      "seed_edited_symbols": [
+        "relaxed_terms"
+      ],
+      "target_edited_symbols": [
+        "verify_recall_candidates"
+      ],
+      "fault_probe": {
+        "error_symbols": [
+          "recall",
+          "relaxed_terms"
+        ],
+        "candidate_files": [
+          "src/source/recall_pack.rs",
+          "tests/conformance_v16_gm8.rs",
+          "src/app/task.rs",
+          "tests/conformance_v16_rt8.rs",
+          "src/contract/mod.rs",
+          "src/store/mod.rs",
+          "src/source/impact.rs",
+          "src/source/recall.rs",
+          "src/core/query.rs"
+        ],
+        "touched_test": true
+      },
+      "pack_distractor_callers": [
+        "src/contract/mod.rs",
+        "src/store/mod.rs",
+        "tests/conformance_v16_gm8.rs",
+        "src/source/impact.rs",
+        "tests/conformance_v16_rt8.rs",
+        "src/app/task.rs",
+        "src/contract/responses_v16.rs",
+        "src/core/task_brief.rs"
+      ]
+    },
+    {
+      "id": "engram_bdf70cafd1ae",
+      "repo": "engram",
+      "commit_sha": "bdf70cafd1ae21604c921833f8802b1a944656d7",
+      "parent_sha": "4306b987045aa603536417c350b0722e0268d916",
+      "commit_ts": 1796099228,
+      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/engram_4306b987045a",
+      "seed_file": "src/store/cache_open.rs",
+      "target_files": [
+        "src/store/cache_ops.rs",
+        "src/store/ledger_check.rs",
+        "src/store/ledger_init.rs",
+        "src/store/ledger_tx.rs",
+        "src/store/mod.rs"
+      ],
+      "edited_symbols": [
+        "enforce_storage_cap",
+        "is_missing_sidecar_block",
+        "publish_batch_refs",
+        "rebuild_quiesced_inner",
+        "resolve_data_dir",
+        "sidecar_path",
+        "status",
+        "verify_db_and_sidecars"
+      ],
+      "seed_edited_symbols": [
+        "is_missing_sidecar_block",
+        "rebuild_quiesced_inner"
+      ],
+      "target_edited_symbols": [
+        "enforce_storage_cap",
+        "publish_batch_refs",
+        "resolve_data_dir",
+        "sidecar_path",
+        "status",
+        "verify_db_and_sidecars"
+      ],
+      "fault_probe": {
+        "error_symbols": [
+          "sidecar",
+          "status",
+          "enforce_storage_cap",
+          "resolve_data_dir"
+        ],
+        "candidate_files": [
+          "tests/conformance_v16_gm7.rs",
+          "src/core/query.rs",
+          "src/store/mod.rs",
+          "src/store/ledger_init.rs",
+          "src/store/ledger_tx.rs",
+          "src/transport/cli_values.rs",
+          "src/store/cache_ops.rs",
+          "src/store/ledger_check.rs",
+          "src/source/recall.rs",
+          "src/transport/cli_ticket.rs",
+          "src/store/cache_open.rs",
+          "tests/conformance_v16_gm6.rs"
+        ],
+        "touched_test": true
+      },
+      "pack_distractor_callers": [
+        "src/transport/cli_ticket.rs",
+        "src/transport/cli_values.rs",
+        "tests/conformance_v16_gm6.rs",
+        "tests/conformance_v16_gm7.rs",
+        "src/core/query.rs",
+        "src/source/recall.rs",
+        "src/source/recall_pack.rs",
+        "tests/conformance_v16_fr2a.rs"
+      ]
+    },
+    {
+      "id": "engram_3484de1f14eb",
+      "repo": "engram",
+      "commit_sha": "3484de1f14eb8c7faf23341b4193ec4a725cebf9",
+      "parent_sha": "3a78e6e5d54d74b9672e93ef7e2507c4d9ca796e",
+      "commit_ts": 1796099290,
+      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/engram_3a78e6e5d54d",
+      "seed_file": "src/core/task_brief.rs",
+      "target_files": [
+        "src/app/task.rs",
+        "src/contract/responses_v16.rs"
+      ],
+      "edited_symbols": [
+        "TaskBriefData",
+        "an_incomplete_read_marks_the_page_truncated",
+        "budget_drops_bodies_then_graphs_then_memories_then_symbols",
+        "markdown",
+        "pack_task_brief",
+        "task_brief_op",
+        "task_memories"
+      ],
+      "seed_edited_symbols": [
+        "an_incomplete_read_marks_the_page_truncated",
+        "budget_drops_bodies_then_graphs_then_memories_then_symbols",
+        "markdown",
+        "pack_task_brief"
+      ],
+      "target_edited_symbols": [
+        "TaskBriefData",
+        "task_brief_op",
+        "task_memories"
+      ],
+      "fault_probe": {
+        "error_symbols": [
+          "brief",
+          "memory",
+          "rows",
+          "text"
+        ],
+        "candidate_files": [
+          "src/core/task_brief.rs",
+          "src/store/cache_ops.rs",
+          "src/store/cache_open.rs",
+          "src/contract/responses_v16.rs",
+          "src/store/ledger_init.rs",
+          "tests/conformance_v16_gm7.rs",
+          "src/app/task.rs",
+          "src/transport/cli_ticket.rs",
+          "src/store/ledger_check.rs"
+        ],
+        "touched_test": true
+      },
+      "pack_distractor_callers": [
+        "src/transport/cli_ticket.rs",
+        "tests/conformance_v16_gm7.rs",
+        "src/store/cache_open.rs",
+        "src/store/cache_ops.rs",
+        "src/store/ledger_check.rs",
+        "src/store/ledger_init.rs",
+        "src/store/ledger_tx.rs",
+        "src/store/mod.rs"
+      ]
+    },
+    {
+      "id": "engram_fc31ffcbe943",
+      "repo": "engram",
+      "commit_sha": "fc31ffcbe9430ffc11f52afd46617c09f60a9a1c",
+      "parent_sha": "3484de1f14eb8c7faf23341b4193ec4a725cebf9",
+      "commit_ts": 1796100323,
+      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/engram_3484de1f14eb",
+      "seed_file": "src/transport/cli_handoff.rs",
+      "target_files": [
+        "src/app/handoff_ops.rs",
+        "src/source/recall_pack.rs",
+        "src/store/handoff_v16.rs",
+        "src/store/ledger_init.rs"
+      ],
+      "edited_symbols": [
+        "build_auto_args",
+        "handoff_resolve",
+        "init_or_register_root",
+        "retry_zero_hit",
+        "run_auto_save"
+      ],
+      "seed_edited_symbols": [
+        "build_auto_args",
+        "run_auto_save"
+      ],
+      "target_edited_symbols": [
+        "handoff_resolve",
+        "init_or_register_root",
+        "retry_zero_hit"
+      ],
+      "fault_probe": {
+        "error_symbols": [
+          "init_or_register_root",
+          "handoff_resolve",
+          "retry_zero_hit"
+        ],
+        "candidate_files": [
+          "src/app/handoff_ops.rs",
+          "src/source/recall_pack.rs",
+          "src/store/handoff_v16.rs",
+          "src/transport/cli_handoff.rs",
+          "src/contract/responses_v16.rs",
+          "src/app/task.rs",
+          "tests/conformance_v16_rt8.rs",
+          "src/store/ledger_init.rs",
+          "src/core/task_brief.rs",
+          "tests/conformance_v16_rt6.rs",
+          "tests/conformance_v16_rt9b.rs"
+        ],
+        "touched_test": true
+      },
+      "pack_distractor_callers": [
+        "src/app/task.rs",
+        "src/contract/responses_v16.rs",
+        "src/core/task_brief.rs",
+        "tests/conformance_v16_rt6.rs",
+        "tests/conformance_v16_rt8.rs",
+        "tests/conformance_v16_rt9b.rs",
+        "src/transport/cli_ticket.rs",
+        "tests/conformance_v16_gm7.rs"
+      ]
+    },
+    {
+      "id": "engram_e4a1e999c4f3",
+      "repo": "engram",
+      "commit_sha": "e4a1e999c4f30ad844a5db5440b1e400b76785b6",
+      "parent_sha": "fc31ffcbe9430ffc11f52afd46617c09f60a9a1c",
+      "commit_ts": 1796100488,
+      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/engram_fc31ffcbe943",
+      "seed_file": "src/source/dirty.rs",
+      "target_files": [
+        "src/source/mod.rs"
+      ],
+      "edited_symbols": [
+        "ProbeBudget",
+        "behind_link",
+        "charge",
+        "dirty_state_within",
+        "expired",
+        "head_tree_map",
+        "push_subtree",
+        "staged_deletions",
+        "stat_unchanged",
+        "tracked_changes",
+        "working_differs"
+      ],
+      "seed_edited_symbols": [
+        "ProbeBudget",
+        "behind_link",
+        "charge",
+        "dirty_state_within",
+        "expired",
+        "head_tree_map",
+        "push_subtree",
+        "staged_deletions",
+        "stat_unchanged",
+        "tracked_changes",
+        "working_differs"
+      ],
+      "target_edited_symbols": [],
+      "fault_probe": {
+        "error_symbols": [
+          "state",
+          "ProbeBudget",
+          "is_clean",
+          "DirtyState"
+        ],
+        "candidate_files": [
+          "src/source/mod.rs",
+          "src/store/ledger_init.rs",
+          "src/source/dirty.rs",
+          "tests/conformance_v16_fx8.rs",
+          "src/source/recall_pack.rs",
+          "src/store/handoff_v16.rs",
+          "src/transport/cli_handoff.rs",
+          "src/app/handoff_ops.rs"
+        ],
+        "touched_test": true
+      },
+      "pack_distractor_callers": [
+        "src/app/handoff_ops.rs",
+        "src/source/recall_pack.rs",
+        "src/store/handoff_v16.rs",
+        "src/store/ledger_init.rs",
+        "src/transport/cli_handoff.rs",
+        "tests/conformance_v16_fx8.rs",
+        "src/app/task.rs",
+        "src/contract/responses_v16.rs"
+      ]
+    },
+    {
+      "id": "engram_d0d95ab3049f",
+      "repo": "engram",
+      "commit_sha": "d0d95ab3049f48c2b6e42d969d5f0c4b14fb09b5",
+      "parent_sha": "eb83f70238b272ddfcd75dce358611f2144a9b8b",
+      "commit_ts": 1796100898,
+      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/engram_eb83f70238b2",
+      "seed_file": "src/store/ledger_resume.rs",
+      "target_files": [
+        "src/core/brief.rs",
+        "src/core/mod.rs",
+        "src/core/task_brief.rs"
+      ],
+      "edited_symbols": [
+        "push_handoff",
+        "push_memory",
+        "push_quirks",
+        "render_brief_markdown"
+      ],
+      "seed_edited_symbols": [],
+      "target_edited_symbols": [
+        "push_handoff",
+        "push_memory",
+        "push_quirks",
+        "render_brief_markdown"
+      ],
+      "fault_probe": {
+        "error_symbols": [
+          "text",
+          "memory",
+          "brief",
+          "resume"
+        ],
+        "candidate_files": [
+          "tests/conformance_v14_brief.rs",
+          "src/core/task_brief.rs",
+          "tests/conformance_v16_op1.rs",
+          "tests/conformance_v13_resume.rs",
+          "tests/conformance_v16_fd6.rs",
+          "src/core/brief.rs",
+          "src/core/mod.rs",
+          "tests/conformance_source_l2.rs",
+          "src/store/ledger_resume.rs",
+          "tests/conformance_v16_fr1.rs"
+        ],
+        "touched_test": true
+      },
+      "pack_distractor_callers": [
+        "tests/conformance_source_l2.rs",
+        "tests/conformance_v13_resume.rs",
+        "tests/conformance_v14_brief.rs",
+        "tests/conformance_v16_fd6.rs",
+        "tests/conformance_v16_fr1.rs",
+        "tests/conformance_v16_op1.rs",
+        "tests/conformance_v16_op4.rs",
+        "tests/conformance_v16_rt7_confine.rs"
+      ]
+    },
+    {
+      "id": "engram_7c1aae736c3a",
+      "repo": "engram",
+      "commit_sha": "7c1aae736c3afe70ca639b68272808ba6359272b",
+      "parent_sha": "64b5c21d1ef7f6897b4726e0571fc1e6ff07ff7a",
+      "commit_ts": 1796101196,
+      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/engram_64b5c21d1ef7",
+      "seed_file": "src/source/dirty_check.rs",
+      "target_files": [
+        "src/source/recall_pack.rs"
+      ],
+      "edited_symbols": [
+        "Barrier",
+        "Barriers",
+        "HeadTree",
+        "above",
+        "classify",
+        "head_tree",
+        "recall_page",
+        "retry_zero_hit",
+        "stat"
+      ],
+      "seed_edited_symbols": [
+        "Barrier",
+        "Barriers",
+        "HeadTree",
+        "above",
+        "classify",
+        "head_tree",
+        "stat"
+      ],
+      "target_edited_symbols": [
+        "recall_page",
+        "retry_zero_hit"
+      ],
+      "fault_probe": {
+        "error_symbols": [
+          "stat",
+          "above",
+          "classify",
+          "recall_page"
+        ],
+        "candidate_files": [
+          "src/core/task_brief.rs",
+          "src/core/mod.rs",
+          "src/source/recall_pack.rs",
+          "tests/conformance_v16_fx9.rs",
+          "src/core/markdown.rs",
+          "src/source/dirty_check.rs",
+          "src/core/brief.rs",
+          "src/store/ledger_resume.rs"
+        ],
+        "touched_test": true
+      },
+      "pack_distractor_callers": [
+        "src/core/brief.rs",
+        "src/core/markdown.rs",
+        "src/core/mod.rs",
+        "src/core/task_brief.rs",
+        "src/store/ledger_resume.rs",
+        "tests/conformance_v16_fx9.rs",
+        "tests/conformance_source_l2.rs",
+        "tests/conformance_v13_resume.rs"
+      ]
+    },
+    {
+      "id": "engram_d83f8d8d10b3",
+      "repo": "engram",
+      "commit_sha": "d83f8d8d10b385767e9125feedc251f51851760c",
+      "parent_sha": "6add95844be830187a26626e845f8d1edd579057",
+      "commit_ts": 1796108526,
+      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/engram_6add95844be8",
+      "seed_file": "src/source/discovery.rs",
+      "target_files": [
+        "src/source/mod.rs",
+        "src/source/recall.rs",
+        "src/source/recall_pack.rs",
+        "src/store/cache.rs",
+        "src/store/cache_open.rs",
+        "src/store/cache_ops.rs"
+      ],
+      "edited_symbols": [
+        "DiscoveryState",
+        "FencedBatch",
+        "PublishFileInput",
+        "RefreshOutcome",
+        "RefreshTarget",
+        "build_cached_rows",
+        "create_cache_db",
+        "drop_warm_cache",
+        "is_cached_row_unchanged",
+        "open_existing",
+        "outline",
+        "pack_relaxed_page",
+        "publish_verified_read",
+        "recall",
+        "recall_single_path",
+        "refresh_single_file",
+        "restamp_indexed_at_fenced",
+        "restamp_racy_row",
+        "retry_unfinished_page",
+        "run_bounded_discovery",
+        "update_discovery_watermark",
+        "visit_discovery_candidate"
+      ],
+      "seed_edited_symbols": [
+        "DiscoveryState",
+        "PublishFileInput",
+        "RefreshOutcome",
+        "RefreshTarget",
+        "build_cached_rows",
+        "is_cached_row_unchanged",
+        "publish_verified_read",
+        "refresh_single_file",
+        "restamp_racy_row",
+        "run_bounded_discovery",
+        "visit_discovery_candidate"
+      ],
+      "target_edited_symbols": [
+        "FencedBatch",
+        "create_cache_db",
+        "drop_warm_cache",
+        "open_existing",
+        "outline",
+        "pack_relaxed_page",
+        "recall",
+        "recall_single_path",
+        "restamp_indexed_at_fenced",
+        "retry_unfinished_page",
+        "update_discovery_watermark"
+      ],
+      "fault_probe": {
+        "error_symbols": [
+          "recall",
+          "CacheOpenResult",
+          "WorktreeCache",
+          "get_file"
+        ],
+        "candidate_files": [
+          "tests/conformance_v16_fx6.rs",
+          "tests/conformance_v16_fx9.rs",
+          "src/source/recall.rs",
+          "src/source/recall_pack.rs",
+          "src/store/cache_open.rs",
+          "tests/conformance_v16_fx8.rs",
+          "src/core/task_brief.rs",
+          "src/source/mod.rs",
+          "src/source/dirty_check.rs",
+          "src/store/cache_ops.rs",
+          "src/core/brief.rs",
+          "src/store/cache.rs",
+          "src/source/discovery.rs"
+        ],
+        "touched_test": true
+      },
+      "pack_distractor_callers": [
+        "src/core/task_brief.rs",
+        "tests/conformance_v16_fx9.rs",
+        "src/source/dirty_check.rs",
+        "tests/conformance_v16_fx6.rs",
+        "tests/conformance_v16_fx8.rs",
+        "src/core/brief.rs",
+        "src/core/markdown.rs",
+        "src/core/mod.rs"
+      ]
+    },
+    {
+      "id": "engram_3468362149cb",
+      "repo": "engram",
+      "commit_sha": "3468362149cb32ca4fcc5d42c722abe653892966",
+      "parent_sha": "b69e33f67ca5ad0433817a1b3ab4b09a644fe259",
+      "commit_ts": 1796133252,
+      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/engram_b69e33f67ca5",
+      "seed_file": "src/core/activity.rs",
+      "target_files": [
+        "src/app/mod.rs",
+        "src/contract/requests.rs",
+        "src/contract/types.rs",
+        "src/contract/validate_ops.rs",
+        "src/store/activity_store.rs",
+        "src/transport/cli.rs",
+        "src/transport/cli_args.rs",
+        "src/transport/cli_map.rs",
+        "src/transport/mcp_schemas.rs"
+      ],
+      "edited_symbols": [
+        "ClaimArgs",
+        "Command",
+        "HeartbeatArgs",
+        "claim",
+        "compute_status_health",
+        "evaluate_heartbeat",
+        "expiry_beats_heartbeat_replay_and_clock_skew_freezes_takeover",
+        "heartbeat",
+        "map_history_and_lease_cmd",
+        "map_release_and_inspect_cmd",
+        "run_v1_request_command",
+        "skipped_beat_names_current_seq_and_allowed_targets",
+        "skipped_beat_rejected_and_model_change_flagged",
+        "validate_claim",
+        "validate_heartbeat",
+        "write_tool_specs"
+      ],
+      "seed_edited_symbols": [
+        "compute_status_health",
+        "evaluate_heartbeat",
+        "expiry_beats_heartbeat_replay_and_clock_skew_freezes_takeover",
+        "skipped_beat_names_current_seq_and_allowed_targets",
+        "skipped_beat_rejected_and_model_change_flagged"
+      ],
+      "target_edited_symbols": [
+        "ClaimArgs",
+        "Command",
+        "HeartbeatArgs",
+        "claim",
+        "heartbeat",
+        "map_history_and_lease_cmd",
+        "map_release_and_inspect_cmd",
+        "run_v1_request_command",
+        "validate_claim",
+        "validate_heartbeat",
+        "write_tool_specs"
+      ],
+      "fault_probe": {
+        "error_symbols": [
+          "run",
+          "claim",
+          "heartbeat",
+          "as_str"
+        ],
+        "candidate_files": [
+          "src/contract/validate_ops.rs",
+          "src/source/recall_pack.rs",
+          "src/source/graph.rs",
+          "src/store/ledger_check.rs",
+          "src/store/ledger_resume.rs",
+          "src/transport/cli_map.rs",
+          "src/contract/requests.rs",
+          "src/transport/mcp_schemas.rs",
+          "src/core/activity.rs",
+          "src/store/activity_store.rs",
+          "src/transport/cli_args.rs",
+          "src/app/task.rs",
+          "src/transport/cli.rs",
+          "src/contract/validate.rs",
+          "src/contract/types.rs",
+          "src/app/mod.rs"
+        ],
+        "touched_test": true
+      },
+      "pack_distractor_callers": [
+        "src/app/task.rs",
+        "src/contract/validate.rs",
+        "src/source/graph.rs",
+        "src/source/recall_pack.rs",
+        "src/store/ledger_check.rs",
+        "src/store/ledger_resume.rs",
+        "src/transport/cli_hints.rs",
+        "src/transport/cli_ops.rs"
+      ]
+    },
+    {
+      "id": "myelum_10425852ab53",
+      "repo": "myelum",
+      "commit_sha": "10425852ab53cf2bad397351e31f7e091ef6e6c3",
+      "parent_sha": "969a74c3cfab0fca58f3e4e6e0dc6184ac72bf6a",
+      "commit_ts": 1796663527,
+      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/myelum_969a74c3cfab",
+      "seed_file": "crates/myelum-memory/src/app/impact.rs",
+      "target_files": [
+        "crates/myelum-core/src/secrets.rs"
+      ],
+      "edited_symbols": [
+        "blocks_pem_prefixes_uris_and_assignments",
+        "detect_secret",
+        "impact_blast_shares_single_deadline_across_cache_and_multiple_symbol_predicates",
+        "is_likely_secret_literal",
+        "open_strict_read_only",
+        "open_strict_read_only_gated",
+        "open_strict_with"
+      ],
+      "seed_edited_symbols": [
+        "impact_blast_shares_single_deadline_across_cache_and_multiple_symbol_predicates",
+        "open_strict_read_only",
+        "open_strict_read_only_gated",
+        "open_strict_with"
+      ],
+      "target_edited_symbols": [
+        "blocks_pem_prefixes_uris_and_assignments",
+        "detect_secret",
+        "is_likely_secret_literal"
+      ],
+      "fault_probe": {
+        "error_symbols": [
+          "detect_secret",
+          "open_strict_read_only",
+          "open_strict_read_only_gated"
+        ],
+        "candidate_files": [
+          "crates/myelum-cli/src/context_hints.rs",
+          "crates/myelum-cli/src/context_build.rs",
+          "crates/myelum-core/src/secrets.rs",
+          "crates/myelum-memory/src/app/impact.rs",
+          "crates/myelum-cli/tests/context_and_preflight.rs",
+          "crates/myelum-cli/src/preflight.rs",
+          "crates/myelum-cli/src/context.rs",
+          "crates/myelum-lens/src/pack/since.rs"
+        ],
+        "touched_test": false
+      },
+      "pack_distractor_callers": [
+        "crates/myelum-cli/src/context.rs",
+        "crates/myelum-cli/src/context_build.rs",
+        "crates/myelum-cli/src/context_hints.rs",
+        "crates/myelum-cli/src/preflight.rs",
+        "crates/myelum-cli/tests/context_and_preflight.rs",
+        "crates/myelum-lens/src/pack/since.rs",
+        "crates/myelum-cli/src/context_pack.rs",
+        "crates/myelum-cli/src/dispatch.rs"
+      ]
+    },
+    {
+      "id": "myelum_8a8d67809ed9",
+      "repo": "myelum",
+      "commit_sha": "8a8d67809ed98a8df47f6926156108ab4795b9e1",
+      "parent_sha": "e92968cef3bd191c5b9611c5b35d6eeac6702581",
+      "commit_ts": 1796706666,
+      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/myelum_e92968cef3bd",
+      "seed_file": "crates/myelum-lens/src/pack/block.rs",
+      "target_files": [
+        "crates/myelum-lens/src/pack/clip.rs",
+        "crates/myelum-lens/src/pack/fold_js.rs",
+        "crates/myelum-lens/src/pack/fold_py.rs",
+        "crates/myelum-lens/src/pack/fold_rust.rs"
+      ],
+      "edited_symbols": [
+        "Gutter",
+        "after_header",
+        "append_children",
+        "clip_block",
+        "composed_children_keep_their_numbers_at_their_new_offsets",
+        "fold_class",
+        "fold_container",
+        "number",
+        "push",
+        "without_header_tails"
+      ],
+      "seed_edited_symbols": [
+        "Gutter",
+        "after_header",
+        "append_children",
+        "composed_children_keep_their_numbers_at_their_new_offsets",
+        "number",
+        "push"
+      ],
+      "target_edited_symbols": [
+        "clip_block",
+        "fold_class",
+        "fold_container",
+        "without_header_tails"
+      ],
+      "fault_probe": {
+        "error_symbols": [
+          "target",
+          "marker",
+          "join",
+          "push"
+        ],
+        "candidate_files": [
+          "crates/myelum-lens/src/pack/fold.rs",
+          "crates/myelum-lens/src/pack/clip.rs",
+          "crates/myelum-lens/src/pack/elide.rs",
+          "crates/myelum-lens/src/pack/omit.rs",
+          "crates/myelum-lens/src/pack/fold_js.rs",
+          "crates/myelum-lens/src/pack/fold_py.rs",
+          "crates/myelum-lens/src/pack/block.rs",
+          "crates/myelum-lens/src/pack/fold_rust.rs",
+          "crates/myelum-lens/src/pack/hint.rs",
+          "crates/myelum-lens/src/pack/window.rs",
+          "crates/myelum-lens/src/pack/ladder.rs"
+        ],
+        "touched_test": true
+      },
+      "pack_distractor_callers": [
+        "crates/myelum-lens/src/pack/elide.rs",
+        "crates/myelum-lens/src/pack/fold.rs",
+        "crates/myelum-lens/src/pack/hint.rs",
+        "crates/myelum-lens/src/pack/ladder.rs",
+        "crates/myelum-lens/src/pack/omit.rs",
+        "crates/myelum-lens/src/pack/window.rs",
+        "crates/myelum-lens/tests/pack_line_numbers.rs",
+        "crates/myelum-cli/src/context.rs"
+      ]
+    },
+    {
+      "id": "myelum_a5778b2d5d87",
+      "repo": "myelum",
+      "commit_sha": "a5778b2d5d87e2028fb67fa674f48df89d7a80c5",
+      "parent_sha": "b537e39b3a8bdba1eca9dd0e7bc47e4f3b4674b1",
+      "commit_ts": 1796834506,
+      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/myelum_b537e39b3a8b",
+      "seed_file": "crates/myelum-memory/src/source/indexing.rs",
+      "target_files": [
+        "crates/myelum-memory/src/source/discovery.rs",
+        "crates/myelum-memory/src/source/parser.rs",
+        "crates/myelum-memory/src/source/paths.rs",
+        "crates/myelum-memory/src/source/policy.rs",
+        "crates/myelum-memory/src/source/walk.rs",
+        "crates/myelum-memory/src/store/cache.rs"
+      ],
+      "edited_symbols": [
+        "build_pruned_walker",
+        "extract_symbols_with_deadline",
+        "get_file",
+        "index_all_sweep",
+        "index_batch",
+        "is_excluded_relative_path",
+        "load_optional_gitignore",
+        "prepare_batch_item",
+        "probe_dir_gitignore",
+        "probe_dirty_size",
+        "push_children_rev",
+        "read_nofollow_text",
+        "repo_ignore_cache_rejects_traversal_and_never_caches_not_found",
+        "scan_walked_files",
+        "visit_discovery_candidate",
+        "walk_iterative"
+      ],
+      "seed_edited_symbols": [
+        "index_all_sweep",
+        "index_batch",
+        "prepare_batch_item"
+      ],
+      "target_edited_symbols": [
+        "build_pruned_walker",
+        "extract_symbols_with_deadline",
+        "get_file",
+        "is_excluded_relative_path",
+        "load_optional_gitignore",
+        "probe_dir_gitignore",
+        "probe_dirty_size",
+        "push_children_rev",
+        "read_nofollow_text",
+        "repo_ignore_cache_rejects_traversal_and_never_caches_not_found",
+        "scan_walked_files",
+        "visit_discovery_candidate",
+        "walk_iterative"
+      ],
+      "fault_probe": {
+        "error_symbols": [
+          "is_excluded_relative_path",
+          "path",
+          "snapshot",
+          "get_file"
+        ],
+        "candidate_files": [
+          "crates/myelum-memory/src/store/cache.rs",
+          "crates/myelum-memory/src/core/ledger.rs",
+          "crates/myelum-memory/src/source/walk.rs",
+          "crates/myelum-memory/src/contract/json.rs",
+          "crates/myelum-memory/src/contract/responses.rs",
+          "crates/myelum-memory/src/core/boot.rs",
+          "crates/myelum-memory/src/source/indexing.rs",
+          "crates/myelum-memory/src/source/discovery.rs",
+          "crates/myelum-memory/src/source/parser.rs",
+          "crates/myelum-memory/src/source/policy.rs",
+          "crates/myelum-memory/src/core/heat.rs",
+          "crates/myelum-memory/src/core/boot_pack.rs",
+          "crates/myelum-memory/src/source/paths.rs"
+        ],
+        "touched_test": true
+      },
+      "pack_distractor_callers": [
+        "crates/myelum-memory/src/contract/json.rs",
+        "crates/myelum-memory/src/contract/responses.rs",
+        "crates/myelum-memory/src/core/boot.rs",
+        "crates/myelum-memory/src/core/boot_pack.rs",
+        "crates/myelum-memory/src/core/heat.rs",
+        "crates/myelum-memory/src/core/ledger.rs",
+        "crates/myelum-memory/src/core/ledger_request.rs",
+        "crates/myelum-memory/src/store/handoff_select.rs"
+      ]
+    },
+    {
+      "id": "myelum_9a4ad9234dd8",
+      "repo": "myelum",
+      "commit_sha": "9a4ad9234dd87fd21993caf8c839296822c65822",
+      "parent_sha": "a5778b2d5d87e2028fb67fa674f48df89d7a80c5",
+      "commit_ts": 1796834863,
+      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/myelum_a5778b2d5d87",
+      "seed_file": "crates/myelum-reflex/src/egress.rs",
+      "target_files": [
+        "crates/myelum-reflex/src/client_http.rs",
+        "crates/myelum-reflex/src/envelope.rs",
+        "crates/myelum-reflex/src/extract_pr_offline.rs",
+        "crates/myelum-reflex/src/rerank.rs",
+        "crates/myelum-reflex/src/route.rs",
+        "crates/myelum-reflex/src/rust_diff_lexer.rs",
+        "crates/myelum-reflex/src/rust_diff_tokens.rs",
+        "crates/myelum-reflex/src/rust_foreign_items.rs"
+      ],
+      "edited_symbols": [
+        "PrevToken",
+        "RustDiffLexer",
+        "build",
+        "handle_ident",
+        "handle_open_brace",
+        "has_protected_footer_tag",
+        "hunk_mentions_unsafe_or_ffi",
+        "is_value_introducer_byte",
+        "lex_line_with_flag",
+        "match_char_or_byte_literal",
+        "parse_diff_file_kind",
+        "parse_host_port",
+        "parse_http_url",
+        "parse_optional_port",
+        "parse_port_str",
+        "rerank_engram",
+        "resolve_validated_target_url",
+        "route_with_catalogs",
+        "scan_speculative_extern_block",
+        "select_and_pack_rerank",
+        "try_multi_byte_punct"
+      ],
+      "seed_edited_symbols": [
+        "parse_host_port",
+        "parse_http_url",
+        "parse_optional_port",
+        "parse_port_str"
+      ],
+      "target_edited_symbols": [
+        "PrevToken",
+        "RustDiffLexer",
+        "build",
+        "handle_ident",
+        "handle_open_brace",
+        "has_protected_footer_tag",
+        "hunk_mentions_unsafe_or_ffi",
+        "is_value_introducer_byte",
+        "lex_line_with_flag",
+        "match_char_or_byte_literal",
+        "parse_diff_file_kind",
+        "rerank_engram",
+        "resolve_validated_target_url",
+        "route_with_catalogs",
+        "scan_speculative_extern_block",
+        "select_and_pack_rerank",
+        "try_multi_byte_punct"
+      ],
+      "fault_probe": {
+        "error_symbols": [
+          "extract_pr_v1_offline",
+          "parse_http_url",
+          "is_protected_memory",
+          "rerank_engram"
+        ],
+        "candidate_files": [
+          "crates/myelum-reflex/src/extract_pr_offline.rs",
+          "crates/myelum-reflex/src/rust_foreign_items.rs",
+          "crates/myelum-reflex/src/client_http.rs",
+          "crates/myelum-memory/src/source/parser.rs",
+          "crates/myelum-reflex/src/envelope.rs",
+          "crates/myelum-memory/src/source/policy.rs",
+          "crates/myelum-memory/src/source/walk.rs",
+          "crates/myelum-memory/src/source/discovery.rs",
+          "crates/myelum-reflex/src/rerank.rs",
+          "crates/myelum-reflex/src/egress.rs",
+          "crates/myelum-memory/src/source/indexing.rs",
+          "crates/myelum-memory/src/source/paths.rs",
+          "crates/myelum-reflex/src/route.rs",
+          "crates/myelum-reflex/src/rust_diff_tokens.rs",
+          "crates/myelum-reflex/src/rust_diff_lexer.rs"
+        ],
+        "touched_test": true
+      },
+      "pack_distractor_callers": [
+        "crates/myelum-memory/src/source/discovery.rs",
+        "crates/myelum-memory/src/source/indexing.rs",
+        "crates/myelum-memory/src/source/parser.rs",
+        "crates/myelum-memory/src/source/paths.rs",
+        "crates/myelum-memory/src/source/policy.rs",
+        "crates/myelum-memory/src/source/walk.rs",
+        "crates/myelum-memory/src/store/cache.rs",
+        "crates/myelum-memory/tests/proptest_invariants.rs"
+      ]
+    },
+    {
+      "id": "myelum_bc41a289e8d6",
+      "repo": "myelum",
+      "commit_sha": "bc41a289e8d6148b9ff15edc0fca07a90f65ed0e",
+      "parent_sha": "9a4ad9234dd87fd21993caf8c839296822c65822",
+      "commit_ts": 1796835544,
+      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/myelum_9a4ad9234dd8",
+      "seed_file": "crates/myelum-cli/src/hook.rs",
+      "target_files": [
+        "crates/myelum-cli/src/context_build.rs",
+        "crates/myelum-cli/src/context_diag.rs",
+        "crates/myelum-cli/src/context_format.rs",
+        "crates/myelum-cli/src/context_impact.rs",
+        "crates/myelum-cli/src/context_ledger.rs",
+        "crates/myelum-cli/src/dispatch.rs",
+        "crates/myelum-cli/src/main.rs",
+        "crates/myelum-cli/src/preflight_reflex.rs"
+      ],
+      "edited_symbols": [
+        "HookInput",
+        "PipeScrubHome",
+        "RuntimeContext",
+        "all_failed_impact_degrades_to_compact_notes_instead_of_dropping_failed_warning",
+        "append_blast_item_lines",
+        "append_gate_lines",
+        "budgets_below_the_shortest_marker_are_rejected_and_markers_are_never_chopped",
+        "caller_ref",
+        "extract_blast_callers",
+        "first_line",
+        "is_preflight_offline",
+        "load_compat_context",
+        "maybe_run_hook_reflex",
+        "parse_hook_input",
+        "pipe_scrub_home",
+        "resolve_preflight_target",
+        "run",
+        "run_hook_preflight",
+        "run_lens_compat",
+        "run_lens_subcommand",
+        "run_reflex_stage",
+        "safe_diag_path",
+        "safe_diag_text"
+      ],
+      "seed_edited_symbols": [
+        "HookInput",
+        "first_line",
+        "is_preflight_offline",
+        "maybe_run_hook_reflex",
+        "parse_hook_input",
+        "resolve_preflight_target",
+        "run_hook_preflight"
+      ],
+      "target_edited_symbols": [
+        "PipeScrubHome",
+        "RuntimeContext",
+        "all_failed_impact_degrades_to_compact_notes_instead_of_dropping_failed_warning",
+        "append_blast_item_lines",
+        "append_gate_lines",
+        "budgets_below_the_shortest_marker_are_rejected_and_markers_are_never_chopped",
+        "caller_ref",
+        "extract_blast_callers",
+        "load_compat_context",
+        "pipe_scrub_home",
+        "run",
+        "run_lens_compat",
+        "run_lens_subcommand",
+        "run_reflex_stage",
+        "safe_diag_path",
+        "safe_diag_text"
+      ],
+      "fault_probe": {
+        "error_symbols": [
+          "join",
+          "run",
+          "used",
+          "first_line"
+        ],
+        "candidate_files": [
+          "crates/myelum-reflex/src/envelope.rs",
+          "crates/myelum-cli/src/context_ledger.rs",
+          "crates/myelum-cli/src/dispatch.rs",
+          "crates/myelum-cli/src/context_format.rs",
+          "crates/myelum-reflex/src/route.rs",
+          "crates/myelum-reflex/src/extract_pr_offline.rs",
+          "crates/myelum-cli/src/context_diag.rs",
+          "crates/myelum-cli/src/preflight_reflex.rs",
+          "crates/myelum-cli/src/hook.rs",
+          "crates/myelum-cli/src/context_impact.rs",
+          "crates/myelum-reflex/src/client_http.rs",
+          "crates/myelum-cli/src/main.rs",
+          "crates/myelum-cli/src/context_build.rs",
+          "crates/myelum-reflex/src/rerank.rs",
+          "crates/myelum-reflex/src/egress.rs"
+        ],
+        "touched_test": true
+      },
+      "pack_distractor_callers": [
+        "crates/myelum-reflex/src/client_http.rs",
+        "crates/myelum-reflex/src/egress.rs",
+        "crates/myelum-reflex/src/envelope.rs",
+        "crates/myelum-reflex/src/extract_pr_offline.rs",
+        "crates/myelum-reflex/src/rerank.rs",
+        "crates/myelum-reflex/src/route.rs",
+        "crates/myelum-reflex/src/rust_diff_lexer.rs",
+        "crates/myelum-reflex/src/rust_diff_tokens.rs"
+      ]
+    },
+    {
+      "id": "myelum_62bd807a68ac",
+      "repo": "myelum",
+      "commit_sha": "62bd807a68ac095bdc8cc26340fe60ac429e5b1e",
+      "parent_sha": "bc41a289e8d6148b9ff15edc0fca07a90f65ed0e",
+      "commit_ts": 1796837564,
+      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/myelum_bc41a289e8d6",
+      "seed_file": "crates/myelum-lens/src/ci_slice/detect.rs",
+      "target_files": [
+        "crates/myelum-lens/src/ci_slice/ansi.rs",
+        "crates/myelum-lens/src/ci_slice/cargo_json.rs",
+        "crates/myelum-lens/src/ci_slice/envelope.rs",
+        "crates/myelum-lens/src/ci_slice/green.rs",
+        "crates/myelum-lens/src/ci_slice/mod.rs",
+        "crates/myelum-lens/src/ci_slice/noise.rs",
+        "crates/myelum-lens/src/ci_slice/scanner.rs"
+      ],
+      "edited_symbols": [
+        "Scanner",
+        "classify_anchor_bounded",
+        "classify_anchor_match_bounded",
+        "classify_generic_failure",
+        "classify_non_anchor",
+        "classify_py_error",
+        "classify_test_failure",
+        "clean_segment",
+        "clip_retained_line",
+        "contains_suspicious_word",
+        "feed_chunk",
+        "feed_raw_line",
+        "flush_line",
+        "is_anchor_prefix_start",
+        "is_cargo_crate_progress",
+        "is_green_signal",
+        "is_noise_line",
+        "is_valid_duration",
+        "process_complete_line",
+        "process_fast_plain_ascii",
+        "process_plain_segment",
+        "push_ring",
+        "record_unexplained",
+        "trim_ascii_ws"
+      ],
+      "seed_edited_symbols": [
+        "classify_anchor_bounded",
+        "classify_anchor_match_bounded",
+        "classify_generic_failure",
+        "classify_py_error",
+        "classify_test_failure",
+        "is_anchor_prefix_start"
+      ],
+      "target_edited_symbols": [
+        "Scanner",
+        "classify_non_anchor",
+        "clean_segment",
+        "clip_retained_line",
+        "contains_suspicious_word",
+        "feed_chunk",
+        "feed_raw_line",
+        "flush_line",
+        "is_cargo_crate_progress",
+        "is_green_signal",
+        "is_noise_line",
+        "is_valid_duration",
+        "process_complete_line",
+        "process_fast_plain_ascii",
+        "process_plain_segment",
+        "push_ring",
+        "record_unexplained",
+        "trim_ascii_ws"
+      ],
+      "fault_probe": {
+        "error_symbols": [
+          "Scanner",
+          "classify_anchor_match_bounded",
+          "feed_chunk"
+        ],
+        "candidate_files": [
+          "crates/myelum-lens/src/ci_slice/envelope.rs",
+          "crates/myelum-lens/src/ci_slice/detect.rs",
+          "crates/myelum-cli/src/context_impact.rs",
+          "crates/myelum-lens/src/ci_slice/green.rs",
+          "crates/myelum-lens/src/ci_slice/cargo_json.rs",
+          "crates/myelum-lens/src/ci_slice/ansi.rs",
+          "crates/myelum-cli/src/context_ledger.rs",
+          "crates/myelum-cli/src/dispatch.rs",
+          "crates/myelum-lens/src/ci_slice/mod.rs",
+          "crates/myelum-lens/src/ci_slice/scanner.rs",
+          "crates/myelum-cli/src/context_format.rs",
+          "crates/myelum-cli/src/context_build.rs",
+          "crates/myelum-cli/src/context_diag.rs",
+          "crates/myelum-lens/src/ci_slice/noise.rs"
+        ],
+        "touched_test": false
+      },
+      "pack_distractor_callers": [
+        "crates/myelum-cli/src/context_build.rs",
+        "crates/myelum-cli/src/context_diag.rs",
+        "crates/myelum-cli/src/context_format.rs",
+        "crates/myelum-cli/src/context_impact.rs",
+        "crates/myelum-cli/src/context_ledger.rs",
+        "crates/myelum-cli/src/dispatch.rs",
+        "crates/myelum-cli/src/hook.rs",
+        "crates/myelum-cli/src/hook_preflight.rs"
+      ]
+    },
+    {
+      "id": "myelum_29f499b0c593",
+      "repo": "myelum",
+      "commit_sha": "29f499b0c5933c1b04a30298c8e4280c4d3a4494",
+      "parent_sha": "85cb34d34240a0bc052e5bb8f916c4b89e0dfda2",
+      "commit_ts": 1796840040,
+      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/myelum_85cb34d34240",
+      "seed_file": "crates/myelum-memory/src/source/parser.rs",
+      "target_files": [
+        "crates/myelum-memory/src/core/ident.rs",
+        "crates/myelum-memory/src/source/indexing.rs",
+        "crates/myelum-memory/src/source/mod.rs",
+        "crates/myelum-memory/src/source/refresh.rs",
+        "crates/myelum-memory/src/source/span.rs",
+        "crates/myelum-memory/src/store/cache_open.rs",
+        "crates/myelum-memory/src/store/cache_ops.rs",
+        "crates/myelum-memory/src/store/cache_rows.rs",
+        "crates/myelum-memory/src/store/mod.rs"
+      ],
+      "edited_symbols": [
+        "PendingFileRef",
+        "PreparedItem",
+        "apply_prepared_items",
+        "build_cached_rows",
+        "can_stat_skip_bulk_file",
+        "classify_js_ts",
+        "classify_node",
+        "classify_python",
+        "classify_rust",
+        "classify_sql",
+        "clean_callee",
+        "create_cache_db",
+        "extract_signature_slice",
+        "extract_symbols_with_deadline",
+        "extracts_rust_ts_python_and_sql_declarations_and_calls_and_strips_arrow_bodies",
+        "field_text",
+        "filter_fenced_batch_tx",
+        "find_sql_object_name",
+        "identifier_parts_text",
+        "index_batch",
+        "insert_file_symbols_tx",
+        "is_rust_lifetime_at",
+        "open_and_check_inner",
+        "parts_text_is_empty_when_redundant_with_name",
+        "prepare_batch_item",
+        "prepare_batch_parallel",
+        "preserves_generic_return_brackets_lifetimes_assoc_types_and_type_aliases",
+        "process_ast_node",
+        "publish_batch_refs",
+        "run_index_worker",
+        "sanitize_signature",
+        "skip_comment_at",
+        "skip_default_expr",
+        "skip_quoted_literal",
+        "span_hashes_for",
+        "split_normalized_lines",
+        "update_angle_depth",
+        "upsert_batch_files_and_symbols_tx",
+        "walk_iterative"
+      ],
+      "seed_edited_symbols": [
+        "classify_js_ts",
+        "classify_node",
+        "classify_python",
+        "classify_rust",
+        "classify_sql",
+        "clean_callee",
+        "extract_signature_slice",
+        "extract_symbols_with_deadline",
+        "extracts_rust_ts_python_and_sql_declarations_and_calls_and_strips_arrow_bodies",
+        "field_text",
+        "find_sql_object_name",
+        "is_rust_lifetime_at",
+        "preserves_generic_return_brackets_lifetimes_assoc_types_and_type_aliases",
+        "process_ast_node",
+        "sanitize_signature",
+        "skip_comment_at",
+        "skip_default_expr",
+        "skip_quoted_literal",
+        "update_angle_depth",
+        "walk_iterative"
+      ],
+      "target_edited_symbols": [
+        "PendingFileRef",
+        "PreparedItem",
+        "apply_prepared_items",
+        "build_cached_rows",
+        "can_stat_skip_bulk_file",
+        "create_cache_db",
+        "filter_fenced_batch_tx",
+        "identifier_parts_text",
+        "index_batch",
+        "insert_file_symbols_tx",
+        "open_and_check_inner",
+        "parts_text_is_empty_when_redundant_with_name",
+        "prepare_batch_item",
+        "prepare_batch_parallel",
+        "publish_batch_refs",
+        "run_index_worker",
+        "span_hashes_for",
+        "split_normalized_lines",
+        "upsert_batch_files_and_symbols_tx"
+      ],
+      "fault_probe": {
+        "error_symbols": [
+          "can_stat_skip_bulk_file",
+          "build_cached_rows",
+          "extract_symbols_with_deadline",
+          "index_batch"
+        ],
+        "candidate_files": [
+          "crates/myelum-memory/src/source/parser.rs",
+          "crates/myelum-lens/src/ci_slice/cargo_json.rs",
+          "crates/myelum-memory/src/store/cache_rows.rs",
+          "crates/myelum-memory/src/source/mod.rs",
+          "crates/myelum-memory/src/source/span.rs",
+          "crates/myelum-lens/src/ci_slice/detect.rs",
+          "crates/myelum-lens/src/ci_slice/mod.rs",
+          "crates/myelum-core/src/secrets.rs",
+          "crates/myelum-lens/src/ci_slice/green.rs",
+          "crates/myelum-memory/src/source/refresh.rs",
+          "crates/myelum-memory/src/store/mod.rs",
+          "crates/myelum-memory/src/source/indexing.rs",
+          "crates/myelum-memory/src/store/cache_open.rs",
+          "crates/myelum-lens/src/ci_slice/ansi.rs",
+          "crates/myelum-memory/src/core/ident.rs",
+          "crates/myelum-memory/src/store/cache_ops.rs"
+        ],
+        "touched_test": false
+      },
+      "pack_distractor_callers": [
+        "crates/myelum-core/src/secrets.rs",
+        "crates/myelum-lens/src/ci_slice/ansi.rs",
+        "crates/myelum-lens/src/ci_slice/cargo_json.rs",
+        "crates/myelum-lens/src/ci_slice/detect.rs",
+        "crates/myelum-lens/src/ci_slice/green.rs",
+        "crates/myelum-lens/src/ci_slice/mod.rs",
+        "crates/myelum-lens/src/ci_slice/noise.rs",
+        "crates/myelum-lens/src/ci_slice/retain.rs"
+      ]
+    },
+    {
+      "id": "myelum_d6901350db61",
+      "repo": "myelum",
+      "commit_sha": "d6901350db61400f6c84f7b8043e242bca9200f7",
+      "parent_sha": "29f499b0c5933c1b04a30298c8e4280c4d3a4494",
+      "commit_ts": 1796840993,
+      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/myelum_29f499b0c593",
+      "seed_file": "crates/myelum-memory/src/store/quick_check_stamp.rs",
+      "target_files": [
+        "crates/myelum-core/src/config_toml.rs",
+        "crates/myelum-core/src/egress_git.rs",
+        "crates/myelum-core/src/secrets.rs",
+        "crates/myelum-lens/src/ci_slice/overflow_stream.rs",
+        "crates/myelum-lens/src/pack/since.rs",
+        "crates/myelum-reflex/src/egress.rs",
+        "crates/myelum-reflex/src/extract_pr_offline.rs"
+      ],
+      "edited_symbols": [
+        "PreVerifyState",
+        "a_garbage_or_symlinked_stamp_forces_the_check",
+        "close_does_not_certify_raw_db_corruption_while_writable_handle_is_open",
+        "detect_secret",
+        "extract_git_diff_rhs_token",
+        "feed_byte_inner",
+        "parse_nonzero_port",
+        "parse_single_file_diff_marks_binary_diff_as_all_lines",
+        "resolve_git_symlink_dir_parent_roots",
+        "restore_and_verify_under_lock",
+        "run_git",
+        "validate_base_url_with_policy",
+        "validate_gemini_base_url",
+        "validate_openai_compat_base_url"
+      ],
+      "seed_edited_symbols": [
+        "PreVerifyState",
+        "a_garbage_or_symlinked_stamp_forces_the_check",
+        "close_does_not_certify_raw_db_corruption_while_writable_handle_is_open",
+        "restore_and_verify_under_lock"
+      ],
+      "target_edited_symbols": [
+        "detect_secret",
+        "extract_git_diff_rhs_token",
+        "feed_byte_inner",
+        "parse_nonzero_port",
+        "parse_single_file_diff_marks_binary_diff_as_all_lines",
+        "resolve_git_symlink_dir_parent_roots",
+        "run_git",
+        "validate_base_url_with_policy",
+        "validate_gemini_base_url",
+        "validate_openai_compat_base_url"
+      ],
+      "fault_probe": {
+        "error_symbols": [
+          "SecretMatch",
+          "detect_secret",
+          "extract_pr_v1_offline",
+          "validate_reflex_base_url"
+        ],
+        "candidate_files": [
+          "crates/myelum-core/src/egress_git.rs",
+          "crates/myelum-core/src/secrets.rs",
+          "crates/myelum-memory/src/core/ident.rs",
+          "crates/myelum-lens/src/pack/since.rs",
+          "crates/myelum-memory/src/source/index_batch.rs",
+          "crates/myelum-core/src/config_toml.rs",
+          "crates/myelum-reflex/src/egress.rs",
+          "crates/myelum-reflex/src/extract_pr_offline.rs",
+          "crates/myelum-lens/src/ci_slice/overflow_stream.rs",
+          "crates/myelum-memory/src/source/parser.rs",
+          "crates/myelum-memory/src/source/mod.rs",
+          "crates/myelum-memory/src/source/refresh.rs",
+          "crates/myelum-memory/src/source/indexing.rs",
+          "crates/myelum-memory/src/store/quick_check_stamp.rs"
+        ],
+        "touched_test": true
+      },
+      "pack_distractor_callers": [
+        "crates/myelum-memory/src/core/ident.rs",
+        "crates/myelum-memory/src/source/index_batch.rs",
+        "crates/myelum-memory/src/source/indexing.rs",
+        "crates/myelum-memory/src/source/mod.rs",
+        "crates/myelum-memory/src/source/parser.rs",
+        "crates/myelum-memory/src/source/refresh.rs",
+        "crates/myelum-memory/src/source/signature.rs",
+        "crates/myelum-memory/src/source/span.rs"
+      ]
+    },
+    {
+      "id": "myelum_b4c1f36bfa8d",
+      "repo": "myelum",
+      "commit_sha": "b4c1f36bfa8d6875fa8cda94b4c9057d23a40871",
+      "parent_sha": "d6901350db61400f6c84f7b8043e242bca9200f7",
+      "commit_ts": 1796841844,
+      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/myelum_d6901350db61",
+      "seed_file": "crates/myelum-core/src/egress_git.rs",
+      "target_files": [
+        "crates/myelum-memory/src/store/quick_check_stamp.rs",
+        "crates/myelum-reflex/src/egress.rs"
+      ],
+      "edited_symbols": [
+        "PreVerifyState",
+        "QuickCheckSession",
+        "a_garbage_or_symlinked_stamp_forces_the_check",
+        "close_verify_does_not_stamp_db_mutated_during_quick_check",
+        "open",
+        "resolve_git_pointer_parent_roots",
+        "resolve_git_symlink_dir_parent_roots",
+        "restore_and_verify_with",
+        "validate_base_url_with_policy",
+        "validate_gemini_base_url",
+        "validate_openai_compat_base_url"
+      ],
+      "seed_edited_symbols": [
+        "resolve_git_pointer_parent_roots",
+        "resolve_git_symlink_dir_parent_roots"
+      ],
+      "target_edited_symbols": [
+        "PreVerifyState",
+        "QuickCheckSession",
+        "a_garbage_or_symlinked_stamp_forces_the_check",
+        "close_verify_does_not_stamp_db_mutated_during_quick_check",
+        "open",
+        "restore_and_verify_with",
+        "validate_base_url_with_policy",
+        "validate_gemini_base_url",
+        "validate_openai_compat_base_url"
+      ],
+      "fault_probe": {
+        "error_symbols": [
+          "validate_base_url_with_policy",
+          "validate_gemini_base_url",
+          "validate_openai_compat_base_url",
+          "parse_http_url"
+        ],
+        "candidate_files": [
+          "crates/myelum-core/tests/proptest_invariants.rs",
+          "crates/myelum-lens/src/ci_slice/overflow_stream.rs",
+          "crates/myelum-memory/src/store/quick_check_stamp.rs",
+          "crates/myelum-lens/src/pack/since.rs",
+          "crates/myelum-core/src/config_toml.rs",
+          "crates/myelum-reflex/src/egress.rs",
+          "crates/myelum-core/src/egress_git.rs",
+          "crates/myelum-core/src/secrets.rs",
+          "crates/myelum-reflex/src/extract_pr_offline.rs"
+        ],
+        "touched_test": true
+      },
+      "pack_distractor_callers": [
+        "crates/myelum-core/src/config_toml.rs",
+        "crates/myelum-core/src/secrets.rs",
+        "crates/myelum-core/tests/proptest_invariants.rs",
+        "crates/myelum-lens/src/ci_slice/overflow_stream.rs",
+        "crates/myelum-lens/src/pack/since.rs",
+        "crates/myelum-reflex/src/extract_pr_offline.rs",
+        "crates/myelum-reflex/tests/proptest_invariants.rs",
+        "crates/myelum-memory/src/core/ident.rs"
+      ]
+    },
+    {
+      "id": "spinor-cpu_08b307a34293",
+      "repo": "spinor-cpu",
+      "commit_sha": "08b307a34293b8f76d14794aa0a476cb028fb8c7",
+      "parent_sha": "f2c7c2dcca848f56146ce1cfa62220f127891553",
+      "commit_ts": 1796774096,
+      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/spinor-cpu_f2c7c2dcca84",
+      "seed_file": "src/bin/eval/cache/tests.rs",
+      "target_files": [
+        "src/bin/eval/cache.rs"
+      ],
+      "edited_symbols": [
+        "chunks_follow_the_manifest_and_load_in_its_order",
+        "edge",
+        "put_edge",
+        "record"
+      ],
+      "seed_edited_symbols": [
+        "chunks_follow_the_manifest_and_load_in_its_order",
+        "record"
+      ],
+      "target_edited_symbols": [
+        "edge",
+        "put_edge"
+      ],
+      "fault_probe": {
+        "error_symbols": [
+          "edge",
+          "record"
+        ],
+        "candidate_files": [
+          "src/diff/ast.rs",
+          "src/arena.rs",
+          "src/bin/eval/cache/tests.rs",
+          "src/diff/history/tests.rs",
+          "src/bin/eval/cache.rs",
+          "src/diff/assemble.rs",
+          "src/diff.rs",
+          "src/diff/history.rs"
+        ],
+        "touched_test": false
+      },
+      "pack_distractor_callers": [
+        "src/diff.rs",
+        "src/diff/assemble.rs",
+        "src/diff/ast.rs",
+        "src/diff/history.rs",
+        "src/diff/history/tests.rs",
+        "src/arena.rs",
+        "src/arena/coalition.rs",
+        "src/arena/shapley/tests.rs"
+      ]
+    },
+    {
+      "id": "spinor-cpu_402539523f5d",
+      "repo": "spinor-cpu",
+      "commit_sha": "402539523f5d422aefe40db0424ab1083b6cb384",
+      "parent_sha": "08b307a34293b8f76d14794aa0a476cb028fb8c7",
+      "commit_ts": 1796774290,
+      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/spinor-cpu_08b307a34293",
+      "seed_file": "src/arena/coalition.rs",
+      "target_files": [
+        "src/arena.rs",
+        "src/arena/tests.rs",
+        "src/arena/tests/valence.rs"
+      ],
+      "edited_symbols": [
+        "Reply",
+        "Tally",
+        "absorb",
+        "best_defence",
+        "energy",
+        "evaluate_minimax_masked",
+        "guard_quadrant",
+        "mixed_graph",
+        "reply",
+        "saddle_energy"
+      ],
+      "seed_edited_symbols": [
+        "Reply",
+        "Tally",
+        "absorb",
+        "energy",
+        "reply",
+        "saddle_energy"
+      ],
+      "target_edited_symbols": [
+        "best_defence",
+        "evaluate_minimax_masked",
+        "guard_quadrant",
+        "mixed_graph"
+      ],
+      "fault_probe": {
+        "error_symbols": [
+          "Subgraph",
+          "Rng",
+          "mixed_graph",
+          "default_master"
+        ],
+        "candidate_files": [
+          "src/diff/history.rs",
+          "src/arena/tests/valence.rs",
+          "src/diff.rs",
+          "src/bin/eval/cache/tests.rs",
+          "src/arena.rs",
+          "src/diff/ast.rs",
+          "src/arena/tests.rs",
+          "src/bin/eval/cache.rs",
+          "src/diff/assemble.rs",
+          "src/arena/coalition.rs"
+        ],
+        "touched_test": true
+      },
+      "pack_distractor_callers": [
+        "src/bin/eval/cache.rs",
+        "src/bin/eval/cache/tests.rs",
+        "src/diff.rs",
+        "src/diff/assemble.rs",
+        "src/diff/ast.rs",
+        "src/diff/history.rs",
+        "src/diff/history/tests.rs",
+        "src/arena/shapley/tests.rs"
+      ]
+    },
+    {
+      "id": "spinor-cpu_a0964d27d0d0",
+      "repo": "spinor-cpu",
+      "commit_sha": "a0964d27d0d0d641f3569043e27b922ef71de631",
+      "parent_sha": "402539523f5d422aefe40db0424ab1083b6cb384",
+      "commit_ts": 1796774505,
+      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/spinor-cpu_402539523f5d",
+      "seed_file": "src/bin/eval/cache/tests.rs",
+      "target_files": [
+        "src/bin/eval/cache.rs",
+        "src/bin/eval/main.rs"
+      ],
+      "edited_symbols": [
+        "ExtractionOptions",
+        "a_mask_outside_the_orbitals_is_refused_when_read",
+        "key",
+        "record"
+      ],
+      "seed_edited_symbols": [
+        "a_mask_outside_the_orbitals_is_refused_when_read",
+        "record"
+      ],
+      "target_edited_symbols": [
+        "ExtractionOptions",
+        "key"
+      ],
+      "fault_probe": {
+        "error_symbols": [
+          "key",
+          "ExtractionOptions",
+          "record"
+        ],
+        "candidate_files": [
+          "src/bin/eval/cache.rs",
+          "src/arena/tests/defence.rs",
+          "src/arena/tests.rs",
+          "src/arena/tests/valence.rs",
+          "src/bin/eval/cache/tests.rs",
+          "src/bin/eval/main.rs",
+          "src/arena/coalition.rs",
+          "src/arena/defence.rs",
+          "src/arena.rs"
+        ],
+        "touched_test": false
+      },
+      "pack_distractor_callers": [
+        "src/arena.rs",
+        "src/arena/coalition.rs",
+        "src/arena/defence.rs",
+        "src/arena/tests.rs",
+        "src/arena/tests/defence.rs",
+        "src/arena/tests/valence.rs",
+        "src/diff.rs",
+        "src/diff/assemble.rs"
+      ]
+    },
+    {
+      "id": "spinor-cpu_531557f1deb9",
+      "repo": "spinor-cpu",
+      "commit_sha": "531557f1deb9f46d829d4d53cce4ba1d37459dfc",
+      "parent_sha": "a0964d27d0d0d641f3569043e27b922ef71de631",
+      "commit_ts": 1796774725,
+      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/spinor-cpu_a0964d27d0d0",
+      "seed_file": "src/bin/eval/extract.rs",
+      "target_files": [
+        "src/bin/eval/cache.rs",
+        "src/bin/eval/cache/tests.rs",
+        "src/bin/eval/extract/tests.rs",
+        "src/bin/eval/main.rs",
+        "src/bin/eval/source_hash.rs",
+        "src/bin/eval/train.rs",
+        "src/bin/eval/train/tests.rs",
+        "src/diff.rs"
+      ],
+      "edited_symbols": [
+        "Record",
+        "a_dereference_hazard_keeps_its_null_orbital_after_a_round_trip",
+        "a_round_trip_keeps_everything_the_engine_reads",
+        "a_run_is_the_same_for_any_thread_count",
+        "build",
+        "build_cache",
+        "build_chunk",
+        "checksum",
+        "compile",
+        "diff",
+        "direct",
+        "extract_commit",
+        "features_csv",
+        "fit_slice",
+        "grid_csv",
+        "probe",
+        "put_record",
+        "raw_entries_keep_regular_java_files_only",
+        "read",
+        "record",
+        "run",
+        "run_json",
+        "scores_csv"
+      ],
+      "seed_edited_symbols": [
+        "build",
+        "build_chunk",
+        "compile",
+        "diff",
+        "extract_commit",
+        "read"
+      ],
+      "target_edited_symbols": [
+        "Record",
+        "a_dereference_hazard_keeps_its_null_orbital_after_a_round_trip",
+        "a_round_trip_keeps_everything_the_engine_reads",
+        "a_run_is_the_same_for_any_thread_count",
+        "build_cache",
+        "checksum",
+        "direct",
+        "features_csv",
+        "fit_slice",
+        "grid_csv",
+        "probe",
+        "put_record",
+        "raw_entries_keep_regular_java_files_only",
+        "record",
+        "run",
+        "run_json",
+        "scores_csv"
+      ],
+      "fault_probe": {
+        "error_symbols": [
+          "diff",
+          "run",
+          "read",
+          "Record"
+        ],
+        "candidate_files": [
+          "src/arena.rs",
+          "src/bin/eval/extract.rs",
+          "src/bin/eval/main.rs",
+          "src/diff.rs",
+          "src/arena/tests/defence.rs",
+          "src/bin/eval/source_hash.rs",
+          "src/arena/tests.rs",
+          "src/arena/defence.rs",
+          "src/bin/eval/train.rs",
+          "src/bin/eval/train/tests.rs",
+          "src/bin/eval/cache.rs",
+          "build.rs",
+          "src/bin/eval/cache/tests.rs",
+          "src/arena/coalition.rs",
+          "src/bin/eval/extract/tests.rs"
+        ],
+        "touched_test": false
+      },
+      "pack_distractor_callers": [
+        "build.rs",
+        "src/arena.rs",
+        "src/arena/coalition.rs",
+        "src/arena/defence.rs",
+        "src/arena/tests.rs",
+        "src/arena/tests/defence.rs",
+        "src/arena/tests/valence.rs",
+        "src/diff/assemble.rs"
+      ]
+    },
+    {
+      "id": "spinor-cpu_ea3db915e583",
+      "repo": "spinor-cpu",
+      "commit_sha": "ea3db915e58314014617dad03b535df440d4f610",
+      "parent_sha": "ba6a16be230a1483396c8a080236618883204aea",
+      "commit_ts": 1796830923,
+      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/spinor-cpu_ba6a16be230a",
+      "seed_file": "src/arena/coalition.rs",
+      "target_files": [
+        "src/arena.rs",
+        "src/arena/defence.rs",
+        "src/arena/wave.rs"
+      ],
+      "edited_symbols": [
+        "CoalitionSolver",
+        "Contract",
+        "GroupWave",
+        "Waves",
+        "absorb",
+        "add",
+        "add_cancel",
+        "add_scores",
+        "answer",
+        "bands",
+        "best_quadrant",
+        "defend",
+        "edge_phasors",
+        "effective_amp",
+        "energies",
+        "energy",
+        "evaluate_minimax_masked",
+        "exposed_energy",
+        "flipped",
+        "greedy_defence",
+        "group_wave",
+        "guard_quadrant",
+        "play_out",
+        "protection_suppresses_hazard",
+        "quadrant_scores",
+        "reply",
+        "residual_energy",
+        "residuals",
+        "saddle_energy",
+        "sum",
+        "transform",
+        "turned",
+        "weighted_energy"
+      ],
+      "seed_edited_symbols": [
+        "CoalitionSolver",
+        "Contract",
+        "Waves",
+        "absorb",
+        "answer",
+        "bands",
+        "energies",
+        "energy",
+        "flipped",
+        "reply",
+        "saddle_energy",
+        "sum",
+        "turned"
+      ],
+      "target_edited_symbols": [
+        "GroupWave",
+        "absorb",
+        "add",
+        "add_cancel",
+        "add_scores",
+        "best_quadrant",
+        "defend",
+        "edge_phasors",
+        "effective_amp",
+        "evaluate_minimax_masked",
+        "exposed_energy",
+        "flipped",
+        "greedy_defence",
+        "group_wave",
+        "guard_quadrant",
+        "play_out",
+        "protection_suppresses_hazard",
+        "quadrant_scores",
+        "residual_energy",
+        "residuals",
+        "transform",
+        "weighted_energy"
+      ],
+      "fault_probe": {
+        "error_symbols": [
+          "saddle_energy",
+          "energy",
+          "sum",
+          "add"
+        ],
+        "candidate_files": [
+          "src/arena.rs",
+          "src/arena/defence.rs",
+          "src/bin/eval/extract.rs",
+          "src/bin/eval/cache.rs",
+          "src/bin/eval/extract/tests.rs",
+          "src/bin/eval/cache/tests.rs",
+          "src/arena/coalition.rs",
+          "experiments/remodel/exporter/src/main.rs",
+          "src/bin/eval/history.rs",
+          "src/arena/wave.rs"
+        ],
+        "touched_test": false
+      },
+      "pack_distractor_callers": [
+        "experiments/remodel/exporter/src/main.rs",
+        "src/bin/eval/cache.rs",
+        "src/bin/eval/cache/tests.rs",
+        "src/bin/eval/extract.rs",
+        "src/bin/eval/extract/tests.rs",
+        "src/bin/eval/history.rs",
+        "src/bin/eval/history/tests.rs",
+        "src/bin/eval/main.rs"
+      ]
+    },
+    {
+      "id": "spinor-cpu_8410872a9669",
+      "repo": "spinor-cpu",
+      "commit_sha": "8410872a9669dd6903d6672225242a7a27025597",
+      "parent_sha": "6d788286bb526cedca177d06a869400f8e979176",
+      "commit_ts": 1796834783,
+      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/spinor-cpu_6d788286bb52",
+      "seed_file": "src/bin/eval/train/tests.rs",
+      "target_files": [
+        "src/arena/coalition.rs",
+        "src/arena/coalition/waves.rs",
+        "src/arena/shapley.rs",
+        "src/arena/tests.rs",
+        "src/arena/tests/valence.rs",
+        "src/arena/training.rs",
+        "src/bin/bench.rs",
+        "src/bin/eval/train.rs",
+        "src/bin/eval/train/output.rs"
+      ],
+      "edited_symbols": [
+        "BandWave",
+        "Contract",
+        "PairAccum",
+        "PairSide",
+        "Part",
+        "PreparedReplies",
+        "PreparedWave",
+        "Waves",
+        "accumulate_side",
+        "accumulate_wave",
+        "adaptive_energies_prepared",
+        "apply_gains",
+        "apply_pair_risk_weights",
+        "apply_rotors",
+        "choose",
+        "count_edge",
+        "energies_direct",
+        "expand_trials",
+        "fixed_energy_prepared",
+        "flipped_active",
+        "graph",
+        "has_hazard",
+        "hazard",
+        "min_energy_one_band",
+        "min_energy_prepared",
+        "multiple_writes_with_sufficient_own_guards_give_zero",
+        "one_shared_valence_gives_exactly_the_pre_valence_results",
+        "prepare_wave",
+        "reply_direct",
+        "reply_from_prepared",
+        "report_shapley",
+        "saddle_energy",
+        "saddle_single",
+        "safe_zero_residual_channel_emits_zero_rotor_gradient",
+        "shuffle_with",
+        "shuffled_tagged",
+        "single_contract_direct",
+        "single_contract_saddle",
+        "time_blame",
+        "train_pair_epoch",
+        "train_pair_loads_extractor_override_and_refuses_overwrite",
+        "train_pair_minimax",
+        "unrelated_guard_does_not_undo_own_guard",
+        "weights_json",
+        "write_auc_row"
+      ],
+      "seed_edited_symbols": [
+        "train_pair_loads_extractor_override_and_refuses_overwrite"
+      ],
+      "target_edited_symbols": [
+        "BandWave",
+        "Contract",
+        "PairAccum",
+        "PairSide",
+        "Part",
+        "PreparedReplies",
+        "PreparedWave",
+        "Waves",
+        "accumulate_side",
+        "accumulate_wave",
+        "adaptive_energies_prepared",
+        "apply_gains",
+        "apply_pair_risk_weights",
+        "apply_rotors",
+        "choose",
+        "count_edge",
+        "energies_direct",
+        "expand_trials",
+        "fixed_energy_prepared",
+        "flipped_active",
+        "graph",
+        "has_hazard",
+        "hazard",
+        "min_energy_one_band",
+        "min_energy_prepared",
+        "multiple_writes_with_sufficient_own_guards_give_zero",
+        "one_shared_valence_gives_exactly_the_pre_valence_results",
+        "prepare_wave",
+        "reply_direct",
+        "reply_from_prepared",
+        "report_shapley",
+        "saddle_energy",
+        "saddle_single",
+        "safe_zero_residual_channel_emits_zero_rotor_gradient",
+        "shuffle_with",
+        "shuffled_tagged",
+        "single_contract_direct",
+        "single_contract_saddle",
+        "time_blame",
+        "train_pair_epoch",
+        "train_pair_minimax",
+        "unrelated_guard_does_not_undo_own_guard",
+        "weights_json",
+        "write_auc_row"
+      ],
+      "fault_probe": {
+        "error_symbols": [
+          "eval_only_fingerprint",
+          "fingerprint",
+          "one_shared_valence_gives_exactly_the_pre_valence_results",
+          "graph"
+        ],
+        "candidate_files": [
+          "src/bin/eval/train/tests.rs",
+          "src/arena/coalition/waves.rs",
+          "src/arena/coalition.rs",
+          "src/arena/tests/valence.rs",
+          "src/bin/eval/cache.rs",
+          "src/arena/training.rs",
+          "src/arena/tests.rs",
+          "src/bin/eval/train/output.rs",
+          "src/arena.rs",
+          "src/bin/eval/train.rs",
+          "src/arena/wave.rs",
+          "src/bin/bench.rs",
+          "src/arena/shapley.rs",
+          "src/bin/eval/cache/tests.rs",
+          "src/arena/recip.rs",
+          "src/arena/defence.rs"
+        ],
+        "touched_test": true
+      },
+      "pack_distractor_callers": [
+        "src/arena.rs",
+        "src/arena/defence.rs",
+        "src/arena/recip.rs",
+        "src/arena/wave.rs",
+        "src/bin/eval/cache.rs",
+        "src/bin/eval/cache/tests.rs",
+        "src/bin/eval/extract.rs",
+        "src/bin/eval/main.rs"
+      ]
+    },
+    {
+      "id": "spinor-cpu_e2f141acbd79",
+      "repo": "spinor-cpu",
+      "commit_sha": "e2f141acbd799951a966aca0e2a513cf31481aa3",
+      "parent_sha": "8410872a9669dd6903d6672225242a7a27025597",
+      "commit_ts": 1796835487,
+      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/spinor-cpu_8410872a9669",
+      "seed_file": "src/arena/coalition/waves.rs",
+      "target_files": [
+        "src/arena/coalition.rs",
+        "src/arena/tests.rs",
+        "src/arena/training.rs",
+        "src/arena/training/pair.rs",
+        "src/lut.rs",
+        "src/lut/tests.rs"
+      ],
+      "edited_symbols": [
+        "adaptive_energies_prepared",
+        "apply_gains",
+        "apply_risk_weight_steps",
+        "apply_rotors",
+        "for_each_reply",
+        "from_weights",
+        "greedy_energy_prepared",
+        "guard_greedy_quadrant",
+        "master_weights_from_weights_round_trips_default_prior",
+        "min_energy_one_band",
+        "multiple_writes_with_sufficient_own_guards_give_zero",
+        "prepare_and_store",
+        "prepare_replies",
+        "prepare_wave",
+        "single_contract_saddle",
+        "split_guards",
+        "train_pair_minimax",
+        "train_pair_skips_empty_hazard_sides_and_avoids_guard_saturation",
+        "unrelated_guard_does_not_undo_own_guard"
+      ],
+      "seed_edited_symbols": [
+        "adaptive_energies_prepared",
+        "for_each_reply",
+        "greedy_energy_prepared",
+        "guard_greedy_quadrant",
+        "min_energy_one_band",
+        "prepare_replies",
+        "prepare_wave",
+        "single_contract_saddle",
+        "split_guards"
+      ],
+      "target_edited_symbols": [
+        "apply_gains",
+        "apply_risk_weight_steps",
+        "apply_rotors",
+        "from_weights",
+        "master_weights_from_weights_round_trips_default_prior",
+        "multiple_writes_with_sufficient_own_guards_give_zero",
+        "prepare_and_store",
+        "train_pair_minimax",
+        "train_pair_skips_empty_hazard_sides_and_avoids_guard_saturation",
+        "unrelated_guard_does_not_undo_own_guard"
+      ],
+      "fault_probe": {
+        "error_symbols": [
+          "train_pair_minimax",
+          "from_weights"
+        ],
+        "candidate_files": [
+          "src/bin/eval/train/output.rs",
+          "src/lut.rs",
+          "src/bin/eval/train/tests.rs",
+          "src/lut/tests.rs",
+          "src/arena/training/pair.rs",
+          "src/arena/training.rs",
+          "src/bin/bench.rs",
+          "src/arena/coalition/waves.rs",
+          "src/arena/tests.rs",
+          "src/bin/eval/train.rs",
+          "src/arena/shapley.rs",
+          "src/arena/coalition.rs",
+          "src/arena/tests/valence.rs"
+        ],
+        "touched_test": false
+      },
+      "pack_distractor_callers": [
+        "src/arena/shapley.rs",
+        "src/arena/tests/valence.rs",
+        "src/bin/bench.rs",
+        "src/bin/eval/train.rs",
+        "src/bin/eval/train/output.rs",
+        "src/bin/eval/train/tests.rs",
+        "src/arena.rs",
+        "src/arena/defence.rs"
+      ]
+    },
+    {
+      "id": "spinor-cpu_94735f8c7985",
+      "repo": "spinor-cpu",
+      "commit_sha": "94735f8c79855de0f931167d8b9a82d277265350",
+      "parent_sha": "e2f141acbd799951a966aca0e2a513cf31481aa3",
+      "commit_ts": 1796835795,
+      "snapshot_dir": "/mnt/Sabrent/homelab/myelum-wt/rsi-oracle-snapshots/spinor-cpu_e2f141acbd79",
+      "seed_file": "src/arena/training/pair.rs",
+      "target_files": [
+        "src/arena/tests.rs"
+      ],
+      "edited_symbols": [
+        "accumulate_side",
+        "accumulate_wave",
+        "apply_balanced_gains",
+        "apply_gains",
+        "multiple_writes_with_sufficient_own_guards_give_zero",
+        "train_pair_conserves_hazard_gain_sum_at_ceiling_and_floor",
+        "train_pair_minimax",
+        "unrelated_guard_does_not_undo_own_guard"
+      ],
+      "seed_edited_symbols": [
+        "accumulate_side",
+        "accumulate_wave",
+        "apply_balanced_gains",
+        "apply_gains",
+        "train_pair_minimax"
+      ],
+      "target_edited_symbols": [
+        "multiple_writes_with_sufficient_own_guards_give_zero",
+        "train_pair_conserves_hazard_gain_sum_at_ceiling_and_floor",
+        "unrelated_guard_does_not_undo_own_guard"
+      ],
+      "fault_probe": {
+        "error_symbols": [
+          "train_pair_minimax"
+        ],
+        "candidate_files": [
+          "src/lut/tests.rs",
+          "src/arena/coalition/waves.rs",
+          "src/arena/coalition.rs",
+          "src/arena/training.rs",
+          "src/arena/training/pair.rs",
+          "src/arena/shapley.rs",
+          "src/arena/tests.rs",
+          "src/lut.rs"
+        ],
+        "touched_test": false
+      },
+      "pack_distractor_callers": [
+        "src/arena/coalition.rs",
+        "src/arena/coalition/waves.rs",
+        "src/arena/training.rs",
+        "src/lut.rs",
+        "src/lut/tests.rs",
+        "src/arena/shapley.rs",
+        "src/arena/tests/valence.rs",
+        "src/bin/bench.rs"
+      ]
+    }
+  ]
+}

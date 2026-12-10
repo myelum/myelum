@@ -16,7 +16,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use tempfile::TempDir;
 
 fn engram_bin() -> &'static str {
@@ -103,28 +103,7 @@ fn setup() -> (TempDir, PathBuf, PathBuf) {
     );
     let (init_val, init_code) = run_cli(&root, &data, &["init"], None, &[]);
     assert_eq!(init_code, 0, "init failed: {init_val}");
-    seed_story(&root, &data);
     (tmp, root, data)
-}
-
-fn seed_story(root: &Path, data: &Path) {
-    let (status, code) = run_cli(root, data, &["status"], None, &[]);
-    assert_eq!(code, 0, "status failed: {status}");
-    let head = status["data"]["head"].as_str().unwrap().to_owned();
-    let changes = json!([
-        {"type": "ticket.put", "id": "E1", "kind": "epic", "title": "Epic"},
-        {"type": "ticket.put", "id": "S1", "kind": "story", "epic": "E1",
-         "title": "Story", "status": "todo", "priority": 1}
-    ])
-    .to_string();
-    let (resp, code) = run_cli(
-        root,
-        data,
-        &["commit", "--expect-head", &head, "--message", "seed"],
-        Some(changes.as_bytes()),
-        &[],
-    );
-    assert_eq!(code, 0, "seed commit failed: {resp}");
 }
 
 fn handoff_item(root: &Path, data: &Path, id: &str) -> Value {
@@ -390,49 +369,5 @@ fn v16_handoff_save_auto_sparse_index_not_deleted() {
     assert_eq!(
         handoff_item(&root, &data, &id)["summary"],
         "Auto checkpoint on auto-branch: 0 modified, 1 deleted, 0 untracked"
-    );
-}
-
-#[test]
-fn v16_handoff_save_auto_oversize_stat_mismatch_is_modified() {
-    let (tmp, root, data) = setup();
-    // An oversize tracked file whose content is unchanged but stat differs must count as modified
-    // without loading the whole file.
-    let big = "x".repeat(300 * 1024);
-    fs::write(root.join("big.rs"), &big).unwrap();
-    git(&root, tmp.path(), &["add", "big.rs"]);
-    git(
-        &root,
-        tmp.path(),
-        &[
-            "-c",
-            "user.name=admin",
-            "-c",
-            "user.email=admin@localhost",
-            "commit",
-            "-q",
-            "-m",
-            "big",
-        ],
-    );
-    fs::write(root.join("big.rs"), &big).unwrap(); // same bytes, new mtime
-    let (resp, code) = run_cli(&root, &data, &["handoff", "save", "--auto"], None, &[]);
-    assert_eq!(code, 0, "oversize auto save failed: {resp}");
-    assert!(
-        resp["data"].get("skipped").is_none(),
-        "oversize stat mismatch must count as modified, not clean: {resp}"
-    );
-    let id = resp["data"]["handoffId"].as_str().unwrap().to_owned();
-    let item = handoff_item(&root, &data, &id);
-    assert_eq!(
-        item["summary"],
-        "Auto checkpoint on auto-branch: 1 modified, 0 deleted, 0 untracked"
-    );
-    assert!(
-        item["touchedFiles"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|v| v == "big.rs")
     );
 }

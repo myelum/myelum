@@ -6,17 +6,10 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::contract::{
     CommitArgs, CommitData, DomainError, EffectiveBudget, EnvelopeMeasurement, EnvelopeOk,
-    ErrorCode, ErrorDetails, ReleaseClaimSpec, RollbackArgs, RollbackData, WIRE_VERSION,
-    encode_envelope_if_fits, encode_envelope_with_lf, retry_hint,
+    ErrorCode, ErrorDetails, RollbackArgs, RollbackData, WIRE_VERSION, encode_envelope_if_fits,
+    encode_envelope_with_lf, retry_hint,
 };
-use crate::core::activity::validate_fenced_release;
 use crate::core::ledger::{SnapshotPreimage, hash_changes, hash_snapshot};
-use crate::store::activity_store::{delete_claim_head_tx, load_claim_head_tx};
-use crate::store::claim_rules::{explain_lease_lost_tx, revoke_ineligible_claims_tx};
-/// Write channel passed to [`execute_commit_tx`]; re-exported for app-level commits (capture).
-pub(crate) use crate::store::commit_v16::CommitPolicy;
-use crate::store::commit_v16::{enforce_rollback_confirmed_policy, enforce_rollback_pin_policy};
-use crate::store::handoff_store::resolve_completed_story_handoffs_tx;
 use crate::store::ledger::{
     SnapshotHeader, load_current_epoch_tx, load_head_snapshot_tx, load_snapshot_by_hash_tx,
 };
@@ -60,7 +53,6 @@ pub(crate) fn execute_commit_tx(
     ledger_path: &Path,
     now_secs: i64,
     budget: EffectiveBudget,
-    policy: CommitPolicy,
 ) -> Result<String, DomainError> {
     if !args.dry_run
         && let Some(replayed) = lookup_request_receipt(tx, &args.request_id, req_digest)?
@@ -72,14 +64,8 @@ pub(crate) fn execute_commit_tx(
     let (head, head_hex) =
         check_expected_head_tx(tx, &args.expect_head, "Read HEAD and reapply the change.")?;
     let epoch = load_current_epoch_tx(tx)?;
-    if let Some(rc) = &args.release_claim {
-        let claim_id: i64 = rc.claim_id.parse().unwrap_or(0);
-        let live = load_claim_head_tx(tx, epoch, &rc.story)?;
-        validate_fenced_release(live.as_ref(), claim_id, &rc.run, now_secs)
-            .map_err(|e| explain_lease_lost_tx(tx, epoch, &rc.story, claim_id, &rc.run, e))?;
-    }
 
-    let mut applied = apply_commit_changes(tx, &head, &args.changes, now_secs, policy)?;
+    let applied = apply_commit_changes(tx, &head, &args.changes, now_secs)?;
     let changes_digest = hash_changes(&args.changes);
     let next_seq = head.seq.saturating_add(1);
     let snap_hash = hash_snapshot(&SnapshotPreimage {
@@ -113,15 +99,15 @@ pub(crate) fn execute_commit_tx(
         ),
         &changes_digest,
     )?;
-    let released_event_id =
-        finalize_commit_side_effects_tx(tx, args, epoch, &snap_hash, now_secs, &mut applied)?;
+    tx.execute(
+        "INSERT INTO activity_events (kind, at, snapshot, epoch) VALUES ('snapshot', ?1, ?2, ?3)",
+        params![now_secs, snap_hash.as_slice(), epoch],
+    )
+    .map_err(|e| map_sqlite_stmt_err(&e, "failed appending snapshot event"))?;
 
     let receipt_data = CommitData {
         snapshot: hex::encode(snap_hash),
         parent: head_hex,
-        released_event_id: (!args.dry_run)
-            .then(|| released_event_id.map(|id| id.to_string()))
-            .flatten(),
         dry_run: args.dry_run,
         applied: applied.applied,
     };
@@ -133,46 +119,12 @@ pub(crate) fn execute_commit_tx(
             req_digest,
             "commit",
             Some(&snap_hash),
-            released_event_id,
+            None,
             &encoded,
             now_secs,
         )?;
     }
     Ok(encoded)
-}
-
-fn finalize_commit_side_effects_tx(
-    tx: &Transaction<'_>,
-    args: &CommitArgs,
-    epoch: i64,
-    snap_hash: &[u8; 32],
-    now_secs: i64,
-    applied: &mut crate::store::ledger_commit::AppliedCommit,
-) -> Result<Option<i64>, DomainError> {
-    tx.execute(
-        "INSERT INTO activity_events (kind, at, snapshot, epoch) VALUES ('snapshot', ?1, ?2, ?3)",
-        params![now_secs, snap_hash.as_slice(), epoch],
-    )
-    .map_err(|e| crate::store::map_sqlite_stmt_err(&e, "failed appending snapshot event"))?;
-
-    let released_event_id = match &args.release_claim {
-        Some(rc) => release_claim_in_commit_tx(tx, rc, epoch, snap_hash, now_secs)?,
-        None => None,
-    };
-    if released_event_id.is_some() {
-        applied.applied.claims_released = 1;
-    }
-    applied.applied.claims_revoked = revoke_ineligible_claims_tx(
-        tx,
-        epoch,
-        snap_hash,
-        now_secs,
-        &applied.tickets,
-        &applied.blocked_stories,
-    )?;
-    applied.applied.handoffs_resolved =
-        resolve_completed_story_handoffs_tx(tx, epoch, now_secs, &applied.tickets)?;
-    Ok(released_event_id)
 }
 
 /// Runs the atomic `rollback` transaction: appends a child copying `target`'s 4 set roots,
@@ -191,7 +143,6 @@ pub(crate) fn execute_rollback_tx(
     target_hash: &[u8; 32],
     now_secs: i64,
     budget: EffectiveBudget,
-    policy: CommitPolicy,
 ) -> Result<String, DomainError> {
     if let Some(replayed) = lookup_request_receipt(tx, &args.request_id, req_digest)? {
         return verify_receipt_fits(&replayed, budget);
@@ -203,8 +154,6 @@ pub(crate) fn execute_rollback_tx(
     let target = load_snapshot_by_hash_tx(tx, target_hash)?.ok_or_else(|| {
         DomainError::new(ErrorCode::NotFound, "rollback target snapshot not found")
     })?;
-    enforce_rollback_pin_policy(tx, &head, &target, policy)?;
-    enforce_rollback_confirmed_policy(tx, &head, &target, policy)?;
 
     let changes_digest = hash_changes(&[]);
     let next_seq = head.seq.saturating_add(1);
@@ -272,43 +221,6 @@ pub(crate) fn execute_rollback_tx(
         now_secs,
     )?;
     Ok(encoded)
-}
-
-fn release_claim_in_commit_tx(
-    tx: &Transaction<'_>,
-    rc: &ReleaseClaimSpec,
-    epoch: i64,
-    snap_hash: &[u8; 32],
-    now_secs: i64,
-) -> Result<Option<i64>, DomainError> {
-    let claim_id: i64 = rc.claim_id.parse().unwrap_or(0);
-    let Some(row) = load_claim_head_tx(tx, epoch, &rc.story)? else {
-        return Ok(None);
-    };
-    tx.execute(
-        "INSERT INTO activity_events (
-            kind, at, snapshot, story, epoch, claim_id, run, turn, session, harness, model, worktree, last_heartbeat_at, beat_count
-         ) VALUES ('released', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-        params![
-            now_secs,
-            snap_hash.as_slice(),
-            rc.story,
-            epoch,
-            claim_id,
-            row.run,
-            row.turn,
-            row.session,
-            row.harness,
-            row.model,
-            row.worktree,
-            row.last_heartbeat_at,
-            i64::try_from(row.beat_seq).unwrap_or(i64::MAX),
-        ],
-    )
-    .map_err(|_| DomainError::new(ErrorCode::IoError, "failed appending released event"))?;
-    let event_id = tx.last_insert_rowid();
-    delete_claim_head_tx(tx, epoch, &rc.story)?;
-    Ok(Some(event_id))
 }
 
 /// Inserts one immutable row into `snapshots`.

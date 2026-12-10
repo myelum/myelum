@@ -1,4 +1,4 @@
-//! Additive v1.6 wire contract types: outcomes, predicates, handoff tiers, and project settings.
+//! Additive v1.6 wire contract types: outcomes, stored predicates, and handoff tiers.
 
 use serde::{Deserialize, Serialize};
 
@@ -7,16 +7,6 @@ use crate::contract::types::{DomainError, ErrorCode, limits};
 
 /// Maximum UTF-8 byte length of a `literal_absent` predicate literal.
 pub const MAX_PREDICATE_LITERAL: usize = 256;
-/// Maximum allowed `sessionWriteCap` setting value (`0` disables the cap).
-pub const MAX_SESSION_WRITE_CAP: u16 = 1_000;
-/// Maximum allowed `bootAgentRows` setting value (`0` disables the cap).
-pub const MAX_BOOT_AGENT_ROWS: u16 = 50;
-/// Minimum allowed `draftTtlDays` setting value.
-pub const MIN_DRAFT_TTL_DAYS: u16 = 1;
-/// Maximum allowed `draftTtlDays` setting value.
-pub const MAX_DRAFT_TTL_DAYS: u16 = 365;
-/// Default `draftTtlDays` setting value (`D5`).
-pub const DEFAULT_DRAFT_TTL_DAYS: u16 = 14;
 
 /// Explicit feedback outcome recorded against a memory revision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -93,21 +83,6 @@ impl PredicateKind {
             Self::PathExists => "path_exists",
             Self::PathAbsent => "path_absent",
             Self::LiteralAbsent => "literal_absent",
-        }
-    }
-
-    /// Parses a canonical wire string into `PredicateKind`.
-    pub fn parse_str(s: &str) -> Result<Self, DomainError> {
-        match s {
-            "symbol_exists" => Ok(Self::SymbolExists),
-            "symbol_absent" => Ok(Self::SymbolAbsent),
-            "path_exists" => Ok(Self::PathExists),
-            "path_absent" => Ok(Self::PathAbsent),
-            "literal_absent" => Ok(Self::LiteralAbsent),
-            _ => Err(DomainError::new(
-                ErrorCode::InvalidInput,
-                "invalid predicate type",
-            )),
         }
     }
 }
@@ -216,276 +191,6 @@ impl HandoffTier {
     }
 }
 
-/// Project policy for agent-authored memory writes (`D5`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AgentWritesPolicy {
-    #[default]
-    Legacy,
-    Provisional,
-}
-
-impl AgentWritesPolicy {
-    /// Canonical lowercase wire string.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Legacy => "legacy",
-            Self::Provisional => "provisional",
-        }
-    }
-
-    /// Parses a canonical wire string.
-    pub fn parse_str(s: &str) -> Result<Self, DomainError> {
-        match s {
-            "legacy" => Ok(Self::Legacy),
-            "provisional" => Ok(Self::Provisional),
-            _ => Err(DomainError::new(
-                ErrorCode::InvalidInput,
-                "agentWrites must be legacy or provisional",
-            )),
-        }
-    }
-}
-
-/// Project policy governing who may modify pinned memories (`D5`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PinPolicy {
-    #[default]
-    Open,
-    Owner,
-}
-
-impl PinPolicy {
-    /// Canonical lowercase wire string.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Open => "open",
-            Self::Owner => "owner",
-        }
-    }
-
-    /// Parses a canonical wire string.
-    pub fn parse_str(s: &str) -> Result<Self, DomainError> {
-        match s {
-            "open" => Ok(Self::Open),
-            "owner" => Ok(Self::Owner),
-            _ => Err(DomainError::new(
-                ErrorCode::InvalidInput,
-                "pinPolicy must be open or owner",
-            )),
-        }
-    }
-}
-
-/// Project opt-in toggle for owner-maintained machine quirks (`D5`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MachineQuirksPolicy {
-    #[default]
-    Off,
-    On,
-}
-
-impl MachineQuirksPolicy {
-    /// Canonical lowercase wire string.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::On => "on",
-        }
-    }
-
-    /// Parses a canonical wire string.
-    pub fn parse_str(s: &str) -> Result<Self, DomainError> {
-        match s {
-            "off" => Ok(Self::Off),
-            "on" => Ok(Self::On),
-            _ => Err(DomainError::new(
-                ErrorCode::InvalidInput,
-                "machineQuirks must be off or on",
-            )),
-        }
-    }
-}
-
-/// Recognized project settings keys stored in the unsealed `settings` table (`D5`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum SettingKey {
-    AgentWrites,
-    PinPolicy,
-    SessionWriteCap,
-    BootAgentRows,
-    DraftTtlDays,
-    MachineQuirks,
-}
-
-impl SettingKey {
-    /// All recognized settings keys in canonical display order.
-    pub const ALL: [Self; 6] = [
-        Self::AgentWrites,
-        Self::PinPolicy,
-        Self::SessionWriteCap,
-        Self::BootAgentRows,
-        Self::DraftTtlDays,
-        Self::MachineQuirks,
-    ];
-
-    /// Canonical camelCase wire key name.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::AgentWrites => "agentWrites",
-            Self::PinPolicy => "pinPolicy",
-            Self::SessionWriteCap => "sessionWriteCap",
-            Self::BootAgentRows => "bootAgentRows",
-            Self::DraftTtlDays => "draftTtlDays",
-            Self::MachineQuirks => "machineQuirks",
-        }
-    }
-
-    /// Parses a canonical camelCase setting key.
-    pub fn parse_str(s: &str) -> Result<Self, DomainError> {
-        match s {
-            "agentWrites" => Ok(Self::AgentWrites),
-            "pinPolicy" => Ok(Self::PinPolicy),
-            "sessionWriteCap" => Ok(Self::SessionWriteCap),
-            "bootAgentRows" => Ok(Self::BootAgentRows),
-            "draftTtlDays" => Ok(Self::DraftTtlDays),
-            "machineQuirks" => Ok(Self::MachineQuirks),
-            _ => Err(DomainError::new(
-                ErrorCode::InvalidInput,
-                "unknown setting key",
-            )),
-        }
-    }
-}
-
-/// Validated value corresponding to a [`SettingKey`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SettingValue {
-    AgentWrites(AgentWritesPolicy),
-    PinPolicy(PinPolicy),
-    SessionWriteCap(u16),
-    BootAgentRows(u16),
-    DraftTtlDays(u16),
-    MachineQuirks(MachineQuirksPolicy),
-}
-
-impl SettingValue {
-    /// Canonical string representation stored in the `settings` table.
-    #[must_use]
-    pub fn to_wire_string(self) -> String {
-        match self {
-            Self::AgentWrites(v) => v.as_str().to_owned(),
-            Self::PinPolicy(v) => v.as_str().to_owned(),
-            Self::SessionWriteCap(n) | Self::BootAgentRows(n) | Self::DraftTtlDays(n) => {
-                n.to_string()
-            }
-            Self::MachineQuirks(v) => v.as_str().to_owned(),
-        }
-    }
-}
-
-/// Effective project settings with v1.5-compatible defaults (`D5`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Settings {
-    pub agent_writes: AgentWritesPolicy,
-    pub pin_policy: PinPolicy,
-    pub session_write_cap: u16,
-    pub boot_agent_rows: u16,
-    pub draft_ttl_days: u16,
-    pub machine_quirks: MachineQuirksPolicy,
-}
-
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            agent_writes: AgentWritesPolicy::Legacy,
-            pin_policy: PinPolicy::Open,
-            session_write_cap: 0,
-            boot_agent_rows: 0,
-            draft_ttl_days: DEFAULT_DRAFT_TTL_DAYS,
-            machine_quirks: MachineQuirksPolicy::Off,
-        }
-    }
-}
-
-impl Settings {
-    /// Parses and range-checks a wire setting value for `key`.
-    pub fn parse_value(key: SettingKey, raw: &str) -> Result<SettingValue, DomainError> {
-        match key {
-            SettingKey::AgentWrites => Ok(SettingValue::AgentWrites(AgentWritesPolicy::parse_str(
-                raw,
-            )?)),
-            SettingKey::PinPolicy => Ok(SettingValue::PinPolicy(PinPolicy::parse_str(raw)?)),
-            SettingKey::SessionWriteCap => Ok(SettingValue::SessionWriteCap(parse_setting_u16(
-                raw,
-                key.as_str(),
-                0,
-                MAX_SESSION_WRITE_CAP,
-            )?)),
-            SettingKey::BootAgentRows => Ok(SettingValue::BootAgentRows(parse_setting_u16(
-                raw,
-                key.as_str(),
-                0,
-                MAX_BOOT_AGENT_ROWS,
-            )?)),
-            SettingKey::DraftTtlDays => Ok(SettingValue::DraftTtlDays(parse_setting_u16(
-                raw,
-                key.as_str(),
-                MIN_DRAFT_TTL_DAYS,
-                MAX_DRAFT_TTL_DAYS,
-            )?)),
-            SettingKey::MachineQuirks => Ok(SettingValue::MachineQuirks(
-                MachineQuirksPolicy::parse_str(raw)?,
-            )),
-        }
-    }
-
-    /// Applies one validated [`SettingValue`] onto this settings snapshot.
-    pub fn apply(&mut self, value: SettingValue) {
-        match value {
-            SettingValue::AgentWrites(v) => self.agent_writes = v,
-            SettingValue::PinPolicy(v) => self.pin_policy = v,
-            SettingValue::SessionWriteCap(n) => self.session_write_cap = n,
-            SettingValue::BootAgentRows(n) => self.boot_agent_rows = n,
-            SettingValue::DraftTtlDays(n) => self.draft_ttl_days = n,
-            SettingValue::MachineQuirks(v) => self.machine_quirks = v,
-        }
-    }
-}
-
-fn parse_setting_u16(raw: &str, field: &str, min: u16, max: u16) -> Result<u16, DomainError> {
-    if raw.is_empty()
-        || (raw.len() > 1 && raw.starts_with('0'))
-        || !raw.bytes().all(|b| b.is_ascii_digit())
-    {
-        return Err(DomainError::new(
-            ErrorCode::InvalidInput,
-            format!("{field} must be an integer in {min}..={max}"),
-        ));
-    }
-    let parsed: u16 = raw.parse().map_err(|_| {
-        DomainError::new(
-            ErrorCode::InvalidInput,
-            format!("{field} must be an integer in {min}..={max}"),
-        )
-    })?;
-    if parsed < min || parsed > max {
-        return Err(DomainError::new(
-            ErrorCode::InvalidInput,
-            format!("{field} must be in {min}..={max}"),
-        ));
-    }
-    Ok(parsed)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -493,7 +198,7 @@ mod tests {
         EvidenceRef, MemoryKind, VerificationStatus, validate_evidence_span,
     };
     use crate::contract::validate::decode_and_validate_request;
-    use crate::core::boot::{BootCandidate, BootScope, pack_boot_envelope};
+    use crate::core::boot::{BootCandidate, pack_boot_envelope};
     use crate::core::heat::kind_decay_params;
 
     fn valid_sha256() -> String {
@@ -615,15 +320,11 @@ mod tests {
         let input = crate::core::boot::BootPackInput {
             snapshot: "0".repeat(64),
             as_of_secs: now,
-            scope: BootScope::Global,
-            focus: None,
             latest_handoff: None,
-            ready_stories: vec![],
             active_memories: vec![BootCandidate {
                 id: "DE-1".to_owned(),
                 kind: MemoryKind::DeadEnd,
                 text: "Tried X; failed".to_owned(),
-                story: None,
                 pinned: false,
                 last_touch: now,
                 evidence_path: None,
@@ -652,15 +353,11 @@ mod tests {
         let cooled = pack_boot_envelope(crate::core::boot::BootPackInput {
             snapshot: "0".repeat(64),
             as_of_secs: now + 100 * 86_400,
-            scope: BootScope::Global,
-            focus: None,
             latest_handoff: None,
-            ready_stories: vec![],
             active_memories: vec![BootCandidate {
                 id: "DE-1".to_owned(),
                 kind: MemoryKind::DeadEnd,
                 text: "Tried X; failed".to_owned(),
-                story: None,
                 pinned: false,
                 last_touch: now,
                 evidence_path: None,
@@ -804,64 +501,5 @@ mod tests {
             lit_empty.validate().unwrap_err().code,
             ErrorCode::InvalidInput
         );
-    }
-
-    #[test]
-    fn settings_defaults_parsing_and_ranges() {
-        let mut s = Settings::default();
-        assert_eq!(s.agent_writes, AgentWritesPolicy::Legacy);
-        assert_eq!(s.pin_policy, PinPolicy::Open);
-        assert_eq!(s.session_write_cap, 0);
-        assert_eq!(s.boot_agent_rows, 0);
-        assert_eq!(s.draft_ttl_days, 14);
-        assert_eq!(s.machine_quirks, MachineQuirksPolicy::Off);
-
-        for (key, ok_vals, bad_vals) in [
-            (
-                SettingKey::AgentWrites,
-                &["legacy", "provisional"][..],
-                &["", "strict", "Legacy"][..],
-            ),
-            (
-                SettingKey::PinPolicy,
-                &["open", "owner"][..],
-                &["", "admin", "OPEN"][..],
-            ),
-            (
-                SettingKey::SessionWriteCap,
-                &["0", "1", "1000"][..],
-                &["", "-1", "01", "1001", "abc"][..],
-            ),
-            (
-                SettingKey::BootAgentRows,
-                &["0", "50"][..],
-                &["", "51", "00"][..],
-            ),
-            (
-                SettingKey::DraftTtlDays,
-                &["1", "14", "365"][..],
-                &["", "0", "366", "01"][..],
-            ),
-            (
-                SettingKey::MachineQuirks,
-                &["off", "on"][..],
-                &["", "true", "false"][..],
-            ),
-        ] {
-            assert_eq!(SettingKey::parse_str(key.as_str()).unwrap(), key);
-            for ok in ok_vals {
-                let v = Settings::parse_value(key, ok).unwrap();
-                assert_eq!(v.to_wire_string(), *ok);
-                s.apply(v);
-            }
-            for bad in bad_vals {
-                assert_eq!(
-                    Settings::parse_value(key, bad).unwrap_err().code,
-                    ErrorCode::InvalidInput,
-                    "expected InvalidInput for {}={bad}",
-                    key.as_str()
-                );
-            }
-        }
     }
 }

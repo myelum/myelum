@@ -137,8 +137,7 @@ fn v16_inspect_shows_extra_evidence_and_title() {
                 {"path": "src/a.rs", "blob": BLOB},
                 {"path": "src/b.rs", "blob": BLOB, "symbol": "aw1c_sym",
                  "firstLine": 2, "lastLine": 9}
-            ],
-            "predicate": {"type": "symbol_exists", "path": "src/a.rs", "symbol": "aw1c_sym"}
+            ]
         }]),
     );
 
@@ -159,15 +158,13 @@ fn v16_inspect_shows_extra_evidence_and_title() {
     assert_eq!(extra[1]["status"], "unknown");
     assert!(item.get("evidenceStatus").is_none(), "{item}");
     assert!(item.get("relocatedTo").is_none(), "{item}");
-    assert!(item.get("predicateStatus").is_none(), "{item}");
 
-    // verifyEvidence: live probe per pointer; RT3a evaluates the predicate live.
+    // verifyEvidence: live probe per pointer.
     let item = proj.inspect("INV-AW1C", true);
     assert_eq!(item["evidenceStatus"], "changed");
     let extra = item["extraEvidence"].as_array().unwrap();
     assert_eq!(extra[0]["status"], "changed");
     assert_eq!(extra[1]["status"], "missing");
-    assert_eq!(item["predicateStatus"], "holds");
     assert!(item.get("relocatedTo").is_none(), "{item}");
 }
 

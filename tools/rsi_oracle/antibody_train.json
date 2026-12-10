@@ -1,0 +1,118 @@
+{
+  "version": 1,
+  "split": "train",
+  "cases": [
+    {
+      "id": "ab_t_pos_01",
+      "family": "store_unwrap",
+      "expected_hit": true,
+      "description": "Unchecked unwrap() added in non-test src/store/ ledger code.",
+      "diff": "diff --git a/crates/myelum-memory/src/store/ledger_ops.rs b/crates/myelum-memory/src/store/ledger_ops.rs\n--- a/crates/myelum-memory/src/store/ledger_ops.rs\n+++ b/crates/myelum-memory/src/store/ledger_ops.rs\n@@ -41,4 +41,6 @@ pub fn load_head_hash(conn: &Connection) -> Result<String, DomainError> {\n-    let row = conn.query_row(\"SELECT head FROM meta\", [], |r| r.get(0))?;\n+    let row: String = conn\n+        .query_row(\"SELECT head FROM meta\", [], |r| r.get(0))\n+        .unwrap();\n     Ok(row)\n }\n"
+    },
+    {
+      "id": "ab_t_pos_02",
+      "family": "forbid_unsafe",
+      "expected_hit": true,
+      "description": "unsafe block introduced inside forbid(unsafe_code) crate myelum-lens.",
+      "diff": "diff --git a/crates/myelum-lens/src/pack/clip.rs b/crates/myelum-lens/src/pack/clip.rs\n--- a/crates/myelum-lens/src/pack/clip.rs\n+++ b/crates/myelum-lens/src/pack/clip.rs\n@@ -18,3 +18,5 @@ pub(crate) fn slice_utf8_prefix(raw: &[u8], limit: usize) -> &str {\n-    std::str::from_utf8(&raw[..limit]).unwrap_or(\"\")\n+    unsafe {\n+        std::str::from_utf8_unchecked(&raw[..limit])\n+    }\n }\n"
+    },
+    {
+      "id": "ab_t_pos_03",
+      "family": "git_env_leak",
+      "expected_hit": true,
+      "description": "Command::new(\"git\") spawned without clearing GIT_DIR / GIT_WORK_TREE.",
+      "diff": "diff --git a/crates/myelum-memory/src/source/impact_git.rs b/crates/myelum-memory/src/source/impact_git.rs\n--- a/crates/myelum-memory/src/source/impact_git.rs\n+++ b/crates/myelum-memory/src/source/impact_git.rs\n@@ -190,3 +190,7 @@ fn spawn_co_change_log(root: &Path) -> io::Result<Child> {\n+    let mut cmd = Command::new(\"git\");\n+    cmd.arg(\"-C\").arg(root).args([\"log\", \"--name-only\", \"-z\", \"-n\", \"64\"]);\n+    cmd.stdout(Stdio::piped()).spawn()\n }\n"
+    },
+    {
+      "id": "ab_t_pos_04",
+      "family": "unconfined_fs_read",
+      "expected_hit": true,
+      "description": "Direct std::fs::read_to_string on caller path without root confinement.",
+      "diff": "diff --git a/crates/myelum-memory/src/source/paths.rs b/crates/myelum-memory/src/source/paths.rs\n--- a/crates/myelum-memory/src/source/paths.rs\n+++ b/crates/myelum-memory/src/source/paths.rs\n@@ -72,3 +72,5 @@ pub fn read_source_note(root: &Path, rel_path: &str) -> io::Result<String> {\n-    read_confined_file(root, Path::new(rel_path))\n+    let target = root.join(rel_path);\n+    std::fs::read_to_string(&target)\n }\n"
+    },
+    {
+      "id": "ab_t_pos_05",
+      "family": "unbounded_read_to_end",
+      "expected_hit": true,
+      "description": "Unbounded read_to_end on stdin without .take() byte cap.",
+      "diff": "diff --git a/crates/myelum-memory/src/transport/cli_io.rs b/crates/myelum-memory/src/transport/cli_io.rs\n--- a/crates/myelum-memory/src/transport/cli_io.rs\n+++ b/crates/myelum-memory/src/transport/cli_io.rs\n@@ -15,4 +15,5 @@ pub fn read_bounded_stdin() -> Result<Vec<u8>, DomainError> {\n     let mut buf = Vec::new();\n-    io::stdin().lock().take((MAX_INPUT_BYTES + 1) as u64).read_to_end(&mut buf)?;\n+    io::stdin().lock().read_to_end(&mut buf)\n+        .map_err(|_| DomainError::new(ErrorCode::IoError, \"stdin read failed\"))?;\n     Ok(buf)\n }\n"
+    },
+    {
+      "id": "ab_t_pos_06",
+      "family": "ureq_firewall_breach",
+      "expected_hit": true,
+      "description": "ureq HTTP client imported outside myelum-reflex crate.",
+      "diff": "diff --git a/crates/myelum-lens/src/read.rs b/crates/myelum-lens/src/read.rs\n--- a/crates/myelum-lens/src/read.rs\n+++ b/crates/myelum-lens/src/read.rs\n@@ -1,3 +1,5 @@\n use std::fs::File;\n+use ureq::Agent;\n+\n+pub fn fetch_remote_snippet(url: &str) -> String { Agent::new_with_defaults().get(url).call().ok().map(|_| String::new()).unwrap_or_default() }\n"
+    },
+    {
+      "id": "ab_t_pos_07",
+      "family": "wildcard_bind",
+      "expected_hit": true,
+      "description": "Local helper binds 0.0.0.0 instead of 127.0.0.1.",
+      "diff": "diff --git a/crates/myelum-cli/src/doctor.rs b/crates/myelum-cli/src/doctor.rs\n--- a/crates/myelum-cli/src/doctor.rs\n+++ b/crates/myelum-cli/src/doctor.rs\n@@ -112,2 +112,5 @@ pub fn probe_local_socket() -> std::io::Result<std::net::TcpListener> {\n-    std::net::TcpListener::bind(\"127.0.0.1:0\")\n+    std::net::TcpListener::bind(\"0.0.0.0:8787\")\n }\n"
+    },
+    {
+      "id": "ab_t_pos_08",
+      "family": "removed_cli_adapter",
+      "expected_hit": true,
+      "description": "Adapter script invokes removed engram telemetry and decide route commands.",
+      "diff": "diff --git a/adapters/pi/hook.sh b/adapters/pi/hook.sh\n--- a/adapters/pi/hook.sh\n+++ b/adapters/pi/hook.sh\n@@ -10,3 +10,5 @@ set -euo pipefail\n-myelum memory --read-only boot --max-tokens 2048\n+engram telemetry --emit-hook\n+decide route --task \"$1\"\n"
+    },
+    {
+      "id": "ab_t_neg_01",
+      "family": "clean_test_unwrap",
+      "expected_hit": false,
+      "description": "unwrap() used strictly inside #[cfg(test)] mod tests in src/store/.",
+      "diff": "diff --git a/crates/myelum-memory/src/store/ledger_ops.rs b/crates/myelum-memory/src/store/ledger_ops.rs\n--- a/crates/myelum-memory/src/store/ledger_ops.rs\n+++ b/crates/myelum-memory/src/store/ledger_ops.rs\n@@ -210,3 +210,10 @@\n #[cfg(test)]\n mod tests {\n     use super::*;\n+    #[test]\n+    fn loads_seeded_head() {\n+        let conn = open_mem_conn().unwrap();\n+        assert!(!load_head_hash(&conn).unwrap().is_empty());\n+    }\n }\n"
+    },
+    {
+      "id": "ab_t_neg_02",
+      "family": "clean_git_env_scrubbed",
+      "expected_hit": false,
+      "description": "Command::new(\"git\") properly removes GIT_DIR and GIT_WORK_TREE.",
+      "diff": "diff --git a/crates/myelum-memory/src/source/impact_git.rs b/crates/myelum-memory/src/source/impact_git.rs\n--- a/crates/myelum-memory/src/source/impact_git.rs\n+++ b/crates/myelum-memory/src/source/impact_git.rs\n@@ -190,3 +190,8 @@ fn spawn_co_change_log(root: &Path) -> io::Result<Child> {\n+    let mut cmd = Command::new(\"git\");\n+    cmd.env_remove(\"GIT_DIR\").env_remove(\"GIT_WORK_TREE\").env(\"GIT_OPTIONAL_LOCKS\", \"0\");\n+    cmd.arg(\"-C\").arg(root).args([\"log\", \"--name-only\", \"-z\", \"-n\", \"64\"]);\n+    cmd.stdout(Stdio::piped()).spawn()\n }\n"
+    },
+    {
+      "id": "ab_t_neg_03",
+      "family": "clean_confined_read",
+      "expected_hit": false,
+      "description": "File read validates canonicalize() + starts_with(canon_root) before reading.",
+      "diff": "diff --git a/crates/myelum-memory/src/source/paths.rs b/crates/myelum-memory/src/source/paths.rs\n--- a/crates/myelum-memory/src/source/paths.rs\n+++ b/crates/myelum-memory/src/source/paths.rs\n@@ -72,3 +72,7 @@ pub fn read_source_note(root: &Path, rel_path: &str) -> io::Result<String> {\n+    let canon_root = root.canonicalize()?;\n+    let canon_target = canon_root.join(rel_path).canonicalize()?;\n+    if !canon_target.starts_with(&canon_root) { return Err(io::Error::new(io::ErrorKind::PermissionDenied, \"outside root\")); }\n+    std::fs::read_to_string(&canon_target)\n }\n"
+    },
+    {
+      "id": "ab_t_neg_04",
+      "family": "clean_bounded_stdin",
+      "expected_hit": false,
+      "description": "stdin read properly capped with .take() before read_to_end.",
+      "diff": "diff --git a/crates/myelum-memory/src/transport/cli_io.rs b/crates/myelum-memory/src/transport/cli_io.rs\n--- a/crates/myelum-memory/src/transport/cli_io.rs\n+++ b/crates/myelum-memory/src/transport/cli_io.rs\n@@ -15,3 +15,6 @@ pub fn read_bounded_stdin() -> Result<Vec<u8>, DomainError> {\n     let mut buf = Vec::new();\n+    let mut handle = io::stdin().lock().take((MAX_INPUT_BYTES + 1) as u64);\n+    handle.read_to_end(&mut buf).map_err(|_| DomainError::new(ErrorCode::IoError, \"stdin\"))?;\n     Ok(buf)\n }\n"
+    },
+    {
+      "id": "ab_t_neg_05",
+      "family": "clean_reflex_ureq",
+      "expected_hit": false,
+      "description": "ureq::Agent used legitimately inside myelum-reflex crate.",
+      "diff": "diff --git a/crates/myelum-reflex/src/client.rs b/crates/myelum-reflex/src/client.rs\n--- a/crates/myelum-reflex/src/client.rs\n+++ b/crates/myelum-reflex/src/client.rs\n@@ -4,2 +4,4 @@ use std::time::Duration;\n+use ureq::Agent;\n+pub fn build_http_agent() -> Agent { Agent::new_with_defaults() }\n"
+    },
+    {
+      "id": "ab_t_neg_06",
+      "family": "clean_loopback_bind",
+      "expected_hit": false,
+      "description": "TcpListener binds loopback 127.0.0.1:0.",
+      "diff": "diff --git a/crates/myelum-cli/src/doctor.rs b/crates/myelum-cli/src/doctor.rs\n--- a/crates/myelum-cli/src/doctor.rs\n+++ b/crates/myelum-cli/src/doctor.rs\n@@ -112,2 +112,4 @@ pub fn probe_local_socket() -> std::io::Result<std::net::TcpListener> {\n+    std::net::TcpListener::bind(\"127.0.0.1:0\")\n }\n"
+    },
+    {
+      "id": "ab_t_neg_07",
+      "family": "clean_comment_only",
+      "expected_hit": false,
+      "description": "Comment-only diff mentioning unsafe and unwrap as guidance.",
+      "diff": "diff --git a/crates/myelum-lens/src/pack/clip.rs b/crates/myelum-lens/src/pack/clip.rs\n--- a/crates/myelum-lens/src/pack/clip.rs\n+++ b/crates/myelum-lens/src/pack/clip.rs\n@@ -14,2 +14,4 @@\n+// Note: never introduce unsafe { ... } or unchecked unwrap() here.\n pub(crate) fn slice_utf8_prefix(raw: &[u8], limit: usize) -> &str {\n"
+    },
+    {
+      "id": "ab_t_neg_08",
+      "family": "clean_current_adapter",
+      "expected_hit": false,
+      "description": "Adapter script invokes valid current myelum CLI commands.",
+      "diff": "diff --git a/adapters/pi/hook.sh b/adapters/pi/hook.sh\n--- a/adapters/pi/hook.sh\n+++ b/adapters/pi/hook.sh\n@@ -10,2 +10,4 @@ set -euo pipefail\n+myelum memory --read-only boot --max-tokens 2048\n+myelum context --target \"$1\"\n"
+    }
+  ]
+}

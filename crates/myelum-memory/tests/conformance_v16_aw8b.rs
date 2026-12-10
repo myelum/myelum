@@ -110,24 +110,7 @@ fn assert_resolved(disp: &mut AppDispatcher, id: &str) {
 
 #[test]
 fn v16_supersede_latest_is_scoped() {
-    let (_tmp, mut disp, genesis) = open_fixture();
-    let (seed, rc) = send(
-        &mut disp,
-        json!({
-            "v": 1, "op": "commit",
-            "args": {
-                "expectHead": genesis,
-                "requestId": "16b00000-0000-4000-8000-000000000001",
-                "message": "seed stories",
-                "changes": [
-                    {"type": "ticket.put", "id": "E1", "kind": "epic", "title": "Supersede epic"},
-                    {"type": "ticket.put", "id": "S1", "kind": "story", "epic": "E1", "title": "One", "status": "doing", "priority": 1, "owner": "admin"},
-                    {"type": "ticket.put", "id": "S2", "kind": "story", "epic": "E1", "title": "Two", "status": "doing", "priority": 1, "owner": "admin"}
-                ]
-            }
-        }),
-    );
-    assert_eq!(rc, 0, "{seed}");
+    let (_tmp, mut disp, _genesis) = open_fixture();
 
     // Four open handoffs differing in exactly one scope dimension each.
     let (h1, rc) = save(

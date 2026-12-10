@@ -91,14 +91,6 @@ impl Project {
         format!("4a5a0000-0000-4000-8000-{:012}", self.requests.get())
     }
 
-    pub fn set(&self, key: &str, value: &str) {
-        let request = json!({"v": 1, "op": "settings_set", "args": {
-            "requestId": self.request_id(), "key": key, "value": value
-        }});
-        let (resp, code) = dispatch(&mut self.owner(), &request);
-        assert_eq!(code, 0, "{resp}");
-    }
-
     pub fn commit_request(&self, app: &AppDispatcher, changes: &[Value]) -> Value {
         json!({"v": 1, "op": "commit", "args": {
             "expectHead": app.head_hash().unwrap(), "requestId": self.request_id(),

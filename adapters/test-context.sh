@@ -11,7 +11,7 @@ tmp="$(mktemp -d)"
 eligible=""
 trap 'rm -rf -- "$tmp" ${eligible:+"$eligible"}' EXIT
 export ENGRAM_DATA_DIR="$tmp/data"
-unset ENGRAM_CONTEXT ENGRAM_STORY ENGRAM_ROOT ENGRAM_AUTO_INIT || true
+unset ENGRAM_CONTEXT ENGRAM_HANDOFF_START ENGRAM_STORY ENGRAM_ROOT ENGRAM_AUTO_INIT || true
 
 fail() {
   printf 'FAIL: %s\n' "$1" >&2
@@ -82,7 +82,7 @@ test_packet_and_hostile_text() {
   [[ "$ctx" == *"Latest handoff "*"Summary:"*"    Halfway through the adapter."* ]] \
     || fail "handoff missing"
   [[ "$ctx" == *"    - Write the tests"* ]] || fail "next step missing"
-  [[ "$(tail -n 1 <<<"$ctx")" == "Engram CLI: engram recall <symbol>"* ]] || fail "CLI line"
+  [[ "$(tail -n 1 <<<"$ctx")" == "Engram CLI: engram outline --path P"* ]] || fail "CLI line"
   ((${#out} < 10240)) || fail "block over 10 KB"
   # Hostile text: every stored line stays indented; nothing starts a line as a heading or JSON.
   while IFS= read -r line; do
@@ -96,6 +96,9 @@ test_packet_and_hostile_text() {
   shopt -u nocasematch
   [[ "$ctx" == *"Vec<u8> and <T> in <div> for <username>"* ]] || fail "ordinary code was altered"
   [[ "$(jq -s length <<<"$out")" == 1 ]] || fail "output is not exactly one JSON value"
+  # ENGRAM_STORY must not pass removed --story to `engram boot`.
+  ctx="$(context_of "$(ENGRAM_STORY=S1 hook "$CLAUDE_HOOK" "$repo")")"
+  [[ "$ctx" == *"- INV-pin1 [invariant]"* ]] || fail "ENGRAM_STORY broke boot context: $ctx"
   expect_empty "$(ENGRAM_CONTEXT=off hook "$CLAUDE_HOOK" "$repo")" "ENGRAM_CONTEXT=off"
 }
 

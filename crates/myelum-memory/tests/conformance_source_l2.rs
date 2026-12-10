@@ -20,10 +20,13 @@ use std::time::Duration;
 use std::time::Instant;
 
 use engram::app::{AppDispatcher, Capabilities, Clock};
-use engram::source::git::{BlobHashAlg, hash_working_blob};
+use engram::contract::SkippedCounts;
+use engram::source::discovery::run_bounded_discovery;
+use engram::source::git::{BlobHashAlg, hash_working_blob, inspect_git_worktree};
+use engram::source::paths::RootHandle;
 use engram::store::cache::{CacheOpenResult, RowRestamp, WorktreeCache};
 use engram::store::ledger::LedgerStore;
-use engram::store::{build_project_paths, compute_project_key, compute_root_id};
+use engram::store::{build_project_paths, compute_project_key, compute_root_id, path_fs_identity};
 use serde_json::json;
 use support::run_json;
 use tempfile::TempDir;
@@ -113,27 +116,24 @@ fn same_size_same_mtime_edit_never_returns_stale_spans_and_handles_calls_and_sec
     assert_eq!(idx_resp["data"]["indexed"], 1);
     assert_eq!(idx_resp["data"]["skipped"]["secret"], 1);
 
-    // Default recall returns declarations only; includeCalls returns call site with enclosingSymbol!
+    // Default outline returns declarations only; includeCalls returns call site with enclosingSymbol!
     let (decl_only, rc) = run_json(
         &mut app,
-        json!({ "v": 1, "op": "recall", "args": { "query": "helper_call" } }),
+        json!({ "v": 1, "op": "outline", "args": { "path": "src/engine.rs" } }),
     );
     assert_eq!(rc, 0);
-    assert_eq!(decl_only["data"]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(decl_only["data"]["items"].as_array().unwrap().len(), 2);
     assert_eq!(decl_only["data"]["items"][0]["kind"], "fn");
 
     let (with_calls, rc) = run_json(
         &mut app,
-        json!({ "v": 1, "op": "recall", "args": { "query": "helper_call", "includeCalls": true } }),
+        json!({ "v": 1, "op": "outline", "args": { "path": "src/engine.rs", "includeCalls": true } }),
     );
     assert_eq!(rc, 0);
     let items = with_calls["data"]["items"].as_array().unwrap();
-    assert_eq!(items.len(), 2);
-    assert_eq!(
-        items[0]["kind"], "fn",
-        "declaration must rank ahead of call site"
-    );
+    assert_eq!(items.len(), 3);
     assert_eq!(items[1]["kind"], "call");
+    assert_eq!(items[1]["name"], "helper_call");
     assert_eq!(items[1]["enclosingSymbol"], "alpha_calc");
 
     // Record historical evidence on a memory, verify Matching -> Changed -> Missing!
@@ -172,42 +172,16 @@ fn same_size_same_mtime_edit_never_returns_stale_spans_and_handles_calls_and_sec
         .set_modified(orig_mtime)
         .unwrap();
 
-    // Recall for old name `alpha_calc` must never return the stale span. The relaxed retry may
-    // surface the fresh renamed symbol, but only on a labeled relaxed page (FR2a).
-    let (old_hits, rc) = run_json(
-        &mut app,
-        json!({ "v": 1, "op": "recall", "args": { "query": "alpha_calc" } }),
-    );
-    assert_eq!(rc, 0);
-    let old_items = old_hits["data"]["items"].as_array().unwrap();
-    for it in old_items {
-        assert_ne!(
-            it["name"],
-            json!("alpha_calc"),
-            "stale old name returned: {old_hits}"
-        );
-        assert_ne!(
-            it["blob"],
-            json!(orig_blob),
-            "stale old blob returned: {old_hits}"
-        );
-    }
-    if !old_items.is_empty() {
-        assert_eq!(
-            old_hits["data"]["relaxed"],
-            json!(true),
-            "non-empty page must be a labeled relaxed retry: {old_hits}"
-        );
-    }
-
-    // Path-directed recall / outline for new name `omega_calc` finds it with new blob!
+    // Outline must never return the stale span or old blob; it surfaces `omega_calc` with the new blob!
     let (new_hits, rc) = run_json(
         &mut app,
-        json!({ "v": 1, "op": "recall", "args": { "query": "omega_calc", "path": "src/engine.rs" } }),
+        json!({ "v": 1, "op": "outline", "args": { "path": "src/engine.rs" } }),
     );
     assert_eq!(rc, 0);
-    assert_eq!(new_hits["data"]["items"].as_array().unwrap().len(), 1);
-    assert_eq!(new_hits["data"]["items"][0]["name"], "omega_calc");
+    let new_items = new_hits["data"]["items"].as_array().unwrap();
+    assert_eq!(new_items.len(), 2);
+    assert_eq!(new_items[0]["name"], "omega_calc");
+    assert_ne!(new_items[0]["blob"], json!(orig_blob));
 
     // inspect(verifyEvidence:true) now reports `changed`, and after delete reports `missing`.
     let (ev_changed, _) = run_json(
@@ -223,13 +197,13 @@ fn same_size_same_mtime_edit_never_returns_stale_spans_and_handles_calls_and_sec
     );
     assert_eq!(ev_missing["data"]["item"]["evidenceStatus"], "missing");
 
-    // Recall after delete returns zero stale spans!
+    // Outline after delete reports not_found instead of stale cached spans!
     let (after_del, rc) = run_json(
         &mut app,
-        json!({ "v": 1, "op": "recall", "args": { "query": "omega_calc" } }),
+        json!({ "v": 1, "op": "outline", "args": { "path": "src/engine.rs" } }),
     );
-    assert_eq!(rc, 0);
-    assert!(after_del["data"]["items"].as_array().unwrap().is_empty());
+    assert_eq!(rc, 2);
+    assert_eq!(after_del["error"]["code"], "not_found");
 }
 
 #[test]
@@ -258,7 +232,7 @@ fn corrupt_cache_db_rebuilds_cleanly_without_touching_ledger() {
     assert_eq!(rc, 0);
     assert_eq!(boot["data"]["snapshot"], head);
 
-    // Read-only recall sees needsIndex without crashing; writable index rebuilds fresh cache!
+    // Read-only outline still works in memory without writing cache.db!
     let ro_paths = app.ledger().unwrap().paths().clone();
     let mut ro_app = AppDispatcher::open(
         ro_paths,
@@ -266,13 +240,6 @@ fn corrupt_cache_db_rebuilds_cleanly_without_touching_ledger() {
         Arc::new(TestClock(AtomicI64::new(1_795_700_000))),
     )
     .unwrap();
-    let (ro_rec, rc) = run_json(
-        &mut ro_app,
-        json!({ "v": 1, "op": "recall", "args": { "query": "greet" } }),
-    );
-    assert_eq!(rc, 0);
-    assert_eq!(ro_rec["data"]["skipped"]["needsIndex"], 1);
-    // Read-only outline still works in memory without writing cache.db!
     let (ro_out, rc) = run_json(
         &mut ro_app,
         json!({ "v": 1, "op": "outline", "args": { "path": "src/mod.ts" } }),
@@ -286,65 +253,29 @@ fn corrupt_cache_db_rebuilds_cleanly_without_touching_ledger() {
 }
 
 #[test]
-fn dirty_unseen_symbol_discovery_and_page2_edit_stability() {
+fn outline_page2_rejects_stale_cursor_after_file_edit() {
     let (_tmp, root, _data, mut app, _) = setup_l2(Capabilities::full());
     fs::write(
         root.join("src/a.rs"),
-        "pub fn handler_a(shared_token: u32) {}\n",
-    )
-    .unwrap();
-    fs::write(
-        root.join("src/b.rs"),
-        "pub fn handler_b(shared_token: u32) {}\n",
-    )
-    .unwrap();
-    fs::write(
-        root.join("src/c.rs"),
-        "pub fn handler_c(shared_token: u32) {}\n",
+        "pub fn handler_a() {}\npub fn handler_b() {}\npub fn handler_c() {}\n",
     )
     .unwrap();
 
-    let (_, rc) = run_json(&mut app, json!({ "v": 1, "op": "index", "args": {} }));
-    assert_eq!(rc, 0);
-
-    // Add a brand-new unseen dirty symbol in a newly created file; global recall discovers it!
-    fs::write(
-        root.join("src/brand_new.rs"),
-        "pub fn freshly_minted_symbol() {}\n",
-    )
-    .unwrap();
-    let (found_new, rc) = run_json(
-        &mut app,
-        json!({ "v": 1, "op": "recall", "args": { "query": "freshly_minted_symbol" } }),
-    );
-    assert_eq!(rc, 0, "{found_new}");
-    assert_eq!(
-        found_new["data"]["items"][0]["name"],
-        "freshly_minted_symbol"
-    );
-
-    // Paginate global recall (limit=1), edit file b.rs between Page 1 and Page 2!
     let (p1, rc) = run_json(
         &mut app,
-        json!({ "v": 1, "op": "recall", "args": { "query": "shared_token", "limit": 1 } }),
+        json!({ "v": 1, "op": "outline", "args": { "path": "src/a.rs", "limit": 1 } }),
     );
     assert_eq!(rc, 0, "{p1}");
     let cursor = p1["data"]["nextCursor"].as_str().unwrap().to_owned();
 
-    // Edit b.rs BEFORE calling Page 2 -> Page 2 MUST omit stale b.rs with needsIndex, NOT publish!
-    fs::write(root.join("src/b.rs"), "pub fn totally_renamed_b() {}\n").unwrap();
+    // Edit file between Page 1 and Page 2 -> blob-bound cursor MUST reject with stale_cursor!
+    fs::write(root.join("src/a.rs"), "pub fn totally_renamed() {}\n").unwrap();
     let (p2, rc) = run_json(
         &mut app,
-        json!({ "v": 1, "op": "recall", "args": { "query": "shared_token", "limit": 1, "cursor": cursor } }),
+        json!({ "v": 1, "op": "outline", "args": { "path": "src/a.rs", "limit": 1, "cursor": cursor } }),
     );
-    assert_eq!(rc, 0, "{p2}");
-    assert_eq!(p2["data"]["skipped"]["needsIndex"], 1);
-    for item in p2["data"]["items"].as_array().unwrap() {
-        assert_ne!(
-            item["name"], "handler_b",
-            "page 2 emitted stale edited symbol"
-        );
-    }
+    assert_eq!(rc, 3, "{p2}");
+    assert_eq!(p2["error"]["code"], "stale_cursor");
 }
 
 /// Seeds the ~20 KiB hot module (<= 64 KiB ordinary file profile) shared by the warm-refresh
@@ -381,7 +312,7 @@ fn warm_single_file_refresh_zero_stale_hits() {
         loop {
             let (resp, rc) = run_json(
                 &mut app,
-                json!({ "v": 1, "op": "recall", "args": { "query": name, "path": "src/hot.rs" } }),
+                json!({ "v": 1, "op": "outline", "args": { "path": "src/hot.rs", "limit": 1 } }),
             );
             assert_eq!(rc, 0, "{resp}");
             let items = resp["data"]["items"].as_array().unwrap();
@@ -420,7 +351,7 @@ fn warm_single_file_refresh_latency_gate() {
         let t0 = Instant::now();
         let (resp, rc) = run_json(
             &mut app,
-            json!({ "v": 1, "op": "recall", "args": { "query": name, "path": "src/hot.rs" } }),
+            json!({ "v": 1, "op": "outline", "args": { "path": "src/hot.rs", "limit": 1 } }),
         );
         latencies_us.push(t0.elapsed().as_micros());
         assert_eq!(rc, 0, "{resp}");
@@ -440,7 +371,7 @@ fn warm_single_file_refresh_latency_gate() {
 }
 
 #[test]
-fn gitignore_policy_enforced_uniformly_on_index_outline_recall_and_cached_revalidation() {
+fn gitignore_policy_enforced_uniformly_on_index_outline_and_cached_revalidation() {
     let (_tmp, root, _data, mut app, _) = setup_l2(Capabilities::full());
     fs::write(root.join(".gitignore"), "src/ignored_mod.rs\n").unwrap();
     fs::write(
@@ -454,7 +385,7 @@ fn gitignore_policy_enforced_uniformly_on_index_outline_recall_and_cached_revali
     )
     .unwrap();
 
-    // Direct outline, path-recall, and path-index must all refuse the ignored file!
+    // Direct outline and path-index must refuse the ignored file!
     let (out_ign, rc) = run_json(
         &mut app,
         json!({ "v": 1, "op": "outline", "args": { "path": "src/ignored_mod.rs" } }),
@@ -462,14 +393,6 @@ fn gitignore_policy_enforced_uniformly_on_index_outline_recall_and_cached_revali
     assert_eq!(rc, 0, "{out_ign}");
     assert_eq!(out_ign["data"]["items"].as_array().unwrap().len(), 0);
     assert_eq!(out_ign["data"]["skipped"]["denied"], 1);
-
-    let (rec_ign, rc) = run_json(
-        &mut app,
-        json!({ "v": 1, "op": "recall", "args": { "query": "hidden_ignored_fn", "path": "src/ignored_mod.rs" } }),
-    );
-    assert_eq!(rc, 0, "{rec_ign}");
-    assert_eq!(rec_ign["data"]["items"].as_array().unwrap().len(), 0);
-    assert_eq!(rec_ign["data"]["skipped"]["denied"], 1);
 
     let (idx_ign, rc) = run_json(
         &mut app,
@@ -479,7 +402,7 @@ fn gitignore_policy_enforced_uniformly_on_index_outline_recall_and_cached_revali
     assert_eq!(idx_ign["data"]["indexed"], 0);
     assert_eq!(idx_ign["data"]["skipped"]["denied"], 1);
 
-    // Index `src/was_tracked.rs`, then add it to `.gitignore` -> cached global recall MUST reject it!
+    // Index `src/was_tracked.rs`, then add it to `.gitignore` -> cached outline MUST reject it!
     let (_, rc) = run_json(
         &mut app,
         json!({ "v": 1, "op": "index", "args": { "path": "src/was_tracked.rs" } }),
@@ -490,16 +413,17 @@ fn gitignore_policy_enforced_uniformly_on_index_outline_recall_and_cached_revali
         "src/ignored_mod.rs\nsrc/was_tracked.rs\n",
     )
     .unwrap();
-    let (rec_after, rc) = run_json(
+    let (out_after, rc) = run_json(
         &mut app,
-        json!({ "v": 1, "op": "recall", "args": { "query": "later_ignored_fn" } }),
+        json!({ "v": 1, "op": "outline", "args": { "path": "src/was_tracked.rs" } }),
     );
-    assert_eq!(rc, 0, "{rec_after}");
+    assert_eq!(rc, 0, "{out_after}");
     assert_eq!(
-        rec_after["data"]["items"].as_array().unwrap().len(),
+        out_after["data"]["items"].as_array().unwrap().len(),
         0,
-        "previously cached file becoming ignored must never emit hits: {rec_after}"
+        "previously cached file becoming ignored must never emit hits: {out_after}"
     );
+    assert_eq!(out_after["data"]["skipped"]["denied"], 1);
 
     // Git excluded-parent semantics: a nested `.gitignore` cannot un-ignore an ignored parent dir!
     fs::create_dir_all(root.join("secret_dir")).unwrap();
@@ -520,16 +444,8 @@ fn gitignore_policy_enforced_uniformly_on_index_outline_recall_and_cached_revali
 }
 
 #[test]
-fn global_recall_paginates_past_16_files_long_paths_and_strips_numeric_defaults() {
+fn outline_handles_long_paths_and_strips_numeric_defaults() {
     let (_tmp, root, _data, mut app, _) = setup_l2(Capabilities::full());
-    // Create 18 matching files including one with a very long nested path (>450 bytes)!
-    for i in 0..17_u32 {
-        fs::write(
-            root.join(format!("src/m_{i:02}.rs")),
-            format!("pub fn shared_target_fn(a: i32) {{ let _ = {i}; }}\n"),
-        )
-        .unwrap();
-    }
     let long_rel = format!(
         "src/{}/deep_target.rs",
         "segment_long_path_component_0123456789/"
@@ -539,7 +455,6 @@ fn global_recall_paginates_past_16_files_long_paths_and_strips_numeric_defaults(
     assert!(long_rel.len() > 450);
     fs::create_dir_all(root.join(&long_rel).parent().unwrap()).unwrap();
     fs::write(root.join(&long_rel), "pub fn shared_target_fn() {}\n").unwrap();
-    // Also verify numeric literal defaults are stripped from Python/TS signatures!
     fs::write(
         root.join("src/defaults.py"),
         "def connect_db(port: int = 5432, retries: int = 999999):\n    return port\n",
@@ -549,38 +464,12 @@ fn global_recall_paginates_past_16_files_long_paths_and_strips_numeric_defaults(
     let (idx, rc) = run_json(&mut app, json!({ "v": 1, "op": "index", "args": {} }));
     assert_eq!(rc, 0, "{idx}");
 
-    // Page 1 stops at 16 distinct files AND MUST emit a bounded nextCursor (not lose files 17-18!).
-    let (p1, rc) = run_json(
+    let (long_out, rc) = run_json(
         &mut app,
-        json!({ "v": 1, "op": "recall", "args": { "query": "shared_target_fn", "limit": 50 }, "budget": { "tokens": 4000, "bytes": 16384 } }),
+        json!({ "v": 1, "op": "outline", "args": { "path": long_rel } }),
     );
-    assert_eq!(rc, 0, "{p1}");
-    let items1 = p1["data"]["items"].as_array().unwrap();
-    assert_eq!(items1.len(), 16, "page 1 caps at 16 files: {p1}");
-    let cur1 = p1["data"]["nextCursor"]
-        .as_str()
-        .expect("18 matching files MUST emit nextCursor after 16-file cap");
-    assert!(cur1.len() <= 512);
-
-    // Page 2 delivers the remaining 2 files (including the >450-byte long path!).
-    let (p2, rc) = run_json(
-        &mut app,
-        json!({ "v": 1, "op": "recall", "args": { "query": "shared_target_fn", "limit": 50, "cursor": cur1 }, "budget": { "tokens": 4000, "bytes": 16384 } }),
-    );
-    assert_eq!(rc, 0, "{p2}");
-    let items2 = p2["data"]["items"].as_array().unwrap();
-    assert_eq!(
-        items2.len(),
-        2,
-        "page 2 must deliver remaining 2 files: {p2}"
-    );
-    assert!(
-        items1
-            .iter()
-            .chain(items2.iter())
-            .any(|it| it["path"] == long_rel),
-        "long path must appear across paginated global recall"
-    );
+    assert_eq!(rc, 0, "{long_out}");
+    assert_eq!(long_out["data"]["items"][0]["name"], "shared_target_fn");
 
     // Numeric defaults (5432, 999999) must NOT appear in sanitized outline signature!
     let (py_out, rc) = run_json(
@@ -623,19 +512,19 @@ fn non_git_gitignore_pruned_cleanly_and_symlink_dir_never_traverses_outside() {
     );
     assert_eq!(idx["data"]["checked"], 1, "{idx}");
 
-    let (rec, rc) = run_json(
+    let (out, rc) = run_json(
         &mut app,
-        json!({ "v": 1, "op": "recall", "args": { "query": "live_visible_fn" } }),
+        json!({ "v": 1, "op": "outline", "args": { "path": "src/live.rs" } }),
     );
-    assert_eq!(rc, 0, "{rec}");
-    assert_eq!(rec["data"]["coverage"], "indexed", "{rec}");
+    assert_eq!(rc, 0, "{out}");
+    assert_eq!(out["data"]["coverage"], "verified", "{out}");
     assert_eq!(
-        rec["data"]["skipped"]["denied"].as_u64().unwrap_or(0),
+        out["data"]["skipped"]["denied"].as_u64().unwrap_or(0),
         0,
-        "{rec}"
+        "{out}"
     );
     assert_eq!(
-        rec["data"]["items"][0]["signature"],
+        out["data"]["items"][0]["signature"],
         "pub fn live_visible_fn() -> Result<u32, String>"
     );
 
@@ -687,49 +576,30 @@ fn v16_same_size_same_second_edit_is_seen() {
         .set_times(std::fs::FileTimes::new().set_modified(orig_mtime))
         .unwrap();
 
-    // Global recall of the NEW name must find it via the racy-stat re-hash, not indexed-empty.
+    // Re-indexing and outlining MUST see `omega_calc` via racy-stat re-hash, never stale `alpha_calc`.
+    let (reidx, rc) = run_json(&mut app, json!({ "v": 1, "op": "index", "args": {} }));
+    assert_eq!(rc, 0, "{reidx}");
+    assert_eq!(reidx["data"]["indexed"], 1, "{reidx}");
     let (new_hits, rc) = run_json(
         &mut app,
-        json!({ "v": 1, "op": "recall", "args": { "query": "omega_calc" } }),
+        json!({ "v": 1, "op": "outline", "args": { "path": "src/engine.rs" } }),
     );
     assert_eq!(rc, 0, "{new_hits}");
-    assert_eq!(
-        new_hits["data"]["items"].as_array().unwrap().len(),
-        1,
-        "new name not seen after same-size/same-second edit: {new_hits}"
-    );
     assert_eq!(new_hits["data"]["items"][0]["name"], "omega_calc");
+}
 
-    // The OLD name must not survive as a stale hit. The relaxed retry may surface the fresh
-    // renamed symbol, but only on a labeled relaxed page (FR2a).
-    let (old_hits, rc) = run_json(
-        &mut app,
-        json!({ "v": 1, "op": "recall", "args": { "query": "alpha_calc" } }),
-    );
-    assert_eq!(rc, 0, "{old_hits}");
-    // The relaxed retry may surface the fresh renamed symbol, but only on a labeled relaxed
-    // page (FR2a); the stale old name/blob must never survive.
-    let orig_blob = hash_working_blob(BlobHashAlg::Sha256, initial.as_bytes());
-    let old_items = old_hits["data"]["items"].as_array().unwrap();
-    for it in old_items {
-        assert_ne!(
-            it["name"],
-            json!("alpha_calc"),
-            "stale old name returned: {old_hits}"
-        );
-        assert_ne!(
-            it["blob"],
-            json!(orig_blob),
-            "stale old blob returned: {old_hits}"
-        );
-    }
-    if !old_items.is_empty() {
-        assert_eq!(
-            old_hits["data"]["relaxed"],
-            json!(true),
-            "non-empty page must be a labeled relaxed retry: {old_hits}"
-        );
-    }
+fn open_writable_cache_for_app(app: &AppDispatcher) -> (RootHandle, WorktreeCache) {
+    let ledger = app.ledger().unwrap();
+    let paths = ledger.paths();
+    let fs_id = path_fs_identity(&paths.root_path).unwrap();
+    let root = RootHandle::open(paths.root_path.clone(), &fs_id).unwrap();
+    let CacheOpenResult::Ready(cache) =
+        WorktreeCache::open_existing(&paths.cache_db, ledger.project_id(), &paths.root_id, false)
+            .unwrap()
+    else {
+        panic!("cache did not open");
+    };
+    (root, cache)
 }
 
 #[test]
@@ -751,29 +621,27 @@ fn v16_racy_unchanged_row_is_restamped_and_stops_rehashing() {
     let (idx, rc) = run_json(&mut app, json!({ "v": 1, "op": "index", "args": {} }));
     assert_eq!(rc, 0, "{idx}");
     let cache_db = app.ledger().unwrap().paths().cache_db.clone();
+    let (root_handle, mut cache) = open_writable_cache_for_app(&app);
+    let git = inspect_git_worktree(root_handle.path());
 
-    // Move past the racy second: recall re-hashes the unchanged row and re-stamps indexed_at.
-    clock.0.store(mtime_secs + 5, Ordering::SeqCst);
-    let (r1, rc) = run_json(
-        &mut app,
-        json!({ "v": 1, "op": "recall", "args": { "query": "racy_target" } }),
-    );
-    assert_eq!(rc, 0, "{r1}");
-    assert_eq!(r1["data"]["items"][0]["name"], "racy_target", "{r1}");
+    // Move past the racy second: discovery re-hashes the unchanged row and re-stamps indexed_at.
+    let mut skipped = SkippedCounts::default();
+    run_bounded_discovery(&root_handle, &git, &mut cache, mtime_secs + 5, &mut skipped).unwrap();
     assert_eq!(
         read_indexed_at(&cache_db, "src/racy.rs"),
         mtime_secs + 5,
         "unchanged racy row was not re-stamped"
     );
 
-    // A later recall must stat-skip the now-clean row: indexed_at does not advance again.
-    clock.0.store(mtime_secs + 50, Ordering::SeqCst);
-    let (r2, rc) = run_json(
-        &mut app,
-        json!({ "v": 1, "op": "recall", "args": { "query": "racy_target" } }),
-    );
-    assert_eq!(rc, 0, "{r2}");
-    assert_eq!(r2["data"]["items"][0]["name"], "racy_target", "{r2}");
+    // A later discovery pass must stat-skip the now-clean row: indexed_at does not advance again.
+    run_bounded_discovery(
+        &root_handle,
+        &git,
+        &mut cache,
+        mtime_secs + 50,
+        &mut skipped,
+    )
+    .unwrap();
     assert_eq!(
         read_indexed_at(&cache_db, "src/racy.rs"),
         mtime_secs + 5,
@@ -801,15 +669,12 @@ fn v16_restamp_that_cannot_clear_raciness_writes_nothing() {
     let (idx, rc) = run_json(&mut app, json!({ "v": 1, "op": "index", "args": {} }));
     assert_eq!(rc, 0, "{idx}");
     let cache_db = app.ledger().unwrap().paths().cache_db.clone();
+    let (root_handle, mut cache) = open_writable_cache_for_app(&app);
+    let git = inspect_git_worktree(root_handle.path());
 
     // The clock has not passed the mtime second, so a stamp would leave the row racy.
-    clock.0.store(mtime_secs, Ordering::SeqCst);
-    let (r1, rc) = run_json(
-        &mut app,
-        json!({ "v": 1, "op": "recall", "args": { "query": "racy_target" } }),
-    );
-    assert_eq!(rc, 0, "{r1}");
-    assert_eq!(r1["data"]["items"][0]["name"], "racy_target", "{r1}");
+    let mut skipped = SkippedCounts::default();
+    run_bounded_discovery(&root_handle, &git, &mut cache, mtime_secs, &mut skipped).unwrap();
     assert_eq!(
         read_indexed_at(&cache_db, "src/racy.rs"),
         mtime_secs - 10,
@@ -846,6 +711,8 @@ fn v16_discovery_pass_commits_its_restamps_with_the_watermark() {
     let (idx, rc) = run_json(&mut app, json!({ "v": 1, "op": "index", "args": {} }));
     assert_eq!(rc, 0, "{idx}");
     let cache_db = app.ledger().unwrap().paths().cache_db.clone();
+    let (root_handle, mut cache) = open_writable_cache_for_app(&app);
+    let git = inspect_git_worktree(root_handle.path());
     // An open connection keeps the WAL from being checkpointed away between requests.
     let reader = rusqlite::Connection::open(&cache_db).unwrap();
     reader
@@ -854,16 +721,12 @@ fn v16_discovery_pass_commits_its_restamps_with_the_watermark() {
     let before = wal_commits(&cache_db);
 
     let now = mtimes[2] + 5;
-    clock.0.store(now, Ordering::SeqCst);
     let mut passes = 0;
+    let mut skipped = SkippedCounts::default();
     // A loaded machine can cut a pass at its 10 ms reserve; the next one resumes.
     while paths.iter().any(|p| read_indexed_at(&cache_db, p) != now) {
         assert!(passes < 20, "discovery never re-stamped every racy row");
-        let (res, rc) = run_json(
-            &mut app,
-            json!({ "v": 1, "op": "recall", "args": { "query": "racy_target" } }),
-        );
-        assert_eq!(rc, 0, "{res}");
+        run_bounded_discovery(&root_handle, &git, &mut cache, now, &mut skipped).unwrap();
         passes += 1;
     }
     let commits = wal_commits(&cache_db) - before;
@@ -926,6 +789,8 @@ fn v16_failing_restamp_is_dropped_and_the_watermark_still_advances() {
     let (idx, rc) = run_json(&mut app, json!({ "v": 1, "op": "index", "args": {} }));
     assert_eq!(rc, 0, "{idx}");
     let cache_db = app.ledger().unwrap().paths().cache_db.clone();
+    let (root_handle, mut cache) = open_writable_cache_for_app(&app);
+    let git = inspect_git_worktree(root_handle.path());
     // Stands in for a corrupt `idx_files_lru` page: only the restamp's write fails.
     let side = rusqlite::Connection::open(&cache_db).unwrap();
     side.execute_batch(
@@ -937,58 +802,20 @@ fn v16_failing_restamp_is_dropped_and_the_watermark_still_advances() {
         side.query_row(sql, [], |r| r.get(0)).unwrap()
     };
 
-    clock.0.store(mtime_secs + 5, Ordering::SeqCst);
     let mut last = phase();
     let (mut flips, mut passes) = (0, 0);
+    let mut skipped = SkippedCounts::default();
     // The phase flips only after a whole scan, so two flips mean some pass tried the stamp.
     while flips < 2 {
         assert!(passes < 20, "the discovery watermark stopped advancing");
-        let (res, rc) = run_json(
-            &mut app,
-            json!({ "v": 1, "op": "recall", "args": { "query": "racy_target" } }),
-        );
-        assert_eq!(rc, 0, "{res}");
+        run_bounded_discovery(&root_handle, &git, &mut cache, mtime_secs + 5, &mut skipped)
+            .unwrap();
         let now = phase();
         flips += i32::from(now != last);
         last = now;
         passes += 1;
     }
     assert_eq!(read_indexed_at(&cache_db, "src/a.rs"), mtime_secs);
-}
-
-/// F10 characterisation: a continuation onto an unreadable `cache.db` errors, never empties.
-#[test]
-#[cfg(unix)]
-fn v16_continuation_on_unreadable_cache_reports_io_error() {
-    use std::os::unix::fs::PermissionsExt;
-    let (_tmp, root, _data, mut app, _) = setup_l2(Capabilities::full());
-    for i in 0..2 {
-        fs::write(
-            root.join(format!("src/f{i}.rs")),
-            format!("pub fn shared_fn() {{ let _ = {i}; }}\n"),
-        )
-        .unwrap();
-    }
-    let (idx, rc) = run_json(&mut app, json!({ "v": 1, "op": "index", "args": {} }));
-    assert_eq!(rc, 0, "{idx}");
-    let (p1, rc) = run_json(
-        &mut app,
-        json!({ "v": 1, "op": "recall", "args": { "query": "shared_fn", "limit": 1 } }),
-    );
-    assert_eq!(rc, 0, "{p1}");
-    let cursor = p1["data"]["nextCursor"]
-        .as_str()
-        .expect("page 1 must paginate")
-        .to_owned();
-    let cache_db = app.ledger().unwrap().paths().cache_db.clone();
-    fs::set_permissions(&cache_db, fs::Permissions::from_mode(0o000)).unwrap();
-    let (p2, rc) = run_json(
-        &mut app,
-        json!({ "v": 1, "op": "recall", "args": { "query": "shared_fn", "limit": 1, "cursor": cursor } }),
-    );
-    fs::set_permissions(&cache_db, fs::Permissions::from_mode(0o600)).unwrap();
-    assert_eq!(rc, 5, "{p2}");
-    assert_eq!(p2["error"]["code"], "io_error", "{p2}");
 }
 
 #[cfg(unix)]
@@ -1034,6 +861,7 @@ fn v16_readonly_open_retries_once_after_10ms_then_reports_unreadable() {
     fs::write(root.join("src/lib.rs"), "pub fn retry_probe() {}\n").unwrap();
     let (idx, rc) = run_json(&mut app, json!({ "v": 1, "op": "index", "args": {} }));
     assert_eq!(rc, 0, "{idx}");
+    let project_id = app.ledger().unwrap().project_id().to_owned();
     let paths = app.ledger().unwrap().paths().clone();
     let cache_db = paths.cache_db.clone();
     let cache_dir = cache_db.parent().unwrap().to_path_buf();
@@ -1045,20 +873,15 @@ fn v16_readonly_open_retries_once_after_10ms_then_reports_unreadable() {
         }
     }
     let _freeze = CacheDirFreeze::new(&cache_dir);
-    let mut ro = AppDispatcher::open(
-        paths,
-        Capabilities::read_only(),
-        Arc::new(TestClock(AtomicI64::new(1_795_700_000))),
-    )
-    .unwrap();
     let t0 = Instant::now();
-    let (resp, rc) = run_json(
-        &mut ro,
-        json!({ "v": 1, "op": "recall", "args": { "query": "retry_probe" } }),
-    );
+    let res = WorktreeCache::open_existing(&cache_db, &project_id, &paths.root_id, true).unwrap();
     let elapsed = t0.elapsed();
-    assert_eq!(rc, 5, "{resp}");
-    assert_eq!(resp["error"]["code"], "io_error", "{resp}");
+    match res {
+        CacheOpenResult::Unreadable(err) => {
+            assert_eq!(err.code, engram::contract::ErrorCode::IoError);
+        }
+        _ => panic!("expected Unreadable on missing sidecars"),
+    }
     assert!(
         elapsed >= Duration::from_millis(10),
         "read-only open did not wait for the sidecar retry: {elapsed:?}"

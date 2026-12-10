@@ -8,18 +8,17 @@ use std::path::PathBuf;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::contract::{DomainError, ErrorCode};
+pub use crate::store::cache_compact_graph::{CachedGraphFileMeta, CompactGraphLoad};
 pub use crate::store::cache_open::CacheOpenResult;
-#[cfg(test)]
-pub(crate) use crate::store::cache_open::TEST_OPEN_DELAY;
 use crate::store::cache_ops::restamp_row;
-use crate::store::cache_rows::{decode_call_for_file, decode_decl_for_file};
+use crate::store::cache_rows::{decode_call_for_file, decode_decl_for_file, map_cached_file_row};
 use crate::store::ledger::SidecarConnection;
 
 /// SQLite `PRAGMA application_id` identifying a disposable worktree `cache.db` (`"ECAC"`).
 pub const CACHE_APPLICATION_ID: i32 = 0x4543_4143;
 
 /// Current cache schema format version; mismatch triggers a clean rebuild.
-pub const CACHE_FORMAT_VERSION: i32 = 5;
+pub const CACHE_FORMAT_VERSION: i32 = 6;
 
 /// Maximum outline payload budget per worktree cache (256 MiB, `ARCHITECTURE.md:163`).
 pub const MAX_CACHE_PAYLOAD_BYTES: i64 = 256 * 1024 * 1024;
@@ -89,14 +88,6 @@ pub struct RowRestamp {
     pub path_key: String,
     pub file_gen: u64,
     pub now_secs: i64,
-}
-
-/// Candidate returned by exact/FTS lookup in `cache.db`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SearchCandidate {
-    pub exact_match: bool,
-    pub bm25_score: f64,
-    pub symbol: CachedSymbolRow,
 }
 
 /// Isolated connection owning only one worktree's disposable `cache.db` and its shared lifecycle lock.
@@ -443,26 +434,6 @@ pub(super) fn read_meta_conn(conn: &Connection) -> Result<CacheMeta, DomainError
         },
     )
     .map_err(|_| DomainError::new(ErrorCode::Corrupt, "failed reading cache_meta"))
-}
-
-pub use crate::store::cache_ops::build_escaped_fts_query;
-
-fn map_cached_file_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CachedFileRow> {
-    let fg: i64 = r.get(9)?;
-    Ok(CachedFileRow {
-        path_key: r.get(0)?,
-        display_path: r.get(1)?,
-        handle_identity: r.get(2)?,
-        size: r.get(3)?,
-        mtime_ns: r.get(4)?,
-        index_oid: r.get(5)?,
-        blob_id: r.get(6)?,
-        parser_version: r.get(7)?,
-        state: r.get(8)?,
-        file_gen: u64::try_from(fg).unwrap_or(0),
-        indexed_at: r.get(10)?,
-        payload_bytes: r.get(11)?,
-    })
 }
 
 /// Returns true when a rusqlite error is SQLite `BUSY` or `LOCKED`.

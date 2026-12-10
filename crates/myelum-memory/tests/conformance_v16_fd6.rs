@@ -7,11 +7,10 @@
 )]
 
 use std::fs;
-use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use tempfile::TempDir;
 
 mod alias_out;
@@ -109,7 +108,6 @@ fn seeded_project() -> Project {
     git(repo.path(), &["commit", "-m", "initial"]);
     let project = Project { repo, data };
     project.ok_json(&["init"]);
-    seed_tickets(&project);
     for (id, kind) in [("D-1", "decision"), ("F-1", "finding"), ("F-2", "finding")] {
         project.ok_json(&[
             "remember",
@@ -128,34 +126,6 @@ fn seeded_project() -> Project {
     project
 }
 
-fn seed_tickets(project: &Project) {
-    let head = project.ok_json(&["status"])["data"]["head"]
-        .as_str()
-        .expect("head")
-        .to_owned();
-    let changes = json!([
-        {"type": "ticket.put", "id": "E1", "kind": "epic", "title": "Epic"},
-        {"type": "ticket.put", "id": "S-1", "kind": "story", "epic": "E1", "title": "Story",
-         "status": "todo", "priority": 1, "acceptance": "done"}
-    ]);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_engram"))
-        .env("ENGRAM_DATA_DIR", project.data.path().join("engram-data"))
-        .args(["--root", project.root(), "commit", "--expect-head", &head])
-        .args(["--message", "seed"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("engram spawn");
-    child
-        .stdin
-        .take()
-        .expect("stdin")
-        .write_all(changes.to_string().as_bytes())
-        .expect("write changes");
-    let out = child.wait_with_output().expect("commit output");
-    assert!(out.status.success(), "{out:?}");
-}
-
 #[test]
 fn v16_admin_alias_is_byte_identical() {
     let p = seeded_project();
@@ -165,30 +135,25 @@ fn v16_admin_alias_is_byte_identical() {
         &["status"][..],
         &["boot"],
         &["outline", "--path", "src/lib.rs"],
-        &["claims"],
+        &["handoff"],
     ] {
         let mut admin = vec!["admin"];
         admin.extend_from_slice(legacy);
         let run = p.assert_same(legacy, &admin);
         assert_eq!(run.code, Some(0), "{legacy:?}: {run:?}");
     }
-    let resume = p.assert_same(
-        &["resume", "--story", "S-1"],
-        &["brief", "--story", "S-1", "--resume"],
-    );
-    assert_eq!(resume.code, Some(0), "{resume:?}");
 }
 
 #[test]
 fn v16_admin_prefix_is_found_after_global_flags_and_keeps_them() {
     let p = seeded_project();
     let root_eq = format!("--root={}", p.root());
-    let plain = p.raw(&["--root", p.root(), "--budget", "2000", "ready"]);
+    let plain = p.raw(&["--root", p.root(), "--budget", "2000", "handoff"]);
     assert_eq!(plain.code, Some(0), "{plain:?}");
     for args in [
-        &["--root", p.root(), "--budget", "2000", "admin", "ready"][..],
-        &[&root_eq, "--max-tokens=2000", "admin", "ready"],
-        &["admin", "--root", p.root(), "--budget=2000", "ready"],
+        &["--root", p.root(), "--budget", "2000", "admin", "handoff"][..],
+        &[&root_eq, "--max-tokens=2000", "admin", "handoff"],
+        &["admin", "--root", p.root(), "--budget=2000", "handoff"],
     ] {
         let run = p.raw(args);
         alias_out::assert_equivalent(
@@ -218,92 +183,6 @@ fn v16_admin_prefix_is_found_after_global_flags_and_keeps_them() {
             "{args:?}: {run:?}"
         );
         assert_ne!(run.code, Some(0), "{args:?}");
-    }
-}
-
-#[test]
-fn v16_brief_resume_matches_resume_with_pins_and_rejects_markdown() {
-    let p = seeded_project();
-    let snapshot = p.ok_json(&["status"])["data"]["head"]
-        .as_str()
-        .expect("head")
-        .to_owned();
-    let pins = ["--snapshot", &snapshot, "--as-of", "2026-11-30T10:00:00Z"];
-    let legacy = [&["resume", "--story", "S-1"][..], &pins].concat();
-    let verb = [&["brief", "--story", "S-1", "--resume"][..], &pins].concat();
-    assert_eq!(p.assert_same(&legacy, &verb).code, Some(0));
-
-    let both = p.run(&["brief", "--story", "S-1", "--resume", "--markdown"]);
-    assert_eq!(both.code, Some(2), "{both:?}");
-    assert!(both.stdout.contains("invalid_input"), "{both:?}");
-}
-
-#[test]
-fn v16_recall_memories_is_memory_search() {
-    let p = seeded_project();
-    let all = p.assert_same(
-        &["memory-search", "--query", "forty"],
-        &["recall", "--memories", "forty"],
-    );
-    assert_eq!(all.code, Some(0), "{all:?}");
-    let filtered = p.assert_same(
-        &[
-            "memory-search",
-            "--query",
-            "forty",
-            "--kind",
-            "finding",
-            "--limit",
-            "1",
-        ],
-        &[
-            "recall",
-            "--memories",
-            "forty",
-            "--kind",
-            "finding",
-            "--limit",
-            "1",
-        ],
-    );
-    let page: Value = serde_json::from_str(filtered.stdout.trim()).expect("json");
-    let cursor = page["data"]["nextCursor"].as_str().expect("second page");
-    let next = p.assert_same(
-        &[
-            "memory-search",
-            "--query",
-            "forty",
-            "--kind",
-            "finding",
-            "--limit",
-            "1",
-            "--cursor",
-            cursor,
-        ],
-        &[
-            "recall",
-            "--memories",
-            "forty",
-            "--kind",
-            "finding",
-            "--limit",
-            "1",
-            "--cursor",
-            cursor,
-        ],
-    );
-    assert_eq!(next.code, Some(0), "{next:?}");
-
-    // Symbol-only flags and the memory-only `--kind` fail closed.
-    for args in [
-        &["recall", "--memories", "forty", "--path", "src/lib.rs"][..],
-        &["recall", "--memories", "forty", "--include-calls"],
-        &["recall", "answer", "--kind", "finding"],
-        &["recall", "--memories"],
-    ] {
-        let run = p.run(args);
-        assert_eq!(run.code, Some(2), "{args:?}: {run:?}");
-        assert!(run.stdout.contains("invalid_input"), "{args:?}: {run:?}");
     }
 }
 
@@ -346,9 +225,8 @@ fn v16_admin_lists_operator_commands_and_does_not_nest() {
         .filter_map(|line| line.strip_prefix("  "))
         .filter_map(|line| line.split_whitespace().next())
         .collect();
-    let expected = "boot outline memory-search decay ready index commit rollback history diff \
-        claim heartbeat release claims activity inspect init status check backup restore \
-        migrate revoke request mcp";
+    let expected = "boot outline memory-search decay index commit rollback history diff \
+        inspect init status check backup restore migrate request mcp";
     assert_eq!(listed, expected.split_whitespace().collect::<Vec<_>>());
     for args in [
         &["admin", "--help"][..],
@@ -387,12 +265,7 @@ fn v16_top_level_help_advertises_only_agent_verbs() {
         .filter(|line| !line.starts_with(' '))
         .filter_map(|line| line.split_whitespace().next())
         .collect();
-    assert_eq!(
-        commands,
-        [
-            "brief", "recall", "remember", "handoff", "ticket", "admin", "help"
-        ]
-    );
+    assert_eq!(commands, ["remember", "handoff", "admin", "help"]);
 }
 
 #[test]

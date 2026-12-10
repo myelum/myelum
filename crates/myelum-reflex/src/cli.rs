@@ -1,30 +1,23 @@
-//! Clap CLI definition, question flag parsing, and subcommand dispatch.
+//! Clap CLI definition and `rerank-engram` subcommand dispatch.
 
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::Value;
 
+use crate::cli_io::load_boot_packet;
+use crate::egress::check_cwd_and_pwd_sentinel;
+use crate::secret::expand_tilde;
 use crate::{
-    Client, Config, DECIDE_ALLOW_CUSTOM_BASE_URL_ENV, DecisionRequest, Provider, WorkflowOptions,
-    check_ui, rerank_engram, review_risk, triage_memory,
+    Client, Config, DECIDE_ALLOW_CUSTOM_BASE_URL_ENV, Provider, SentinelCheck, WorkflowOptions,
+    check_no_egress_sentinel, rerank_engram,
 };
 
-use crate::cli_io::{build_ask_questions, load_boot_packet, load_diff_input, read_text_arg};
-pub use crate::cli_io::{parse_kv_flag, parse_list_question};
-use crate::cli_v2::{
-    ExtractCmdArgs, RouteCmdArgs, check_command_no_egress, run_extract, run_route,
-};
-use crate::cli_v21::{
-    BatchPreflightCmdArgs, VisualCheckCmdArgs, run_batch_preflight, run_visual_check,
-};
-
-/// Lean System-1 calibrated decision CLI (OpenRouter + Gemini Decisions API).
+/// Lean System-1 calibrated Engram boot reranker CLI (OpenRouter, Gemini, OpenAI-compatible).
 #[derive(Debug, Parser)]
 #[command(
     name = "decide",
-    about = "Lean System-1 calibrated decision CLI (OpenRouter + Gemini Decisions API)."
+    about = "Lean System-1 calibrated Engram boot reranker CLI."
 )]
 pub struct Cli {
     /// Path to config.json override
@@ -42,10 +35,6 @@ pub struct Cli {
     /// Explicitly opt into a custom DECIDE_BASE_URL gateway (uses DECIDE_CUSTOM_API_KEY)
     #[arg(long, global = true)]
     pub allow_custom_base_url: bool,
-
-    /// Explicitly opt into multimodal visual-check, check-ui, and ask --media
-    #[arg(long, global = true)]
-    pub enable_visual: bool,
 
     #[command(subcommand)]
     pub command: Commands,
@@ -103,36 +92,6 @@ impl RouteArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
-    /// Evaluate arbitrary noul/choice/score questions
-    Ask {
-        /// Inline text, @file, or '-' for stdin
-        #[arg(long)]
-        input: Option<String>,
-
-        /// Local image/PDF/audio/video path
-        #[arg(long)]
-        media: Vec<PathBuf>,
-
-        /// Binary question: id=question
-        #[arg(long)]
-        noul: Vec<String>,
-
-        /// Choice question: id=opt1,opt2:question
-        #[arg(long)]
-        choice: Vec<String>,
-
-        /// Score question: id=l1,l2:question
-        #[arg(long)]
-        score: Vec<String>,
-
-        /// JSON object, @file, or '-' for stdin
-        #[arg(long)]
-        questions_json: Option<String>,
-
-        #[command(flatten)]
-        route: RouteArgs,
-    },
-
     /// Rerank non-pinned Engram boot memories in one call
     RerankEngram {
         /// Project root for 'engram --read-only boot'
@@ -174,60 +133,6 @@ pub enum Commands {
         #[command(flatten)]
         route: RouteArgs,
     },
-
-    /// Classify worth_remembering, kind, and secret_risk
-    TriageMemory {
-        /// Inline text, @file, or '-' for stdin
-        #[arg(long)]
-        input: String,
-
-        #[command(flatten)]
-        route: RouteArgs,
-    },
-
-    /// Score diff risk level, safety touch, and review tier
-    ReviewRisk {
-        /// Diff/summary text, @file, or '-' for stdin
-        #[arg(long)]
-        input: Option<String>,
-
-        /// Git repository path (use with --base)
-        #[arg(long)]
-        repo: Option<String>,
-
-        /// Git base ref for --repo diff
-        #[arg(long, default_value = "HEAD")]
-        base: String,
-
-        #[command(flatten)]
-        route: RouteArgs,
-    },
-
-    /// Evaluate a UI screenshot with Gemini multimodal checks
-    CheckUi {
-        /// Path to UI screenshot image
-        #[arg(long)]
-        image: PathBuf,
-
-        /// Custom binary check: id=question
-        #[arg(long)]
-        check: Vec<String>,
-
-        #[command(flatten)]
-        route: RouteArgs,
-    },
-
-    /// Extract strict JSON (failure.v1 or pr.v1) via OpenRouter ZDR or offline Rust fallback
-    Extract(ExtractCmdArgs),
-
-    /// Spawn-time playbook (0..2), MCP profile, and tier router clamped by roles.json
-    Route(RouteCmdArgs),
-
-    /// Single-call batched boot rerank + spawn-time playbook/tier preflight
-    BatchPreflight(BatchPreflightCmdArgs),
-
-    /// Opt-in closed-world Gemini UI screenshot defect check (strict zero-egress block)
-    VisualCheck(VisualCheckCmdArgs),
 }
 
 /// Run the parsed CLI against an optional pre-constructed `Client`.
@@ -244,16 +149,6 @@ pub fn execute_cli_with_overrides(
     cli: &Cli,
     injected_client: Option<&Client>,
     reflex_overrides: Option<&myelum_core::ReflexConfig>,
-) -> Result<(Value, i32), String> {
-    execute_cli_with_policy(cli, injected_client, reflex_overrides, false)
-}
-
-/// Run the parsed CLI with optional `myelum.toml` `[reflex]` overrides and `[visual]` opt-in state.
-pub fn execute_cli_with_policy(
-    cli: &Cli,
-    injected_client: Option<&Client>,
-    reflex_overrides: Option<&myelum_core::ReflexConfig>,
-    visual_enabled_override: bool,
 ) -> Result<(Value, i32), String> {
     let owned_client;
     let client = match injected_client {
@@ -287,45 +182,9 @@ pub fn execute_cli_with_policy(
         }
     };
 
-    let visual_allowed =
-        cli.enable_visual || visual_enabled_override || client.config().visual_enabled;
-    enforce_visual_opt_in_gate(&cli.command, client, visual_allowed)?;
-
     let value = dispatch(&cli.command, client)?;
     let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(true);
     Ok((value, if ok { 0 } else { 1 }))
-}
-
-fn enforce_visual_opt_in_gate(
-    command: &Commands,
-    client: &Client,
-    visual_allowed: bool,
-) -> Result<(), String> {
-    if visual_allowed {
-        return Ok(());
-    }
-    match command {
-        Commands::VisualCheck(args) => {
-            // Preserve zero-egress offline_blocked response as the outermost boundary.
-            let img = crate::secret::expand_tilde_path(&args.image);
-            if client.is_offline() || crate::check_no_egress_sentinel(&img).is_blocked() {
-                return Ok(());
-            }
-            Err(
-                "visual-check is strictly opt-in; pass --enable-visual or set [visual] enabled = true in myelum.toml"
-                    .to_owned(),
-            )
-        }
-        Commands::CheckUi { .. } => Err(
-            "check-ui is strictly opt-in; pass --enable-visual or set [visual] enabled = true in myelum.toml"
-                .to_owned(),
-        ),
-        Commands::Ask { media, .. } if !media.is_empty() => Err(
-            "multimodal --media is strictly opt-in; pass --enable-visual or set [visual] enabled = true in myelum.toml"
-                .to_owned(),
-        ),
-        _ => Ok(()),
-    }
 }
 
 fn resolve_offline_reason(cli: &Cli, config_offline: bool) -> Option<String> {
@@ -344,103 +203,159 @@ fn resolve_offline_reason(cli: &Cli, config_offline: bool) -> Option<String> {
     None
 }
 
-#[cfg(test)]
-fn detect_command_no_egress_sentinel(command: &Commands) -> Option<PathBuf> {
-    check_command_no_egress(command).triggered_path()
+/// Inspect `--root`, `--boot-json` (when a file path), and the working directory for
+/// `.engram/no-egress` (lexical + canonical ancestry, fail-closed on FS errors).
+fn check_command_no_egress(command: &Commands) -> SentinelCheck {
+    let Commands::RerankEngram {
+        root, boot_json, ..
+    } = command;
+    for path in collect_rerank_paths(root.as_deref(), boot_json.as_deref()) {
+        let res = check_no_egress_sentinel(&path);
+        if res != SentinelCheck::Clear {
+            return res;
+        }
+    }
+    match std::env::current_dir() {
+        Ok(cwd) => check_cwd_and_pwd_sentinel(&cwd),
+        Err(err) => SentinelCheck::Indeterminate {
+            path: PathBuf::from("."),
+            reason: format!("failed to read current_dir: {err}"),
+        },
+    }
+}
+
+fn collect_rerank_paths(root: Option<&str>, boot_json: Option<&str>) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(r) = root {
+        paths.push(expand_tilde(r));
+    }
+    if let Some(b) = boot_json
+        && b != "-"
+    {
+        paths.push(expand_tilde(b));
+    }
+    paths
 }
 
 fn dispatch(command: &Commands, client: &Client) -> Result<Value, String> {
-    match command {
-        Commands::Ask {
-            input,
-            media,
-            noul,
-            choice,
-            score,
-            questions_json,
-            route,
-        } => {
-            let questions = build_ask_questions(questions_json.as_deref(), noul, choice, score)?;
-            let text = read_text_arg(input.as_deref())?;
-            let req = DecisionRequest {
-                text,
-                media_paths: media.clone(),
-                questions,
-                provider: route.provider.map(Provider::from),
-                model: route.model.clone(),
-                timeout_ms: route.timeout_ms,
-            };
-            to_json_value(client.decide(&req))
-        }
-        Commands::RerankEngram {
+    let Commands::RerankEngram {
+        root,
+        boot_json,
+        task,
+        max_tokens,
+        top_k,
+        min_score,
+        dry_run,
+        packet_only,
+        route,
+    } = command;
+    let packet = load_boot_packet(root.as_deref(), boot_json.as_deref(), *max_tokens)?;
+    let opts = route.to_workflow_options(*dry_run);
+    let result = rerank_engram(client, &packet, task, *top_k, *min_score, &opts)?;
+    if *packet_only && let Some(filtered) = result.packet() {
+        return Ok(filtered.clone());
+    }
+    serde_json::to_value(result).map_err(|err| format!("failed to serialize result JSON: {err}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_rerank_engram_and_all_flags() {
+        let rr = Cli::try_parse_from([
+            "decide",
+            "--compact",
+            "--offline",
+            "--allow-custom-base-url",
+            "rerank-engram",
+            "--root",
+            "/tmp/repo",
+            "--task",
+            "Fix bug",
+            "--max-tokens",
+            "4096",
+            "--top-k",
+            "5",
+            "--min-score",
+            "1.5",
+            "--dry-run",
+            "--packet-only",
+            "--provider",
+            "openai-compatible",
+            "--model",
+            "local-qwen",
+            "--timeout-ms",
+            "2500",
+        ])
+        .expect("parse rerank-engram");
+        assert!(rr.compact && rr.offline && rr.allow_custom_base_url);
+        let Commands::RerankEngram {
             root,
-            boot_json,
-            task,
             max_tokens,
             top_k,
             min_score,
             dry_run,
             packet_only,
             route,
-        } => {
-            let packet = load_boot_packet(root.as_deref(), boot_json.as_deref(), *max_tokens)?;
-            let opts = route.to_workflow_options(*dry_run);
-            let result = rerank_engram(client, &packet, task, *top_k, *min_score, &opts)?;
-            if *packet_only && let Some(filtered) = result.packet() {
-                return Ok(filtered.clone());
-            }
-            to_json_value(result)
-        }
-        Commands::TriageMemory { input, route } => {
-            let text = read_text_arg(Some(input.as_str()))?;
-            to_json_value(triage_memory(
-                client,
-                &text,
-                &route.to_workflow_options(false),
-            )?)
-        }
-        Commands::ReviewRisk {
-            input,
-            repo,
-            base,
-            route,
-        } => {
-            let diff = load_diff_input(input.as_deref(), repo.as_deref(), base)?;
-            to_json_value(review_risk(
-                client,
-                &diff,
-                &route.to_workflow_options(false),
-            )?)
-        }
-        Commands::CheckUi {
-            image,
-            check,
-            route,
-        } => {
-            let mut custom = BTreeMap::new();
-            for spec in check {
-                let (qid, prompt) = parse_kv_flag(spec, "--check")?;
-                custom.insert(qid, prompt);
-            }
-            let checks_ref = (!custom.is_empty()).then_some(&custom);
-            to_json_value(check_ui(
-                client,
-                image,
-                checks_ref,
-                &route.to_workflow_options(false),
-            )?)
-        }
-        Commands::Extract(args) => run_extract(args, client),
-        Commands::Route(args) => run_route(args, client),
-        Commands::BatchPreflight(args) => run_batch_preflight(args, client),
-        Commands::VisualCheck(args) => run_visual_check(args, client),
+            ..
+        } = rr.command;
+        assert_eq!(root.as_deref(), Some("/tmp/repo"));
+        assert_eq!(max_tokens, 4096);
+        assert_eq!(top_k, 5);
+        assert!((min_score - 1.5).abs() < 1e-9);
+        assert!(dry_run && packet_only);
+        assert_eq!(route.model.as_deref(), Some("local-qwen"));
+        assert_eq!(route.timeout_ms, Some(2500));
+
+        let stdin_rr = Cli::try_parse_from([
+            "decide",
+            "rerank-engram",
+            "--boot-json",
+            "-",
+            "--task",
+            "Fix bug",
+        ])
+        .expect("parse stdin rerank");
+        assert!(!stdin_rr.offline);
+    }
+
+    #[test]
+    fn detects_no_egress_sentinel_from_root_and_boot_json_flags() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        std::fs::create_dir_all(tmp.path().join(".git")).expect("git");
+        std::fs::create_dir_all(tmp.path().join(".engram")).expect("engram dir");
+        std::fs::write(tmp.path().join(".engram/no-egress"), "").expect("sentinel");
+        let nested = tmp.path().join("crates/core");
+        std::fs::create_dir_all(&nested).expect("nested");
+
+        let by_root = Cli::try_parse_from([
+            "decide",
+            "rerank-engram",
+            "--root",
+            nested.to_str().expect("utf8"),
+            "--task",
+            "Check",
+        ])
+        .expect("parse root");
+        let found_root = check_command_no_egress(&by_root.command)
+            .triggered_path()
+            .expect("sentinel via --root");
+        assert!(found_root.ends_with(".engram/no-egress"));
+
+        let by_boot = Cli::try_parse_from([
+            "decide",
+            "rerank-engram",
+            "--boot-json",
+            nested.join("boot.json").to_str().expect("utf8"),
+            "--task",
+            "Check",
+        ])
+        .expect("parse boot_json");
+        let found_boot = check_command_no_egress(&by_boot.command)
+            .triggered_path()
+            .expect("sentinel via --boot-json");
+        assert!(found_boot.ends_with(".engram/no-egress"));
     }
 }
-
-fn to_json_value<T: serde::Serialize>(value: T) -> Result<Value, String> {
-    serde_json::to_value(value).map_err(|err| format!("failed to serialize result JSON: {err}"))
-}
-
-#[cfg(test)]
-#[path = "cli_tests.rs"]
-mod tests;

@@ -1,6 +1,6 @@
-//! v1.6 FR4b conformance: recall and outline pages suggest `engram admin index --all` via
-//! `indexHint` while `cache_meta.full_index_at` is NULL; `index --all` records the clock second
-//! and clears the hint; a rebuilt cache starts NULL again.
+//! v1.6 FR4b conformance: outline pages suggest `engram admin index --all` via `indexHint`
+//! while `cache_meta.full_index_at` is NULL; `index --all` records the clock second and clears
+//! the hint; a rebuilt cache starts NULL again.
 
 #![allow(
     clippy::unwrap_used,
@@ -66,24 +66,14 @@ fn data_of(app: &mut AppDispatcher, req_val: Value) -> Value {
     resp["data"].clone()
 }
 
-fn global_recall(app: &mut AppDispatcher, query: &str) -> Value {
-    data_of(
-        app,
-        json!({ "v": 1, "op": "recall", "args": { "query": query, "limit": 20 } }),
-    )
-}
-
-fn path_recall(app: &mut AppDispatcher) -> Value {
-    data_of(
-        app,
-        json!({ "v": 1, "op": "recall", "args": { "query": "close_tab", "path": "src/workspace.rs", "limit": 20 } }),
-    )
-}
-
 fn outline(app: &mut AppDispatcher) -> Value {
+    outline_path(app, "src/workspace.rs")
+}
+
+fn outline_path(app: &mut AppDispatcher, path: &str) -> Value {
     data_of(
         app,
-        json!({ "v": 1, "op": "outline", "args": { "path": "src/workspace.rs" } }),
+        json!({ "v": 1, "op": "outline", "args": { "path": path } }),
     )
 }
 
@@ -101,35 +91,21 @@ fn full_index_at(paths: &ProjectPaths) -> Option<i64> {
 }
 
 #[test]
-fn v16_recall_index_hint_until_full_index() {
+fn v16_outline_index_hint_until_full_index() {
     let (tmp, paths, mut app) = setup_paged();
 
-    // Paged index never marks a full index: every recall/outline page carries the hint.
+    // Paged index never marks a full index: outline pages carry the hint.
     assert_eq!(full_index_at(&paths), None);
-    let data = global_recall(&mut app, "close_tab");
-    assert_eq!(data["indexHint"], json!(HINT), "global recall: {data}");
-    let data = path_recall(&mut app);
-    assert_eq!(data["indexHint"], json!(HINT), "path recall: {data}");
     let data = outline(&mut app);
     assert_eq!(data["indexHint"], json!(HINT), "outline: {data}");
 
-    // `index --all` records the clock second and clears the hint on every page shape.
+    // `index --all` records the clock second and clears the hint.
     let (idx, rc) = run_json(
         &mut app,
         json!({ "v": 1, "op": "index", "args": { "all": true } }),
     );
     assert_eq!(rc, 0, "{idx}");
     assert_eq!(full_index_at(&paths), Some(NOW));
-    let data = global_recall(&mut app, "close_tab");
-    assert!(
-        data["indexHint"].is_null(),
-        "global recall after --all: {data}"
-    );
-    let data = path_recall(&mut app);
-    assert!(
-        data["indexHint"].is_null(),
-        "path recall after --all: {data}"
-    );
     let data = outline(&mut app);
     assert!(data["indexHint"].is_null(), "outline after --all: {data}");
 
@@ -146,11 +122,11 @@ fn v16_recall_index_hint_until_full_index() {
     }
     let clock = Arc::new(TestClock(AtomicI64::new(NOW)));
     let mut app = AppDispatcher::open(paths.clone(), Capabilities::full(), clock).unwrap();
-    let data = global_recall(&mut app, "close_tab");
+    let data = outline(&mut app);
     assert_eq!(
         data["indexHint"],
         json!(HINT),
-        "recall after rebuild: {data}"
+        "outline after rebuild: {data}"
     );
     assert_eq!(full_index_at(&paths), None);
     drop(tmp);
@@ -192,7 +168,7 @@ fn v16_full_index_not_marked_when_sweep_skips_busy() {
     );
     // A skipped (incomplete) sweep must NOT mark the full index complete.
     assert_eq!(full_index_at(&paths), None, "busy sweep marked full index");
-    let data = global_recall(&mut app, "close_tab");
+    let data = outline(&mut app);
     assert_eq!(
         data["indexHint"],
         json!(HINT),
@@ -207,31 +183,10 @@ fn v16_full_index_not_marked_when_sweep_skips_busy() {
     );
     assert_eq!(rc, 0, "{idx}");
     assert_eq!(full_index_at(&paths), Some(NOW));
-    let data = global_recall(&mut app, "close_tab");
+    let data = outline(&mut app);
     assert!(
         data["indexHint"].is_null(),
         "hint after clean sweep: {data}"
-    );
-}
-
-#[test]
-fn v16_relaxed_recall_page_carries_index_hint() {
-    let (_tmp, paths, mut app) = setup_paged();
-    let data = global_recall(&mut app, "move tab into new workspace");
-    assert_eq!(data["relaxed"], json!(true), "{data}");
-    assert_eq!(data["indexHint"], json!(HINT), "relaxed page: {data}");
-
-    let (idx, rc) = run_json(
-        &mut app,
-        json!({ "v": 1, "op": "index", "args": { "all": true } }),
-    );
-    assert_eq!(rc, 0, "{idx}");
-    assert_eq!(full_index_at(&paths), Some(NOW));
-    let data = global_recall(&mut app, "move tab into new workspace");
-    assert_eq!(data["relaxed"], json!(true), "{data}");
-    assert!(
-        data["indexHint"].is_null(),
-        "relaxed page after --all: {data}"
     );
 }
 
@@ -319,18 +274,12 @@ fn v172_unreadable_subdir_does_not_prune_or_mark_full_index() {
     fs::set_permissions(&private_canonical, fs::Permissions::from_mode(0o111)).unwrap();
     assert_incomplete_walk(&mut app, &paths);
 
-    // Inaccessible file stays suppressed from recall results while indexHint survives.
+    // Inaccessible file returns empty partial outline while indexHint survives on accessible files.
     fs::set_permissions(&private_canonical, fs::Permissions::from_mode(0o000)).unwrap();
-    let hidden = global_recall(&mut app, "private_beta_only");
-    assert!(
-        !hidden["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|it| it["path"] == "private/b.rs"),
-        "{hidden}"
-    );
-    assert_eq!(hidden["indexHint"], json!(HINT), "{hidden}");
+    let hidden = outline_path(&mut app, "private/b.rs");
+    assert_eq!(hidden["items"].as_array().unwrap().len(), 0, "{hidden}");
+    let accessible = outline_path(&mut app, "a.rs");
+    assert_eq!(accessible["indexHint"], json!(HINT), "{accessible}");
 
     drop(guard);
     let (idx, rc) = run_json(
@@ -339,7 +288,7 @@ fn v172_unreadable_subdir_does_not_prune_or_mark_full_index() {
     );
     assert_eq!(rc, 0, "{idx}");
     assert_eq!(full_index_at(&paths), Some(NOW));
-    let visible = global_recall(&mut app, "private_beta_only");
+    let visible = outline_path(&mut app, "private/b.rs");
     assert_eq!(visible["items"].as_array().unwrap().len(), 1, "{visible}");
     assert_eq!(visible["items"][0]["path"], "private/b.rs", "{visible}");
     assert!(visible["indexHint"].is_null(), "{visible}");

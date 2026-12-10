@@ -19,8 +19,8 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use engram::contract::{
-    ChangeOp, CommitArgs, EvidenceRef, MemoryKind, OperationV1, OutcomeCounts, Predicate,
-    PredicateKind, VerificationStatus, decode_and_validate_request, parse_utc_timestamp,
+    ChangeOp, CommitArgs, EvidenceRef, MemoryKind, OperationV1, OutcomeCounts, VerificationStatus,
+    decode_and_validate_request, parse_utc_timestamp,
 };
 use engram::core::ledger::{
     MemoryRevPreimage, hash_changes, hash_commit_request, hash_memory_rev, hash_memory_text,
@@ -114,8 +114,7 @@ fn put_change() -> Value {
         ],
         "draft": true,
         "expiresAt": EXPIRES,
-        "session": "sess-fd9.1:a_b",
-        "predicate": {"type": "symbol_exists", "path": "src/a.rs", "symbol": "fd9_symbol"}
+        "session": "sess-fd9.1:a_b"
     })
 }
 
@@ -178,10 +177,7 @@ fn v16_memory_put_new_fields_roundtrip() {
     );
     assert_eq!(m.session.as_deref(), Some("sess-fd9.1:a_b"));
     assert_eq!(m.outcomes, OutcomeCounts::default());
-    let predicate = m.predicate.clone().unwrap();
-    assert_eq!(predicate.kind, PredicateKind::SymbolExists);
-    assert_eq!(predicate.path, "src/a.rs");
-    assert_eq!(predicate.symbol.as_deref(), Some("fd9_symbol"));
+    assert!(m.predicate.is_none());
     assert_eq!(
         hash_memory_rev(&preimage_from_stored(&m, m.archived, m.last_touch)),
         rev,
@@ -226,12 +222,7 @@ fn v16_memory_put_new_fields_roundtrip() {
         expires_at: Some(parse_utc_timestamp(EXPIRES, "expiresAt").unwrap()),
         session: Some("sess-fd9.1:a_b".to_owned()),
         outcomes: OutcomeCounts::default(),
-        predicate: Some(Predicate {
-            kind: PredicateKind::SymbolExists,
-            path: "src/a.rs".to_owned(),
-            symbol: Some("fd9_symbol".to_owned()),
-            literal: None,
-        }),
+        predicate: None,
     };
     assert_eq!(
         hash_memory_rev(&expected),
@@ -256,7 +247,6 @@ fn v16_memory_put_new_fields_roundtrip() {
         json!({"draft": false}),
         json!({"expiresAt": "2098-01-01T00:00:00Z"}),
         json!({"session": "other-session"}),
-        json!({"predicate": null}),
     ];
     for mutation in mutations {
         let mut changed = put_change();
@@ -280,7 +270,7 @@ fn v16_memory_put_new_fields_roundtrip() {
     let mut defaulted = bare.clone();
     defaulted.as_object_mut().unwrap().extend(
         json!({"title": null, "extraEvidence": [], "draft": false,
-               "expiresAt": null, "session": null, "predicate": null})
+               "expiresAt": null, "session": null})
         .as_object()
         .unwrap()
         .clone(),

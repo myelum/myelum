@@ -1,5 +1,5 @@
 //! Root boundary conformance: a linked worktree or nested repository inside a registered root
-//! never binds to the parent root, and the parent never indexes, recalls or outlines files that
+//! never binds to the parent root, and the parent never indexes or outlines files that
 //! live behind a nested `.git` boundary.
 
 #![allow(
@@ -52,7 +52,7 @@ fn run_cli(root: &Path, data_dir: &Path, args: &[&str]) -> (Value, i32) {
     (val, rc)
 }
 
-/// Runs an interactive `outline`/`recall` CLI query with a bounded retry on cold-cache
+/// Runs an interactive `outline` CLI query with a bounded retry on cold-cache
 /// `L2_SERVICE_DEADLINE` deferrals (`skipped.busy` / `skipped.discoveryLimit`), matching
 /// `conformance_source_l2.rs`: a wrong result or error still fails immediately.
 fn run_cli_interactive(root: &Path, data_dir: &Path, args: &[&str]) -> (Value, i32) {
@@ -134,15 +134,6 @@ fn item_names(val: &Value) -> Vec<String> {
         .collect()
 }
 
-fn item_paths(val: &Value) -> Vec<String> {
-    val["data"]["items"]
-        .as_array()
-        .unwrap_or_else(|| panic!("items array expected: {val}"))
-        .iter()
-        .map(|i| i["path"].as_str().unwrap_or_default().to_owned())
-        .collect()
-}
-
 #[test]
 fn nested_worktree_does_not_bind_to_parent_root() {
     let (_repo, _data_tmp, root, data) = setup_parent_repo();
@@ -177,13 +168,9 @@ fn index_skips_nested_worktree() {
     assert_eq!(rc, 0, "{val}");
     assert_eq!(val["data"]["checked"], 1, "only the parent file: {val}");
 
-    let (val, rc) = run_cli(&root, &data, &["recall", "shared_entry"]);
+    let (val, rc) = run_cli_interactive(&root, &data, &["outline", "--path", "src/lib.rs"]);
     assert_eq!(rc, 0, "{val}");
-    assert_eq!(item_paths(&val), vec!["src/lib.rs".to_owned()], "{val}");
-
-    let (val, rc) = run_cli(&root, &data, &["recall", "nested_only_marker"]);
-    assert_eq!(rc, 0, "{val}");
-    assert!(item_names(&val).is_empty(), "{val}");
+    assert_eq!(item_names(&val), vec!["shared_entry".to_owned()], "{val}");
 }
 
 #[test]
@@ -201,14 +188,6 @@ fn nested_boundary_path_is_not_served() {
     assert_eq!(rc, 0, "{val}");
     assert_eq!(val["data"]["indexed"], 0, "{val}");
     assert_eq!(val["data"]["skipped"]["denied"], 1, "{val}");
-
-    let (val, rc) = run_cli(
-        &root,
-        &data,
-        &["recall", "nested_only_marker", "--path", nested_rel],
-    );
-    assert_eq!(rc, 0, "{val}");
-    assert!(item_names(&val).is_empty(), "{val}");
 }
 
 #[test]
@@ -226,7 +205,7 @@ fn rows_cached_before_a_boundary_appears_are_not_returned() {
 
     // The folder becomes a nested repository: its cached rows must stop being served.
     fs::write(root.join("vendored/.git"), "gitdir: /nonexistent\n").unwrap();
-    let (val, rc) = run_cli(&root, &data, &["recall", "nested_only_marker"]);
+    let (val, rc) = run_cli(&root, &data, &["outline", "--path", "vendored/src/lib.rs"]);
     assert_eq!(rc, 0, "{val}");
     assert!(
         item_names(&val).is_empty(),
@@ -240,13 +219,9 @@ fn rows_cached_before_a_boundary_appears_are_not_returned() {
     let (val, rc) = run_cli(&root, &data, &["index", "--all"]);
     assert_eq!(rc, 0, "{val}");
     assert_eq!(val["data"]["checked"], 1, "{val}");
-    let (val, rc) = run_cli(&root, &data, &["recall", "nested_only_marker"]);
-    assert_eq!(rc, 0, "{val}");
-    assert!(item_names(&val).is_empty(), "{val}");
-    assert!(
-        val["data"]["skipped"]["denied"].is_null(),
-        "row pruned: {val}"
-    );
+    let (st, rc) = run_cli(&root, &data, &["status"]);
+    assert_eq!(rc, 0, "{st}");
+    assert_eq!(st["data"]["indexedFiles"], 1, "nested row pruned: {st}");
 }
 
 #[test]

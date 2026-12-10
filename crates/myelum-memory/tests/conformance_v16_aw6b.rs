@@ -1,4 +1,4 @@
-//! Conformance test for AW6b: explicit outcomes scale heat in boot, decay and resume
+//! Conformance test for AW6b: explicit outcomes scale heat in boot and decay
 //! (base × (2+used) / (2+used+ignored), integer floor); pins and invariants never scale;
 //! reads never record outcomes.
 
@@ -112,9 +112,6 @@ fn outcome(id: &str, value: &str) -> Value {
 fn v16_outcomes_scale_heat() {
     let mut proj = Project::init();
     proj.commit(json!([
-        {"type": "ticket.put", "id": "E1", "kind": "epic", "title": "Outcome heat"},
-        {"type": "ticket.put", "id": "S1", "kind": "story", "epic": "E1",
-         "title": "Scale heat", "status": "doing", "priority": 2, "owner": "admin"},
         {"type": "memory.put", "id": "DEC-A", "kind": "decision", "text": "Scaled decision."},
         {"type": "memory.put", "id": "DEC-FLOOR", "kind": "decision", "text": "Floor decision."},
         {"type": "memory.put", "id": "DEC-CONTRA", "kind": "decision", "text": "Disputed only."},
@@ -163,21 +160,9 @@ fn v16_outcomes_scale_heat() {
     assert_eq!(proj.boot_heat("INV-PIN"), 1000);
     assert_eq!(proj.boot_heat("INV-PLAIN"), 1000);
 
-    // Resume scales story memories: 800 × 2/3 = 533.33… → 533.
-    proj.commit(json!([outcome("FND-STORY", "ignored")]));
-    let resume = proj.request("resume", json!({"story": "S1"}));
-    let row = resume["memories"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|r| r["id"] == "FND-STORY")
-        .unwrap_or_else(|| panic!("resume memories must contain FND-STORY: {resume}"));
-    assert_eq!(row["heat"], 533, "resume must scale like boot: {row}");
-
     // Reads never record outcomes: no read above may move the head.
     let head = proj.head();
     proj.request("boot", json!({}));
     proj.request("decay", json!({}));
-    proj.request("resume", json!({"story": "S1"}));
     assert_eq!(proj.head(), head, "reads must stay side-effect free");
 }

@@ -1,24 +1,20 @@
-//! Per-operation validators: memory puts, rollback and history reads, leases, and inspect.
+//! Per-operation validators: memory puts, rollback, history/diff reads, and inspect.
 
 use crate::contract::fields::validate_path;
 use crate::contract::requests::{
-    ActivityArgs, ChangeOp, ClaimArgs, ClaimsArgs, CommitArgs, DiffArgs, HeartbeatArgs,
-    HistoryArgs, InspectArgs, ReleaseArgs, ReleaseClaimSpec, RollbackArgs,
+    ChangeOp, CommitArgs, DiffArgs, HistoryArgs, InspectArgs, RollbackArgs,
 };
 use crate::contract::types::{
-    DomainError, ErrorCode, EvidenceRef, InspectKind, InspectView, MAX_CHANGES_PER_COMMIT,
-    MAX_LEASE_TTL_SECONDS, MAX_MEMORY_LINKS, MIN_LEASE_TTL_SECONDS, MemoryKind,
-    format_utc_timestamp, limits, parse_nonneg_decimal_id, parse_positive_decimal_id,
-    parse_utc_timestamp, validate_evidence_span, validate_limit, validate_logical_id,
-    validate_relative_path, validate_sha256_hex, validate_tagged_blob, validate_text,
-    validate_uuid,
+    DomainError, ErrorCode, EvidenceRef, MAX_CHANGES_PER_COMMIT, MAX_MEMORY_LINKS, MemoryKind,
+    format_utc_timestamp, limits, parse_utc_timestamp, validate_evidence_span, validate_limit,
+    validate_logical_id, validate_relative_path, validate_sha256_hex, validate_tagged_blob,
+    validate_text, validate_uuid,
 };
-use crate::contract::validate_v11::{validate_ticket_patch, validate_ticket_put};
 
 /// Maximum `extraEvidence` pointers on one `memory.put` (`v1.6`).
 const MAX_EXTRA_EVIDENCE: usize = 7;
 
-/// Validates `commit` args, each change, and the optional claim release.
+/// Validates `commit` args and each change.
 pub(super) fn validate_commit(a: &mut CommitArgs) -> Result<(), DomainError> {
     validate_sha256_hex(&a.expect_head, "expectHead")?;
     if !a.dry_run || !a.request_id.is_empty() {
@@ -37,17 +33,6 @@ pub(super) fn validate_commit(a: &mut CommitArgs) -> Result<(), DomainError> {
     for change in &mut a.changes {
         validate_change_op(change)?;
     }
-    if let Some(rc) = &mut a.release_claim {
-        validate_release_claim_spec(rc)?;
-    }
-    Ok(())
-}
-
-/// Validates a `releaseClaim` block and canonicalizes `run`.
-pub(super) fn validate_release_claim_spec(rc: &mut ReleaseClaimSpec) -> Result<(), DomainError> {
-    validate_logical_id(&rc.story, "releaseClaim.story")?;
-    parse_positive_decimal_id(&rc.claim_id, "releaseClaim.claimId")?;
-    rc.run = validate_uuid(&rc.run, "releaseClaim.run")?;
     Ok(())
 }
 
@@ -60,21 +45,7 @@ pub(super) fn validate_change_op(change: &mut ChangeOp) -> Result<(), DomainErro
         | ChangeOp::MemoryRestore { id }
         | ChangeOp::MemoryPin { id, .. }
         | ChangeOp::MemoryOutcomeOp { id, .. }
-        | ChangeOp::MemoryPromote { id }
-        | ChangeOp::TicketArchive { id } => validate_logical_id(id, "id"),
-        ChangeOp::TicketPut { .. } => validate_ticket_put(change),
-        ChangeOp::TicketPatch { .. } => validate_ticket_patch(change),
-        ChangeOp::EdgeAdd { story, requires } | ChangeOp::EdgeRemove { story, requires } => {
-            validate_logical_id(story, "edge.story")?;
-            validate_logical_id(requires, "edge.requires")?;
-            if story == requires {
-                return Err(DomainError::new(
-                    ErrorCode::CycleDetected,
-                    "self-edge is forbidden",
-                ));
-            }
-            Ok(())
-        }
+        | ChangeOp::MemoryPromote { id } => validate_logical_id(id, "id"),
     }
 }
 
@@ -140,7 +111,7 @@ fn validate_memory_link(link: &str, field: &str) -> Result<(), DomainError> {
     validate_sha256_hex(link, field).or_else(|_| validate_logical_id(link, field))
 }
 
-/// v1.6 `memory.put` rules: title, extra evidence, draft, expiry, session, and predicate.
+/// v1.6 `memory.put` rules: title, extra evidence, draft, expiry, and session.
 /// Normalizes `expiresAt` to the canonical UTC spelling of the stored seconds before hashing.
 fn validate_put_v16_fields(change: &mut ChangeOp) -> Result<(), DomainError> {
     let ChangeOp::MemoryPut {
@@ -152,7 +123,6 @@ fn validate_put_v16_fields(change: &mut ChangeOp) -> Result<(), DomainError> {
         draft,
         expires_at,
         session,
-        predicate,
         ..
     } = change
     else {
@@ -191,15 +161,6 @@ fn validate_put_v16_fields(change: &mut ChangeOp) -> Result<(), DomainError> {
                 "memory.session must contain only portable ASCII [A-Za-z0-9_.:-]",
             ));
         }
-    }
-    if let Some(pred) = predicate {
-        if *kind != MemoryKind::Invariant {
-            return Err(DomainError::new(
-                ErrorCode::InvalidInput,
-                "memory.predicate is only allowed on kind 'invariant'",
-            ));
-        }
-        pred.validate()?;
     }
     if *kind == MemoryKind::DeadEnd
         && expires_at.is_none()
@@ -264,98 +225,12 @@ pub(super) fn validate_diff(a: &DiffArgs) -> Result<(), DomainError> {
     Ok(())
 }
 
-/// Validates an optional lease TTL override (`30..=7200` seconds).
-fn validate_lease_ttl(ttl: Option<i64>) -> Result<(), DomainError> {
-    if let Some(secs) = ttl
-        && !(MIN_LEASE_TTL_SECONDS..=MAX_LEASE_TTL_SECONDS).contains(&secs)
-    {
-        return Err(DomainError::new(
-            ErrorCode::InvalidInput,
-            format!("ttlSeconds must be in [{MIN_LEASE_TTL_SECONDS}, {MAX_LEASE_TTL_SECONDS}]"),
-        ));
-    }
-    Ok(())
-}
-
-/// Validates `claim` args and canonicalizes its UUIDs.
-pub(super) fn validate_claim(a: &mut ClaimArgs) -> Result<(), DomainError> {
-    validate_logical_id(&a.story, "story")?;
-    a.request_id = validate_uuid(&a.request_id, "requestId")?;
-    a.run = validate_uuid(&a.run, "run")?;
-    validate_text(&a.turn, "turn", limits::SESSION_FIELD, false, true)?;
-    validate_text(&a.session, "session", limits::SESSION_FIELD, false, true)?;
-    validate_text(&a.harness, "harness", limits::SHORT_LABEL, false, true)?;
-    validate_text(&a.model, "model", limits::SESSION_FIELD, false, true)?;
-    validate_lease_ttl(a.ttl_seconds)?;
-    Ok(())
-}
-
-/// Validates `heartbeat` args and canonicalizes `run`.
-pub(super) fn validate_heartbeat(a: &mut HeartbeatArgs) -> Result<(), DomainError> {
-    validate_logical_id(&a.story, "story")?;
-    parse_positive_decimal_id(&a.claim_id, "claimId")?;
-    a.run = validate_uuid(&a.run, "run")?;
-    if a.beat_seq == 0 {
-        return Err(DomainError::new(
-            ErrorCode::InvalidInput,
-            "beatSeq must be >= 1",
-        ));
-    }
-    if let Some(model) = &a.model {
-        validate_text(model, "model", limits::SESSION_FIELD, false, true)?;
-    }
-    validate_lease_ttl(a.ttl_seconds)?;
-    Ok(())
-}
-
-/// Validates `release` args and canonicalizes its UUIDs.
-pub(super) fn validate_release(a: &mut ReleaseArgs) -> Result<(), DomainError> {
-    validate_logical_id(&a.story, "story")?;
-    parse_positive_decimal_id(&a.claim_id, "claimId")?;
-    a.run = validate_uuid(&a.run, "run")?;
-    a.request_id = validate_uuid(&a.request_id, "requestId")?;
-    Ok(())
-}
-
-/// Validates `claims` read args.
-pub(super) fn validate_claims(a: &ClaimsArgs) -> Result<(), DomainError> {
-    if let Some(st) = &a.story {
-        validate_logical_id(st, "story")?;
-    }
-    if a.active_only && a.state == Some(crate::contract::ClaimState::Stale) {
-        return Err(DomainError::new(
-            ErrorCode::InvalidInput,
-            "activeOnly conflicts with state=stale",
-        ));
-    }
-    validate_limit(a.limit)?;
-    Ok(())
-}
-
-/// Validates `activity` read args.
-pub(super) fn validate_activity(a: &ActivityArgs) -> Result<(), DomainError> {
-    if let Some(after) = &a.after_event_id {
-        parse_nonneg_decimal_id(after, "afterEventId")?;
-    }
-    if let Some(st) = &a.story {
-        validate_logical_id(st, "story")?;
-    }
-    validate_limit(a.limit)?;
-    Ok(())
-}
-
-/// Validates `inspect` args, including the view and kind pairing.
+/// Validates `inspect` args.
 pub(super) fn validate_inspect(a: &InspectArgs) -> Result<(), DomainError> {
     if let Some(s) = &a.snapshot {
         validate_sha256_hex(s, "snapshot")?;
     }
     validate_logical_id(&a.id, "id")?;
-    if a.view == InspectView::Story && a.kind != InspectKind::Ticket {
-        return Err(DomainError::new(
-            ErrorCode::InvalidInput,
-            "inspect view:'story' requires kind:'ticket'",
-        ));
-    }
     Ok(())
 }
 
@@ -363,7 +238,6 @@ pub(super) fn validate_inspect(a: &InspectArgs) -> Result<(), DomainError> {
 mod tests {
     use super::*;
     use crate::contract::types::VerificationStatus;
-    use crate::contract::types_v16::{Predicate, PredicateKind};
     use serde_json::json;
 
     fn put() -> ChangeOp {
@@ -384,7 +258,6 @@ mod tests {
             draft: false,
             expires_at: None,
             session: None,
-            predicate: None,
         }
     }
 
@@ -472,28 +345,6 @@ mod tests {
             *evidence = Some(ev("src/dead.rs"));
         }
         assert!(validate_change_op(&mut op).is_ok());
-    }
-
-    #[test]
-    fn v16_put_predicate_only_on_invariant() {
-        let pred = Predicate {
-            kind: PredicateKind::PathExists,
-            path: "src/a.rs".to_owned(),
-            symbol: None,
-            literal: None,
-        };
-        let mut op = put();
-        if let ChangeOp::MemoryPut { predicate, .. } = &mut op {
-            *predicate = Some(pred.clone());
-        }
-        assert!(validate_change_op(&mut op).is_ok());
-        if let ChangeOp::MemoryPut { kind, .. } = &mut op {
-            *kind = MemoryKind::Decision;
-        }
-        assert_eq!(
-            validate_change_op(&mut op).unwrap_err().code,
-            ErrorCode::InvalidInput
-        );
     }
 
     #[test]

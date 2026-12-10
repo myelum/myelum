@@ -33,12 +33,9 @@ pub(crate) struct CleanLines {
 /// up to bounded caps, signaling `cr_segments_clipped` if any non-noise or anchor segment had
 /// to be omitted. Only verified benign progress/noise segments (`is_noise_line`) without
 /// control-byte or escape anomalies before a later segment are dropped.
-pub(crate) fn clean_line_segments(raw: &str) -> CleanLines {
-    clean_line_segments_bounded(raw, true)
-}
-
-/// Like [`clean_line_segments`], but marks the final segment `is_complete: false` when
-/// `final_complete` is `false` (an overflow-truncated head buffer without a trailing `\r`).
+///
+/// Marks the final segment `is_complete: false` when `final_complete` is `false` (an
+/// overflow-truncated head buffer without a trailing `\r`).
 pub(crate) fn clean_line_segments_bounded(raw: &str, final_complete: bool) -> CleanLines {
     let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let trimmed_cr = if final_complete {
@@ -132,12 +129,6 @@ pub(crate) fn clean_line_segments_bounded(raw: &str, final_complete: bool) -> Cl
         stripped_control,
         cr_segments_clipped,
     }
-}
-
-/// Clean a single segment that has already been split on `\r`.
-pub(crate) fn clean_single_segment(raw: &str) -> CleanLine {
-    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-    clean_segment(raw)
 }
 
 /// Chunk-level byte classification computed once per 64 KiB chunk (branchless for SIMD).
@@ -234,17 +225,6 @@ pub(crate) fn clean_ascii_fast_borrowed(mut raw: &[u8]) -> Option<&str> {
     Some(strip_gha_timestamp(s))
 }
 
-/// Return true if `s` contains any Unicode control char (C0, DEL, or C1) other than `\t`, `\r`, `\n`.
-pub(crate) fn has_disallowed_control(s: &str) -> bool {
-    if s.is_ascii() {
-        return s
-            .bytes()
-            .any(|b| (b < 0x20 && !matches!(b, b'\t' | b'\r' | b'\n')) || b == 0x7f);
-    }
-    s.chars()
-        .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
-}
-
 fn clean_segment(segment: &str) -> CleanLine {
     let bytes = segment.as_bytes();
     if bytes
@@ -314,7 +294,7 @@ fn skip_escape(bytes: &[u8], start: usize) -> (usize, bool) {
     }
 }
 
-pub(crate) fn is_csi_final(b: u8) -> bool {
+fn is_csi_final(b: u8) -> bool {
     matches!(
         b,
         b'm' | b'K' | b'J' | b'H' | b'f' | b'A'
@@ -467,7 +447,7 @@ pub(crate) fn strip_gha_timestamp(line: &str) -> &str {
 
 #[cfg(test)]
 pub(crate) fn clean_line(raw: &str) -> CleanLine {
-    let mut cleaned = clean_line_segments(raw);
+    let mut cleaned = clean_line_segments_bounded(raw, true);
     let seg = cleaned.segments.pop().unwrap_or(CleanSegment {
         text: String::new(),
         malformed_escape: false,

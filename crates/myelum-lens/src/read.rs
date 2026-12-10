@@ -1,6 +1,5 @@
 //! Bounded, single-pass reads across files and inclusive line intervals.
 
-use crate::capture::{Capture, Limits};
 use clap::{Args, value_parser};
 use std::{
     fs,
@@ -9,6 +8,54 @@ use std::{
     str::FromStr,
     time::Instant,
 };
+
+/// Separate limits apply to each output stream.
+#[derive(Clone, Copy)]
+pub(crate) struct Limits {
+    pub bytes: usize,
+    pub lines: usize,
+}
+
+/// A bounded prefix; extra input is discarded without growing memory.
+pub(crate) struct Capture {
+    pub data: Vec<u8>,
+    pub truncated: bool,
+    left: Limits,
+}
+
+impl Capture {
+    pub fn new(left: Limits) -> Self {
+        Self {
+            data: Vec::new(),
+            truncated: false,
+            left,
+        }
+    }
+
+    /// Keep a byte and line prefix, marking truncation only on excess data.
+    pub fn push(&mut self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        if self.left.bytes == 0 || self.left.lines == 0 {
+            self.truncated = true;
+            return;
+        }
+        let len = data.len().min(self.left.bytes);
+        let mut end = 0;
+        while end < len && self.left.lines > 0 {
+            self.left.lines -= usize::from(data[end] == b'\n');
+            end += 1;
+        }
+        self.data.extend_from_slice(&data[..end]);
+        self.left.bytes -= end;
+        self.truncated |= end < data.len();
+    }
+
+    pub fn remaining(&self) -> Limits {
+        self.left
+    }
+}
 
 const READ_BUF_CAPACITY: usize = 64 * 1024;
 
@@ -436,5 +483,88 @@ mod tests {
             error.to_string().contains("missing.txt"),
             "missing path context in error: {error}"
         );
+    }
+
+    #[test]
+    fn byte_limit_tracks_exact_boundaries_across_chunks() {
+        for (input, clipped) in [
+            (b"123".as_slice(), false),
+            (b"1234", false),
+            (b"12345", true),
+        ] {
+            let mut out = Capture::new(Limits { bytes: 4, lines: 2 });
+            for chunk in input.chunks(2) {
+                out.push(chunk);
+            }
+            assert_eq!(out.data, input[..input.len().min(4)]);
+            assert_eq!(out.truncated, clipped);
+        }
+    }
+
+    fn oracle_prefix(input: &[u8], limits: Limits) -> (Vec<u8>, bool) {
+        if limits.bytes == 0 || limits.lines == 0 {
+            return (Vec::new(), !input.is_empty());
+        }
+        let mut kept = Vec::new();
+        let mut newlines = 0usize;
+        for &byte in input {
+            if kept.len() == limits.bytes || newlines == limits.lines {
+                return (kept, true);
+            }
+            kept.push(byte);
+            if byte == b'\n' {
+                newlines += 1;
+            }
+        }
+        (kept, false)
+    }
+
+    #[test]
+    fn prefix_capture_matches_oracle_across_arbitrary_streams_and_chunks() {
+        let mut rng = Lcg(0x5EED_CAFE_0001);
+        for case in 0..2_000 {
+            let len = rng.range(160);
+            let mut stream = Vec::with_capacity(len);
+            for _ in 0..len {
+                let roll = rng.range(8);
+                let byte = match roll {
+                    0..=2 => b'\n',
+                    3 => b'\r',
+                    4 => 0,
+                    _ => b'a' + (rng.range(26) as u8),
+                };
+                stream.push(byte);
+            }
+            let limits = Limits {
+                bytes: rng.range(64),
+                lines: rng.range(16),
+            };
+            let (expected_data, expected_truncated) = oracle_prefix(&stream, limits);
+
+            let mut whole = Capture::new(limits);
+            whole.push(&stream);
+            assert_eq!(whole.data, expected_data, "case {case} whole data mismatch");
+            assert_eq!(
+                whole.truncated, expected_truncated,
+                "case {case} whole truncated mismatch"
+            );
+
+            let mut chunked = Capture::new(limits);
+            let mut pos = 0;
+            while pos < stream.len() {
+                let take = rng.range(12).min(stream.len() - pos);
+                chunked.push(&stream[pos..pos + take]);
+                pos += take;
+            }
+            chunked.push(b"");
+            assert_eq!(
+                chunked.data, expected_data,
+                "case {case} chunked data mismatch"
+            );
+            assert_eq!(
+                chunked.truncated, expected_truncated,
+                "case {case} chunked truncated mismatch"
+            );
+        }
     }
 }

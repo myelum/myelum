@@ -1,8 +1,7 @@
-//! Precompiled `cl100k_base` reference tokenizer, exact budget packing, and pin admission checks.
+//! Deterministic `bytes/4` reference tokenizer, exact budget packing, and pin admission checks.
 
 use serde::Serialize;
 
-use crate::contract::cl100k;
 use crate::contract::responses::BootHotItem;
 
 /// Default token budget for `boot` and `decay`.
@@ -61,11 +60,10 @@ pub struct EnvelopeMeasurement {
     pub bytes: usize,
 }
 
-/// Counts ordinary `cl100k_base` reference tokens (never interpreting special tokens).
-/// Uses build-time precompiled tables for exact results with zero runtime startup overhead.
+/// Counts deterministic reference tokens using the `bytes/4` ceiling (`text.len().div_ceil(4)`).
 #[must_use]
-pub fn count_tokens(text: &str) -> usize {
-    cl100k::count_ordinary(text)
+pub const fn count_tokens(text: &str) -> usize {
+    text.len().div_ceil(4)
 }
 
 /// Resolves optional caller budget fields against operation defaults and server bounds.
@@ -103,10 +101,6 @@ pub fn encode_envelope_with_lf<T: Serialize>(
 }
 
 /// Serializes like [`encode_envelope_with_lf`] but returns the encoded bytes only when they fit.
-///
-/// Ordinary `cl100k_base` tokens never outnumber UTF-8 bytes, so a packet whose JSON plus LF is
-/// no longer than both ceilings is admitted without running BPE. The byte cap is rejected first;
-/// otherwise the exact tokenizer decides and keeps this path equivalent to [`fits`].
 pub fn encode_envelope_if_fits<T: Serialize>(
     value: &T,
     budget: EffectiveBudget,
@@ -114,12 +108,6 @@ pub fn encode_envelope_if_fits<T: Serialize>(
     let mut json = serde_json::to_string(value)?;
     json.push('\n');
     let bytes = json.len();
-    if bytes > budget.bytes {
-        return Ok(None);
-    }
-    if bytes <= budget.tokens {
-        return Ok(Some(json));
-    }
     let meas = EnvelopeMeasurement {
         tokens: count_tokens(&json),
         bytes,
@@ -147,13 +135,11 @@ pub fn retry_hint(measurement: EnvelopeMeasurement) -> EnvelopeMeasurement {
 
 /// Exact write-time pin admission test (`ARCHITECTURE.md:144`).
 ///
-/// Splits the canonical boot envelope immediately after `t` in `"hot"`:
-/// - Charges `BOOT_PREFIX_MAX_BYTES` (137) as a token upper bound covering ANY legal 64-hex hash
-///   and 20-byte UTC timestamp.
-/// - Counts exact `cl100k_base` tokens on the fixed suffix across both `truncated:false|true` and
-///   worst-case v1.6 omission counters (`scopedOmitted` / `agentRowsOmitted` at `u32::MAX`) so
-///   newly admitted pin sets never collide with boot omission metadata at `1,536 / 12,288`.
-/// - Independently checks byte length against `PIN_ADMISSION_MAX_BYTES` (12,288).
+/// Splits the canonical boot envelope immediately after `t` in `"hot"` and computes the exact
+/// worst-case UTF-8 byte length across `truncated:false|true` and worst-case v1.6 omission
+/// counters (`scopedOmitted` / `agentRowsOmitted` at `u32::MAX`). With deterministic `bytes/4`
+/// token counting (`div_ceil(4)`), `worst_bytes.div_ceil(4)` upper-bounds every legal snapshot
+/// hash and UTC timestamp identically.
 pub fn check_pin_admission(
     sorted_pins: &[BootHotItem],
 ) -> Result<EnvelopeMeasurement, EnvelopeMeasurement> {
@@ -173,12 +159,11 @@ pub fn check_pin_admission(
         ),
     ];
 
-    let max_suffix_tokens = suffixes.iter().map(|s| count_tokens(s)).max().unwrap_or(0);
     let max_suffix_bytes = suffixes.iter().map(String::len).max().unwrap_or(0);
-
+    let worst_bytes = BOOT_PREFIX_MAX_BYTES + max_suffix_bytes;
     let worst = EnvelopeMeasurement {
-        tokens: BOOT_PREFIX_MAX_BYTES + max_suffix_tokens,
-        bytes: BOOT_PREFIX_MAX_BYTES + max_suffix_bytes,
+        tokens: worst_bytes.div_ceil(4),
+        bytes: worst_bytes,
     };
 
     if worst.tokens <= PIN_ADMISSION_MAX_TOKENS && worst.bytes <= PIN_ADMISSION_MAX_BYTES {
@@ -196,24 +181,28 @@ mod tests {
     use proptest::prelude::*;
 
     #[test]
-    fn count_tokens_is_upper_bounded_by_utf8_bytes() {
-        // The non-panicking tokenizer fallback charges text.len() bytes; that is only sound
-        // because cl100k_base never emits more ordinary tokens than UTF-8 bytes.
-        for s in [
-            "",
-            "a",
-            "hello world",
-            "🚀日本語 émoji",
-            "x!y@",
-            "aaaaaaaaaaaaaaaa",
-            "\u{0}\u{1}\u{7f}",
+    fn count_tokens_matches_div_ceil_four_and_is_upper_bounded_by_utf8_bytes() {
+        for (s, want) in [
+            ("", 0),
+            ("a", 1),
+            ("ab", 1),
+            ("abc", 1),
+            ("abcd", 1),
+            ("abcde", 2),
+            ("hello world", 3),
+            ("🚀日本語 émoji", "🚀日本語 émoji".len().div_ceil(4)),
+            ("x!y@", 1),
+            ("aaaaaaaaaaaaaaaa", 4),
+            ("\u{0}\u{1}\u{7f}", 1),
         ] {
+            assert_eq!(count_tokens(s), want, "unexpected token count for {s:?}");
             assert!(
                 count_tokens(s) <= s.len(),
                 "token count exceeded bytes for {s:?}"
             );
         }
         let dense = "x!y@".repeat(256);
+        assert_eq!(count_tokens(&dense), 256);
         assert!(count_tokens(&dense) <= dense.len());
     }
 
@@ -304,7 +293,6 @@ mod tests {
                         as_of: "2026-11-27T23:59:59Z".to_owned(),
                         hot: pins.clone(),
                         ready: Vec::new(),
-                        focus: None,
                         latest_handoff: None,
                         scoped_omitted: 0,
                         agent_rows_omitted: 0,
@@ -429,7 +417,6 @@ mod tests {
                         as_of: "2026-11-27T12:34:56Z".to_owned(),
                         hot: pins,
                         ready: Vec::new(),
-                        focus: None,
                         latest_handoff: None,
                         scoped_omitted,
                         agent_rows_omitted,

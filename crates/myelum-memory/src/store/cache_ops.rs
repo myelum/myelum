@@ -15,8 +15,6 @@ use crate::store::cache_bulk::{
     insert_symbols_batched_tx, preallocate_symbol_vecs, push_file_symbols, read_next_cache_gens_tx,
     write_next_cache_gens_tx,
 };
-pub use crate::store::cache_rows::{CompactRecallCursorKey, RecallRankKey};
-pub use crate::store::cache_search::{RecallSearchSnapshot, build_escaped_fts_query};
 use crate::store::file_size_or_zero;
 use crate::store::ledger_init::sidecar_path;
 

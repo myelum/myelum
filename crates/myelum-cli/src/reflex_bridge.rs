@@ -58,7 +58,7 @@ pub fn reflex_status_json(ctx: &RuntimeContext) -> Value {
                     if cfg.default_text_provider == engram_reflex::Provider::OpenAiCompatible {
                         cfg.default_text_model.as_str()
                     } else {
-                        engram_reflex::DEFAULT_EXTRACT_MODEL
+                        engram_reflex::DEFAULT_RERANK_MODEL
                     },
                 );
             let base_url =
@@ -259,12 +259,6 @@ fn build_field_sources(ctx: &RuntimeContext) -> BTreeMap<String, String> {
     }
     if ctx.cli_no_reflex {
         out.insert("reflex.enabled".to_owned(), "cli:--no-reflex".to_owned());
-    }
-    if ctx.cli_enable_visual {
-        out.insert(
-            "visual.enabled".to_owned(),
-            "cli:--enable-visual".to_owned(),
-        );
     }
     if std::env::var("DECIDE_BASE_URL")
         .ok()

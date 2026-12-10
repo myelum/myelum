@@ -1,26 +1,20 @@
 //! Wire contract facade: request decoding, validation, canonical JSON, budgets, and cursors.
 
 pub mod budget;
-pub(crate) mod cl100k;
-mod cl100k_bpe;
 pub mod cursor;
 pub mod fields;
 pub mod json;
-mod operations;
 pub mod requests;
-mod requests_session;
-pub mod requests_v16;
+mod requests_ops;
 pub mod responses;
-mod responses_activity;
-mod responses_impact;
-mod responses_resume;
 pub mod responses_v16;
-pub mod secrets;
 pub mod types;
 pub mod types_v16;
 pub mod validate;
 mod validate_ops;
 mod validate_v11;
+
+pub use myelum_core::secrets::{SecretMatch, detect_secret};
 
 pub use budget::{
     BudgetProfile, DEFAULT_BOOT_BYTES, DEFAULT_BOOT_TOKENS, DEFAULT_OP_BYTES, DEFAULT_OP_TOKENS,
@@ -35,11 +29,8 @@ pub use json::{
     canonical_to_serde_value, parse_strict_json, to_canonical_json,
 };
 pub use requests::*;
-pub use requests_v16::*;
 pub use responses::*;
-pub use responses_impact::*;
 pub use responses_v16::*;
-pub use secrets::{SecretMatch, detect_secret};
 pub use types::*;
 pub use types_v16::*;
 pub use validate::{decode_and_validate_request, decode_mcp_tool_call, validate_request};

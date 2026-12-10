@@ -1,18 +1,16 @@
-//! Structured session handoff persistence, epoch-scoped reads, and auto-resolution on completion.
+//! Structured session handoff persistence and epoch-scoped reads.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::contract::{
     CursorPayload, DEFAULT_HANDOFF_LIMIT, DomainError, EffectiveBudget, ErrorCode, HandoffArgs,
     HandoffCheck, HandoffData, HandoffItem, HandoffSaveArgs, HandoffSaveData, HandoffTier,
-    StoryStatus, TrackedFileRef, format_utc_timestamp, parse_positive_decimal_id,
+    TrackedFileRef, format_utc_timestamp, parse_positive_decimal_id,
     validate_handoff_readable_within_server_max, validate_limit_with_default,
 };
 use crate::core::ledger::hash_handoff_save_request;
-use crate::core::tickets::TicketRecord;
-pub(crate) use crate::store::handoff_select::load_latest_story_handoff_tx;
 use crate::store::handoff_select::select_supersede_target_tx;
 pub use crate::store::handoff_select::{
     count_open_handoffs_tx, latest_handoff_at_tx, load_latest_open_handoff_candidate_tx,
@@ -23,7 +21,6 @@ use crate::store::ledger::{
     lookup_request_receipt, preflight_envelope, verify_receipt_fits,
 };
 use crate::store::ledger_read::{digest_filter, pack_paged_list};
-use crate::store::ledger_sets::{IdSetKind, load_id_set_buckets, lookup_id_in_set_bucket};
 use crate::store::{map_sqlite_read_err, map_sqlite_stmt_err};
 
 impl LedgerStore {
@@ -82,14 +79,7 @@ impl LedgerStore {
             {
                 return Ok(encoded);
             }
-            verify_handoff_links_tx(
-                tx,
-                &head.ticket_set,
-                epoch,
-                enriched.story.as_deref(),
-                supersedes_id,
-                now_secs,
-            )?;
+            resolve_superseded_handoff_tx(tx, epoch, supersedes_id, now_secs)?;
 
             let handoff_id = insert_handoff_row_tx(
                 tx,
@@ -174,50 +164,6 @@ impl LedgerStore {
     }
 }
 
-/// Automatically resolves any open current-epoch handoffs whose story moved to `done` or was archived.
-pub fn resolve_completed_story_handoffs_tx(
-    tx: &Transaction<'_>,
-    epoch: i64,
-    now_secs: i64,
-    tickets: &BTreeMap<String, TicketRecord>,
-) -> Result<u32, DomainError> {
-    let mut to_resolve = Vec::new();
-    {
-        let mut stmt = tx
-            .prepare(
-                "SELECT handoff_id, story FROM handoffs
-                 WHERE epoch = ?1 AND resolved_at IS NULL AND story IS NOT NULL",
-            )
-            .map_err(|e| map_sqlite_read_err(&e, "failed scanning open handoffs"))?;
-        let rows = stmt
-            .query_map(params![epoch], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-            })
-            .map_err(|e| map_sqlite_read_err(&e, "failed querying open handoffs"))?;
-        for row in rows {
-            let (hid, story) =
-                row.map_err(|e| map_sqlite_read_err(&e, "failed decoding open handoff"))?;
-            let finished = match tickets.get(&story) {
-                None => true,
-                Some(t) => t.status == Some(StoryStatus::Done),
-            };
-            if finished {
-                to_resolve.push(hid);
-            }
-        }
-    }
-    let mut resolved = 0u32;
-    for hid in to_resolve {
-        tx.execute(
-            "UPDATE handoffs SET resolved_at = ?1 WHERE handoff_id = ?2",
-            params![now_secs, hid],
-        )
-        .map_err(|e| map_sqlite_stmt_err(&e, "failed auto-resolving handoff"))?;
-        resolved = resolved.saturating_add(1);
-    }
-    Ok(resolved)
-}
-
 /// Appends the `handoff` activity event for a saved checkpoint.
 fn append_handoff_activity_tx(
     tx: &Transaction<'_>,
@@ -243,23 +189,12 @@ fn append_handoff_activity_tx(
     Ok(())
 }
 
-fn verify_handoff_links_tx(
+fn resolve_superseded_handoff_tx(
     tx: &Transaction<'_>,
-    ticket_set: &[u8; 32],
     epoch: i64,
-    story: Option<&str>,
     supersedes_id: Option<i64>,
     now_secs: i64,
 ) -> Result<(), DomainError> {
-    if let Some(story_id) = story {
-        let buckets = load_id_set_buckets(tx, IdSetKind::Ticket, ticket_set)?;
-        if lookup_id_in_set_bucket(tx, IdSetKind::Ticket, &buckets, story_id)?.is_none() {
-            return Err(DomainError::new(
-                ErrorCode::NotFound,
-                "handoff story or epic does not exist at HEAD",
-            ));
-        }
-    }
     if let Some(sup_id) = supersedes_id {
         let updated = tx
             .execute(

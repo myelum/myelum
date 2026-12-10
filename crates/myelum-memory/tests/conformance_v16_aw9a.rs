@@ -61,11 +61,6 @@ fn v16_auto_never_shadows_rich_same_branch() {
         hint.get("tier").is_none(),
         "rich tier stays off the wire: {hint}"
     );
-    let hint = boot_hint(&mut disp, json!({ "story": "S1" }));
-    assert_eq!(
-        hint["id"], "1",
-        "story boot must keep the open rich: {hint}"
-    );
 
     // Tier is serialised only when auto.
     let rich_item = handoff_item(&mut disp, "1");
@@ -369,43 +364,6 @@ fn v16_auto_supersede_cannot_resolve_rich() {
 }
 
 #[test]
-fn v16_resume_prefers_open_rich_over_auto() {
-    let (_tmp, mut disp, genesis, _clock) = open_fixture();
-    seed_story(&mut disp, &genesis);
-    let (r1, rc) = save(
-        &mut disp,
-        save_args(
-            "169a0000-0000-4000-8000-000000000041",
-            Some("S1"),
-            Some("feat/a"),
-            Some("sess-1"),
-        ),
-    );
-    assert_eq!(rc, 0, "{r1}");
-    let mut a1 = auto_args(
-        "169a0000-0000-4000-8000-000000000042",
-        Some("S1"),
-        Some("feat/a"),
-        Some("sess-1"),
-    );
-    a1["gitHead"] = json!("1".repeat(40));
-    let (r2, rc) = save(&mut disp, a1);
-    assert_eq!(rc, 0, "{r2}");
-    assert_eq!(r1["data"]["handoffId"], "1");
-    assert_eq!(r2["data"]["handoffId"], "2");
-
-    let (resume, rc) = send(
-        &mut disp,
-        json!({ "v": 1, "op": "resume", "args": { "story": "S1" } }),
-    );
-    assert_eq!(rc, 0, "{resume}");
-    assert_eq!(
-        resume["data"]["baseline"]["handoffId"], "1",
-        "resume must prefer the open rich over the newer auto: {resume}"
-    );
-}
-
-#[test]
 fn v16_unchanged_skip_returns_stored_snapshot() {
     let (_tmp, mut disp, genesis, _clock) = open_fixture();
     seed_story(&mut disp, &genesis);
@@ -431,7 +389,7 @@ fn v16_unchanged_skip_returns_stored_snapshot() {
                 "requestId": "169a0000-0000-4000-8000-000000000032",
                 "message": "advance head",
                 "changes": [
-                    {"type": "ticket.put", "id": "S2", "kind": "story", "epic": "E1", "title": "Two", "status": "doing", "priority": 1, "owner": "admin"}
+                    {"type": "memory.put", "id": "M2", "kind": "finding", "text": "advance head"}
                 ]
             }
         }),

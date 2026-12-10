@@ -55,28 +55,7 @@ fn setup() -> (TempDir, PathBuf, PathBuf) {
     fs::create_dir_all(root.join("src")).unwrap();
     let (init_val, init_code) = run_cli(&root, &data, &["init"], None);
     assert_eq!(init_code, 0, "init failed: {init_val}");
-    seed_story(&root, &data);
     (tmp, root, data)
-}
-
-/// Creates epic E1 and story S1 so scoped handoff saves validate.
-fn seed_story(root: &Path, data: &Path) {
-    let (status, code) = run_cli(root, data, &["status"], None);
-    assert_eq!(code, 0, "status failed: {status}");
-    let head = status["data"]["head"].as_str().unwrap().to_owned();
-    let changes = json!([
-        {"type": "ticket.put", "id": "E1", "kind": "epic", "title": "Epic"},
-        {"type": "ticket.put", "id": "S1", "kind": "story", "epic": "E1",
-         "title": "Story", "status": "todo", "priority": 1}
-    ])
-    .to_string();
-    let (resp, code) = run_cli(
-        root,
-        data,
-        &["commit", "--expect-head", &head, "--message", "seed"],
-        Some(changes.as_bytes()),
-    );
-    assert_eq!(code, 0, "seed commit failed: {resp}");
 }
 
 /// Saves one handoff with the given extra flags and returns its decimal id.

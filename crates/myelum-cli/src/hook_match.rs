@@ -1,4 +1,4 @@
-//! In-process file-match injection, machine quirks, seen-state dedup, and control-tag defusing
+//! In-process file-match injection, seen-state dedup, and control-tag defusing
 //! for `myelum hook match` and `myelum hook post-tool-use`.
 
 use std::collections::BTreeSet;
@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use crate::context::{dispatch_on, open_gated_ro_dispatcher};
 use crate::hook::HookInput;
-use crate::hook_lease::{acquire_file_lock, create_private_file, env_non_empty};
+use crate::hook_state::{acquire_file_lock, create_private_file, env_non_empty};
 
 const LOCK_WAIT: Duration = Duration::from_secs(2);
 const SENT_REVS_LIMIT: usize = 64;
@@ -40,7 +40,7 @@ const CONTROL_TAGS: &[&str] = &[
     "pasted_content",
 ];
 
-/// Run in-process match + quirks lookup with per-session seen-state deduplication.
+/// Run in-process match lookup with per-session seen-state deduplication.
 /// Returns the bounded plain-text block to inject as `additionalContext`, or `None`.
 pub(super) fn run_match_hook(input: &HookInput) -> Option<String> {
     if env_non_empty("ENGRAM_MATCH").as_deref() == Some("off") {
@@ -168,7 +168,6 @@ fn load_seen_lines(path: &Path) -> Vec<String> {
 fn extract_exclude_revs(lines: &[String]) -> Vec<String> {
     let mut revs: Vec<String> = lines
         .iter()
-        .filter(|line| !is_quirk_seen_line(line))
         .filter_map(|line| line.split_once(' ').map(|(_, rev)| rev.to_owned()))
         .collect();
     if revs.len() > SENT_REVS_LIMIT {
@@ -245,31 +244,6 @@ fn render_match_block(
         };
         let line = format!("  [{reason}] {id}: {label}");
         candidates.push((id.to_owned(), rev.to_owned(), line));
-    }
-
-    let quirks = resp
-        .pointer("/data/quirks")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten();
-    for quirk in quirks {
-        let Some(id) = quirk.get("id").and_then(Value::as_str) else {
-            continue;
-        };
-        if !is_quirk_id(id) {
-            continue;
-        }
-        let rev = format!("{}{}", "f".repeat(56), &id[2..]);
-        if seen_revs.contains(rev.as_str()) {
-            continue;
-        }
-        let text = quirk
-            .get("text")
-            .and_then(Value::as_str)
-            .map(first_clean_line)
-            .unwrap_or_default();
-        let line = format!("  [quirk] {id}: {text}");
-        candidates.push((id.to_owned(), rev, line));
     }
 
     let cleaned_path = clean_text(rel_path).replace('\n', " ");
@@ -371,29 +345,11 @@ fn is_hex64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn is_quirk_id(s: &str) -> bool {
-    s.len() == 10
-        && s.starts_with("Q-")
-        && s[2..]
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
 fn is_valid_seen_line(line: &str) -> bool {
     let Some((id, rev)) = line.split_once(' ') else {
         return false;
     };
     is_usable_id(id) && is_hex64(rev)
-}
-
-fn is_quirk_seen_line(line: &str) -> bool {
-    let Some((id, rev)) = line.split_once(' ') else {
-        return false;
-    };
-    is_quirk_id(id)
-        && rev.len() == 64
-        && rev[..56].bytes().all(|b| b == b'f')
-        && rev[56..] == id[2..]
 }
 
 #[cfg(test)]

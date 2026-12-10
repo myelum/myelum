@@ -225,27 +225,6 @@ fn v16_similar_reports_close_puts() {
 }
 
 #[test]
-fn v16_similar_always_added_under_provisional() {
-    let proj = Project::init();
-    proj.set("agentWrites", "provisional");
-    let mut agent = proj.agent();
-    let resp = proj.commit_ok(
-        &mut agent,
-        &[
-            put("D-1", "Tab loader fails on startup."),
-            put("D-2", "Tab loader fails."),
-        ],
-    );
-    let applied = &resp["data"]["applied"];
-    assert_eq!(applied["drafted"], json!(["D-1", "D-2"]), "{resp}");
-    assert_eq!(
-        applied["similar"],
-        json!([{"id": "D-2", "similarIds": ["D-1"]}]),
-        "{resp}"
-    );
-}
-
-#[test]
 fn v16_similar_handles_plain_punctuated_and_long_text() {
     let proj = Project::init();
     let mut agent = proj.agent();

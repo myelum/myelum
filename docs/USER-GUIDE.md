@@ -7,8 +7,8 @@ This guide walks through installing `myelum`, configuring offline and reflex beh
 ### Prerequisites
 
 - Rust toolchain `1.99` or newer (workspace uses Rust edition `2024`).
-- Git (for repository registration, worktree discovery, and `preflight-diff`).
-- Optional external tools used by `myelum lens` inspection subcommands (`rg`, `fd`/`fdfind`, `eza`, `dust`, `tokei`, `ast-grep`/`sg`, `jaq`/`jq`, `difft`, `sd`, `pdfinfo`/`pdftotext`, `curl >= 8.4`). Run `myelum lens doctor` to inspect what is available on your `PATH`. Note that `myelum pack`, `myelum ci-slice`, and `myelum lens read` are built into the Rust binary and require zero external tools.
+- Git (for repository registration, worktree discovery, and `pack --since`).
+- `myelum pack`, `myelum ci-slice`, and `myelum lens read` are built into the Rust binary and require zero external tools.
 
 ### Installing the Binary
 
@@ -134,7 +134,7 @@ You can enforce zero-egress mode at any scope. All of these block outbound netwo
 
 ### Provider-Agnostic `[reflex]` Configuration (BYOK, Work Gateways, Local Hosted)
 
-All Reflex workflows (`preflight`, `route`, `rerank`, `batch-preflight`, `extract`) can be configured in a single `myelum.toml` or `~/.config/myelum/config.toml` file under `[reflex]`, while remaining 100% backward-compatible with `~/.config/decide/config.json` and `DECIDE_*` environment variables (precedence: explicit `decide --config <json>` or `DECIDE_*` env > `myelum.toml` `[reflex]` > `~/.config/decide/config.json` > defaults).
+All Reflex rerank workflows (`myelum preflight`, `myelum hook preflight`, `myelum rerank` / `decide rerank-engram`) can be configured in a single `myelum.toml` or `~/.config/myelum/config.toml` file under `[reflex]`, while remaining 100% backward-compatible with `~/.config/decide/config.json` and `DECIDE_*` environment variables (precedence: explicit `decide --config <json>` or `DECIDE_*` env > `myelum.toml` `[reflex]` > `~/.config/decide/config.json` > defaults).
 
 #### Recipe 1: Default OpenRouter ZDR
 
@@ -145,10 +145,9 @@ Uses `OPENROUTER_API_KEY` from the environment or `~/.config/secrets/ai-keys.env
 enabled = true
 provider = "openrouter"
 decision_model = "liquid/d1.3-ultra"
-extract_model = "openai/gpt-6-luna"
 ```
 
-#### Recipe 2: OpenAI BYOK or OpenRouter Chat (Single Model for Decisions + Extract)
+#### Recipe 2: OpenAI BYOK or OpenRouter Chat
 
 ```toml
 [reflex]
@@ -156,12 +155,11 @@ enabled = true
 provider = "openai-compatible"
 base_url = "https://api.openai.com/v1"
 decision_model = "gpt-4o-mini"
-extract_model = "gpt-4o-mini"
 api_key_env = "OPENAI_API_KEY"
 timeout_ms = 4000
 ```
 
-To use a single OpenRouter Chat model (such as `openai/gpt-6-luna`) for both decisions and extraction:
+To use an OpenRouter Chat model (such as `openai/gpt-6-luna`):
 
 ```toml
 [reflex]
@@ -169,7 +167,6 @@ enabled = true
 provider = "openai-compatible"
 base_url = "https://openrouter.ai/api/v1"
 decision_model = "openai/gpt-6-luna"
-extract_model = "openai/gpt-6-luna"
 api_key_env = "OPENROUTER_API_KEY"
 ```
 
@@ -184,7 +181,6 @@ provider = "openai-compatible"
 base_url = "https://llm-gateway.corp.example/v1"
 allow_custom_base_url = true
 decision_model = "gpt-4o-mini"
-extract_model = "gpt-4o-mini"
 api_key_env = "WORK_AI_KEY"
 timeout_ms = 5000
 ```
@@ -199,7 +195,6 @@ enabled = true
 provider = "openai-compatible"
 base_url = "http://127.0.0.1:11434/v1"
 decision_model = "qwen2.5:7b"
-extract_model = "qwen2.5:7b"
 api_key_env = ""
 timeout_ms = 5000
 ```
@@ -229,24 +224,14 @@ myelum remember \
   --tags sqlite,sandbox
 ```
 
-Search verified working-tree code symbols or ledger memories:
+Inspect verified file outlines or search persisted ledger memories:
 
 ```sh
-# Verified code symbols with callers, siblings, and tests
-myelum recall "SidecarConnection" --graph
-
 # Verified outline of a single file
 myelum outline crates/myelum-memory/src/store/sidecars.rs
 
 # Search persisted ledger memories
-myelum recall --memories "WAL sidecar"
-```
-
-Generate a compact briefing for the dirty worktree or a free-text task:
-
-```sh
-myelum brief
-myelum brief "Add pagination cursor to recall" --format md
+myelum memory memory-search --query "WAL sidecar"
 ```
 
 Save and read structured session handoffs for clean context rollovers:
@@ -269,35 +254,12 @@ Fetch a deterministic bounded boot packet (strictly read-only):
 myelum memory --read-only boot --budget 2500
 ```
 
-### B. Blast-Radius Radar, Diff Gating & Telemetry
+### B. Blast-Radius Radar (`myelum impact --blast`)
 
 Before editing a file, compute its blast radius (line budget, symbols, callers, co-changed files, linked memories, and test gates without executing any tests):
 
 ```sh
 myelum impact --blast crates/myelum-core/src/config.rs
-```
-
-Before committing or opening a PR, run the deterministic `preflight-diff` gate against `HEAD` (or a specific branch/diff file). It exits `0` when clean and `2` when blocking anti-patterns are detected:
-
-```sh
-# Check working-tree diff against HEAD
-myelum preflight-diff
-
-# Check diff against main
-myelum preflight-diff --base main
-
-# Check an arbitrary unified diff from stdin
-git diff main...HEAD | myelum preflight-diff --diff-file -
-```
-
-Track token savings and review/CI outcomes in local WAL `telemetry.db`:
-
-```sh
-# Inspect last 24 hours of telemetry and outcome lift
-myelum telemetry summary --since-hours 24 --recent 10
-
-# Link a review/CI outcome to a recorded telemetry event ID
-myelum telemetry outcome --event-id 42 --passed-first-gate --terra-rounds 1 --ci-failures 0
 ```
 
 ### C. Deterministic Context Slicing & AST Packing (`myelum lens` / `engram-lens`)
@@ -330,38 +292,16 @@ cargo test --workspace 2>&1 | myelum ci-slice --format ir
 myelum lens log --format text build.log
 ```
 
-Perform bounded local reads, searches, and Cargo checks:
+Perform bounded local line-range reads:
 
 ```sh
 # Read exact inclusive line ranges
 myelum lens read crates/myelum-cli/src/main.rs --range 1:55
-
-# Search text with ripgrep under bounded stdout/line caps
-myelum lens search "run_multicall" crates/myelum-cli/src
-
-# Run a fixed offline Cargo recipe (Linux only)
-myelum lens cargo check --path /path/to/repo
 ```
 
-### D. Fast Routing, Extraction & Opt-In Visual Checks (`myelum decide` / `decide`)
+### D. Fast Boot-Memory Reranking (`myelum decide` / `decide`)
 
-Route a subagent/atom at spawn time (selects 0..2 playbooks, MCP profile, and upward-clamped reasoning tier):
-
-```sh
-myelum route \
-  --role api-builder \
-  --path crates/myelum-cli/src/preflight.rs \
-  --brief "Add compact JSON mode to preflight envelope"
-```
-
-Extract structured `failure.v1` or `pr.v1` JSON (combining deterministic Stage-0 slicing with OpenRouter ZDR or offline Rust fallback):
-
-```sh
-myelum ci-slice --format ir < ci.log \
-  | myelum extract --schema failure.v1 --from-ci-slice --compact
-```
-
-Rerank non-pinned Engram boot memories for a specific task:
+Rerank non-pinned Engram boot memories for a specific task (pinned invariants are always preserved):
 
 ```sh
 myelum rerank \
@@ -369,23 +309,14 @@ myelum rerank \
   --task "Fix strict read-only WAL sidecar locking"
 ```
 
-Run an opt-in closed-world UI screenshot check (requires explicit `--enable-visual` or `[visual] enabled = true` in `myelum.toml`, plus `GEMINI_API_KEY` when online; hard-blocked under `.engram/no-egress` or `--offline`):
-
-```sh
-myelum --enable-visual visual-check \
-  --image ui-screenshot.png \
-  --check nav_bar="Is the navigation bar wrapped onto two lines?"
-```
-
 ### E. Unified One-Shot Preflight (`myelum preflight`)
 
-Run `boot`, `impact --blast`, and `batch-preflight` concurrently in a single process with zero subprocess forks:
+Run `boot`, `impact --blast`, and optional Reflex memory reranking concurrently in a single process with zero subprocess forks:
 
 ```sh
-# Online (single batched Decisions call + concurrent local impact --blast)
+# Online (single rerank call + concurrent local impact --blast)
 myelum preflight \
   --path crates/myelum-core/src/config.rs \
-  --role api-builder \
   --brief "Add validation bounds for preflight_timeout_ms"
 
 # Guaranteed zero-socket offline preflight with compact JSON
@@ -400,16 +331,16 @@ The output conforms to `myelum.preflight.v1` and includes `boot`, `impact`, `rou
 
 The CLI plus thin opt-in hooks in `adapters/` is the recommended integration for shell-capable coding agents. See [adapters/README.md](../adapters/README.md) for full setup instructions and JSON snippets.
 
-- **Claude Code**: Wire `adapters/claude-code/engram-elr-context.py` on `SessionStart` for bounded boot packets with optional `decide` reranking and fail-closed fallback, or use the shell hooks (`engram-context.sh`, `engram-handoff-start.sh`, `engram-match.sh`, `engram-hook.sh`) plus `engram-elr-v2.py` (`ci-triage`, `spawn-route`, `batch-preflight`).
-- **Stdio MCP server**: For clients without a shell or where MCP is preferred, launch `myelum mcp --allow-cache-refresh` (or `engram admin mcp --allow-cache-refresh`). Add `--allow-write` only when the agent should mutate the ledger or leases; omit it for read-only reviewers and scouts.
+- **Claude Code**: Wire `adapters/claude-code/engram-elr-context.py` on `SessionStart` for bounded boot packets with optional `decide` reranking and fail-closed fallback, or use the native hooks (`myelum --offline hook preflight`, `myelum hook match`) or shell hooks (`engram-context.sh`, `engram-handoff-start.sh`, `engram-match.sh`, `engram-hook.sh`).
+- **Stdio MCP server**: For clients without a shell or where MCP is preferred, launch `myelum mcp --allow-cache-refresh` (or `engram admin mcp --allow-cache-refresh`). Add `--allow-write` only when the agent should mutate the ledger; omit it for read-only reviewers and scouts.
 - **Antigravity**: Symlink `adapters/antigravity` into your Antigravity plugins directory (`~/.gemini/config/plugins/engram`) and enable it with `agy plugin enable engram`.
-- **Pi**: Symlink `adapters/pi/engram-context.ts`, `engram-match.ts`, and `engram-lease.ts` into `~/.pi/agent/extensions/`.
+- **Pi**: Symlink `adapters/pi/engram-context.ts` and `engram-match.ts` into `~/.pi/agent/extensions/`.
 - **Grok Build**: Use `adapters/grok-build/hooks.tui.json` (Terminal UI), `adapters/grok-build/hooks.agents.json` (Agents Window), or `grok mcp add engram -- engram admin mcp --allow-cache-refresh`.
 - **Codex**: Uses the `myelum` / `engram` CLI and stdio MCP server directly (no vendor adapter scripts needed).
 
 ## 5. Troubleshooting
 
-### Reflex fell back to offline mode or `visual-check` returned `offline_blocked`
+### Reflex fell back to offline mode
 
 Check `myelum doctor` to see why egress is blocked:
 
@@ -427,13 +358,9 @@ If you intentionally want online calls in a non-sensitive repo, remove `.engram/
 - Never point `secrets_file` in `~/.config/decide/config.json` at `anthropic.env` or set `api_key_env = "ANTHROPIC_API_KEY"`; `myelum-reflex` explicitly rejects both.
 - If you point `base_url` (or `DECIDE_BASE_URL`) to a custom remote HTTPS gateway, opt in with `allow_custom_base_url = true` in `myelum.toml` (or `--allow-custom-base-url` / `DECIDE_ALLOW_CUSTOM_BASE_URL=1`) and configure `api_key_env` or `DECIDE_CUSTOM_API_KEY`. Plaintext `http://` is permitted only on strict loopback (`127.0.0.1`, `localhost`, `[::1]`).
 
-### `visual-check` rejected as opt-in
-
-`visual-check` is disabled by default even when `reflex` is compiled in. Pass `--enable-visual` before the subcommand (`myelum --enable-visual visual-check --image ...`) or set `[visual] enabled = true` in `myelum.toml`.
-
 ### Air-gapped build reports `reflex feature is disabled` (exit code `2`)
 
-Your `myelum` binary was compiled with `--no-default-features`, which strips `myelum-reflex` and all HTTP crates. Commands under `myelum preflight` automatically use `local_fallback` (`sockets_dialed: 0`), while explicit reflex commands (`decide`, `route`, `rerank`, `extract`, `batch-preflight`, `visual-check`) fail closed. Rebuild without `--no-default-features` (or pass `--features reflex`) if you need network-backed Reflex commands.
+Your `myelum` binary was compiled with `--no-default-features`, which strips `myelum-reflex` and all HTTP crates. Commands under `myelum preflight` automatically use `local_fallback` (`sockets_dialed: 0`), while explicit reflex commands (`decide`, `rerank`, `rerank-engram`) fail closed. Rebuild without `--no-default-features` (or pass `--features reflex`) if you need network-backed Reflex reranking.
 
 ### Read-only sandbox fails with missing WAL sidecars or `engram.db.close.lock`
 

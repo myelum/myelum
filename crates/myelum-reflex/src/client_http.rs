@@ -13,7 +13,6 @@ use crate::egress::{
 use crate::openai_compat::{
     build_decision_chat_payload, derive_openai_compat_chat_url, parse_decision_chat_response,
 };
-use crate::param_profiles::derive_chat_completions_url;
 use crate::secret::{SecretString, load_api_key, load_named_api_key, redact_secrets};
 use crate::types::{DecisionResponse, Question};
 use crate::wire::{
@@ -95,16 +94,6 @@ pub(crate) fn error_attempt(
     }
 }
 
-/// Outcome of a `/chat/completions` HTTP call with parsed payload.
-///
-/// Both non-2xx error messages AND HTTP-200 parse/schema errors are scrubbed against the
-/// loaded secret while it is still in scope (P1-2).
-pub(crate) enum ChatHttpOutcome<T> {
-    Parsed(T),
-    ParseError(String),
-    HttpError { status: u16, message: String },
-}
-
 pub(crate) struct ProviderCall<'a> {
     pub(crate) url: &'a str,
     pub(crate) auth_header: Option<(&'static str, String)>,
@@ -121,21 +110,12 @@ pub(crate) struct DecisionCallMeta<'a> {
     pub(crate) sockets_dialed: &'a AtomicU64,
 }
 
-pub(crate) struct ChatCall<'a> {
-    pub(crate) url: &'a str,
-    pub(crate) api_key: Option<&'a SecretString>,
-    pub(crate) body: &'a [u8],
-    pub(crate) deadline: Instant,
-    pub(crate) sockets_dialed: &'a AtomicU64,
-}
-
 pub(crate) fn resolve_validated_target_url(
     provider: Provider,
     openrouter_url: &str,
     gemini_url: &str,
     openai_compat_base_url: &str,
     allow_custom: bool,
-    chat_mode: bool,
 ) -> Result<String, String> {
     match provider {
         Provider::OpenAiCompatible => {
@@ -144,23 +124,12 @@ pub(crate) fn resolve_validated_target_url(
             Ok(u)
         }
         Provider::OpenRouter => {
-            let u = if chat_mode {
-                derive_chat_completions_url(openrouter_url)
-            } else {
-                openrouter_url.to_owned()
-            };
-            validate_base_url_with_policy(&u, allow_custom)?;
-            Ok(u)
+            validate_base_url_with_policy(openrouter_url, allow_custom)?;
+            Ok(openrouter_url.to_owned())
         }
         Provider::Gemini => {
-            if chat_mode {
-                let u = derive_chat_completions_url(openrouter_url);
-                validate_base_url_with_policy(&u, allow_custom)?;
-                Ok(u)
-            } else {
-                validate_gemini_base_url(gemini_url, allow_custom)?;
-                Ok(gemini_url.to_owned())
-            }
+            validate_gemini_base_url(gemini_url, allow_custom)?;
+            Ok(gemini_url.to_owned())
         }
     }
 }
@@ -357,43 +326,6 @@ pub(crate) fn remaining_before_deadline(
         }
         None => Ok(Duration::from_millis(timeout_ms)),
     }
-}
-
-/// Execute a `/chat/completions` POST, recomputing remaining deadline immediately before
-/// transport and decoding+redacting ALL error messages while `api_key` is still in scope.
-pub(crate) fn send_chat_parsed<T, F>(
-    agent: &ureq::Agent,
-    call: &ChatCall<'_>,
-    parser: F,
-) -> Result<ChatHttpOutcome<T>, (bool, String)>
-where
-    F: FnOnce(&[u8]) -> Result<T, String>,
-{
-    let remaining = call.deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        return Err((true, "request timed out: deadline exhausted".to_owned()));
-    }
-    let auth_val = call.api_key.map(|k| format!("Bearer {}", k.expose()));
-    let auth_ref = auth_val.as_deref().map(|v| ("Authorization", v));
-    let secrets: Vec<&SecretString> = call.api_key.into_iter().collect();
-    call.sockets_dialed.fetch_add(1, Ordering::Relaxed);
-    let (status, raw_bytes) = post_json(agent, call.url, auth_ref, call.body, remaining)
-        .map_err(|(retryable, err)| (retryable, redact_secrets(&err, &secrets)))?;
-
-    if (200..300).contains(&status) {
-        return match parser(&raw_bytes) {
-            Ok(parsed) => Ok(ChatHttpOutcome::Parsed(parsed)),
-            Err(parse_err) => Ok(ChatHttpOutcome::ParseError(redact_secrets(
-                &parse_err, &secrets,
-            ))),
-        };
-    }
-    // Never echo provider response body bytes or decoded text in error diagnostics (P1-2).
-    let safe_msg = format_http_error_diagnostic(status);
-    Ok(ChatHttpOutcome::HttpError {
-        status,
-        message: safe_msg,
-    })
 }
 
 pub(crate) fn is_retryable_status(status: Option<u16>) -> bool {

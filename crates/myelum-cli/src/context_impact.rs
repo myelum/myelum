@@ -103,6 +103,8 @@ fn dispatch_impact_with_budget(
             OperationV1::Impact(ImpactArgs {
                 paths: Vec::new(),
                 blast: true,
+                reverse: false,
+                error_symbols: Vec::new(),
             }),
             budget,
         );
@@ -116,6 +118,8 @@ fn dispatch_impact_with_budget(
             OperationV1::Impact(ImpactArgs {
                 paths: chunk.to_vec(),
                 blast: true,
+                reverse: false,
+                error_symbols: Vec::new(),
             }),
             budget.clone(),
         );
@@ -384,6 +388,8 @@ mod tests {
             OperationV1::Impact(ImpactArgs {
                 paths: pair.clone(),
                 blast: true,
+                reverse: false,
+                error_symbols: Vec::new(),
             }),
             RequestBudget {
                 tokens: Some(MAX_BUDGET_TOKENS),
@@ -404,6 +410,8 @@ mod tests {
             OperationV1::Impact(ImpactArgs {
                 paths: pair.clone(),
                 blast: true,
+                reverse: false,
+                error_symbols: Vec::new(),
             }),
             trunc_budget.clone(),
         );

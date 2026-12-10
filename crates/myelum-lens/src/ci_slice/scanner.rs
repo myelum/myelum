@@ -1,21 +1,18 @@
-//! Bounded-memory incremental line scanner with boundary-overlap overflow scanning.
+//! Bounded-memory incremental line scanner with fast-path ASCII/SIMD scanning.
 
 use super::{
     ScanOutput,
     ansi::{
         CleanLines, CleanSegment, clean_ascii_esc_only_into, clean_ascii_fast_borrowed,
-        clean_line_segments, clean_line_segments_bounded, scan_chunk_flags, strip_gha_timestamp,
-        trim_end_space_tab, trim_start_space_tab,
+        clean_line_segments_bounded, scan_chunk_flags, strip_gha_timestamp, trim_end_space_tab,
+        trim_start_space_tab,
     },
-    cargo_json::{CargoJsonTracker, CargoLineResult},
     check_deadline,
     detect::{
         chunk_has_anchor_substring, classify_anchor_bounded, classify_anchor_pretrimmed_fast,
     },
-    envelope::truncate_utf8,
     green::{is_green_signal, is_green_signal_trimmed},
     noise::{is_noise_line, is_noise_line_trimmed},
-    overflow::{HarvestedAnchor, OverflowFinish, OverflowTracker},
     retain::RetainState,
 };
 use myelum_core::Sha256;
@@ -32,15 +29,12 @@ pub(crate) struct Scanner {
     non_ws_lines: usize,
     line_buf: Vec<u8>,
     ansi_scratch: String,
-    overflow: OverflowTracker,
-    overflow_head_trim: usize,
     cur_line_overflow: bool,
     stream_capped: bool,
     line_capped: bool,
     ansi_stripped: bool,
     malformed_escape: bool,
     stripped_control: bool,
-    cargo: CargoJsonTracker,
     retain: RetainState,
 }
 
@@ -104,47 +98,14 @@ impl Scanner {
         Ok(capped)
     }
 
-    fn dispatch_single_ascii_line(
-        &mut self,
-        line_no: usize,
-        cargo_res: CargoLineResult,
-        text: &str,
-        malformed: bool,
-        may_have_sub: bool,
-    ) {
-        match cargo_res {
-            CargoLineResult::PlainText => {
-                let t_open = trim_start_space_tab(text);
-                self.process_fast_plain_trimmed(line_no, text, t_open, malformed, may_have_sub);
-            }
-            CargoLineResult::BenignJson => self.non_ws_lines += 1,
-            other => {
-                let seg = CleanSegment {
-                    text: text.to_owned(),
-                    malformed_escape: malformed,
-                    stripped_control: false,
-                    is_complete: true,
-                };
-                self.handle_cargo_result(line_no, other, &[seg]);
-            }
-        }
-    }
-
     fn process_verified_ascii_line(&mut self, line_str: &str, may_have_sub: bool) {
         self.input_lines += 1;
         let line_no = self.input_lines;
         let t_raw = trim_start_space_tab(line_str);
-        let Some(&raw_first) = t_raw.as_bytes().first() else {
+        if t_raw.is_empty() {
             self.retain.handle_blank_line(line_no, 0);
             return;
-        };
-        if raw_first == b'{' {
-            let cargo_res = self.cargo.feed_raw_line(line_no, line_str.as_bytes());
-            let text = strip_gha_timestamp(line_str);
-            self.dispatch_single_ascii_line(line_no, cargo_res, text, false, may_have_sub);
-            return;
         }
-        self.cargo.note_plain_text();
         let text = strip_gha_timestamp(line_str);
         let t_open = if text.len() == line_str.len() {
             t_raw
@@ -157,12 +118,13 @@ impl Scanner {
     fn process_ascii_esc_line(&mut self, line_str: &str) {
         self.input_lines += 1;
         let line_no = self.input_lines;
-        let cargo_res = self.cargo.feed_raw_line(line_no, line_str.as_bytes());
         let mut scratch = std::mem::take(&mut self.ansi_scratch);
         let (offset, had_ansi, malformed) = clean_ascii_esc_only_into(line_str, &mut scratch);
         self.ansi_stripped |= had_ansi;
         self.malformed_escape |= malformed;
-        self.dispatch_single_ascii_line(line_no, cargo_res, &scratch[offset..], malformed, true);
+        let text = &scratch[offset..];
+        let t_open = trim_start_space_tab(text);
+        self.process_fast_plain_trimmed(line_no, text, t_open, malformed, true);
         self.ansi_scratch = scratch;
     }
 
@@ -173,17 +135,15 @@ impl Scanner {
             self.retain.handle_blank_line(line_no, 0);
             return;
         }
-        let cargo_res = self.cargo.feed_raw_line(line_no, raw);
         if let Some(text) = clean_ascii_fast_borrowed(raw) {
-            self.dispatch_single_ascii_line(line_no, cargo_res, text, false, may_have_sub);
+            let t_open = trim_start_space_tab(text);
+            self.process_fast_plain_trimmed(line_no, text, t_open, false, may_have_sub);
             return;
         }
         let cleaned = clean_line_segments_bounded(&String::from_utf8_lossy(raw), true);
         self.absorb_clean(&cleaned);
-        if !self.handle_cargo_result(line_no, cargo_res, &cleaned.segments) {
-            for (seg_idx, seg) in cleaned.segments.into_iter().enumerate() {
-                self.process_plain_segment(line_no, seg_idx, seg, true);
-            }
+        for (seg_idx, seg) in cleaned.segments.into_iter().enumerate() {
+            self.process_plain_segment(line_no, seg_idx, seg);
         }
     }
 
@@ -221,23 +181,18 @@ impl Scanner {
         }
     }
 
-    fn append_line_bytes(&mut self, mut bytes: &[u8]) {
-        if bytes.is_empty() {
+    fn append_line_bytes(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() || self.cur_line_overflow {
             return;
         }
-        if !self.cur_line_overflow {
-            let room = MAX_RAW_LINE_BYTES.saturating_sub(self.line_buf.len());
-            if bytes.len() <= room {
-                self.line_buf.extend_from_slice(bytes);
-                return;
-            }
-            self.line_buf.extend_from_slice(&bytes[..room]);
-            bytes = &bytes[room..];
-            self.cur_line_overflow = true;
-            self.line_capped = true;
-            self.overflow_head_trim = self.overflow.start_from_line_buf(&self.line_buf);
+        let room = MAX_RAW_LINE_BYTES.saturating_sub(self.line_buf.len());
+        if bytes.len() <= room {
+            self.line_buf.extend_from_slice(bytes);
+            return;
         }
-        self.overflow.feed(bytes);
+        self.line_buf.extend_from_slice(&bytes[..room]);
+        self.cur_line_overflow = true;
+        self.line_capped = true;
     }
 
     fn flush_line(&mut self) {
@@ -245,43 +200,20 @@ impl Scanner {
         let line_no = self.input_lines;
         let had_overflow = self.cur_line_overflow;
         self.cur_line_overflow = false;
-        let head_trim = std::mem::take(&mut self.overflow_head_trim);
-        let overflow_finish = had_overflow.then(|| self.overflow.finish());
 
         if self.line_buf.is_empty() && !had_overflow {
             self.retain.handle_blank_line(line_no, 0);
             return;
         }
 
-        let cargo_res = if !had_overflow {
-            self.cargo.feed_raw_line(line_no, &self.line_buf)
-        } else if self
-            .line_buf
-            .iter()
-            .find(|b| !matches!(b, b' ' | b'\t' | b'\r'))
-            == Some(&b'{')
-        {
-            self.cargo.feed_raw_line(line_no, b"{")
-        } else {
-            CargoLineResult::PlainText
-        };
-
         let cleaned = {
-            let head = &self.line_buf[..self.line_buf.len().saturating_sub(head_trim)];
-            let raw = String::from_utf8_lossy(head);
-            clean_line_segments_bounded(&raw, !had_overflow || head.ends_with(b"\r"))
+            let raw = String::from_utf8_lossy(&self.line_buf);
+            clean_line_segments_bounded(&raw, !had_overflow || self.line_buf.ends_with(b"\r"))
         };
         self.line_buf.clear();
         self.absorb_clean(&cleaned);
-
-        let base_seg_idx = cleaned.segments.len();
-        if !self.handle_cargo_result(line_no, cargo_res, &cleaned.segments) {
-            for (seg_idx, seg) in cleaned.segments.into_iter().enumerate() {
-                self.process_plain_segment(line_no, seg_idx, seg, true);
-            }
-        }
-        if let Some(done) = overflow_finish {
-            self.process_overflow_segments(line_no, base_seg_idx, done);
+        for (seg_idx, seg) in cleaned.segments.into_iter().enumerate() {
+            self.process_plain_segment(line_no, seg_idx, seg);
         }
     }
 
@@ -292,85 +224,13 @@ impl Scanner {
         self.retain.cr_segments_clipped |= cleaned.cr_segments_clipped;
     }
 
-    fn process_overflow_segments(
-        &mut self,
-        line_no: usize,
-        mut seg_idx: usize,
-        done: OverflowFinish,
-    ) {
-        self.ansi_stripped |= done.had_ansi;
-        self.malformed_escape |= done.malformed_escape;
-        self.stripped_control |= done.stripped_control;
-        if !done.anchors.is_empty() {
-            for HarvestedAnchor { kind, text } in done.anchors {
-                if !text.trim().is_empty() {
-                    self.non_ws_lines += 1;
-                    self.retain.handle_anchor_line(kind, line_no, seg_idx, text);
-                    seg_idx += 1;
-                }
-            }
-            return;
-        }
-        if !done.tail.is_empty() {
-            let lossy = String::from_utf8_lossy(&done.tail);
-            let cleaned = clean_line_segments(&lossy);
-            self.absorb_clean(&cleaned);
-            for mut seg in cleaned.segments {
-                let (capped, clipped) = truncate_utf8(&seg.text, 512);
-                if !capped.trim().is_empty() {
-                    seg.text = capped.to_owned();
-                    seg.is_complete = !clipped;
-                    self.process_plain_segment(line_no, seg_idx, seg, false);
-                    seg_idx += 1;
-                }
-            }
-        }
-    }
-
-    fn handle_cargo_result(
-        &mut self,
-        line_no: usize,
-        res: CargoLineResult,
-        segments: &[CleanSegment],
-    ) -> bool {
-        match res {
-            CargoLineResult::PlainText => false,
-            CargoLineResult::BenignJson => {
-                self.non_ws_lines += 1;
-                true
-            }
-            CargoLineResult::FailureJson {
-                rendered_lines,
-                anchor_text,
-                priority,
-            } => {
-                self.non_ws_lines += 1;
-                self.retain
-                    .record_failure_json(line_no, rendered_lines, &anchor_text, priority);
-                true
-            }
-            CargoLineResult::UnknownOrMalformedJson => {
-                self.non_ws_lines += 1;
-                let text = segments.first().map(|s| s.text.clone()).unwrap_or_default();
-                self.retain.record_malformed_json(line_no, text);
-                true
-            }
-        }
-    }
-
-    fn process_plain_segment(
-        &mut self,
-        line_no: usize,
-        seg_idx: usize,
-        seg: CleanSegment,
-        allow_anchor: bool,
-    ) {
+    fn process_plain_segment(&mut self, line_no: usize, seg_idx: usize, seg: CleanSegment) {
         if seg.text.trim().is_empty() {
             self.retain.handle_blank_line(line_no, seg_idx);
             return;
         }
         self.non_ws_lines += 1;
-        if allow_anchor && let Some(kind) = classify_anchor_bounded(&seg.text, seg.is_complete) {
+        if let Some(kind) = classify_anchor_bounded(&seg.text, seg.is_complete) {
             self.retain
                 .handle_anchor_line(kind, line_no, seg_idx, seg.text);
             return;
@@ -396,7 +256,6 @@ impl Scanner {
         if !self.line_buf.is_empty() || self.cur_line_overflow {
             self.flush_line();
         }
-        let input_truncated = self.stream_capped || self.line_capped;
         let out = self.retain.into_output();
         ScanOutput {
             input_lines: self.input_lines,
@@ -413,12 +272,6 @@ impl Scanner {
             completed_clean: out.completed_clean,
             unexplained_lines: out.unexplained_lines,
             input_sha256: self.sha.finish_hex(),
-            cargo_final: self.cargo.finalize(
-                input_truncated,
-                self.malformed_escape,
-                self.stripped_control,
-                out.cr_segments_clipped,
-            ),
             plain_hints: out.plain_hints,
             anchors: out.anchors,
             retained: out.retained,

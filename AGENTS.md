@@ -3,9 +3,9 @@
 ## Workspace Architecture & Dependency Firewall
 
 - `crates/myelum-core/`: Pure shared core (`#![forbid(unsafe_code)]`, zero SQL, zero HTTP). Shared `MyelumConfig`, `.engram/no-egress` guard, and home-path redaction.
-- `crates/myelum-memory/`: Local SQLite project memory, verified code outlines, impact blast radar, closed-loop telemetry & `preflight-diff` (`engram` lib/bin, zero HTTP deps).
+- `crates/myelum-memory/`: Local SQLite project memory, verified code outlines, impact blast radar, and session handoffs (`engram` lib/bin, zero HTTP deps).
 - `crates/myelum-lens/`: Deterministic, zero-ML, zero-HTTP bounded inspection, `ci-slice`, and AST-folded context packer `pack` (`engram_lens` lib / `engram-lens` bin, `#![forbid(unsafe_code)]`).
-- `crates/myelum-reflex/`: System-1 Decisions API client, `route`, `rerank`, `extract`, `batch-preflight`, and opt-in `visual-check` (`engram_reflex` lib / `decide` bin, `#![forbid(unsafe_code)]`). **ONLY crate permitted to depend on `ureq`.**
+- `crates/myelum-reflex/`: System-1 Decisions API client and `rerank-engram` boot-packet reranker (`engram_reflex` lib / `decide` bin, `#![forbid(unsafe_code)]`). **ONLY crate permitted to depend on `ureq`.**
 - `crates/myelum-cli/`: Unified `myelum` multi-call binary (`#![forbid(unsafe_code)]`). Optional Cargo feature `reflex` (enabled by default). Building with `--no-default-features` MUST compile cleanly with zero `ureq`/`rustls` crates in `cargo tree`.
 - `adapters/`: Thin optional harness adapters (Claude Code, Pi, Antigravity, Grok Build). Zero vendor types in Rust.
 

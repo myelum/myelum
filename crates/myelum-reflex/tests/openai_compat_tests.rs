@@ -11,10 +11,8 @@ use std::thread;
 use std::time::Duration;
 
 use engram_reflex::{
-    BatchPreflightOptions, Client, Config, DecisionRequest, ExtractBackend, ExtractOptions,
-    ExtractSchema, Provider, Question, RerankResult, RolesCatalog, RouteBackend, RouteOptions,
-    WorkflowOptions, apply_myelum_reflex_overrides, batch_preflight, extract, parse_http_url,
-    rerank_engram, route_with_catalogs, validate_openai_compat_base_url,
+    Client, Config, DecisionRequest, Provider, Question, RerankResult, WorkflowOptions,
+    apply_myelum_reflex_overrides, parse_http_url, rerank_engram, validate_openai_compat_base_url,
 };
 use myelum_core::ReflexConfig;
 use serde_json::{Value, json};
@@ -194,17 +192,6 @@ fn chat_completion_envelope(model: &str, content: &str) -> String {
 fn spawn_workflow_mock_server(max_requests: usize) -> MockServer {
     spawn_mock_server(max_requests, |req| {
         let user_msg = req.body["messages"][1]["content"].as_str().unwrap_or("");
-        if req.body["response_format"]["type"] == "json_schema" {
-            let content = json!({
-                "error_code": "E0596",
-                "primary_file": "src/store.rs",
-                "line_number": 42,
-                "failing_test": "tests::lock_check"
-            })
-            .to_string();
-            return (200, chat_completion_envelope("qwen2.5:7b", &content));
-        }
-
         let q_json = user_msg.split("Questions:\n").nth(1).unwrap_or("[]");
         let specs: Vec<Value> = serde_json::from_str(q_json).unwrap_or_default();
         let answers: Vec<Value> = specs
@@ -234,8 +221,8 @@ fn spawn_workflow_mock_server(max_requests: usize) -> MockServer {
 }
 
 #[test]
-fn openai_compat_keyless_loopback_handles_all_question_types_and_workflows() {
-    let server = spawn_workflow_mock_server(5);
+fn openai_compat_keyless_loopback_handles_all_question_types_and_rerank() {
+    let server = spawn_workflow_mock_server(2);
 
     let cfg = Config {
         default_text_provider: Provider::OpenAiCompatible,
@@ -268,26 +255,7 @@ fn openai_compat_keyless_loopback_handles_all_question_types_and_workflows() {
     assert_eq!(ask_resp.answers["tier"].as_str(), Some("high"));
     assert_eq!(ask_resp.answers["rel"].as_score(), Some(2.6));
 
-    // 2. `route`
-    let route_res = route_with_catalogs(
-        &client,
-        "Fix SQLite WAL locking",
-        &engram_reflex::builtin_playbooks(),
-        &RolesCatalog::absent(),
-        &RouteOptions::default(),
-        std::time::Instant::now(),
-    )
-    .expect("route");
-    assert_eq!(route_res.backend, RouteBackend::OpenaiCompatible);
-    assert_eq!(route_res.model.as_deref(), Some("qwen2.5:7b"));
-    assert!(
-        route_res
-            .risk_flags
-            .iter()
-            .any(|f| f == "elevated_safety_risk")
-    );
-
-    // 3. `rerank`
+    // 2. `rerank_engram`
     let rerank_res = rerank_engram(
         &client,
         &sample_boot_packet(),
@@ -304,34 +272,10 @@ fn openai_compat_keyless_loopback_handles_all_question_types_and_workflows() {
     assert!(!stats.fallback_used);
     assert_eq!(stats.dropped, 1);
 
-    // 4. `batch-preflight`
-    let bp_res = batch_preflight(
-        &client,
-        &sample_boot_packet(),
-        "Fix SQLite WAL locking",
-        &BatchPreflightOptions::default(),
-    )
-    .expect("batch_preflight");
-    assert_eq!(bp_res.backend, RouteBackend::OpenaiCompatible);
-    assert_eq!(bp_res.http_requests, 1);
-    assert_eq!(bp_res.rerank.stats.dropped, 1);
-
-    // 5. `extract`
-    let ext_res = extract(
-        &client,
-        ExtractSchema::FailureV1,
-        "error[E0596]: cannot borrow as mutable at src/store.rs:42",
-        &ExtractOptions::default(),
-    )
-    .expect("extract");
-    assert_eq!(ext_res.backend, ExtractBackend::OpenaiCompatible);
-    assert_eq!(ext_res.model.as_deref(), Some("qwen2.5:7b"));
-    assert!(!ext_res.fallback_used);
-
-    // Verify all 5 requests hit `/v1/chat/completions`, omitted `Authorization` (keyless loopback),
+    // Verify both requests hit `/v1/chat/completions`, omitted `Authorization` (keyless loopback),
     // omitted OpenRouter-only `provider`/`reasoning`, and sent `temperature: 0` for `qwen2.5:7b`.
     let captured = server.requests.lock().expect("lock");
-    assert_eq!(captured.len(), 5);
+    assert_eq!(captured.len(), 2);
     for req in captured.iter() {
         assert_eq!(req.path, "/v1/chat/completions");
         assert!(req.auth_header.is_none(), "expected keyless loopback");
@@ -354,7 +298,10 @@ fn openai_compat_sends_byok_bearer_header_and_omits_temperature_for_gpt_6_luna()
     let tmp = TempDir::new().expect("tempdir");
     let server = spawn_mock_server(1, |_req| {
         let content = json!({
-            "answers": [{ "id": "q", "yes": false, "prob": 0.92 }]
+            "answers": [
+                { "id": "m_0", "score": 2.7 },
+                { "id": "m_1", "score": 0.2 }
+            ]
         })
         .to_string();
         (200, chat_completion_envelope("openai/gpt-6-luna", &content))
@@ -373,17 +320,19 @@ fn openai_compat_sends_byok_bearer_header_and_omits_temperature_for_gpt_6_luna()
         .to_string(),
     )
     .expect("write cfg");
+    let boot_path = tmp.path().join("boot.json");
+    fs::write(&boot_path, sample_boot_packet().to_string()).expect("write boot");
 
     let out = Command::new(env!("CARGO_BIN_EXE_decide"))
         .current_dir(tmp.path())
         .args([
             "--config",
             cfg_path.to_str().expect("utf8"),
-            "ask",
-            "--input",
-            "Update README typo",
-            "--noul",
-            "q=Is risky?",
+            "rerank-engram",
+            "--boot-json",
+            boot_path.to_str().expect("utf8"),
+            "--task",
+            "Fix SQLite WAL locking",
         ])
         .env("HOME", tmp.path())
         .env("WORK_AI_KEY", "test-work-bearer-token-42")
@@ -403,11 +352,8 @@ fn openai_compat_sends_byok_bearer_header_and_omits_temperature_for_gpt_6_luna()
     );
     let resp: Value = serde_json::from_slice(&out.stdout).expect("parse response");
     assert_eq!(resp["ok"], true);
-    assert_eq!(resp["answers"]["q"]["value"], false);
-    let p_true = resp["answers"]["q"]["probabilities"]["true"]
-        .as_f64()
-        .expect("p_true");
-    assert!((p_true - 0.08).abs() < 1e-6);
+    assert_eq!(resp["stats"]["fallback_used"], false);
+    assert_eq!(resp["stats"]["dropped"], 1);
 
     let captured = server.requests.lock().expect("lock");
     assert_eq!(captured.len(), 1);
@@ -434,7 +380,7 @@ fn openai_compat_malformed_out_of_range_invalid_choice_and_http_500_fail_closed(
             200,
             chat_completion_envelope(
                 "m",
-                &json!({"answers":[{"id":"m_0","score":9.5}]}).to_string(),
+                &json!({"answers":[{"id":"m_0","score":9.5},{"id":"m_1","score":1.0}]}).to_string(),
             ),
         ),
         (
@@ -472,26 +418,31 @@ fn openai_compat_malformed_out_of_range_invalid_choice_and_http_500_fail_closed(
             continue;
         }
 
-        let bp = batch_preflight(
+        let boot = sample_boot_packet();
+        let res = rerank_engram(
             &client,
-            &sample_boot_packet(),
+            &boot,
             "Fix bug",
-            &BatchPreflightOptions::default(),
+            10,
+            1.0,
+            &WorkflowOptions::default(),
         )
-        .expect("batch_preflight fallback");
+        .expect("rerank fail-open fallback");
+        let RerankResult::Filtered { ok, packet, stats } = res else {
+            panic!("expected filtered fallback for {label}");
+        };
+        assert!(ok, "case {label} must stay fail-open ok");
         assert_eq!(client.sockets_dialed(), 1, "dial count for {label}");
-        assert_eq!(
-            bp.backend,
-            RouteBackend::OfflineRust,
-            "case {label} must fall back to OfflineRust"
-        );
-        assert!(bp.fallback_used, "case {label} must set fallback_used");
-        assert!(bp.route.risk_flags.iter().any(|f| f == "safety_unverified"));
+        assert!(stats.fallback_used, "case {label} must set fallback_used");
+        assert_eq!(stats.dropped, 0, "case {label} must not drop memories");
+        assert_eq!(packet, boot, "case {label} must preserve original packet");
     }
 }
 
 #[test]
 fn no_egress_and_offline_make_zero_requests_to_loopback_server() {
+    use std::process::{Command, Stdio};
+
     let server = spawn_mock_server(2, |_| (200, chat_completion_envelope("m", "{}")));
     let cfg = Config {
         default_text_provider: Provider::OpenAiCompatible,
@@ -502,40 +453,70 @@ fn no_egress_and_offline_make_zero_requests_to_loopback_server() {
     };
 
     // 1. Explicit offline client makes 0 requests.
-    let offline_client = Client::new(cfg.clone()).expect("client").with_offline(true);
-    let bp = batch_preflight(
+    let offline_client = Client::new(cfg).expect("client").with_offline(true);
+    let res = rerank_engram(
         &offline_client,
         &sample_boot_packet(),
         "Check offline",
-        &BatchPreflightOptions::default(),
+        10,
+        1.0,
+        &WorkflowOptions::default(),
     )
-    .expect("offline batch_preflight");
-    assert!(bp.offline);
-    assert_eq!(bp.http_requests, 0);
+    .expect("offline rerank");
+    let RerankResult::Filtered { stats, .. } = res else {
+        panic!("expected filtered");
+    };
+    assert!(stats.offline);
+    assert!(stats.fallback_used);
     assert_eq!(server.hits.load(Ordering::SeqCst), 0);
 
-    // 2. `.engram/no-egress` on target path blocks even an online client with 0 requests!
+    // 2. `.engram/no-egress` on `--boot-json` path blocks even from an external CWD with 0 requests!
     let tmp = TempDir::new().expect("tempdir");
-    fs::create_dir_all(tmp.path().join(".git")).expect(".git");
-    fs::create_dir_all(tmp.path().join(".engram")).expect(".engram");
-    fs::write(tmp.path().join(".engram/no-egress"), "").expect("sentinel");
-    let target_file = tmp.path().join("src.rs");
-    fs::write(&target_file, "fn main() {}\n").expect("write src");
+    let protected = tmp.path().join("protected");
+    let external = tmp.path().join("external");
+    fs::create_dir_all(protected.join(".git")).expect(".git");
+    fs::create_dir_all(protected.join(".engram")).expect(".engram");
+    fs::write(protected.join(".engram/no-egress"), "").expect("sentinel");
+    fs::create_dir_all(external.join(".git")).expect("external .git");
 
-    let online_client = Client::new(cfg).expect("online client");
-    let opts = BatchPreflightOptions {
-        paths: vec![target_file.to_string_lossy().into_owned()],
-        ..BatchPreflightOptions::default()
-    };
-    let sentinel_bp = batch_preflight(
-        &online_client,
-        &sample_boot_packet(),
-        "Check sentinel",
-        &opts,
+    let boot_path = protected.join("boot.json");
+    fs::write(&boot_path, sample_boot_packet().to_string()).expect("write boot");
+    let cfg_path = external.join("decide.json");
+    fs::write(
+        &cfg_path,
+        json!({
+            "default_text_provider": "openai-compatible",
+            "default_text_model": "local-test",
+            "base_url": server.base_url,
+            "timeout_ms": 3000
+        })
+        .to_string(),
     )
-    .expect("sentinel batch_preflight");
-    assert!(sentinel_bp.offline);
-    assert_eq!(sentinel_bp.http_requests, 0);
+    .expect("write cfg");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_decide"))
+        .current_dir(&external)
+        .args([
+            "--compact",
+            "--config",
+            cfg_path.to_str().expect("utf8"),
+            "rerank-engram",
+            "--boot-json",
+            boot_path.to_str().expect("utf8"),
+            "--task",
+            "Check sentinel",
+        ])
+        .env("HOME", tmp.path())
+        .env_remove("DECIDE_OFFLINE")
+        .env_remove("MYELUM_OFFLINE")
+        .env_remove("ENGRAM_RERANK_OFFLINE")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run decide");
+    assert!(out.status.success());
+    let parsed: Value = serde_json::from_slice(&out.stdout).expect("parse json");
+    assert_eq!(parsed["stats"]["offline"], true);
+    assert_eq!(parsed["stats"]["fallback_used"], true);
     assert_eq!(server.hits.load(Ordering::SeqCst), 0);
 }
 
@@ -790,16 +771,18 @@ fn run_openrouter_custom_key_cli(tmp_dir: &std::path::Path, endpoint: &str, secr
         .to_string(),
     )
     .expect("write or cfg");
+    let boot_path = tmp_dir.join("boot.json");
+    fs::write(&boot_path, sample_boot_packet().to_string()).expect("write boot");
     let or_out = Command::new(env!("CARGO_BIN_EXE_decide"))
         .current_dir(tmp_dir)
         .args([
             "--config",
             or_cfg.to_str().expect("utf8"),
-            "ask",
-            "--input",
-            "hi",
-            "--noul",
-            "q=Check?",
+            "rerank-engram",
+            "--boot-json",
+            boot_path.to_str().expect("utf8"),
+            "--task",
+            "Check SQLite WAL",
         ])
         .env("HOME", tmp_dir)
         .env("CUSTOM_OR_KEY", "or-custom-token-123")
@@ -816,6 +799,9 @@ fn run_openrouter_custom_key_cli(tmp_dir: &std::path::Path, endpoint: &str, secr
         String::from_utf8_lossy(&or_out.stdout),
         String::from_utf8_lossy(&or_out.stderr)
     );
+    let parsed: Value = serde_json::from_slice(&or_out.stdout).expect("parse or json");
+    assert_eq!(parsed["ok"], true);
+    assert_eq!(parsed["stats"]["fallback_used"], false);
 }
 
 #[test]
@@ -830,13 +816,24 @@ fn p1_3_and_p1_4_api_key_env_honored_all_providers_and_loopback_errors_fail_clos
     let secrets_str = secrets.to_string_lossy().into_owned();
     let gem_env_key = assert_env_file_allowlist_and_custom_env_override(&secrets_str);
 
-    let server = spawn_mock_server(2, |_| {
-        let ok_body = json!({
-            "model": "test-model",
-            "answers": { "q": { "type": "noul", "noul": 0.9, "confidence": 0.9 } }
-        })
-        .to_string();
-        (200, ok_body)
+    let server = spawn_mock_server(2, |req| {
+        let mut answers = serde_json::Map::new();
+        if let Some(qs) = req.body["questions"].as_object() {
+            for (qid, spec) in qs {
+                if spec["type"] == "score" {
+                    answers.insert(qid.clone(), json!({ "type": "score", "score": 2.4 }));
+                } else {
+                    answers.insert(
+                        qid.clone(),
+                        json!({ "type": "noul", "noul": 0.9, "confidence": 0.9 }),
+                    );
+                }
+            }
+        }
+        (
+            200,
+            json!({ "model": "test-model", "answers": answers }).to_string(),
+        )
     });
     let endpoint = server.base_url.clone();
 
@@ -1027,21 +1024,11 @@ fn p2_1_and_p2_2_reject_query_urls_bad_ipv6_and_whitespace_model_slugs() {
 
 #[test]
 fn p2_3_explicit_openrouter_decision_model_and_timeout_honored() {
-    let server = spawn_mock_server(2, |req| {
-        if req.path.ends_with("/chat/completions") {
-            return (200, json!({ "model": "m", "choices": [] }).to_string());
-        }
+    let server = spawn_mock_server(1, |req| {
         let mut answers = serde_json::Map::new();
         if let Some(qs) = req.body["questions"].as_object() {
-            for (qid, spec) in qs {
-                if spec["type"] == "score" {
-                    answers.insert(qid.clone(), json!({ "type": "score", "score": 2.0 }));
-                } else {
-                    answers.insert(
-                        qid.clone(),
-                        json!({ "type": "noul", "noul": 0.1, "confidence": 0.9 }),
-                    );
-                }
+            for qid in qs.keys() {
+                answers.insert(qid.clone(), json!({ "type": "score", "score": 2.0 }));
             }
         }
         (
@@ -1053,7 +1040,7 @@ fn p2_3_explicit_openrouter_decision_model_and_timeout_honored() {
     let mut cfg = Config::default();
     let reflex = ReflexConfig {
         provider: Some("openrouter".to_owned()),
-        decision_model: Some("perplexity/pplx-decider-v1.3:free".to_owned()),
+        decision_model: Some("custom/reranker-v2".to_owned()),
         timeout_ms: Some(3200),
         ..ReflexConfig::default()
     };
@@ -1072,32 +1059,20 @@ fn p2_3_explicit_openrouter_decision_model_and_timeout_honored() {
             engram_reflex::SecretString::new("test-or-key"),
         );
 
-    let routed = route_with_catalogs(
+    let reranked = rerank_engram(
         &client,
+        &sample_boot_packet(),
         "Fix bug",
-        &engram_reflex::builtin_playbooks(),
-        &RolesCatalog::absent(),
-        &RouteOptions::default(),
-        std::time::Instant::now(),
+        10,
+        1.0,
+        &WorkflowOptions::default(),
     )
-    .expect("route");
-    assert_eq!(routed.backend, RouteBackend::OpenrouterDecisions);
-    assert_eq!(
-        routed.model.as_deref(),
-        Some("perplexity/pplx-decider-v1.3:free")
-    );
-
-    let ext_err = extract(
-        &client,
-        ExtractSchema::FailureV1,
-        "error[E0308]: mismatch",
-        &ExtractOptions::default(),
-    )
-    .unwrap_err();
-    assert_eq!(
-        ext_err,
-        "chat completion response missing choices[0].message.content string"
-    );
+    .expect("rerank");
+    let RerankResult::Filtered { stats, .. } = reranked else {
+        panic!("expected filtered");
+    };
+    assert_eq!(stats.provider, Some(Provider::OpenRouter));
+    assert_eq!(stats.model.as_deref(), Some("custom/reranker-v2"));
 }
 
 #[test]
@@ -1147,17 +1122,7 @@ fn openai_compat_uses_exact_string_keys_caps_max_tokens_and_hoists_rubric() {
     );
 
     // 2. Verify request shape: exact string id, max_tokens cap, hoisted 4-line rubric in system prompt!
-    let req_server = spawn_mock_server(2, |req| {
-        if req.body["response_format"]["type"] == "json_schema" {
-            let content = json!({
-                "error_code": "E0308",
-                "primary_file": "src/lib.rs",
-                "line_number": 1,
-                "failing_test": null
-            })
-            .to_string();
-            return (200, chat_completion_envelope("local-qwen", &content));
-        }
+    let req_server = spawn_mock_server(1, |_req| {
         let content = json!({
             "answers": [
                 { "id": "m_10", "score": 2.5 },
@@ -1187,21 +1152,12 @@ fn openai_compat_uses_exact_string_keys_caps_max_tokens_and_hoists_rubric() {
     assert_eq!(resp.answers["m_2"].as_score(), Some(0.5));
     assert_eq!(resp.answers["m_0"].as_score(), Some(1.5));
 
-    let ext = extract(
-        &client,
-        ExtractSchema::FailureV1,
-        "error[E0308]: mismatch in src/lib.rs:1",
-        &ExtractOptions::default(),
-    )
-    .expect("extract");
-    assert_eq!(ext.backend, ExtractBackend::OpenaiCompatible);
-
     let captured = req_server.requests.lock().expect("lock");
-    assert_eq!(captured.len(), 2);
-    assert_exact_keys_max_tokens_and_hoisted_rubric(&captured[0].body, &captured[1].body);
+    assert_eq!(captured.len(), 1);
+    assert_exact_keys_max_tokens_and_hoisted_rubric(&captured[0].body);
 }
 
-fn assert_exact_keys_max_tokens_and_hoisted_rubric(dec_body: &Value, ext_body: &Value) {
+fn assert_exact_keys_max_tokens_and_hoisted_rubric(dec_body: &Value) {
     let dec_max = dec_body["max_tokens"]
         .as_u64()
         .expect("decision request must set explicit max_tokens cap");
@@ -1230,11 +1186,6 @@ fn assert_exact_keys_max_tokens_and_hoisted_rubric(dec_body: &Value, ext_body: &
             "must not emit duplicate positional id + key: {q}"
         );
     }
-
-    let ext_max = ext_body["max_tokens"]
-        .as_u64()
-        .expect("extract request must set explicit max_tokens cap");
-    assert!((256..=2048).contains(&ext_max), "got max_tokens={ext_max}");
 }
 
 #[test]
@@ -1266,11 +1217,7 @@ fn loopback_client_ignores_http_proxy_and_all_proxy_env_vars() {
             .iter()
             .map(|q| {
                 let id = q["id"].as_str().unwrap_or("");
-                match q["kind"].as_str().unwrap_or("") {
-                    "yes_no" => json!({ "id": id, "yes": false, "prob": 0.95 }),
-                    "score" => json!({ "id": id, "score": 1.0 }),
-                    _ => json!({ "id": id }),
-                }
+                json!({ "id": id, "score": 2.0 })
             })
             .collect();
         (
@@ -1292,6 +1239,8 @@ fn loopback_client_ignores_http_proxy_and_all_proxy_env_vars() {
         .to_string(),
     )
     .expect("write cfg");
+    let boot_path = tmp.path().join("boot.json");
+    fs::write(&boot_path, sample_boot_packet().to_string()).expect("write boot");
 
     let proxy_url = format!("http://127.0.0.1:{trap_port}");
     let out = Command::new(env!("CARGO_BIN_EXE_decide"))
@@ -1299,8 +1248,10 @@ fn loopback_client_ignores_http_proxy_and_all_proxy_env_vars() {
         .args([
             "--config",
             cfg_path.to_str().expect("utf8"),
-            "route",
-            "--brief",
+            "rerank-engram",
+            "--boot-json",
+            boot_path.to_str().expect("utf8"),
+            "--task",
             "test proxy immunity",
         ])
         .env("HOME", tmp.path())
@@ -1331,5 +1282,5 @@ fn loopback_client_ignores_http_proxy_and_all_proxy_env_vars() {
         String::from_utf8_lossy(&out.stderr)
     );
     let parsed: Value = serde_json::from_slice(&out.stdout).expect("json");
-    assert_eq!(parsed["backend"], "openai_compatible");
+    assert_eq!(parsed["stats"]["provider"], "openai-compatible");
 }

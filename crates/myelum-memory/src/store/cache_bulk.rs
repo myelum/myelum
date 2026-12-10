@@ -2,9 +2,9 @@
 //! worktree `cache.db`.
 //!
 //! When publishing `>= COLD_BULK_MIN_FILES` into an empty `files` table, drops secondary indexes
-//! and `AFTER INSERT` FTS triggers inside the same `BEGIN IMMEDIATE` transaction, loads all rows
-//! with multi-row `INSERT` chunks (`<= 900` bind params per statement), recreates the exact
-//! indexes/triggers from `cache_rows`, and runs FTS5 `'rebuild'` atomically before commit.
+//! inside the same `BEGIN IMMEDIATE` transaction, loads all rows with multi-row `INSERT` chunks
+//! (`<= 900` bind params per statement), and recreates the exact indexes from `cache_rows`
+//! atomically before commit.
 
 use rusqlite::{Transaction, params};
 
@@ -13,8 +13,7 @@ use crate::core::ident::{identifier_parts_text, path_parts_text};
 use crate::store::cache::{CachedFileRow, CachedSymbolRow};
 use crate::store::cache_ops::PendingFileRef;
 use crate::store::cache_rows::{
-    CACHE_BULK_INDEX_TRIGGER_SQL, COLD_BULK_DROP_SQL, COLD_BULK_FTS_REBUILD_SQL,
-    multi_row_insert_sql,
+    CACHE_BULK_INDEX_TRIGGER_SQL, COLD_BULK_DROP_SQL, multi_row_insert_sql,
 };
 
 /// Minimum accepted files in an empty `cache.db` before running the cold bulk drop/rebuild path.
@@ -164,8 +163,6 @@ pub(super) fn bulk_insert_cold_batch_tx(
 
     tx.execute_batch(CACHE_BULK_INDEX_TRIGGER_SQL)
         .map_err(|_| DomainError::new(ErrorCode::IoError, "failed restoring bulk cache indexes"))?;
-    tx.execute_batch(COLD_BULK_FTS_REBUILD_SQL)
-        .map_err(|_| DomainError::new(ErrorCode::IoError, "failed rebuilding bulk FTS indexes"))?;
     write_next_cache_gens_tx(tx, next_root_gen, next_fg)?;
     Ok(next_root_gen)
 }
@@ -376,25 +373,16 @@ mod tests {
         .collect()
     }
 
-    fn assert_fts_integrity(cache: &WorktreeCache) {
-        cache
+    fn assert_cache_integrity(cache: &WorktreeCache) {
+        let status: String = cache
             .conn
-            .execute(
-                "INSERT INTO file_path_fts(file_path_fts, rank) VALUES('integrity-check', 1)",
-                [],
-            )
-            .expect("file_path_fts integrity-check must pass");
-        cache
-            .conn
-            .execute(
-                "INSERT INTO symbol_fts(symbol_fts, rank) VALUES('integrity-check', 1)",
-                [],
-            )
-            .expect("symbol_fts integrity-check must pass");
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .expect("PRAGMA integrity_check must succeed");
+        assert_eq!(status, "ok", "cache.db integrity_check must be ok");
     }
 
     #[test]
-    fn cold_bulk_publish_matches_incremental_rows_schema_and_passes_fts_integrity() {
+    fn cold_bulk_publish_matches_incremental_rows_schema_and_passes_integrity() {
         let tmp = tempfile::TempDir::new().unwrap();
         let mut bulk_cache = make_cache(&tmp, "bulk");
         let mut inc_cache = make_cache(&tmp, "inc");
@@ -409,14 +397,14 @@ mod tests {
         assert_eq!(bulk_out.busy_or_raced, 2);
 
         // Incremental reference: publish the same 20 valid files in small batches (<16) so the
-        // cold bulk path never fires, verifying byte-for-byte identical rows, schema, and FTS.
+        // cold bulk path never fires, verifying byte-for-byte identical rows and schema.
         for chunk in batch[..20].chunks(5) {
             let out = inc_cache.publish_file_symbols_batch(chunk).unwrap();
             assert_eq!(out.published, 5);
         }
 
-        assert_fts_integrity(&bulk_cache);
-        assert_fts_integrity(&inc_cache);
+        assert_cache_integrity(&bulk_cache);
+        assert_cache_integrity(&inc_cache);
 
         let schema_sql = "SELECT type, name, tbl_name, sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY type, name";
         assert_eq!(
@@ -441,16 +429,7 @@ mod tests {
             dump_table(&inc_cache, calls_sql)
         );
 
-        let bulk_hits = bulk_cache
-            .search_relaxed_snapshot(&["worker".to_owned(), "request".to_owned()], 50)
-            .unwrap();
-        let inc_hits = inc_cache
-            .search_relaxed_snapshot(&["worker".to_owned(), "request".to_owned()], 50)
-            .unwrap();
-        assert_eq!(bulk_hits.candidates.len(), inc_hits.candidates.len());
-        assert!(!bulk_hits.candidates.is_empty());
-
-        // Follow-up incremental update and fenced delete must fire restored triggers cleanly.
+        // Follow-up incremental update and fenced delete must keep restored indexes healthy.
         let fg0 = bulk_cache
             .get_file("src/module_00/worker_service_00.rs")
             .unwrap()
@@ -471,7 +450,7 @@ mod tests {
                 .remove_file_fenced("src/module_01/worker_service_01.rs", fg1)
                 .unwrap()
         );
-        assert_fts_integrity(&bulk_cache);
+        assert_cache_integrity(&bulk_cache);
     }
 
     #[test]
@@ -487,6 +466,6 @@ mod tests {
         assert_eq!(out.published, 2);
         assert_eq!(out.busy_or_raced, 16);
         assert_eq!(cache.indexed_file_count().unwrap(), 2);
-        assert_fts_integrity(&cache);
+        assert_cache_integrity(&cache);
     }
 }

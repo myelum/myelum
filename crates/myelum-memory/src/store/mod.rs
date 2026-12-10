@@ -1,19 +1,15 @@
 //! SQLite storage layer: private app-data layout, root registry, maintenance locks,
 //! authoritative project ledger (`engram.db`), and disposable worktree cache (`cache.db`).
 
-pub mod activity_read;
-pub mod activity_store;
 pub mod backup_restore;
 pub mod cache;
 mod cache_bulk;
+mod cache_compact_graph;
 mod cache_graph;
 mod cache_open;
 pub mod cache_ops;
 mod cache_rows;
-mod cache_search;
-mod claim_rules;
 mod commit_memory;
-mod commit_v16;
 mod fs_locks;
 mod handoff_select;
 pub mod handoff_store;
@@ -27,26 +23,18 @@ mod ledger_init;
 pub mod ledger_inspect;
 mod ledger_page;
 pub mod ledger_read;
-pub mod ledger_resume;
 pub mod ledger_sets;
 pub mod ledger_tx;
 mod link_graph;
 pub mod match_store;
 pub mod migrations;
-pub mod outcomes;
 pub(crate) mod quick_check_stamp;
-pub mod quirks;
 mod rev_store;
-pub mod review_store;
 pub mod roots;
-pub mod settings_store;
 mod sidecar_restore;
 mod sidecars;
 pub(crate) mod sqlite_deadline;
 mod status_v16;
-pub mod telemetry;
-mod telemetry_init;
-mod ticket_commit;
 
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -63,10 +51,6 @@ pub use self::roots::{
     save_root_registry, update_root_registry,
 };
 pub use self::sidecars::has_missing_sidecars;
-#[cfg(test)]
-pub(crate) use self::sidecars::{
-    CloseLockOutcomeKind, clear_recorded_close_lock_events, take_recorded_close_lock_events,
-};
 use crate::contract::{DomainError, ErrorCode, error_fits_floor};
 
 /// Default local ledger storage cap (512 MiB, with 32 MiB reserved WAL headroom).

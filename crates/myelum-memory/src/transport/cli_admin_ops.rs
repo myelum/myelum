@@ -1,36 +1,29 @@
-//! Hidden `engram admin` operator commands (v1.6 W3/S3): policy, pin, review, promote, reject,
-//! capture, quirk. Confirmed writes require a TTY speed bump (D4) before the operator channel;
-//! every command here builds a standard `RequestV1` and goes through the one app dispatcher.
+//! Hidden `engram admin` operator commands: pin, promote, reject. Confirmed writes require a TTY
+//! speed bump (D4) before the operator channel; every command builds a standard `RequestV1` and
+//! goes through the one app dispatcher.
 
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use clap::{Subcommand, ValueEnum};
+use clap::Subcommand;
 
 use crate::app::{AppDispatcher, Capabilities, DispatchResult, SystemClock};
 use crate::contract::{
-    CaptureArgs, CaptureTestArgs, CaptureTestOutcome, ChangeOp, CommitArgs, DomainError, ErrorCode,
-    OperationV1, QuirkAddArgs, QuirkListArgs, QuirkRemoveArgs, RequestBudget, RequestV1,
-    ReviewArgs, SettingKey, SettingsArgs, SettingsSetArgs, WIRE_VERSION, validate_request,
+    ChangeOp, CommitArgs, DomainError, ErrorCode, OperationV1, RequestBudget, RequestV1,
+    WIRE_VERSION, validate_request,
 };
 use crate::store::ProjectPaths;
 use crate::store::ledger::LedgerStore;
 use crate::transport::cli_ops::{
-    emit_domain_error, new_uuid_v4, open_dispatcher, resolve_bound_paths, write_stdout,
+    emit_domain_error, new_uuid_v4, resolve_bound_paths, write_stdout,
 };
 
 /// Hidden operator subcommands flattened into the top-level `Command` (reachable only via
 /// `engram admin`; the prefix gate lives in `run_admin_ops`).
 #[derive(Debug, Subcommand)]
 pub(super) enum AdminCommand {
-    /// Show or set project policy settings (`set` confirms on a terminal).
-    #[command(hide = true)]
-    Policy {
-        #[command(subcommand)]
-        action: PolicyAction,
-    },
     /// Pin one memory into the boot prefix, or unpin with `--off` (confirms on a terminal).
     #[command(hide = true)]
     Pin {
@@ -39,13 +32,6 @@ pub(super) enum AdminCommand {
         /// Unpin instead of pin.
         #[arg(long)]
         off: bool,
-    },
-    /// Operator triage listing of drafts, nominations, and conflicts.
-    #[command(hide = true)]
-    Review {
-        /// Maximum items per section (1..=200, default 50).
-        #[arg(long)]
-        limit: Option<usize>,
     },
     /// Promote draft memories to full rows (confirms on a terminal).
     #[command(hide = true)]
@@ -61,78 +47,6 @@ pub(super) enum AdminCommand {
         #[arg(required = true)]
         ids: Vec<String>,
     },
-    /// Capture recent git commits or one test outcome into draft findings.
-    #[command(hide = true)]
-    Capture {
-        /// Number of recent git commits to import (1..=20).
-        #[arg(long)]
-        commits: Option<usize>,
-        /// Test name (together with --test-outcome and --test-path).
-        #[arg(long, requires_all = ["test_outcome", "test_path"])]
-        test_name: Option<String>,
-        /// Test outcome (together with --test-name and --test-path).
-        #[arg(long, requires_all = ["test_name", "test_path"])]
-        test_outcome: Option<CliCaptureOutcome>,
-        /// Root-relative test file path (together with --test-name and --test-outcome).
-        #[arg(long, requires_all = ["test_name", "test_outcome"])]
-        test_path: Option<String>,
-    },
-    /// List, add, or remove owner-maintained machine quirks.
-    #[command(hide = true)]
-    Quirk {
-        #[command(subcommand)]
-        action: QuirkAction,
-    },
-}
-
-/// `engram admin policy` actions.
-#[derive(Debug, Subcommand)]
-pub(super) enum PolicyAction {
-    /// Show effective project policy settings.
-    Show,
-    /// Set one policy value (operator, TTY-confirmed).
-    Set {
-        /// Setting key (e.g. `agentWrites`, `pinPolicy`, `draftTtlDays`).
-        key: String,
-        /// New value for the key.
-        value: String,
-    },
-}
-
-/// `engram admin quirk` actions.
-#[derive(Debug, Subcommand)]
-pub(super) enum QuirkAction {
-    /// List machine quirks oldest-first.
-    List,
-    /// Add one machine quirk (operator, TTY-confirmed).
-    Add {
-        /// Quirk text (1..=300 bytes).
-        text: String,
-        /// Optional lowercase tag (repeatable, max 4).
-        #[arg(long = "tag")]
-        tags: Vec<String>,
-    },
-    /// Remove one machine quirk by ID (operator, TTY-confirmed).
-    Remove {
-        /// Quirk ID (`Q-<8 hex>`).
-        id: String,
-    },
-}
-
-/// CLI spelling of the `capture` test outcome.
-#[derive(Debug, Clone, Copy, ValueEnum)]
-pub(super) enum CliCaptureOutcome {
-    Pass,
-    Fail,
-}
-
-impl From<CliCaptureOutcome> for CaptureTestOutcome {
-    fn from(v: CliCaptureOutcome) -> Self {
-        match v {
-            CliCaptureOutcome::Pass => Self::Pass,
-            CliCaptureOutcome::Fail => Self::Fail,
-        }
-    }
 }
 
 /// Launch context shared by all admin operator commands.
@@ -158,129 +72,42 @@ fn run_admin_ops(ctx: &AdminCtx<'_>, cmd: AdminCommand) -> Result<ExitCode, Doma
             "use engram admin <cmd>",
         ));
     }
-    match classify(cmd)? {
-        AdminOp::Plain(op) => run_plain(ctx, op),
-        AdminOp::Confirmed(op) => run_confirmed(ctx, op),
-    }
+    run_confirmed(ctx, classify(cmd))
 }
 
-/// One classified admin command: how it reaches the dispatcher.
+/// A confirmed operator commit built against live HEAD.
 #[derive(Debug)]
-enum AdminOp {
-    /// Reads and `capture`: standard CLI capabilities, no confirmation.
-    Plain(OperationV1),
-    /// TTY-confirmed operator write.
-    Confirmed(ConfirmedOp),
+struct ConfirmedCommit {
+    message: String,
+    changes: Vec<ChangeOp>,
 }
 
-/// A confirmed operator write: a plain request or a commit built against live HEAD.
-#[derive(Debug)]
-enum ConfirmedOp {
-    Request(OperationV1),
-    Commit {
-        message: String,
-        changes: Vec<ChangeOp>,
-    },
-}
-
-/// Builds the wire operation for one admin command (generates request ids, parses keys).
-fn classify(cmd: AdminCommand) -> Result<AdminOp, DomainError> {
-    Ok(match cmd {
-        AdminCommand::Policy { action } => match action {
-            PolicyAction::Show => AdminOp::Plain(OperationV1::Settings(SettingsArgs {})),
-            PolicyAction::Set { key, value } => AdminOp::Confirmed(ConfirmedOp::Request(
-                OperationV1::SettingsSet(SettingsSetArgs {
-                    request_id: new_uuid_v4(),
-                    key: SettingKey::parse_str(&key)?,
-                    value,
-                }),
-            )),
-        },
-        AdminCommand::Pin { id, off } => AdminOp::Confirmed(ConfirmedOp::Commit {
+/// Builds the commit payload for one admin command.
+fn classify(cmd: AdminCommand) -> ConfirmedCommit {
+    match cmd {
+        AdminCommand::Pin { id, off } => ConfirmedCommit {
             message: format!("{} {id}", if off { "unpin" } else { "pin" }),
             changes: vec![ChangeOp::MemoryPin { id, pinned: !off }],
-        }),
-        AdminCommand::Review { limit } => AdminOp::Plain(OperationV1::Review(ReviewArgs { limit })),
-        AdminCommand::Promote { ids } => AdminOp::Confirmed(ConfirmedOp::Commit {
+        },
+        AdminCommand::Promote { ids } => ConfirmedCommit {
             message: format!("promote {}", ids.join(" ")),
             changes: ids
                 .into_iter()
                 .map(|id| ChangeOp::MemoryPromote { id })
                 .collect(),
-        }),
-        AdminCommand::Reject { ids } => AdminOp::Confirmed(ConfirmedOp::Commit {
+        },
+        AdminCommand::Reject { ids } => ConfirmedCommit {
             message: format!("reject {}", ids.join(" ")),
             changes: ids
                 .into_iter()
                 .map(|id| ChangeOp::MemoryArchive { id })
                 .collect(),
-        }),
-        AdminCommand::Capture {
-            commits,
-            test_name,
-            test_outcome,
-            test_path,
-        } => AdminOp::Plain(OperationV1::Capture(capture_args(
-            commits,
-            test_name,
-            test_outcome,
-            test_path,
-        ))),
-        AdminCommand::Quirk { action } => match action {
-            QuirkAction::List => AdminOp::Plain(OperationV1::QuirkList(QuirkListArgs {})),
-            QuirkAction::Add { text, tags } => {
-                AdminOp::Confirmed(ConfirmedOp::Request(OperationV1::QuirkAdd(QuirkAddArgs {
-                    request_id: new_uuid_v4(),
-                    text,
-                    tags,
-                })))
-            }
-            QuirkAction::Remove { id } => AdminOp::Confirmed(ConfirmedOp::Request(
-                OperationV1::QuirkRemove(QuirkRemoveArgs {
-                    request_id: new_uuid_v4(),
-                    id,
-                }),
-            )),
         },
-    })
-}
-
-/// Assembles `capture` arguments; clap's `requires_all` keeps the test flags all-or-none.
-fn capture_args(
-    commits: Option<usize>,
-    name: Option<String>,
-    outcome: Option<CliCaptureOutcome>,
-    path: Option<String>,
-) -> CaptureArgs {
-    let test = match (name, outcome, path) {
-        (Some(name), Some(outcome), Some(path)) => Some(CaptureTestArgs {
-            name,
-            outcome: outcome.into(),
-            path,
-        }),
-        _ => None,
-    };
-    CaptureArgs {
-        request_id: new_uuid_v4(),
-        commits,
-        test,
     }
 }
 
-/// Runs an unconfirmed admin request with standard CLI capabilities (reads, `capture`).
-fn run_plain(ctx: &AdminCtx<'_>, op: OperationV1) -> Result<ExitCode, DomainError> {
-    let req = validate_request(RequestV1 {
-        v: WIRE_VERSION,
-        op,
-        budget: ctx.budget.clone(),
-    })?;
-    let paths = resolve_bound_paths(ctx.root)?;
-    let mut dispatcher = open_dispatcher(paths, ctx.read_only, &req.op)?;
-    Ok(dispatch_exit(dispatcher.dispatch(req)))
-}
-
 /// Confirms on a terminal, then runs the write with `Capabilities::operator()` (D4).
-fn run_confirmed(ctx: &AdminCtx<'_>, op: ConfirmedOp) -> Result<ExitCode, DomainError> {
+fn run_confirmed(ctx: &AdminCtx<'_>, op: ConfirmedCommit) -> Result<ExitCode, DomainError> {
     if ctx.read_only {
         return Err(DomainError::new(
             ErrorCode::PermissionDenied,
@@ -296,7 +123,7 @@ fn run_confirmed(ctx: &AdminCtx<'_>, op: ConfirmedOp) -> Result<ExitCode, Domain
 fn run_confirmed_at(
     paths: ProjectPaths,
     budget: RequestBudget,
-    op: ConfirmedOp,
+    op: ConfirmedCommit,
     confirm: impl FnOnce(&str) -> Result<(), DomainError>,
 ) -> Result<ExitCode, DomainError> {
     let project_id = LedgerStore::open_with_mode(paths.clone(), true)?
@@ -313,21 +140,16 @@ fn run_confirmed_at(
             "project changed after confirmation; refusing the operator write",
         ));
     }
-    let op = match op {
-        ConfirmedOp::Request(op) => op,
-        ConfirmedOp::Commit { message, changes } => OperationV1::Commit(CommitArgs {
-            expect_head: dispatcher.head_hash()?,
-            request_id: new_uuid_v4(),
-            message,
-            actor: None,
-            changes,
-            release_claim: None,
-            dry_run: false,
-        }),
-    };
     let req = validate_request(RequestV1 {
         v: WIRE_VERSION,
-        op,
+        op: OperationV1::Commit(CommitArgs {
+            expect_head: dispatcher.head_hash()?,
+            request_id: new_uuid_v4(),
+            message: op.message,
+            actor: None,
+            changes: op.changes,
+            dry_run: false,
+        }),
         budget,
     })?;
     Ok(dispatch_exit(dispatcher.dispatch(req)))
@@ -384,40 +206,27 @@ fn dispatch_exit(res: DispatchResult) -> ExitCode {
 mod tests {
     use super::*;
 
-    fn confirmed_commit(op: AdminOp) -> (String, Vec<ChangeOp>) {
-        match op {
-            AdminOp::Confirmed(ConfirmedOp::Commit { message, changes }) => (message, changes),
-            _ => panic!("expected a confirmed commit"),
-        }
-    }
-
     #[test]
     fn pin_maps_to_memory_pin_commit() {
-        let (msg, changes) = confirmed_commit(
-            classify(AdminCommand::Pin {
-                id: "F1".to_owned(),
-                off: false,
-            })
-            .unwrap(),
-        );
-        assert_eq!(msg, "pin F1");
+        let pin = classify(AdminCommand::Pin {
+            id: "F1".to_owned(),
+            off: false,
+        });
+        assert_eq!(pin.message, "pin F1");
         assert_eq!(
-            changes,
+            pin.changes,
             vec![ChangeOp::MemoryPin {
                 id: "F1".to_owned(),
                 pinned: true
             }]
         );
-        let (msg, changes) = confirmed_commit(
-            classify(AdminCommand::Pin {
-                id: "F1".to_owned(),
-                off: true,
-            })
-            .unwrap(),
-        );
-        assert_eq!(msg, "unpin F1");
+        let unpin = classify(AdminCommand::Pin {
+            id: "F1".to_owned(),
+            off: true,
+        });
+        assert_eq!(unpin.message, "unpin F1");
         assert_eq!(
-            changes,
+            unpin.changes,
             vec![ChangeOp::MemoryPin {
                 id: "F1".to_owned(),
                 pinned: false
@@ -428,11 +237,10 @@ mod tests {
     #[test]
     fn promote_and_reject_map_every_id() {
         let ids = vec!["F1".to_owned(), "F2".to_owned()];
-        let (msg, changes) =
-            confirmed_commit(classify(AdminCommand::Promote { ids: ids.clone() }).unwrap());
-        assert_eq!(msg, "promote F1 F2");
+        let promoted = classify(AdminCommand::Promote { ids: ids.clone() });
+        assert_eq!(promoted.message, "promote F1 F2");
         assert_eq!(
-            changes,
+            promoted.changes,
             vec![
                 ChangeOp::MemoryPromote {
                     id: "F1".to_owned()
@@ -442,10 +250,10 @@ mod tests {
                 }
             ]
         );
-        let (msg, changes) = confirmed_commit(classify(AdminCommand::Reject { ids }).unwrap());
-        assert_eq!(msg, "reject F1 F2");
+        let rejected = classify(AdminCommand::Reject { ids });
+        assert_eq!(rejected.message, "reject F1 F2");
         assert_eq!(
-            changes,
+            rejected.changes,
             vec![
                 ChangeOp::MemoryArchive {
                     id: "F1".to_owned()
@@ -455,85 +263,6 @@ mod tests {
                 }
             ]
         );
-    }
-
-    #[test]
-    fn policy_set_and_quirk_writes_are_confirmed_requests() {
-        let op = classify(AdminCommand::Policy {
-            action: PolicyAction::Set {
-                key: "pinPolicy".to_owned(),
-                value: "owner".to_owned(),
-            },
-        })
-        .unwrap();
-        assert!(matches!(
-            op,
-            AdminOp::Confirmed(ConfirmedOp::Request(OperationV1::SettingsSet(_)))
-        ));
-        let err = classify(AdminCommand::Policy {
-            action: PolicyAction::Set {
-                key: "bogus".to_owned(),
-                value: "x".to_owned(),
-            },
-        })
-        .unwrap_err();
-        assert_eq!(err.code, ErrorCode::InvalidInput);
-        assert!(matches!(
-            classify(AdminCommand::Quirk {
-                action: QuirkAction::Add {
-                    text: "t".to_owned(),
-                    tags: vec![]
-                }
-            })
-            .unwrap(),
-            AdminOp::Confirmed(ConfirmedOp::Request(OperationV1::QuirkAdd(_)))
-        ));
-        assert!(matches!(
-            classify(AdminCommand::Quirk {
-                action: QuirkAction::Remove {
-                    id: "Q-01234567".to_owned()
-                }
-            })
-            .unwrap(),
-            AdminOp::Confirmed(ConfirmedOp::Request(OperationV1::QuirkRemove(_)))
-        ));
-    }
-
-    #[test]
-    fn reads_and_capture_are_plain() {
-        assert!(matches!(
-            classify(AdminCommand::Policy {
-                action: PolicyAction::Show
-            })
-            .unwrap(),
-            AdminOp::Plain(OperationV1::Settings(_))
-        ));
-        assert!(matches!(
-            classify(AdminCommand::Review { limit: Some(5) }).unwrap(),
-            AdminOp::Plain(OperationV1::Review(ReviewArgs { limit: Some(5) }))
-        ));
-        assert!(matches!(
-            classify(AdminCommand::Quirk {
-                action: QuirkAction::List
-            })
-            .unwrap(),
-            AdminOp::Plain(OperationV1::QuirkList(_))
-        ));
-        let op = classify(AdminCommand::Capture {
-            commits: Some(3),
-            test_name: Some("t".to_owned()),
-            test_outcome: Some(CliCaptureOutcome::Fail),
-            test_path: Some("src/x.rs".to_owned()),
-        })
-        .unwrap();
-        let AdminOp::Plain(OperationV1::Capture(args)) = op else {
-            panic!("capture must be a plain request");
-        };
-        assert_eq!(args.commits, Some(3));
-        let test = args.test.unwrap();
-        assert_eq!(test.name, "t");
-        assert_eq!(test.outcome, CaptureTestOutcome::Fail);
-        assert_eq!(test.path, "src/x.rs");
     }
 
     #[test]
@@ -547,6 +276,45 @@ mod tests {
         assert_eq!(rest, "second line\n");
     }
 
+    #[cfg(unix)]
+    fn seed_unpinned_f1(paths: &ProjectPaths, head: String) {
+        use crate::contract::{MemoryKind, VerificationStatus};
+        let mut app =
+            AppDispatcher::open(paths.clone(), Capabilities::full(), Arc::new(SystemClock))
+                .unwrap();
+        let req = validate_request(RequestV1 {
+            v: WIRE_VERSION,
+            op: OperationV1::Commit(CommitArgs {
+                expect_head: head,
+                request_id: new_uuid_v4(),
+                message: "seed F1".to_owned(),
+                actor: None,
+                changes: vec![ChangeOp::MemoryPut {
+                    id: "F1".to_owned(),
+                    kind: MemoryKind::Finding,
+                    text: "unpinned in B".to_owned(),
+                    pinned: false,
+                    story: None,
+                    origin: "agent".to_owned(),
+                    verification_status: VerificationStatus::default(),
+                    evidence: None,
+                    supersedes: Vec::new(),
+                    contradicts: Vec::new(),
+                    scope_paths: Vec::new(),
+                    title: None,
+                    extra_evidence: Vec::new(),
+                    draft: false,
+                    expires_at: None,
+                    session: None,
+                }],
+                dry_run: false,
+            }),
+            budget: RequestBudget::default(),
+        })
+        .unwrap();
+        assert!(app.dispatch(req).ok);
+    }
+
     /// P1 repro: the data dir is a symlink; while the prompt waits it is repointed at a
     /// second project registered for the same root. The write must be refused, B untouched.
     #[cfg(unix)]
@@ -554,6 +322,7 @@ mod tests {
     fn operator_write_refuses_project_swap_after_confirmation() {
         use std::os::unix::fs::symlink;
 
+        use crate::contract::{InspectArgs, InspectKind};
         use crate::store::{build_project_paths, compute_project_key, compute_root_id};
 
         let tmp = tempfile::TempDir::new().unwrap();
@@ -569,8 +338,10 @@ mod tests {
         let paths_b =
             build_project_paths(data_b.clone(), pkey.clone(), rid.clone(), canonical.clone());
         let (id_a, _, _) = LedgerStore::init_or_register_root(&paths_a, 1_795_700_000).unwrap();
-        let (id_b, _, _) = LedgerStore::init_or_register_root(&paths_b, 1_795_700_000).unwrap();
+        let (id_b, head_b, _) =
+            LedgerStore::init_or_register_root(&paths_b, 1_795_700_000).unwrap();
         assert_ne!(id_a, id_b);
+        seed_unpinned_f1(&paths_b, head_b);
 
         let link = tmp.path().join("link");
         symlink(&data_a, &link).unwrap();
@@ -581,25 +352,29 @@ mod tests {
             symlink(&data_b, &link).unwrap();
             Ok(())
         };
-        let op = ConfirmedOp::Request(OperationV1::SettingsSet(SettingsSetArgs {
-            request_id: new_uuid_v4(),
-            key: SettingKey::PinPolicy,
-            value: "owner".to_owned(),
-        }));
+        let op = classify(AdminCommand::Pin {
+            id: "F1".to_owned(),
+            off: false,
+        });
         let err = run_confirmed_at(via_link, RequestBudget::default(), op, swap).unwrap_err();
         assert_eq!(err.code, ErrorCode::PermissionDenied);
 
-        // Project B must keep its default policy: nothing was written.
+        // Project B must remain untouched: F1 is still unpinned.
         let mut check =
             AppDispatcher::open(paths_b, Capabilities::read_only(), Arc::new(SystemClock)).unwrap();
         let req = validate_request(RequestV1 {
             v: WIRE_VERSION,
-            op: OperationV1::Settings(SettingsArgs {}),
+            op: OperationV1::Inspect(InspectArgs {
+                snapshot: None,
+                kind: InspectKind::Memory,
+                id: "F1".to_owned(),
+                verify_evidence: false,
+            }),
             budget: RequestBudget::default(),
         })
         .unwrap();
         let res = check.dispatch(req);
         let val: serde_json::Value = serde_json::from_str(&res.json_with_lf).unwrap();
-        assert_eq!(val["data"]["settings"]["pinPolicy"], "open", "{val}");
+        assert_eq!(val["data"]["item"]["pinned"], false, "{val}");
     }
 }

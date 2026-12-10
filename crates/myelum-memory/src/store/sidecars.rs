@@ -13,7 +13,6 @@ use crate::contract::{DomainError, ErrorCode};
 use crate::store::ledger_init::sidecar_path;
 pub(crate) use crate::store::sidecar_restore::{
     enable_persist_wal, keep_sidecars, keep_sidecars_until, missing_sidecars_error,
-    open_staged_immutable_sqlite,
 };
 pub(crate) use crate::store::sqlite_deadline::{bounded_busy_timeout, lock_exclusive_until};
 use crate::store::{open_lock_file, verify_private_path};
@@ -57,11 +56,6 @@ pub(crate) enum SidecarCloseLockOutcome {
     Busy,
 }
 
-#[cfg(test)]
-pub(crate) use self::tests::{
-    CloseLockOutcomeKind, clear_recorded_close_lock_events, take_recorded_close_lock_events,
-};
-
 /// Opens an existing `<db>.close.lock` read-only (never creating files) and acquires a shared
 /// flock, optionally bounded by `deadline`.
 ///
@@ -75,16 +69,12 @@ pub(crate) fn acquire_sidecar_close_shared_until(
     if let Some(limit) = deadline
         && Instant::now() >= limit
     {
-        #[cfg(test)]
-        tests::record_close_lock_event(deadline, CloseLockOutcomeKind::BusyBeforeWait);
         return Ok(SidecarCloseLockOutcome::Busy);
     }
     let lock_path = sidecar_close_lock_path(db);
     let file = match OpenOptions::new().read(true).open(&lock_path) {
         Ok(f) => f,
         Err(e) if e.kind() == ErrorKind::NotFound => {
-            #[cfg(test)]
-            tests::record_close_lock_event(deadline, CloseLockOutcomeKind::Missing);
             return Ok(SidecarCloseLockOutcome::Missing);
         }
         Err(_) => {
@@ -97,8 +87,6 @@ pub(crate) fn acquire_sidecar_close_shared_until(
     verify_private_path(&lock_path, false)?;
     match file.try_lock_shared() {
         Ok(()) => {
-            #[cfg(test)]
-            tests::record_close_lock_event(deadline, CloseLockOutcomeKind::Locked);
             return Ok(SidecarCloseLockOutcome::Locked(SidecarCloseReadGuard {
                 _file: file,
             }));
@@ -124,8 +112,6 @@ fn wait_sidecar_close_shared_until(
         loop {
             match file.lock_shared() {
                 Ok(()) => {
-                    #[cfg(test)]
-                    tests::record_close_lock_event(deadline, CloseLockOutcomeKind::Locked);
                     return Ok(SidecarCloseLockOutcome::Locked(SidecarCloseReadGuard {
                         _file: file,
                     }));
@@ -143,21 +129,15 @@ fn wait_sidecar_close_shared_until(
     loop {
         let now = Instant::now();
         if now >= limit {
-            #[cfg(test)]
-            tests::record_close_lock_event(Some(limit), CloseLockOutcomeKind::BusyInWait);
             return Ok(SidecarCloseLockOutcome::Busy);
         }
         let rem = limit.saturating_duration_since(now);
         std::thread::sleep(rem.min(Duration::from_millis(1)));
         if Instant::now() >= limit {
-            #[cfg(test)]
-            tests::record_close_lock_event(Some(limit), CloseLockOutcomeKind::BusyInWait);
             return Ok(SidecarCloseLockOutcome::Busy);
         }
         match file.try_lock_shared() {
             Ok(()) => {
-                #[cfg(test)]
-                tests::record_close_lock_event(Some(limit), CloseLockOutcomeKind::Locked);
                 return Ok(SidecarCloseLockOutcome::Locked(SidecarCloseReadGuard {
                     _file: file,
                 }));
@@ -347,16 +327,7 @@ impl SidecarConnection {
         Ok(Self::writable_until(conn, db, close_lock, close_deadline))
     }
 
-    /// Opens a read-only or close-fenced writable SQLite connection depending on `read_only`.
-    pub(crate) fn open_with_mode(
-        db: &Path,
-        read_only: bool,
-        open_err_msg: &'static str,
-    ) -> Result<Self, DomainError> {
-        Self::open_with_mode_until(db, read_only, None, open_err_msg)
-    }
-
-    /// Deadline-bounded variant of [`Self::open_with_mode`].
+    /// Opens a read-only or close-fenced writable SQLite connection with an optional close deadline.
     pub(crate) fn open_with_mode_until(
         db: &Path,
         read_only: bool,
@@ -463,32 +434,9 @@ mod tests {
 
     type PathHook = Box<dyn FnOnce(&Path)>;
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(crate) enum CloseLockOutcomeKind {
-        Locked,
-        Missing,
-        BusyBeforeWait,
-        BusyInWait,
-    }
-
     thread_local! {
         static WRITER_MID_CLOSE_HOOK: RefCell<Option<PathHook>> = RefCell::new(None);
         static READER_BLOCKED_HOOK: RefCell<Option<PathHook>> = RefCell::new(None);
-        static RECORDED_CLOSE_LOCK_EVENTS: RefCell<Vec<(Option<Instant>, CloseLockOutcomeKind)>> =
-            const { RefCell::new(Vec::new()) };
-    }
-
-    pub(super) fn record_close_lock_event(deadline: Option<Instant>, kind: CloseLockOutcomeKind) {
-        RECORDED_CLOSE_LOCK_EVENTS.with(|cell| cell.borrow_mut().push((deadline, kind)));
-    }
-
-    pub(crate) fn clear_recorded_close_lock_events() {
-        RECORDED_CLOSE_LOCK_EVENTS.with(|cell| cell.borrow_mut().clear());
-    }
-
-    pub(crate) fn take_recorded_close_lock_events() -> Vec<(Option<Instant>, CloseLockOutcomeKind)>
-    {
-        RECORDED_CLOSE_LOCK_EVENTS.with(|cell| std::mem::take(&mut *cell.borrow_mut()))
     }
 
     pub(super) fn notify_writer_mid_close(db: &Path) {

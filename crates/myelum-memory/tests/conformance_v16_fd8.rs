@@ -719,8 +719,8 @@ fn v16_v5_to_v6_migration_rolls_back_atomically_on_post_ddl_failure() {
 /// Ledger written by the released 1.5.0 binary, and its requests with the 1.5.0 responses.
 const V15_LEDGER_SQL: &str = include_str!("fixtures/v15_ledger/ledger.sql");
 const V15_REQUESTS: &str = include_str!("fixtures/v15_ledger/requests.jsonl");
-/// `requests.request_digest` that 1.5.0 stored for the first fixture commit (span-free evidence).
-const V15_COMMIT1_DIGEST: &str = "2289403216f232d1a01290d4eced86d382a9349c3c29a09e0f128b8effdbf0c9";
+/// `requests.request_digest` that 1.5.0 stored for the second fixture commit (memory-only).
+const V15_COMMIT2_DIGEST: &str = "d31818f9b2f4c7007536d3584105d18d07dc68ce129f5507b44ed6e3b3cd9587";
 
 fn v15_requests() -> Vec<Value> {
     V15_REQUESTS
@@ -739,21 +739,26 @@ fn commit_args(request: &Value) -> CommitArgs {
 
 #[test]
 fn v16_span_keys_change_request_digest_and_keep_15_golden() {
-    let golden = v15_requests()[0]["request"].clone();
-    assert!(V15_LEDGER_SQL.contains(V15_COMMIT1_DIGEST));
+    let golden = v15_requests()[1]["request"].clone();
+    assert!(V15_LEDGER_SQL.contains(V15_COMMIT2_DIGEST));
     let digest = |request: &Value| hex::encode(hash_commit_request(&commit_args(request), "admin"));
-    assert_eq!(digest(&golden), V15_COMMIT1_DIGEST);
+    assert_eq!(digest(&golden), V15_COMMIT2_DIGEST);
 
     let with_span = |span: Value| {
         let mut request = golden.clone();
-        let evidence = request["args"]["changes"][3]["evidence"]
-            .as_object_mut()
-            .unwrap();
-        evidence.extend(span.as_object().unwrap().clone());
+        let mut ev = json!({
+            "path": "src/lib.rs",
+            "blob": "sha1:e2a8528226822a27bef2c609ed98b3c3d787db84"
+        });
+        ev.as_object_mut()
+            .unwrap()
+            .extend(span.as_object().unwrap().clone());
+        request["args"]["changes"][0]["evidence"] = ev;
         digest(&request)
     };
+    let no_span = with_span(json!({}));
     let base = with_span(json!({"firstLine": 10, "lastLine": 20}));
-    assert_ne!(base, V15_COMMIT1_DIGEST, "span must enter the digest");
+    assert_ne!(base, no_span, "span must enter the digest");
     assert_ne!(
         base,
         with_span(json!({"firstLine": 10, "lastLine": 25})),
@@ -963,6 +968,10 @@ fn v16_frozen_15_ledger_migrates_replays_and_checks() {
     let (head_before, rc) = project.run(&["status"], None);
     assert_eq!(rc, 0, "{head_before}");
     for case in v15_requests() {
+        if case["name"] == "commit1" {
+            // Historical v1.5 seed commit included ticket.put changes removed in v2.
+            continue;
+        }
         let bytes = serde_json::to_vec(&case["request"]).unwrap();
         let (replayed, rc) = project.run(&["request"], Some(&bytes));
         assert_eq!(rc, 0, "{}: {replayed}", case["name"]);

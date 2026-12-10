@@ -163,13 +163,6 @@ impl SourceEngine {
         }
     }
 
-    pub(super) fn open_cache_for_recall(
-        &self,
-        allow_cache_refresh: bool,
-    ) -> Result<CacheOpenResult, DomainError> {
-        self.open_cache_for_recall_until(allow_cache_refresh, None)
-    }
-
     pub(super) fn open_cache_for_recall_until(
         &self,
         allow_cache_refresh: bool,

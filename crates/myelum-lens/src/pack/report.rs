@@ -5,7 +5,7 @@
 
 use super::hint::ReadPage;
 use super::tokens::TOKEN_ESTIMATOR;
-use crate::doctor::json_str;
+use crate::json_str;
 use std::fmt::{self, Write as _};
 
 /// How much of one packed section reached the output.

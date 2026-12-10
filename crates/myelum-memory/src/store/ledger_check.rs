@@ -1,22 +1,19 @@
 //! Operator `check` (full SQLite integrity, external-content FTS5 check, deduplicated radix
-//! bucket checks, active/archived disjointness, blocked-story projection, and hash chain).
+//! bucket checks, active/archived disjointness, and snapshot hash chain).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use rusqlite::Connection;
 
 use crate::contract::{DomainError, ErrorCode};
 use crate::core::ledger::{
-    NUM_BUCKETS, SnapshotPreimage, TicketRevPreimage, bucket_index, hash_edge_bucket,
-    hash_id_rev_bucket, hash_memory_rev, hash_memory_text, hash_set_root, hash_snapshot,
-    hash_ticket_rev,
+    NUM_BUCKETS, SnapshotPreimage, bucket_index, hash_edge_bucket, hash_id_rev_bucket,
+    hash_memory_rev, hash_memory_text, hash_set_root, hash_snapshot,
 };
-use crate::core::tickets::{TicketRecord, validate_ticket_graph};
 use crate::store::ledger::{LedgerStore, SnapshotHeader, decode_snapshot_header_row};
-use crate::store::ledger_boot::load_blocked_stories;
 use crate::store::ledger_commit::preimage_from_stored;
 use crate::store::ledger_sets::{BucketHashes, blob_to_hash, unpack_buckets};
-use crate::store::rev_store::{load_all_memory_revs, load_all_ticket_revs};
+use crate::store::rev_store::load_all_memory_revs;
 
 struct VerifiedBucketFamily<M> {
     roots: HashMap<[u8; 32], BucketHashes>,
@@ -108,18 +105,16 @@ fn deep_check_inner(
         })?;
     }
 
-    let (rev_archived, ticket_revs) = verify_revision_hashes(conn)?;
+    let rev_archived = verify_revision_hashes(conn)?;
     let id_sets = verify_id_sets(conn)?;
     let edge_sets = verify_edge_sets(conn)?;
     let snaps = verify_snapshot_chain(conn, project_id)?;
     verify_memory_set_invariants(&id_sets.active, &id_sets.archived, &rev_archived, &snaps)?;
-    verify_blocked_projections(conn, &id_sets.ticket, &edge_sets, &ticket_revs, &snaps)?;
+    verify_snapshot_historical_roots(&id_sets.ticket, &edge_sets, &snaps)?;
     Ok(snaps.len() as u64)
 }
 
-type VerifiedRevs = (HashMap<[u8; 32], bool>, HashMap<[u8; 32], TicketRecord>);
-
-fn verify_revision_hashes(conn: &Connection) -> Result<VerifiedRevs, DomainError> {
+fn verify_revision_hashes(conn: &Connection) -> Result<HashMap<[u8; 32], bool>, DomainError> {
     let mut tstmt = conn
         .prepare("SELECT text_hash, text FROM memory_text")
         .map_err(|_| DomainError::new(ErrorCode::Corrupt, "check: memory_text scan failed"))?;
@@ -151,29 +146,7 @@ fn verify_revision_hashes(conn: &Connection) -> Result<VerifiedRevs, DomainError
         }
         rev_archived.insert(m.rev, m.archived);
     }
-
-    let all_trevs = load_all_ticket_revs(conn)?;
-    let mut ticket_revs = HashMap::with_capacity(all_trevs.len());
-    for t in all_trevs {
-        let expected = hash_ticket_rev(&TicketRevPreimage {
-            id: t.record.id.clone(),
-            kind: t.record.kind,
-            epic: t.record.epic.clone(),
-            title: t.record.title.clone(),
-            priority: t.record.priority,
-            owner: t.record.owner.clone(),
-            acceptance: t.record.acceptance.clone(),
-            status: t.record.status,
-        });
-        if expected != t.rev {
-            return Err(DomainError::new(
-                ErrorCode::Corrupt,
-                "ticket_rev digest mismatch",
-            ));
-        }
-        ticket_revs.insert(t.rev, t.record);
-    }
-    Ok((rev_archived, ticket_revs))
+    Ok(rev_archived)
 }
 
 fn verify_id_sets(conn: &Connection) -> Result<VerifiedIdSets, DomainError> {
@@ -522,80 +495,20 @@ fn verify_buckets_disjoint(
     Ok(())
 }
 
-fn verify_blocked_projections(
-    conn: &Connection,
+fn verify_snapshot_historical_roots(
     ticket_sets: &VerifiedIdSetFamily,
     edge_sets: &VerifiedEdgeSetFamily,
-    ticket_revs: &HashMap<[u8; 32], TicketRecord>,
     snaps: &[SnapshotHeader],
 ) -> Result<(), DomainError> {
-    let mut checked_pairs: HashSet<([u8; 32], [u8; 32])> = HashSet::new();
-    let empty_transitioned = BTreeSet::new();
     for snap in snaps {
-        if !checked_pairs.insert((snap.ticket_set, snap.edge_set)) {
-            continue;
+        if !ticket_sets.roots.contains_key(&snap.ticket_set) {
+            return Err(corrupt("missing ticket_set root"));
         }
-        let t_buckets = ticket_sets
-            .roots
-            .get(&snap.ticket_set)
-            .ok_or_else(|| DomainError::new(ErrorCode::Corrupt, "missing ticket_set root"))?;
-        let e_buckets = edge_sets
-            .roots
-            .get(&snap.edge_set)
-            .ok_or_else(|| DomainError::new(ErrorCode::Corrupt, "missing edge_set root"))?;
-
-        let tickets = hydrate_tickets_from_family(ticket_sets, t_buckets, ticket_revs)?;
-        let edges = collect_edges_from_family(edge_sets, e_buckets);
-
-        let recomputed = validate_ticket_graph(&tickets, &edges, &empty_transitioned)
-            .map_err(|_| DomainError::new(ErrorCode::Corrupt, "stored ticket DAG is invalid"))?;
-        let stored = load_blocked_stories(conn, &snap.ticket_set, &snap.edge_set)?;
-        if stored != recomputed.blocked_stories {
-            return Err(DomainError::new(
-                ErrorCode::Corrupt,
-                "materialized blocked_stories projection does not match ticket DAG",
-            ));
+        if !edge_sets.roots.contains_key(&snap.edge_set) {
+            return Err(corrupt("missing edge_set root"));
         }
     }
     Ok(())
-}
-
-fn hydrate_tickets_from_family(
-    ticket_sets: &VerifiedIdSetFamily,
-    buckets: &BucketHashes,
-    ticket_revs: &HashMap<[u8; 32], TicketRecord>,
-) -> Result<BTreeMap<String, TicketRecord>, DomainError> {
-    let mut tickets = BTreeMap::new();
-    let mut seen: HashSet<[u8; 32]> = HashSet::new();
-    for bh in buckets {
-        if !seen.insert(*bh) {
-            continue;
-        }
-        for (id, rev) in ticket_sets.buckets.get(bh).map_or(&[][..], Vec::as_slice) {
-            let rec = ticket_revs
-                .get(rev)
-                .ok_or_else(|| DomainError::new(ErrorCode::Corrupt, "missing ticket_rev row"))?;
-            tickets.insert(id.clone(), rec.clone());
-        }
-    }
-    Ok(tickets)
-}
-
-fn collect_edges_from_family(
-    edge_sets: &VerifiedEdgeSetFamily,
-    buckets: &BucketHashes,
-) -> BTreeSet<(String, String)> {
-    let mut edges = BTreeSet::new();
-    let mut seen: HashSet<[u8; 32]> = HashSet::new();
-    for bh in buckets {
-        if !seen.insert(*bh) {
-            continue;
-        }
-        for edge in edge_sets.buckets.get(bh).map_or(&[][..], Vec::as_slice) {
-            edges.insert(edge.clone());
-        }
-    }
-    edges
 }
 
 #[cfg(test)]
@@ -605,6 +518,7 @@ fn collect_edges_from_family(
     reason = "unit regression tests for INV-MEM-3 deep_check memory set invariants"
 )]
 mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
 
     use super::*;

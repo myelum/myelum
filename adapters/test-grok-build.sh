@@ -129,8 +129,8 @@ test_surfaces() {
   expect_empty "$out" "TUI file note"
 }
 
-test_checkpoint_and_lease() {
-  local repo="$tmp/ck" out claimed
+test_checkpoint() {
+  local repo="$tmp/ck" out
   mkdir -p "$repo"
   git_q init "$repo"
   printf 'one\n' >"$repo/f"
@@ -162,21 +162,6 @@ EOF
       cursor_version:"1.0.0", workspace_roots:[$cwd], reason:"completed"}')" >/dev/null
   [[ "$(cat "$STUB_LOG")" == "grok-build grok-env" ]] || fail "harness env: $(cat "$STUB_LOG")"
   unset STUB_LOG
-
-  local seeded head
-  head="$("$ENGRAM_BIN" --root "$repo" status | jq -r '.data.head')"
-  seeded='{"v":1,"op":"commit","args":{"expectHead":"'"$head"'","requestId":"11111111-1111-4111-8111-1111111111a1","message":"seed","changes":[{"type":"ticket.put","id":"E1","kind":"epic","title":"Grok"},{"type":"ticket.put","id":"S1","kind":"story","epic":"E1","title":"Lease","status":"todo","priority":2}]}}'
-  printf '%s' "$seeded" | "$ENGRAM_BIN" --root "$repo" request >/dev/null
-  ENGRAM_STORY=S1 hook "$GROK/engram-hook.sh" "$(jq -cn --arg cwd "$repo" \
-    '{hook_event_name:"beforeSubmitPrompt", session_id:"grok-lease", cwd:$cwd, cursor_version:"1.0.0",
-      workspace_roots:[$cwd], model:"grok-4"}')" >/dev/null
-  claimed="$("$ENGRAM_BIN" --root "$repo" claims --story S1 | jq -r '.data.items[0].harness')"
-  [[ "$claimed" == "grok-build" ]] || fail "claim harness: $claimed"
-  ENGRAM_STORY=S1 hook "$GROK/engram-hook.sh" "$(jq -cn --arg cwd "$repo" \
-    '{hook_event_name:"sessionEnd", session_id:"grok-lease", cwd:$cwd, cursor_version:"1.0.0",
-      workspace_roots:[$cwd], reason:"completed"}')" >/dev/null
-  [[ "$("$ENGRAM_BIN" --root "$repo" claims --story S1 | jq '.data.items | length')" == "0" ]] \
-    || fail "sessionEnd left the claim"
 }
 
 test_payload_argv_free_and_term_kill() {
@@ -327,6 +312,6 @@ EOF
 
 test_hook_timeouts
 test_surfaces
-test_checkpoint_and_lease
+test_checkpoint
 test_payload_argv_free_and_term_kill
 printf 'ok\n'

@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use crate::contract::ImpactCoChange;
 use crate::core::impact_blast::parse_co_changed;
+use crate::core::impact_heat::{WeightedCoChange, parse_weighted_co_changed};
 use crate::source::SourceEngine;
 
 /// Hard byte cap on `git log --name-only -z` stdout (1 MiB).
@@ -25,6 +26,13 @@ struct GitReadResult {
     capped: bool,
     io_error: bool,
     finished_at: Instant,
+}
+
+/// Combined output of one bounded read-only `git log` co-change collection pass.
+pub struct CoChangeOutcome {
+    pub co_changed: BTreeMap<String, Vec<ImpactCoChange>>,
+    pub weighted: BTreeMap<String, Vec<WeightedCoChange>>,
+    pub truncated: bool,
 }
 
 /// In-flight bounded `git log` child process collecting co-changed files in parallel with SQLite reads.
@@ -94,21 +102,48 @@ impl GitCoChangeHandle {
     /// Detaches the reader thread on timeout/cap/error so an inherited descendant stdout fd
     /// never blocks past the deadline. Returns `(co_changed_map, truncated)`.
     pub fn finish(
-        mut self,
+        self,
         target_paths: &[String],
         deadline: Instant,
     ) -> (BTreeMap<String, Vec<ImpactCoChange>>, bool) {
+        let out = self.finish_with_weights(target_paths, deadline);
+        (out.co_changed, out.truncated)
+    }
+
+    /// Collects both legacy `coChanged` counts and recency/size-weighted Q16 co-change scores
+    /// from one bounded `git log` pass.
+    pub fn finish_with_weights(
+        self,
+        target_paths: &[String],
+        deadline: Instant,
+    ) -> CoChangeOutcome {
+        let (bytes, truncated) = self.collect_raw_bytes(deadline);
+        if bytes.is_empty() {
+            return CoChangeOutcome {
+                co_changed: empty_co_changed(target_paths),
+                weighted: empty_weighted_co_changed(target_paths),
+                truncated,
+            };
+        }
+        CoChangeOutcome {
+            co_changed: parse_co_changed(&bytes, target_paths),
+            weighted: parse_weighted_co_changed(&bytes, target_paths),
+            truncated,
+        }
+    }
+
+    fn collect_raw_bytes(mut self, deadline: Instant) -> (Vec<u8>, bool) {
         let (Some(mut child), Some(rx), reader) =
             (self.child.take(), self.rx.take(), self.reader.take())
         else {
-            return (empty_co_changed(target_paths), true);
+            return (Vec::new(), true);
         };
         let now = Instant::now();
         if now >= deadline {
             kill_and_reap(&mut child);
             drop(rx);
             drop(reader);
-            return (empty_co_changed(target_paths), true);
+            return (Vec::new(), true);
         }
         let wait_until = (now + self.wait_cap).min(deadline);
         let recv_wait = wait_until.saturating_duration_since(Instant::now());
@@ -116,43 +151,31 @@ impl GitCoChangeHandle {
         let Ok(res) = rx.recv_timeout(recv_wait) else {
             kill_and_reap(&mut child);
             drop(rx);
-            drop(reader); // Detach without blocking join on descendant-held pipe.
-            return (empty_co_changed(target_paths), true);
+            drop(reader);
+            return (Vec::new(), true);
         };
-
-        if res.finished_at >= wait_until || Instant::now() >= wait_until {
+        if res.finished_at >= wait_until || Instant::now() >= wait_until || res.io_error {
             kill_and_reap(&mut child);
             drop(rx);
             drop(reader);
-            return (empty_co_changed(target_paths), true);
+            return (Vec::new(), true);
         }
-
         if res.capped {
             kill_and_reap(&mut child);
             drop(rx);
             drop(reader);
-            let complete_prefix = truncate_to_last_commit_boundary(&res.bytes);
-            return (parse_co_changed(complete_prefix, target_paths), true);
+            return (truncate_to_last_commit_boundary(&res.bytes).to_vec(), true);
         }
-
-        if res.io_error {
-            kill_and_reap(&mut child);
-            drop(rx);
-            drop(reader);
-            return (empty_co_changed(target_paths), true);
-        }
-
         match wait_child_until(&mut child, wait_until) {
             Some(status) if status.success() => {
-                // Both EOF and child exit completed before `wait_until`; join cleanly.
                 if let Some(handle) = reader {
                     let _ = handle.join();
                 }
-                (parse_co_changed(&res.bytes, target_paths), false)
+                (res.bytes, false)
             }
             Some(_) | None => {
                 drop(reader);
-                (empty_co_changed(target_paths), true)
+                (Vec::new(), true)
             }
         }
     }
@@ -167,6 +190,11 @@ impl SourceEngine {
             return None;
         }
         let mut cmd = Command::new("git");
+        for (k, _) in std::env::vars_os() {
+            if k.to_string_lossy().starts_with("GIT_") {
+                cmd.env_remove(k);
+            }
+        }
         cmd.arg("-C")
             .arg(self.root.path())
             .arg("--no-pager")
@@ -182,6 +210,8 @@ impl SourceEngine {
                 "--",
             ])
             .args(paths)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
             .env("GIT_OPTIONAL_LOCKS", "0")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -199,6 +229,17 @@ impl SourceEngine {
 /// Returns an empty `coChanged` entry per requested target path.
 #[must_use]
 pub fn empty_co_changed(target_paths: &[String]) -> BTreeMap<String, Vec<ImpactCoChange>> {
+    target_paths
+        .iter()
+        .map(|p| (p.clone(), Vec::new()))
+        .collect()
+}
+
+/// Returns an empty weighted co-change entry per requested target path.
+#[must_use]
+pub fn empty_weighted_co_changed(
+    target_paths: &[String],
+) -> BTreeMap<String, Vec<WeightedCoChange>> {
     target_paths
         .iter()
         .map(|p| (p.clone(), Vec::new()))
@@ -559,5 +600,96 @@ mod tests {
         assert!(!truncated);
         assert_eq!(map["src/a.rs"].len(), 1);
         assert_eq!(map["src/a.rs"][0].path, "src/b.rs");
+    }
+
+    #[cfg(unix)]
+    fn run_test_git(repo: &std::path::Path, args: &[&str]) {
+        let mut cmd = Command::new("git");
+        for (k, _) in std::env::vars_os() {
+            if k.to_string_lossy().starts_with("GIT_") {
+                cmd.env_remove(k);
+            }
+        }
+        let out = cmd
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "admin")
+            .env("GIT_AUTHOR_EMAIL", "admin@example.invalid")
+            .env("GIT_COMMITTER_NAME", "admin")
+            .env("GIT_COMMITTER_EMAIL", "admin@example.invalid")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn start_co_changed_ignores_inherited_git_object_and_index_env() {
+        use crate::store::{compute_project_key, compute_root_id, path_fs_identity};
+        use std::fs;
+        use std::path::PathBuf;
+
+        if let Some(repo_raw) = std::env::var_os("ENGRAM_IMPACT_GIT_ENV_TEST_REPO") {
+            let repo = fs::canonicalize(PathBuf::from(repo_raw)).unwrap();
+            let cache =
+                PathBuf::from(std::env::var_os("ENGRAM_IMPACT_GIT_ENV_TEST_CACHE").unwrap());
+            let fs_id = path_fs_identity(&repo).unwrap();
+            let engine = SourceEngine::new(
+                repo.clone(),
+                cache,
+                compute_project_key(None, &repo),
+                compute_root_id(&repo),
+                fs_id,
+            )
+            .unwrap();
+            let targets = vec!["src/a.rs".to_owned()];
+            let handle = engine
+                .start_co_changed(&targets)
+                .expect("start_co_changed must spawn in git repo");
+            let (map, truncated) = handle.finish(&targets, Instant::now() + Duration::from_secs(2));
+            assert!(
+                !truncated,
+                "inherited GIT_* env broke co-change git log (truncated=true)"
+            );
+            assert_eq!(map["src/a.rs"].len(), 1, "map={map:?}");
+            assert_eq!(map["src/a.rs"][0].path, "src/b.rs");
+            return;
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        run_test_git(&repo, &["init", "-q"]);
+        fs::write(repo.join("src/a.rs"), "pub fn a() {}\n").unwrap();
+        fs::write(repo.join("src/b.rs"), "pub fn b() {}\n").unwrap();
+        run_test_git(&repo, &["add", "src/a.rs", "src/b.rs"]);
+        run_test_git(&repo, &["commit", "-q", "-m", "cochange 1"]);
+
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "source::impact_git::tests::start_co_changed_ignores_inherited_git_object_and_index_env",
+                "--nocapture",
+            ])
+            .env("ENGRAM_IMPACT_GIT_ENV_TEST_REPO", &repo)
+            .env("ENGRAM_IMPACT_GIT_ENV_TEST_CACHE", tmp.path().join("cache.db"))
+            .env("GIT_OBJECT_DIRECTORY", "/dev/null")
+            .env("GIT_INDEX_FILE", "/dev/null")
+            .env("GIT_COMMON_DIR", "/dev/null")
+            .env("GIT_DIR", "/dev/null")
+            .env("GIT_WORK_TREE", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "impact_git failed under inherited GIT_* env:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }

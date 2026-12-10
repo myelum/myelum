@@ -10,7 +10,11 @@ use crate::core::heat::floor_to_minute_secs;
 use crate::core::impact_blast::{
     GateContext, compute_gates, compute_line_budget, pack_impact_envelope, rank_blast_memories,
 };
-use crate::source::impact_blast::{LiveFileBlastInfo, empty_co_changed};
+use crate::core::impact_fault::{
+    CandidateLiveText, ReverseFaultInput, compute_reverse_fault_candidates,
+};
+use crate::core::impact_heat::{compute_ranked_blast, fnv1a64};
+use crate::source::impact_blast::{LiveFileBlastInfo, empty_co_changed, empty_weighted_co_changed};
 use crate::source::{L2_SERVICE_DEADLINE, SourceEngine};
 use crate::store::ProjectPaths;
 use crate::store::ledger::LedgerStore;
@@ -87,10 +91,83 @@ impl AppDispatcher {
         args: ImpactArgs,
         budget: EffectiveBudget,
     ) -> Result<String, DomainError> {
+        if args.reverse {
+            return self.impact_reverse_fault_op(&args, budget);
+        }
         if !args.blast {
             return self.source.impact(&args, budget);
         }
         self.impact_blast_op(&args, budget)
+    }
+
+    fn impact_reverse_fault_op(
+        &mut self,
+        args: &ImpactArgs,
+        budget: EffectiveBudget,
+    ) -> Result<String, DomainError> {
+        let deadline = Instant::now() + L2_SERVICE_DEADLINE;
+        let mut confined_paths = Vec::with_capacity(args.paths.len());
+        let mut unknown = Vec::new();
+        for path in &args.paths {
+            if self.source.path_chain_confined(path) {
+                confined_paths.push(path.clone());
+            } else {
+                unknown.push(path.clone());
+            }
+        }
+        let git_handle = self.source.start_co_changed(&confined_paths);
+        let extra_hashes: Vec<u64> = args
+            .error_symbols
+            .iter()
+            .filter(|s| s.len() >= 2)
+            .map(|s| fnv1a64(s.as_bytes()))
+            .collect();
+        let live_files: Vec<Option<LiveFileBlastInfo>> = confined_paths
+            .iter()
+            .map(|p| self.source.read_live_blast_file(p))
+            .collect();
+        let live_targets: Vec<(String, Option<&LiveFileBlastInfo>)> = confined_paths
+            .iter()
+            .zip(live_files.iter())
+            .map(|(p, live)| (p.clone(), live.as_ref()))
+            .collect();
+        let (graph_input, cache_incomplete) =
+            self.source
+                .load_compact_graph_read_only(&live_targets, &extra_hashes, deadline);
+        let (weighted_co_map, git_timed_out) = match git_handle {
+            Some(handle) => {
+                let out = handle.finish_with_weights(&confined_paths, deadline);
+                (out.weighted, out.truncated)
+            }
+            None => (empty_weighted_co_changed(&confined_paths), false),
+        };
+        let live_texts: Vec<CandidateLiveText<'_>> = confined_paths
+            .iter()
+            .zip(live_files.iter())
+            .filter_map(|(path, live)| {
+                live.as_ref().map(|info| CandidateLiveText {
+                    path: path.as_str(),
+                    text: info.text.as_str(),
+                })
+            })
+            .collect();
+        let ranked = compute_reverse_fault_candidates(&ReverseFaultInput {
+            candidates: &confined_paths,
+            error_symbols: &args.error_symbols,
+            graph: graph_input.as_ref(),
+            co_changes: &weighted_co_map,
+            live_texts: &live_texts,
+        });
+        let truncated = cache_incomplete || git_timed_out;
+        pack_impact_envelope(
+            ImpactData {
+                items: Vec::new(),
+                unknown,
+                root_candidates: (!ranked.is_empty()).then_some(ranked),
+            },
+            truncated,
+            budget,
+        )
     }
 
     fn impact_blast_op(
@@ -99,23 +176,7 @@ impl AppDispatcher {
         budget: EffectiveBudget,
     ) -> Result<String, DomainError> {
         let deadline = Instant::now() + L2_SERVICE_DEADLINE;
-        let mut items = Vec::with_capacity(args.paths.len());
-        let mut unknown = Vec::new();
-        for path in &args.paths {
-            if let Some(item) = self.source.resolve_impact_item(path) {
-                items.push(item);
-            } else if self.source.path_chain_confined(path) {
-                items.push(ImpactItem::basic(
-                    path.clone(),
-                    None,
-                    None,
-                    Vec::new(),
-                    false,
-                ));
-            } else {
-                unknown.push(path.clone());
-            }
-        }
+        let (mut items, unknown) = self.resolve_blast_items(&args.paths);
 
         let confined_paths: Vec<String> = items.iter().map(|i| i.path.clone()).collect();
         // Spawn bounded read-only git log first so it overlaps local SQLite and file reads.
@@ -131,8 +192,9 @@ impl AppDispatcher {
             .zip(live_files.iter())
             .map(|(p, live)| (p.clone(), live.as_ref()))
             .collect();
-        let (cache_results, cache_incomplete) =
-            self.source.collect_cache_blast(&cache_targets, deadline);
+        let (cache_results, graph_input, cache_incomplete) = self
+            .source
+            .collect_cache_blast_with_graph(&cache_targets, &[], deadline);
 
         let as_of_secs = floor_to_minute_secs(self.clock.now_utc_secs());
         let stored_live: Vec<StoredMemoryRev> = self
@@ -143,36 +205,141 @@ impl AppDispatcher {
             .collect();
         let probes = Probes::with_deadline(&self.source, deadline);
 
-        let (mut co_changed_map, git_timed_out) = match git_handle {
-            Some(handle) => handle.finish(&confined_paths, deadline),
-            None => (empty_co_changed(&confined_paths), false),
+        let import_couplings = collect_import_couplings(
+            &self.source,
+            &items,
+            &live_files,
+            graph_input.as_ref(),
+            deadline,
+        );
+
+        let (mut co_changed_map, mut weighted_co_map, git_timed_out) = match git_handle {
+            Some(handle) => {
+                let out = handle.finish_with_weights(&confined_paths, deadline);
+                (out.co_changed, out.weighted, out.truncated)
+            }
+            None => (
+                empty_co_changed(&confined_paths),
+                empty_weighted_co_changed(&confined_paths),
+                false,
+            ),
         };
 
-        for ((item, live), cache) in items.iter_mut().zip(live_files.iter()).zip(cache_results) {
-            let line_budget = live
-                .as_ref()
-                .map(|info| compute_line_budget(&item.path, &info.text));
-            let gates = compute_gates(&GateContext {
-                path: &item.path,
-                ecosystem: item.ecosystem.as_deref(),
-                commands: &item.commands,
-                line_budget: line_budget.as_ref(),
-                has_no_egress_sentinel: signals.has_no_egress_sentinel,
-                wincheck_script: signals.wincheck_script.as_deref(),
-            });
+        for (((item, live), cache), imports) in items
+            .iter_mut()
+            .zip(live_files.iter())
+            .zip(cache_results)
+            .zip(import_couplings.iter())
+        {
+            let weighted_co = weighted_co_map.remove(&item.path).unwrap_or_default();
+            let co_changed = co_changed_map.remove(&item.path).unwrap_or_default();
             let mem_candidates = probes.matches(&stored_live, &item.path, as_of_secs);
-            item.line_budget = line_budget;
-            item.cache_status = Some(cache.cache_status);
-            item.symbols = Some(cache.symbols);
-            item.callers = Some(cache.callers);
-            item.co_changed = Some(co_changed_map.remove(&item.path).unwrap_or_default());
-            item.memories = Some(rank_blast_memories(mem_candidates));
-            item.gates = Some(gates);
+            populate_blast_item(
+                item,
+                BlastItemInputs {
+                    live: live.as_ref(),
+                    cache,
+                    signals: &signals,
+                    graph_input: graph_input.as_ref(),
+                    imports: imports.as_ref(),
+                    co_changed,
+                    weighted_co: &weighted_co,
+                    mem_candidates,
+                },
+            );
         }
 
         let truncated = cache_incomplete || git_timed_out || probes.skipped.get();
-        pack_impact_envelope(ImpactData { items, unknown }, truncated, budget)
+        pack_impact_envelope(
+            ImpactData {
+                items,
+                unknown,
+                root_candidates: None,
+            },
+            truncated,
+            budget,
+        )
     }
+
+    fn resolve_blast_items(&self, paths: &[String]) -> (Vec<ImpactItem>, Vec<String>) {
+        let mut items = Vec::with_capacity(paths.len());
+        let mut unknown = Vec::new();
+        for path in paths {
+            if let Some(item) = self.source.resolve_impact_item(path) {
+                items.push(item);
+            } else if self.source.path_chain_confined(path) {
+                items.push(ImpactItem::basic(
+                    path.clone(),
+                    None,
+                    None,
+                    Vec::new(),
+                    false,
+                ));
+            } else {
+                unknown.push(path.clone());
+            }
+        }
+        (items, unknown)
+    }
+}
+
+fn collect_import_couplings(
+    source: &SourceEngine,
+    items: &[ImpactItem],
+    live_files: &[Option<LiveFileBlastInfo>],
+    graph_input: Option<&crate::core::impact_heat::CompactFileGraph>,
+    deadline: Instant,
+) -> Vec<Option<crate::core::impact_heat::SeedImportCoupling>> {
+    let scan_rev = items.len() <= 2;
+    items
+        .iter()
+        .zip(live_files.iter())
+        .map(|(item, live)| {
+            graph_input.map(|g| {
+                source.collect_seed_import_coupling(
+                    &item.path,
+                    live.as_ref().map(|info| info.text.as_str()),
+                    &g.paths,
+                    scan_rev,
+                    deadline,
+                )
+            })
+        })
+        .collect()
+}
+
+struct BlastItemInputs<'a> {
+    live: Option<&'a LiveFileBlastInfo>,
+    cache: crate::source::impact_blast::CacheFileBlast,
+    signals: &'a crate::source::impact_blast::RepoGateSignals,
+    graph_input: Option<&'a crate::core::impact_heat::CompactFileGraph>,
+    imports: Option<&'a crate::core::impact_heat::SeedImportCoupling>,
+    co_changed: Vec<crate::contract::ImpactCoChange>,
+    weighted_co: &'a [crate::core::impact_heat::WeightedCoChange],
+    mem_candidates: Vec<crate::core::matching::MatchCandidate>,
+}
+
+fn populate_blast_item(item: &mut ImpactItem, inp: BlastItemInputs<'_>) {
+    let line_budget = inp
+        .live
+        .map(|info| compute_line_budget(&item.path, &info.text));
+    let gates = compute_gates(&GateContext {
+        path: &item.path,
+        ecosystem: item.ecosystem.as_deref(),
+        commands: &item.commands,
+        line_budget: line_budget.as_ref(),
+        has_no_egress_sentinel: inp.signals.has_no_egress_sentinel,
+        wincheck_script: inp.signals.wincheck_script.as_deref(),
+    });
+    let ranked = compute_ranked_blast(&item.path, inp.graph_input, inp.weighted_co, inp.imports);
+    item.line_budget = line_budget;
+    item.cache_status = Some(inp.cache.cache_status);
+    item.symbols = Some(inp.cache.symbols);
+    item.callers = Some(inp.cache.callers);
+    item.co_changed = Some(inp.co_changed);
+    item.ranked_blast = (!ranked.is_empty()).then_some(ranked);
+    item.memories = Some(rank_blast_memories(inp.mem_candidates));
+    item.gates = Some(gates);
 }
 
 #[cfg(test)]
@@ -211,7 +378,7 @@ mod tests {
         serde_json::from_str(&res.json_with_lf).unwrap()
     }
 
-    fn seed_four_symbol_predicates(paths: &crate::store::ProjectPaths) -> String {
+    fn seed_four_invariants(paths: &crate::store::ProjectPaths) -> String {
         let (project_id, _head, _created) = LedgerStore::init_or_register_root(paths, T0).unwrap();
         let mut writer =
             AppDispatcher::open(paths.clone(), Capabilities::full(), Arc::new(FixedClock)).unwrap();
@@ -224,11 +391,7 @@ mod tests {
                     "id": format!("INV-SYM-{idx}"),
                     "kind": "invariant",
                     "text": format!("{sym} must remain exported in src/core.rs"),
-                    "predicate": {
-                        "type": "symbol_exists",
-                        "path": "src/core.rs",
-                        "symbol": sym
-                    }
+                    "scopePaths": ["src/core.rs"]
                 })
             })
             .collect();
@@ -239,7 +402,7 @@ mod tests {
             &json!({
                 "expectHead": head,
                 "requestId": "18000000-0000-4000-8000-000000000001",
-                "message": "seed four symbol predicates",
+                "message": "seed four invariants",
                 "changes": changes,
             }),
         );
@@ -247,7 +410,7 @@ mod tests {
     }
 
     #[test]
-    fn impact_blast_shares_single_deadline_across_cache_and_multiple_symbol_predicates() {
+    fn impact_blast_shares_single_deadline_across_contended_cache_and_memories() {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().join("repo");
         fs::create_dir_all(root.join("src")).unwrap();
@@ -263,7 +426,7 @@ mod tests {
             compute_root_id(&canonical),
             canonical,
         );
-        let project_id = seed_four_symbol_predicates(&paths);
+        let project_id = seed_four_invariants(&paths);
         drop(
             WorktreeCache::open_or_rebuild_quiesced(&paths.cache_db, &project_id, &paths.root_id)
                 .unwrap(),
@@ -299,21 +462,15 @@ mod tests {
         );
         let item = &resp["data"]["items"][0];
         assert_eq!(item["cacheStatus"], "stale", "{item}");
-        // Single 50 ms budget shared across collect_cache_blast + all 4 symbol predicates
-        // (without deadline propagation, 1 + 4 waits would take >= 200 ms).
         assert!(
             elapsed < Duration::from_millis(120),
-            "impact --blast restarted close-lock waits across symbol predicates (took {elapsed:?})"
+            "impact --blast exceeded single deadline window (took {elapsed:?})"
         );
         let memories = item["memories"].as_array().unwrap();
         assert_eq!(
             memories.len(),
             4,
-            "expected 4 symbol-predicate memories: {item}"
-        );
-        assert!(
-            memories.iter().all(|m| m["status"] == "unknown"),
-            "post-deadline symbol predicates must short-circuit to unknown: {memories:?}"
+            "expected 4 scoped invariant memories: {item}"
         );
     }
 
@@ -330,7 +487,7 @@ mod tests {
             compute_root_id(&canonical),
             canonical,
         );
-        let _ = seed_four_symbol_predicates(&paths);
+        let _ = seed_four_invariants(&paths);
 
         let close_lock_path = {
             let mut os = paths.ledger_db.as_os_str().to_os_string();
@@ -358,6 +515,130 @@ mod tests {
                 && elapsed < Duration::from_millis(600),
             "gated open waited {elapsed:?} (expected ~{:?})",
             super::INTERACTIVE_RO_OPEN_DEADLINE
+        );
+    }
+
+    #[test]
+    fn stale_cache_rows_excluded_and_marked_truncated_in_reverse_and_blast() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("repo");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("src/alpha.rs"),
+            "pub fn old_symbol() -> u32 { 1 }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/beta.rs"),
+            "pub fn caller() -> u32 { crate::alpha::old_symbol() }\n",
+        )
+        .unwrap();
+        fs::write(root.join("src/other.rs"), "pub fn other() -> u32 { 2 }\n").unwrap();
+
+        let canonical = fs::canonicalize(&root).unwrap();
+        let paths = build_project_paths(
+            tmp.path().join("data"),
+            compute_project_key(None, &canonical),
+            compute_root_id(&canonical),
+            canonical,
+        );
+        let _ = LedgerStore::init_or_register_root(&paths, T0).unwrap();
+        let mut writer =
+            AppDispatcher::open(paths.clone(), Capabilities::full(), Arc::new(FixedClock)).unwrap();
+        dispatch(&mut writer, "index", &json!({}));
+        drop(writer);
+
+        // Mutate src/alpha.rs on disk without refreshing cache.db: remove old_symbol.
+        fs::write(
+            root.join("src/alpha.rs"),
+            "pub fn completely_renamed_now() -> u32 { 99 }\n",
+        )
+        .unwrap();
+
+        let mut ro = AppDispatcher::open_strict_read_only(paths, Arc::new(FixedClock)).unwrap();
+
+        // 1) Reverse impact for removed `old_symbol` must mark truncated and not award stale
+        //    declaration ownership to src/alpha.rs over src/other.rs.
+        let rev = dispatch(
+            &mut ro,
+            "impact",
+            &json!({
+                "paths": ["src/alpha.rs", "src/other.rs"],
+                "blast": true,
+                "reverse": true,
+                "errorSymbols": ["old_symbol"]
+            }),
+        );
+        assert_eq!(
+            rev["truncated"], true,
+            "stale cached candidate must set truncated=true: {rev}"
+        );
+        let cands = rev["data"]["rootCandidates"].as_array().unwrap();
+        let alpha_score = cands.iter().find(|c| c["path"] == "src/alpha.rs").unwrap()["score"]
+            .as_u64()
+            .unwrap();
+        let other_score = cands.iter().find(|c| c["path"] == "src/other.rs").unwrap()["score"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(
+            alpha_score, other_score,
+            "stale cached decl must not boost src/alpha.rs over src/other.rs: {cands:?}"
+        );
+
+        // 2) Forward blast on src/beta.rs (while related src/alpha.rs is stale on disk) must
+        //    detect the stale cached file and set truncated=true.
+        let blast = dispatch(
+            &mut ro,
+            "impact",
+            &json!({
+                "paths": ["src/beta.rs"],
+                "blast": true
+            }),
+        );
+        assert_eq!(
+            blast["truncated"], true,
+            "stale related cache row must set truncated=true in blast: {blast}"
+        );
+    }
+
+    #[test]
+    fn reverse_impact_ranks_two_char_error_symbol_from_cache_and_live_text() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("repo");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/has_id.rs"), "pub fn id() -> u32 { 1 }\n").unwrap();
+        fs::write(root.join("src/no_id.rs"), "pub fn other() -> u32 { 2 }\n").unwrap();
+
+        let canonical = fs::canonicalize(&root).unwrap();
+        let paths = build_project_paths(
+            tmp.path().join("data"),
+            compute_project_key(None, &canonical),
+            compute_root_id(&canonical),
+            canonical,
+        );
+        let _ = LedgerStore::init_or_register_root(&paths, T0).unwrap();
+        let mut writer =
+            AppDispatcher::open(paths.clone(), Capabilities::full(), Arc::new(FixedClock)).unwrap();
+        dispatch(&mut writer, "index", &json!({}));
+        drop(writer);
+
+        let mut ro = AppDispatcher::open_strict_read_only(paths, Arc::new(FixedClock)).unwrap();
+        let rev = dispatch(
+            &mut ro,
+            "impact",
+            &json!({
+                "paths": ["src/no_id.rs", "src/has_id.rs"],
+                "blast": true,
+                "reverse": true,
+                "errorSymbols": ["id"]
+            }),
+        );
+        assert_eq!(rev["truncated"], false, "{rev}");
+        let cands = rev["data"]["rootCandidates"].as_array().unwrap();
+        assert_eq!(cands[0]["path"], "src/has_id.rs", "cands={cands:?}");
+        assert!(
+            cands[0]["score"].as_u64().unwrap() > cands[1]["score"].as_u64().unwrap(),
+            "2-char error symbol must score declarer strictly higher: {cands:?}"
         );
     }
 }

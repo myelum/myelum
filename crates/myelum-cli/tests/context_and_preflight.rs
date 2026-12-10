@@ -2374,7 +2374,7 @@ fn context_line_numbers_size_reruns_for_prefixes_and_keep_the_flag_in_lens_hints
 
 #[cfg(feature = "reflex")]
 #[test]
-fn preflight_screens_secret_brief_role_and_context_before_dialing_reflex() {
+fn preflight_screens_secret_brief_before_dialing_reflex() {
     use std::io::{Read as _, Write as _};
     use std::net::TcpListener;
     use std::sync::{
@@ -2452,7 +2452,7 @@ fn preflight_screens_secret_brief_role_and_context_before_dialing_reflex() {
     let cfg_str = cfg.to_str().expect("utf8 cfg");
 
     let secret = "ghp_0123456789abcdef0123456789abcdef0123";
-    let cases: [Vec<String>; 3] = [
+    let cases: [Vec<String>; 2] = [
         vec![
             "preflight".into(),
             "--brief".into(),
@@ -2461,16 +2461,7 @@ fn preflight_screens_secret_brief_role_and_context_before_dialing_reflex() {
         vec![
             "preflight".into(),
             "--brief".into(),
-            "check auth".into(),
-            "--role".into(),
-            secret.into(),
-        ],
-        vec![
-            "preflight".into(),
-            "--brief".into(),
-            "check auth".into(),
-            "--context".into(),
-            "postgres://admin:superSecret99@db:5432/app".into(),
+            "check auth postgres://admin:superSecret99@db:5432/app".into(),
         ],
     ];
 
@@ -2509,6 +2500,6 @@ fn preflight_screens_secret_brief_role_and_context_before_dialing_reflex() {
     assert_eq!(
         hits.load(Ordering::SeqCst),
         0,
-        "preflight MUST NOT dial reflex when brief/role/context contains secrets; bodies:\n{seen}"
+        "preflight MUST NOT dial reflex when brief contains secrets; bodies:\n{seen}"
     );
 }

@@ -221,51 +221,6 @@ pub(crate) fn enable_persist_wal(conn: &Connection) -> bool {
         .is_ok_and(|enabled| enabled)
 }
 
-/// Encodes an absolute UTF-8 path as a SQLite `file:...?mode=ro&immutable=1` URI.
-/// Returns `None` for non-UTF-8 or relative paths so callers can safely fall back.
-#[must_use]
-fn sqlite_immutable_uri(db: &Path) -> Option<String> {
-    if !db.is_absolute() {
-        return None;
-    }
-    let raw = db.to_str()?;
-    let mut encoded = String::with_capacity(raw.len() + 32);
-    encoded.push_str("file:");
-    #[cfg(windows)]
-    if !raw.starts_with('/') {
-        encoded.push('/');
-    }
-    for ch in raw.chars() {
-        match ch {
-            '%' => encoded.push_str("%25"),
-            '?' => encoded.push_str("%3F"),
-            '#' => encoded.push_str("%23"),
-            #[cfg(windows)]
-            '\\' => encoded.push('/'),
-            other => encoded.push(other),
-        }
-    }
-    encoded.push_str("?mode=ro&immutable=1");
-    Some(encoded)
-}
-
-/// Opens an unpublished private staged SQLite file exclusively owned under an exclusive lock
-/// via `file:...?mode=ro&immutable=1` (never for live databases where concurrent writers may run).
-pub(crate) fn open_staged_immutable_sqlite(db: &Path) -> Result<Connection, rusqlite::Error> {
-    if let Some(uri) = sqlite_immutable_uri(db) {
-        return Connection::open_with_flags(
-            uri,
-            OpenFlags::SQLITE_OPEN_READ_ONLY
-                | OpenFlags::SQLITE_OPEN_URI
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        );
-    }
-    Connection::open_with_flags(
-        db,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-}
-
 /// Actionable error when a strict read-only open cannot proceed without creating WAL sidecars.
 pub(crate) fn missing_sidecars_error() -> DomainError {
     DomainError::new(

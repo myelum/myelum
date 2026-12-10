@@ -7,15 +7,15 @@ use rusqlite::{Connection, TransactionBehavior, params};
 use crate::contract::{
     CursorPayload, DiffArgs, DiffData, DiffItem, DomainError, EffectiveBudget, EnvelopeOk,
     ErrorCode, ErrorDetails, EvidenceProbe, EvidenceRef, HistoryArgs, HistoryData, HistoryItem,
-    InspectArgs, InspectData, InspectKind, Predicate, PredicateStatus, WIRE_VERSION,
-    encode_envelope_with_lf, fits, format_utc_timestamp, retry_hint, validate_limit,
+    InspectArgs, InspectData, InspectKind, WIRE_VERSION, encode_envelope_with_lf, fits,
+    format_utc_timestamp, retry_hint, validate_limit,
 };
-use crate::store::inspect_items::{inspect_memory_item, inspect_ticket_item};
-use crate::store::ledger::{LedgerStore, SnapshotHeader, load_head_snapshot_tx};
+use crate::store::inspect_items::inspect_memory_item;
+use crate::store::ledger::{LedgerStore, SnapshotHeader};
 use crate::store::ledger_read::{
     digest_filter, pack_paged_list, resolve_snapshot_tx, validate_cursor_if_present,
 };
-use crate::store::ledger_sets::{IdSetKind, load_edge_set, load_id_set_map};
+use crate::store::ledger_sets::{IdSetKind, load_id_set_map};
 
 impl LedgerStore {
     /// Snapshot ancestry listing (`history`, newest-first from `snapshot` or HEAD).
@@ -120,45 +120,26 @@ impl LedgerStore {
         )
     }
 
-    /// Detailed inspection of one memory or ticket revision, with optional live evidence check
-    /// (`verifyEvidence`) or aggregated `view:"story"` (`ARCHITECTURE.md:53`).
-    pub fn inspect<F, P>(
+    /// Detailed inspection of one memory revision, with optional live evidence check (`verifyEvidence`).
+    pub fn inspect<F>(
         &mut self,
         args: &InspectArgs,
-        now_secs: i64,
         budget: EffectiveBudget,
         mut evidence_fn: F,
-        mut predicate_fn: P,
     ) -> Result<String, DomainError>
     where
         F: FnMut(&EvidenceRef) -> EvidenceProbe,
-        P: FnMut(&Predicate) -> PredicateStatus,
     {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Deferred)
             .map_err(|_| DomainError::new(ErrorCode::IoError, "failed starting inspect tx"))?;
-        let head = load_head_snapshot_tx(&tx)?;
         let snap = resolve_snapshot_tx(&tx, args.snapshot.as_deref())?;
-        let is_head = snap.hash == head.hash;
         let snap_hex = hex::encode(snap.hash);
 
-        let (item, truncated) = match args.kind {
-            InspectKind::Memory => (
-                inspect_memory_item(
-                    &tx,
-                    &snap,
-                    &args.id,
-                    args.verify_evidence,
-                    &mut evidence_fn,
-                    &mut predicate_fn,
-                )?,
-                false,
-            ),
-            InspectKind::Ticket => {
-                inspect_ticket_item(&tx, &snap, &args.id, args.view, is_head, now_secs)?
-            }
-        };
+        let InspectKind::Memory = args.kind;
+        let item =
+            inspect_memory_item(&tx, &snap, &args.id, args.verify_evidence, &mut evidence_fn)?;
 
         let data = InspectData {
             snapshot: snap_hex,
@@ -168,7 +149,7 @@ impl LedgerStore {
             v: WIRE_VERSION,
             ok: true,
             data,
-            truncated,
+            truncated: false,
         };
         let (encoded, meas) = encode_envelope_with_lf(&env)
             .map_err(|_| DomainError::new(ErrorCode::InternalError, "inspect encode failed"))?;
@@ -279,32 +260,6 @@ fn collect_all_diffs(
         &to_snap.archived_memory_set,
         out,
     )?;
-    collect_id_set_diffs(
-        conn,
-        IdSetKind::Ticket,
-        "ticket",
-        &from_snap.ticket_set,
-        &to_snap.ticket_set,
-        out,
-    )?;
-    let (from_edges, _) = load_edge_set(conn, &from_snap.edge_set)?;
-    let (to_edges, _) = load_edge_set(conn, &to_snap.edge_set)?;
-    for e in from_edges.difference(&to_edges) {
-        out.push(DiffItem {
-            kind: "edge".to_owned(),
-            id: format!("{}->{}", e.0, e.1),
-            before_rev: Some("present".to_owned()),
-            after_rev: None,
-        });
-    }
-    for e in to_edges.difference(&from_edges) {
-        out.push(DiffItem {
-            kind: "edge".to_owned(),
-            id: format!("{}->{}", e.0, e.1),
-            before_rev: None,
-            after_rev: Some("present".to_owned()),
-        });
-    }
     Ok(())
 }
 

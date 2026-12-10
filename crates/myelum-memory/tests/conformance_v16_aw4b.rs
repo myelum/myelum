@@ -1,5 +1,5 @@
 //! Conformance tests for AW4b: boot leaves out drafts and expired memories (expiry is judged at
-//! `asOf`), `bootAgentRows` caps unpinned agent rows, and `memory_search` still returns both.
+//! `asOf`), and `memory_search` still returns both.
 
 #![allow(
     clippy::unwrap_used,
@@ -91,14 +91,6 @@ impl Project {
         );
     }
 
-    fn set_boot_agent_rows(&mut self, rows: u16) {
-        let request_id = self.next_request_id();
-        self.run(
-            "settings_set",
-            json!({"requestId": request_id, "key": "bootAgentRows", "value": rows.to_string()}),
-        );
-    }
-
     fn boot(&mut self, args: Value) -> Value {
         self.run("boot", args)["data"].clone()
     }
@@ -121,9 +113,6 @@ fn expiring_fixture() -> Project {
     let mut proj = Project::init();
     let expires = format_utc_timestamp(EXPIRY);
     proj.commit(json!([
-        {"type": "ticket.put", "id": "E-AW4B", "kind": "epic", "title": "AW4b epic"},
-        {"type": "ticket.put", "id": "S-AW4B", "kind": "story", "epic": "E-AW4B",
-         "title": "AW4b story", "status": "todo", "priority": 2},
         {"type": "memory.put", "id": "FND-LIVE", "kind": "finding",
          "text": "aw4b live finding."},
         {"type": "memory.put", "id": "FND-DRAFT", "kind": "finding",
@@ -144,18 +133,12 @@ fn expiring_fixture() -> Project {
 fn v16_drafts_and_expired_leave_boot() {
     let mut proj = expiring_fixture();
 
-    // Drafts never enter boot, with or without an expiry, in global, story and epic scope.
-    for args in [
-        json!({}),
-        json!({"story": "S-AW4B"}),
-        json!({"epic": "E-AW4B"}),
-    ] {
-        let data = proj.boot(args);
-        let ids = hot_ids(&data);
-        assert!(ids.contains(&"FND-LIVE"), "{data}");
-        assert!(!ids.contains(&"FND-DRAFT"), "{data}");
-        assert!(!ids.contains(&"FND-DRAFT-STORY"), "{data}");
-    }
+    // Drafts never enter boot, with or without an expiry.
+    let data = proj.boot(json!({}));
+    let ids = hot_ids(&data);
+    assert!(ids.contains(&"FND-LIVE"), "{data}");
+    assert!(!ids.contains(&"FND-DRAFT"), "{data}");
+    assert!(!ids.contains(&"FND-DRAFT-STORY"), "{data}");
 
     // One second before the expiry everything unexpired is still there.
     let before = proj.boot_at(EXPIRY - 1);
@@ -196,93 +179,4 @@ fn v16_search_keeps_drafts_and_expired_after_boot_drops_them() {
     assert_eq!(item("FND-EXPIRING")["expired"], true);
     assert_eq!(item("FND-DRAFT-STORY")["draft"], true);
     assert_eq!(item("FND-DRAFT-STORY")["expired"], true);
-}
-
-/// Three unpinned agent rows (hottest first: DEC-Z, FND-A, FND-B), one owner row, one pin, one
-/// draft.
-fn agent_rows_fixture() -> Project {
-    let mut proj = Project::init();
-    proj.commit(json!([
-        {"type": "memory.put", "id": "FND-A", "kind": "finding", "text": "aw4b agent a."},
-        {"type": "memory.put", "id": "FND-B", "kind": "finding", "text": "aw4b agent b."},
-        {"type": "memory.put", "id": "DEC-Z", "kind": "decision", "text": "aw4b agent z."},
-        {"type": "memory.put", "id": "FND-OWNER", "kind": "finding", "origin": "owner",
-         "text": "aw4b owner row."},
-        {"type": "memory.put", "id": "INV-PIN", "kind": "invariant", "pinned": true,
-         "text": "aw4b agent pin."},
-        {"type": "memory.put", "id": "FND-HIDDEN", "kind": "finding", "draft": true,
-         "text": "aw4b agent draft."}
-    ]));
-    proj
-}
-
-#[test]
-fn v16_boot_agent_rows_caps_unpinned_agent_rows_in_rank_order() {
-    let mut proj = agent_rows_fixture();
-
-    // Default 0 means no cap and no new field (1.5 bytes).
-    let uncapped = proj.boot(json!({}));
-    assert_eq!(
-        hot_ids(&uncapped),
-        ["INV-PIN", "DEC-Z", "FND-A", "FND-B", "FND-OWNER"],
-        "{uncapped}"
-    );
-    assert!(uncapped.get("agentRowsOmitted").is_none(), "{uncapped}");
-
-    // Cap 1 keeps the hottest agent row; pins and owner rows never count against it.
-    proj.set_boot_agent_rows(1);
-    let env = proj.run("boot", json!({}));
-    assert_eq!(
-        hot_ids(&env["data"]),
-        ["INV-PIN", "DEC-Z", "FND-OWNER"],
-        "{env}"
-    );
-    assert_eq!(env["data"]["agentRowsOmitted"], 2, "{env}");
-    assert_eq!(env["truncated"], false, "a cap is not truncation: {env}");
-
-    // Limit boundaries around the three eligible agent rows (the draft is not one of them).
-    proj.set_boot_agent_rows(2);
-    assert_eq!(proj.boot(json!({}))["agentRowsOmitted"], 1);
-    for cap in [3, 4] {
-        proj.set_boot_agent_rows(cap);
-        let data = proj.boot(json!({}));
-        assert_eq!(hot_ids(&data).len(), 5, "cap={cap}: {data}");
-        assert!(data.get("agentRowsOmitted").is_none(), "cap={cap}: {data}");
-    }
-}
-
-#[test]
-fn v16_boot_agent_rows_spares_demoted_scoped_pins() {
-    let mut proj = Project::init();
-    proj.commit(json!([
-        {"type": "ticket.put", "id": "E-AW4B", "kind": "epic", "title": "AW4b epic"},
-        {"type": "ticket.put", "id": "S-AW4B", "kind": "story", "epic": "E-AW4B",
-         "title": "AW4b story", "status": "todo", "priority": 2},
-        {"type": "memory.put", "id": "FND-STORY", "kind": "finding", "story": "S-AW4B",
-         "text": "aw4b story row."},
-        {"type": "memory.put", "id": "DEC-GLOBAL", "kind": "decision",
-         "text": "aw4b hotter global row."},
-        {"type": "memory.put", "id": "DEC-SCOPED", "kind": "decision", "pinned": true,
-         "scopePaths": ["src/"], "story": "S-AW4B", "text": "aw4b scoped pin."}
-    ]));
-    proj.set_boot_agent_rows(1);
-
-    // Story rows rank before global ones, so the story row wins the single agent slot. The
-    // demoted scoped pin is still a pin: it neither uses the slot nor is cut by the cap.
-    let data = proj.boot(json!({"story": "S-AW4B"}));
-    assert_eq!(hot_ids(&data), ["DEC-SCOPED", "FND-STORY"], "{data}");
-    assert_eq!(data["agentRowsOmitted"], 1, "{data}");
-}
-
-#[test]
-fn v16_boot_replay_with_snapshot_ignores_live_agent_row_cap() {
-    let mut proj = agent_rows_fixture();
-    let first = proj.boot(json!({}));
-    let replay = json!({"snapshot": first["snapshot"], "asOf": first["asOf"]});
-    let before = proj.run_raw("boot", replay.clone());
-
-    // `{snapshot, asOf}` replays are byte-identical: live policy is not part of the snapshot.
-    proj.set_boot_agent_rows(1);
-    assert_eq!(proj.run_raw("boot", replay), before);
-    assert_eq!(proj.boot(json!({}))["agentRowsOmitted"], 2);
 }

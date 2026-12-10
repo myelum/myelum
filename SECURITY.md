@@ -41,14 +41,13 @@ Remove real keys, private code and personal paths before sending. This is a smal
 - **Endpoint and key hygiene.** Plain `http://` is accepted only on loopback, custom remote gateways need explicit opt-in, proxy environment variables are ignored, and the config takes the name of a key variable, never the key itself.
 - **Secret screening.** Known credential prefixes, private key headers, credential assignments and credential URLs are rejected from memory writes. Files such as `.env`, private keys and credential stores are left out of the symbol index.
 - **Confinement and permissions.** Memory's source reader and `pack` stay inside the repository root and reject traversal and symlink escapes. On Unix, the data directory is owner-only.
-- **Least privilege over MCP.** The server cannot change the ledger or leases unless you pass `--allow-write`.
+- **Least privilege over MCP.** The server cannot change the ledger unless you pass `--allow-write`.
 
 ## Limits to know about
 
-- Reflex is enabled by default. If a provider key is available and nothing says offline, `preflight`, `hook preflight` and the Reflex commands send content to that provider.
+- Reflex is enabled by default. If a provider key is available and nothing says offline, `preflight`, `hook preflight` and `rerank` send boot memories to that provider.
 - Secret screening is pattern based. It lowers risk and cannot catch every secret.
-- The zero-egress rules cover `myelum`'s own traffic. They do not sandbox your coding agent, and they do not sandbox code that `myelum lens cargo` runs for you, such as build scripts and tests.
-- `myelum lens http-probe` makes the HTTP request you ask for unless offline mode or the sentinel blocks it.
+- The zero-egress rules cover `myelum`'s own traffic. They do not sandbox your coding agent.
 
 ## Verifying a release
 

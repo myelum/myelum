@@ -239,8 +239,29 @@ where
 #[allow(clippy::unwrap_used, reason = "test assertions fail loudly")]
 mod tests {
     use super::*;
-    use crate::contract::{ReadyData, ReadyItem, count_tokens, fits};
+    use crate::contract::{count_tokens, fits};
     use proptest::prelude::*;
+    use serde::Serialize;
+
+    #[derive(Debug, Clone, Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct TestPageItem {
+        id: String,
+        epic: String,
+        title: String,
+        priority: u8,
+        owner: Option<String>,
+        neighbors: Vec<String>,
+    }
+
+    #[derive(Debug, Clone, Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct TestPageData {
+        snapshot: String,
+        items: Vec<TestPageItem>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        next_cursor: Option<String>,
+    }
 
     fn make_cursor_for(snap: &str, filter: &str, key: &str) -> CursorPayload {
         CursorPayload {
@@ -259,7 +280,7 @@ mod tests {
     /// Independent reference oracle: exhaustively evaluates every prefix `1..=total` and returns
     /// the largest fitting prefix `(take, encoded)`, or `None` when no prefix fits.
     fn exhaustive_oracle(
-        candidates: &[(String, ReadyItem)],
+        candidates: &[(String, TestPageItem)],
         limit: usize,
         trailing: Option<&str>,
         budget: EffectiveBudget,
@@ -283,7 +304,7 @@ mod tests {
             let env = EnvelopeOk {
                 v: WIRE_VERSION,
                 ok: true,
-                data: ReadyData {
+                data: TestPageData {
                     snapshot: snap.to_owned(),
                     items: capped[..take].iter().map(|(_, v)| v.clone()).collect(),
                     next_cursor,
@@ -298,10 +319,10 @@ mod tests {
         best
     }
 
-    fn ready_pair(id: &str, prio: u8) -> (String, ReadyItem) {
+    fn test_pair(id: &str, prio: u8) -> (String, TestPageItem) {
         (
             format!("{}:{id}", 3u8.saturating_sub(prio)),
-            ReadyItem {
+            TestPageItem {
                 id: id.to_owned(),
                 epic: "E".to_owned(),
                 title: "x".to_owned(),
@@ -317,11 +338,7 @@ mod tests {
         let snap = "a".repeat(64);
         let filter = digest_filter(&["", "0"]);
         let long_id = "B".repeat(64);
-        let pairs = vec![
-            ready_pair(&long_id, 3),
-            ready_pair("C", 2),
-            ready_pair("D", 1),
-        ];
+        let pairs = vec![test_pair(&long_id, 3), test_pair("C", 2), test_pair("D", 1)];
         let budget = EffectiveBudget {
             tokens: 32_768,
             bytes: 555,
@@ -336,7 +353,7 @@ mod tests {
             2,
             budget,
             |k| make_cursor_for(&snap, &filter, k),
-            |items, next_cursor| ReadyData {
+            |items, next_cursor| TestPageData {
                 snapshot: snap.clone(),
                 items,
                 next_cursor,
@@ -357,7 +374,7 @@ mod tests {
         ) {
             let snap = "0".repeat(64);
             let filter = "0123456789abcdef";
-            let pairs: Vec<(String, ReadyItem)> = key_lens
+            let pairs: Vec<(String, TestPageItem)> = key_lens
                 .into_iter()
                 .enumerate()
                 .map(|(i, klen)| {
@@ -365,7 +382,7 @@ mod tests {
                     let key = format!("{i:02}:{}", "k".repeat(klen));
                     (
                         key,
-                        ReadyItem {
+                        TestPageItem {
                             id,
                             epic: "E".to_owned(),
                             title: "t".to_owned(),
@@ -395,7 +412,7 @@ mod tests {
                 trailing,
                 budget,
                 |k| make_cursor_for(&snap, filter, k),
-                |items, next_cursor| ReadyData {
+                |items, next_cursor| TestPageData {
                     snapshot: snap.clone(),
                     items,
                     next_cursor,

@@ -25,7 +25,7 @@ use engram::contract::{
     MemoryKind, OutcomeCounts, StrictJsonError, VerificationStatus, count_tokens,
     parse_strict_json,
 };
-use engram::core::boot::{BootCandidate, BootPackInput, BootScope, pack_boot_envelope};
+use engram::core::boot::{BootCandidate, BootPackInput, pack_boot_envelope};
 use engram::core::heat::{compute_heat, compute_heat_with_outcomes, floor_to_minute_secs};
 use engram::core::ledger::{MemoryRevPreimage, hash_memory_rev, normalize_scope_paths};
 use engram::source::discovery::cmp_walk_path;
@@ -211,7 +211,6 @@ proptest! {
                 text: format!("Pinned invariant {i} with body text."),
                 pinned: true,
                 last_touch: 1_800_000_000,
-                story: None,
                 evidence_path: None,
                 title: Some(format!("Pin title {i}")),
                 origin: "agent".to_owned(),
@@ -230,7 +229,6 @@ proptest! {
                 text: format!("Ordinary decision {i} describing architecture constraints."),
                 pinned: false,
                 last_touch: 1_800_000_000 - (i as i64) * 600,
-                story: None,
                 evidence_path: None,
                 title: Some(format!("Decision {i}")),
                 origin: "agent".to_owned(),
@@ -250,10 +248,7 @@ proptest! {
         let input = BootPackInput {
             snapshot: "0".repeat(64),
             as_of_secs: 1_800_000_060,
-            scope: BootScope::Global,
-            focus: None,
             latest_handoff: None,
-            ready_stories: Vec::new(),
             active_memories: candidates,
             agent_row_cap: 0,
             budget,

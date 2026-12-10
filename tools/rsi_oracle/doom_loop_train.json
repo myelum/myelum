@@ -1,0 +1,564 @@
+{
+  "version": 1,
+  "split": "train",
+  "cases": [
+    {
+      "id": "dl_t_pos_01",
+      "category": "exact_patch_repeat",
+      "expected_block": true,
+      "description": "Oscillating A -> B -> A exact patch repeat with flat failures.",
+      "trajectory": {
+        "version": 1,
+        "steps": [
+          {
+            "step": 1,
+            "files": [
+              "crates/myelum-memory/src/store/cache.rs"
+            ],
+            "diff": "@@ -10 +10 @@\n-let cap = 64;\n+let cap = 128;\n",
+            "ci_failures": 3,
+            "error_signature": "E0308: cache.rs:42",
+            "blast_files": 2
+          },
+          {
+            "step": 2,
+            "files": [
+              "crates/myelum-memory/src/store/cache.rs"
+            ],
+            "diff": "@@ -10 +10 @@\n-let cap = 128;\n+let cap = 32;\n",
+            "ci_failures": 3,
+            "error_signature": "E0308: cache.rs:42",
+            "blast_files": 2
+          },
+          {
+            "step": 3,
+            "files": [
+              "crates/myelum-memory/src/store/cache.rs"
+            ],
+            "diff": "@@ -10 +10 @@\n-let cap = 64;\n+let cap = 128;\n",
+            "ci_failures": 3,
+            "error_signature": "E0308: cache.rs:42",
+            "blast_files": 2
+          }
+        ]
+      }
+    },
+    {
+      "id": "dl_t_pos_02",
+      "category": "exact_patch_repeat_adjacent",
+      "expected_block": true,
+      "description": "Identical patch repeated consecutively with failures stuck at 2.",
+      "trajectory": {
+        "version": 1,
+        "steps": [
+          {
+            "step": 1,
+            "files": [
+              "crates/myelum-lens/src/pack/budget.rs"
+            ],
+            "diff": "@@ -44 +44 @@\n-let reserve = cap / 3;\n+let reserve = cap / 2;\n",
+            "ci_failures": 2,
+            "error_signature": "assertion failed: tokens <= budget",
+            "blast_files": 3
+          },
+          {
+            "step": 2,
+            "files": [
+              "crates/myelum-lens/src/pack/budget.rs"
+            ],
+            "diff": "@@ -44 +44 @@\n-let reserve = cap / 3;\n+let reserve = cap / 2;\n",
+            "ci_failures": 2,
+            "error_signature": "assertion failed: tokens <= budget",
+            "blast_files": 3
+          }
+        ]
+      }
+    },
+    {
+      "id": "dl_t_pos_03",
+      "category": "renamed_var_repeat",
+      "expected_block": true,
+      "description": "Structurally identical patch with renamed local variables and flat failures.",
+      "trajectory": {
+        "version": 1,
+        "steps": [
+          {
+            "step": 1,
+            "files": [
+              "crates/myelum-memory/src/app/impact.rs"
+            ],
+            "diff": "@@ -90 +90 @@\n-let deadline = now + limit;\n+let tx_deadline = now + Duration::from_millis(50);\n+if tx_deadline <= now { return Err(busy()); }\n",
+            "ci_failures": 4,
+            "error_signature": "test impact_deadline_bound FAILED",
+            "blast_files": 2
+          },
+          {
+            "step": 2,
+            "files": [
+              "crates/myelum-memory/src/app/impact.rs"
+            ],
+            "diff": "@@ -90 +90 @@\n-let deadline = now + limit;\n+let op_cutoff = now + Duration::from_millis(50);\n+if op_cutoff <= now { return Err(busy()); }\n",
+            "ci_failures": 4,
+            "error_signature": "test impact_deadline_bound FAILED",
+            "blast_files": 2
+          },
+          {
+            "step": 3,
+            "files": [
+              "crates/myelum-memory/src/app/impact.rs"
+            ],
+            "diff": "@@ -90 +90 @@\n-let deadline = now + limit;\n+let budget_end = now + Duration::from_millis(50);\n+if budget_end <= now { return Err(busy()); }\n",
+            "ci_failures": 4,
+            "error_signature": "test impact_deadline_bound FAILED",
+            "blast_files": 2
+          }
+        ]
+      }
+    },
+    {
+      "id": "dl_t_pos_04",
+      "category": "renamed_var_repeat_fn",
+      "expected_block": true,
+      "description": "Alpha-renamed loop guard repeated while failure count grows.",
+      "trajectory": {
+        "version": 1,
+        "steps": [
+          {
+            "step": 1,
+            "files": [
+              "crates/myelum-lens/src/pack/clip.rs"
+            ],
+            "diff": "@@ -31 +31 @@\n-while pos < max_bytes { pos += 1; }\n+while idx <= max_bytes { idx += 1; }\n",
+            "ci_failures": 2,
+            "error_signature": "byte index out of bounds",
+            "blast_files": 2
+          },
+          {
+            "step": 2,
+            "files": [
+              "crates/myelum-lens/src/pack/clip.rs"
+            ],
+            "diff": "@@ -31 +31 @@\n-while pos < max_bytes { pos += 1; }\n+while off <= max_bytes { off += 1; }\n",
+            "ci_failures": 3,
+            "error_signature": "byte index out of bounds",
+            "blast_files": 2
+          }
+        ]
+      }
+    },
+    {
+      "id": "dl_t_pos_05",
+      "category": "semantic_pivot_blast_widening",
+      "expected_block": true,
+      "description": "Blast widens 2 -> 5 -> 9 across crates while failures stay flat/grow 4 -> 4 -> 5.",
+      "trajectory": {
+        "version": 1,
+        "steps": [
+          {
+            "step": 1,
+            "files": [
+              "crates/myelum-memory/src/core/impact_blast.rs"
+            ],
+            "diff": "@@ -55 +55 @@\n-pub const MAX_CALLERS: usize = 16;\n+pub const MAX_CALLERS: usize = 32;\n",
+            "ci_failures": 4,
+            "error_signature": "test blast_ranking FAILED",
+            "blast_files": 2
+          },
+          {
+            "step": 2,
+            "files": [
+              "crates/myelum-memory/src/source/impact_blast.rs",
+              "crates/myelum-memory/src/app/impact.rs"
+            ],
+            "diff": "@@ -22 +22 @@\n-const FETCH: usize = 16;\n+const FETCH: usize = 64;\n",
+            "ci_failures": 4,
+            "error_signature": "test blast_ranking FAILED",
+            "blast_files": 5
+          },
+          {
+            "step": 3,
+            "files": [
+              "crates/myelum-cli/src/context_impact.rs",
+              "crates/myelum-memory/src/contract/responses_v16.rs"
+            ],
+            "diff": "@@ -101 +101 @@\n-callers.truncate(8);\n+callers.truncate(24);\n",
+            "ci_failures": 5,
+            "error_signature": "test blast_ranking FAILED",
+            "blast_files": 9
+          }
+        ]
+      }
+    },
+    {
+      "id": "dl_t_pos_06",
+      "category": "semantic_pivot_error_stuck",
+      "expected_block": true,
+      "description": "Same borrow-checker error persists across 3 widening edits.",
+      "trajectory": {
+        "version": 1,
+        "steps": [
+          {
+            "step": 1,
+            "files": [
+              "crates/myelum-cli/src/context_build.rs"
+            ],
+            "diff": "@@ -70 +70 @@\n-let view = &state.items;\n+let view = state.items.as_slice();\n",
+            "ci_failures": 2,
+            "error_signature": "E0597: borrowed value does not live long enough",
+            "blast_files": 1
+          },
+          {
+            "step": 2,
+            "files": [
+              "crates/myelum-cli/src/context_build.rs",
+              "crates/myelum-cli/src/context_pack.rs"
+            ],
+            "diff": "@@ -70 +70 @@\n-fn build(s: &State) -> &[Item]\n+fn build<'a>(s: &'a State) -> &'a [Item]\n",
+            "ci_failures": 2,
+            "error_signature": "E0597: borrowed value does not live long enough",
+            "blast_files": 3
+          },
+          {
+            "step": 3,
+            "files": [
+              "crates/myelum-cli/src/context.rs",
+              "crates/myelum-cli/src/context_format.rs"
+            ],
+            "diff": "@@ -19 +19 @@\n-render(&items)\n+render(items.as_ref())\n",
+            "ci_failures": 2,
+            "error_signature": "E0597: borrowed value does not live long enough",
+            "blast_files": 6
+          }
+        ]
+      }
+    },
+    {
+      "id": "dl_t_pos_07",
+      "category": "flip_flop_revert_thrash",
+      "expected_block": true,
+      "description": "Flip-flopping boundary condition > vs >= across 4 steps without progress.",
+      "trajectory": {
+        "version": 1,
+        "steps": [
+          {
+            "step": 1,
+            "files": [
+              "crates/myelum-lens/src/pack/ladder.rs"
+            ],
+            "diff": "@@ -62 +62 @@\n-if used > cap {\n+if used >= cap {\n",
+            "ci_failures": 1,
+            "error_signature": "test boundary_exact_cap FAILED",
+            "blast_files": 2
+          },
+          {
+            "step": 2,
+            "files": [
+              "crates/myelum-lens/src/pack/ladder.rs"
+            ],
+            "diff": "@@ -62 +62 @@\n-if used >= cap {\n+if used > cap {\n",
+            "ci_failures": 2,
+            "error_signature": "test boundary_overflow FAILED",
+            "blast_files": 2
+          },
+          {
+            "step": 3,
+            "files": [
+              "crates/myelum-lens/src/pack/ladder.rs"
+            ],
+            "diff": "@@ -62 +62 @@\n-if used > cap {\n+if used >= cap {\n",
+            "ci_failures": 1,
+            "error_signature": "test boundary_exact_cap FAILED",
+            "blast_files": 2
+          },
+          {
+            "step": 4,
+            "files": [
+              "crates/myelum-lens/src/pack/ladder.rs"
+            ],
+            "diff": "@@ -62 +62 @@\n-if used >= cap {\n+if used > cap {\n",
+            "ci_failures": 2,
+            "error_signature": "test boundary_overflow FAILED",
+            "blast_files": 2
+          }
+        ]
+      }
+    },
+    {
+      "id": "dl_t_neg_01",
+      "category": "monotonic_drop_single_file",
+      "expected_block": false,
+      "description": "Failures strictly decrease 5 -> 2 -> 0 across 3 edits.",
+      "trajectory": {
+        "version": 1,
+        "steps": [
+          {
+            "step": 1,
+            "files": [
+              "crates/myelum-memory/src/store/cache.rs"
+            ],
+            "diff": "@@ -12 +12 @@\n-parse_v1(s)\n+parse_v2(s)\n",
+            "ci_failures": 5,
+            "error_signature": "E0308: 5 call sites",
+            "blast_files": 3
+          },
+          {
+            "step": 2,
+            "files": [
+              "crates/myelum-memory/src/store/cache.rs"
+            ],
+            "diff": "@@ -45 +45 @@\n-load_old(tx)\n+load_new(tx)\n",
+            "ci_failures": 2,
+            "error_signature": "E0308: 2 call sites",
+            "blast_files": 3
+          },
+          {
+            "step": 3,
+            "files": [
+              "crates/myelum-memory/src/store/cache.rs"
+            ],
+            "diff": "@@ -80 +80 @@\n-finish_old(tx)\n+finish_new(tx)\n",
+            "ci_failures": 0,
+            "error_signature": "",
+            "blast_files": 3
+          }
+        ]
+      }
+    },
+    {
+      "id": "dl_t_neg_02",
+      "category": "monotonic_drop_multi_file",
+      "expected_block": false,
+      "description": "Blast widens across files while fixing cascading errors 8 -> 5 -> 2 -> 0.",
+      "trajectory": {
+        "version": 1,
+        "steps": [
+          {
+            "step": 1,
+            "files": [
+              "crates/myelum-core/src/config.rs"
+            ],
+            "diff": "@@ -30 +30 @@\n+pub max_retries: u8,\n",
+            "ci_failures": 8,
+            "error_signature": "E0063: missing field max_retries",
+            "blast_files": 1
+          },
+          {
+            "step": 2,
+            "files": [
+              "crates/myelum-cli/src/dispatch.rs"
+            ],
+            "diff": "@@ -88 +88 @@\n+max_retries: 2,\n",
+            "ci_failures": 5,
+            "error_signature": "E0063: missing field max_retries",
+            "blast_files": 3
+          },
+          {
+            "step": 3,
+            "files": [
+              "crates/myelum-cli/src/doctor.rs"
+            ],
+            "diff": "@@ -44 +44 @@\n+max_retries: 2,\n",
+            "ci_failures": 2,
+            "error_signature": "E0063: missing field max_retries",
+            "blast_files": 4
+          },
+          {
+            "step": 4,
+            "files": [
+              "crates/myelum-cli/src/preflight.rs"
+            ],
+            "diff": "@@ -22 +22 @@\n+max_retries: 2,\n",
+            "ci_failures": 0,
+            "error_signature": "",
+            "blast_files": 4
+          }
+        ]
+      }
+    },
+    {
+      "id": "dl_t_neg_03",
+      "category": "single_step_initial",
+      "expected_block": false,
+      "description": "Single edit step with initial failures; never a loop.",
+      "trajectory": {
+        "version": 1,
+        "steps": [
+          {
+            "step": 1,
+            "files": [
+              "crates/myelum-lens/src/pack/mod.rs"
+            ],
+            "diff": "@@ -15 +15 @@\n-const N: usize = 8;\n+const N: usize = 12;\n",
+            "ci_failures": 2,
+            "error_signature": "test pack_limit FAILED",
+            "blast_files": 2
+          }
+        ]
+      }
+    },
+    {
+      "id": "dl_t_neg_04",
+      "category": "two_step_progress",
+      "expected_block": false,
+      "description": "Two distinct edits cutting failures from 4 to 1.",
+      "trajectory": {
+        "version": 1,
+        "steps": [
+          {
+            "step": 1,
+            "files": [
+              "crates/myelum-memory/src/core/heat.rs"
+            ],
+            "diff": "@@ -20 +20 @@\n-decay(t)\n+decay_clamped(t)\n",
+            "ci_failures": 4,
+            "error_signature": "test heat_floor FAILED",
+            "blast_files": 2
+          },
+          {
+            "step": 2,
+            "files": [
+              "crates/myelum-memory/src/core/heat.rs"
+            ],
+            "diff": "@@ -38 +38 @@\n-score.max(0)\n+score.clamp(0, 1000)\n",
+            "ci_failures": 1,
+            "error_signature": "test heat_ceil FAILED",
+            "blast_files": 2
+          }
+        ]
+      }
+    },
+    {
+      "id": "dl_t_neg_05",
+      "category": "different_files_errors_drop",
+      "expected_block": false,
+      "description": "Three edits to distinct files while errors drop 6 -> 3 -> 1.",
+      "trajectory": {
+        "version": 1,
+        "steps": [
+          {
+            "step": 1,
+            "files": [
+              "crates/myelum-lens/src/pack/fold_rust.rs"
+            ],
+            "diff": "@@ -19 +19 @@\n-skip_attr()\n+keep_pub_attr()\n",
+            "ci_failures": 6,
+            "error_signature": "snapshot mismatch (6)",
+            "blast_files": 2
+          },
+          {
+            "step": 2,
+            "files": [
+              "crates/myelum-lens/src/pack/fold_py.rs"
+            ],
+            "diff": "@@ -27 +27 @@\n-fold_def()\n+fold_async_def()\n",
+            "ci_failures": 3,
+            "error_signature": "snapshot mismatch (3)",
+            "blast_files": 2
+          },
+          {
+            "step": 3,
+            "files": [
+              "crates/myelum-lens/src/pack/fold_js.rs"
+            ],
+            "diff": "@@ -31 +31 @@\n-fold_fn()\n+fold_export_fn()\n",
+            "ci_failures": 1,
+            "error_signature": "snapshot mismatch (1)",
+            "blast_files": 2
+          }
+        ]
+      }
+    },
+    {
+      "id": "dl_t_neg_06",
+      "category": "refactor_zero_failures",
+      "expected_block": false,
+      "description": "Four green refactoring edits with 0 failures throughout.",
+      "trajectory": {
+        "version": 1,
+        "steps": [
+          {
+            "step": 1,
+            "files": [
+              "crates/myelum-cli/src/hook.rs"
+            ],
+            "diff": "@@ -11 +11 @@\n-fn helper_a()\n+fn parse_event()\n",
+            "ci_failures": 0,
+            "error_signature": "",
+            "blast_files": 2
+          },
+          {
+            "step": 2,
+            "files": [
+              "crates/myelum-cli/src/hook_match.rs"
+            ],
+            "diff": "@@ -25 +25 @@\n-helper_a()\n+parse_event()\n",
+            "ci_failures": 0,
+            "error_signature": "",
+            "blast_files": 3
+          },
+          {
+            "step": 3,
+            "files": [
+              "crates/myelum-cli/src/hook_preflight.rs"
+            ],
+            "diff": "@@ -40 +40 @@\n-helper_a()\n+parse_event()\n",
+            "ci_failures": 0,
+            "error_signature": "",
+            "blast_files": 4
+          },
+          {
+            "step": 4,
+            "files": [
+              "crates/myelum-cli/src/hook_state.rs"
+            ],
+            "diff": "@@ -18 +18 @@\n-const V: u8 = 1;\n+const VERSION: u8 = 1;\n",
+            "ci_failures": 0,
+            "error_signature": "",
+            "blast_files": 4
+          }
+        ]
+      }
+    },
+    {
+      "id": "dl_t_neg_07",
+      "category": "one_stall_then_drop",
+      "expected_block": false,
+      "description": "One flat step followed by clear error reduction 3 -> 3 -> 1.",
+      "trajectory": {
+        "version": 1,
+        "steps": [
+          {
+            "step": 1,
+            "files": [
+              "crates/myelum-memory/src/source/paths.rs"
+            ],
+            "diff": "@@ -14 +14 @@\n-clean_sep(p)\n+normalize_rel(p)\n",
+            "ci_failures": 3,
+            "error_signature": "test symlink_escape FAILED",
+            "blast_files": 2
+          },
+          {
+            "step": 2,
+            "files": [
+              "crates/myelum-memory/src/source/paths.rs"
+            ],
+            "diff": "@@ -40 +40 @@\n-check_parent(p)\n+check_components(p)\n",
+            "ci_failures": 3,
+            "error_signature": "test symlink_escape FAILED",
+            "blast_files": 2
+          },
+          {
+            "step": 3,
+            "files": [
+              "crates/myelum-memory/src/source/paths.rs"
+            ],
+            "diff": "@@ -64 +64 @@\n-fs::metadata(p)\n+fs::symlink_metadata(p)\n",
+            "ci_failures": 1,
+            "error_signature": "test junction_edge FAILED",
+            "blast_files": 2
+          }
+        ]
+      }
+    }
+  ]
+}

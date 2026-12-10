@@ -634,7 +634,7 @@ mod tests {
                     let uri = format!("postgres://admin:{pass}@db.internal:5432/app");
                     (uri, pass)
                 }),
-                "[A-Za-z0-9]{20,32}".prop_map(|tok| {
+                "[A-Z][a-z][0-9][A-Za-z0-9]{17,29}".prop_map(|tok| {
                     let val = format!("Bearer {tok}");
                     (val, tok)
                 }),

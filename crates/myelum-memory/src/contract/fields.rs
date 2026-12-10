@@ -3,7 +3,7 @@
 use jiff::Timestamp;
 use uuid::Uuid;
 
-use crate::contract::secrets::detect_secret;
+use crate::contract::detect_secret;
 use crate::contract::types::{DEFAULT_LIST_LIMIT, DomainError, ErrorCode, MAX_LIST_LIMIT, limits};
 
 /// Validates a logical ID (1..=64 portable ASCII chars: `[A-Za-z0-9._:-]`) and screens secrets.

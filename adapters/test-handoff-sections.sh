@@ -370,14 +370,12 @@ test_notes_cap_and_line_cut() {
   ' <<<"$item" >/dev/null || fail "orphan/bare heading mismatch: $item"
 }
 
-# Readability fallback: when all fields fit their individual byte caps but their combined envelope
-# exceeds engram's 32k-token readability guard, `engram-handoff.sh` falls back to summary + next
-# steps + marker only.
+# Readability guard and fallback: under bytes/4 budgeting a max-size 51 KiB dense-emoji handoff
+# fits cleanly under the 32,768-token server max (~13k tokens), and when engram rejects a full
+# save with `invalid_input`, `engram-handoff.sh` still retries with summary + next steps + marker.
 test_readability_guard_fallback() {
-  local repo="$tmp/guard" file out id item dense_item dense_line i
+  local repo="$tmp/guard" file out id item dense_item dense_line i fake="$tmp/fake-guard"
   new_repo "$repo"
-  # 4-byte emoji encodes as multiple cl100k_base tokens per character (~0.75-1.0 tokens/byte);
-  # paired with punctuation and escaped quotes it reliably exceeds 32,768 tokens within 51 KiB.
   dense_item="$(printf '"\xF0\x9F\xA7\xA9"%.0s' {1..84})"
   dense_line="$(printf '"\xF0\x9F\xA7\xA9"%.0s' {1..24})"
   file="$tmp/guard.md"
@@ -394,9 +392,28 @@ test_readability_guard_fallback() {
     for ((i = 1; i <= 110; i++)); do printf '%s\n' "$dense_line"; done
   } >"$file"
   out="$(save_file "$file" "$repo" --session guard)" || fail "guard save: $out"
-  [[ "$out" == "saved: handoff 1, summary and next steps only after invalid_input" ]] \
-    || fail "expected 32k readability fallback, got: $out"
-  id="1"
+  [[ "$out" == "saved: handoff 1" ]] || fail "expected full bytes/4 save, got: $out"
+  item="$(handoff_by_id "$repo" 1 --budget 32768 --budget-bytes 262144)"
+  jq -e '(.completed | length) == 24 and (.nextSteps | length) == 24 and (.openQuestions | length) == 12' \
+    <<<"$item" >/dev/null || fail "bytes/4 full dense save mismatch: $item"
+
+  # Wrapper rejects the first handoff-save as invalid_input and delegates the reduced retry to engram.
+  # shellcheck disable=SC2016 # the wrapper body expands at run time, not here
+  printf '%s\n' '#!/usr/bin/env bash' \
+    'if [[ " $* " == *" handoff-save "* && ! -e "$FAKE_SEEN" ]]; then' \
+    '  cat >/dev/null' \
+    '  : >"$FAKE_SEEN"' \
+    '  printf "{\"v\":1,\"ok\":false,\"error\":{\"code\":\"invalid_input\",\"message\":\"over guard\"}}\n"' \
+    '  exit 2' \
+    'fi' \
+    'exec "$REAL_ENGRAM" "$@"' >"$fake"
+  chmod +x "$fake"
+  REAL_ENGRAM="$(command -v "$ENGRAM_BIN")"
+  out="$(REAL_ENGRAM="$REAL_ENGRAM" FAKE_SEEN="$tmp/guard-seen" ENGRAM_BIN="$fake" \
+    save_file "$file" "$repo" --session guard-fallback)" || fail "guard fallback save: $out"
+  [[ "$out" == "saved: handoff 2, summary and next steps only after invalid_input" ]] \
+    || fail "expected invalid_input fallback, got: $out"
+  id="2"
   item="$(handoff_by_id "$repo" "$id" --budget 32768 --budget-bytes 262144)"
   jq -e --arg marker "$MARKER$file" '
     (.summary | length) > 0

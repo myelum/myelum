@@ -1,7 +1,7 @@
 //! Anchor-first window budgeting and full-envelope bounded `ir.v1`/`json`/`text` rendering.
 
 use super::{Outcome, RetainedLine, SliceResult, check_deadline};
-use crate::doctor::json_str;
+use crate::json_str;
 use std::{fmt::Write as _, io, time::Instant};
 
 /// Truncate `text` to at most `max_bytes` on a valid UTF-8 codepoint boundary.
@@ -490,16 +490,6 @@ pub(crate) fn clip_retained_line(text: String) -> (String, bool) {
     }
     let (cut, _) = truncate_utf8(&text, MAX_RETAINED_LINE_BYTES - 3);
     (format!("{cut}..."), true)
-}
-
-pub(crate) fn push_ring<T>(
-    ring: &mut std::collections::VecDeque<T>,
-    item: T,
-    cap: usize,
-) -> Option<T> {
-    let evicted = (ring.len() >= cap).then(|| ring.pop_front()).flatten();
-    ring.push_back(item);
-    evicted
 }
 
 fn write_clipped_into(dst: &mut String, text: &str) -> bool {

@@ -1,17 +1,13 @@
 //! Decoded v1 request structures and atomic change operations.
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use crate::contract::budget::BudgetProfile;
-use crate::contract::requests_v16::{
-    CaptureArgs, HandoffResolveArgs, ImpactArgs, MatchArgs, PruneClaimsArgs, QuirkAddArgs,
-    QuirkListArgs, QuirkRemoveArgs, ReviewArgs, SettingsArgs, SettingsSetArgs,
-};
 use crate::contract::types::{
-    ClaimState, EvidenceRef, InspectKind, InspectView, LeaseMode, MemoryKind, MemorySetStatus,
-    StoryStatus, TicketKind, VerificationStatus,
+    DomainError, ErrorCode, EvidenceRef, InspectKind, MemoryKind, MemorySetStatus,
+    VerificationStatus,
 };
-use crate::contract::types_v16::{MemoryOutcome, Predicate};
+use crate::contract::types_v16::MemoryOutcome;
 
 /// Caller-supplied budget limits.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -35,35 +31,18 @@ pub enum OperationV1 {
     Boot(BootArgs),
     MemorySearch(MemorySearchArgs),
     Decay(DecayArgs),
-    Ready(ReadyArgs),
-    Recall(RecallArgs),
     Outline(OutlineArgs),
     Index(IndexArgs),
     Commit(CommitArgs),
     Rollback(RollbackArgs),
     History(HistoryArgs),
     Diff(DiffArgs),
-    Claim(ClaimArgs),
-    Heartbeat(HeartbeatArgs),
-    Release(ReleaseArgs),
-    Claims(ClaimsArgs),
-    Activity(ActivityArgs),
     Inspect(InspectArgs),
     Handoff(HandoffArgs),
     HandoffSave(Box<HandoffSaveArgs>),
-    Resume(ResumeArgs),
-    Brief(BriefArgs),
-    Settings(SettingsArgs),
-    SettingsSet(SettingsSetArgs),
-    Review(ReviewArgs),
     HandoffResolve(HandoffResolveArgs),
     Match(MatchArgs),
     Impact(ImpactArgs),
-    Capture(CaptureArgs),
-    QuirkList(QuirkListArgs),
-    QuirkAdd(QuirkAddArgs),
-    QuirkRemove(QuirkRemoveArgs),
-    PruneClaims(PruneClaimsArgs),
 }
 
 impl OperationV1 {
@@ -71,33 +50,21 @@ impl OperationV1 {
     #[must_use]
     pub const fn budget_profile(&self) -> BudgetProfile {
         match self {
-            Self::Boot(_) | Self::Decay(_) | Self::Resume(_) | Self::Brief(_) => {
-                BudgetProfile::BootOrDecay
-            }
-            Self::Outline(_) | Self::Impact(ImpactArgs { blast: true, .. }) => {
+            Self::Boot(_) | Self::Decay(_) => BudgetProfile::BootOrDecay,
+            Self::Outline(_)
+            | Self::Impact(ImpactArgs { blast: true, .. } | ImpactArgs { reverse: true, .. }) => {
                 BudgetProfile::Outline
             }
             _ => BudgetProfile::Standard,
         }
     }
 
-    /// Whether this op requires ledger/lease write permission (`--allow-write`).
+    /// Whether this op requires ledger write permission (`--allow-write`).
     #[must_use]
     pub const fn requires_write(&self) -> bool {
         matches!(
             self,
-            Self::Commit(_)
-                | Self::Rollback(_)
-                | Self::Claim(_)
-                | Self::Heartbeat(_)
-                | Self::Release(_)
-                | Self::HandoffSave(_)
-                | Self::SettingsSet(_)
-                | Self::HandoffResolve(_)
-                | Self::Capture(_)
-                | Self::QuirkAdd(_)
-                | Self::QuirkRemove(_)
-                | Self::PruneClaims(_)
+            Self::Commit(_) | Self::Rollback(_) | Self::HandoffSave(_) | Self::HandoffResolve(_)
         )
     }
 
@@ -114,8 +81,6 @@ impl OperationV1 {
 pub struct BootArgs {
     pub snapshot: Option<String>,
     pub as_of: Option<String>,
-    pub story: Option<String>,
-    pub epic: Option<String>,
 }
 
 /// Arguments for `memory_search`.
@@ -144,38 +109,6 @@ pub struct DecayArgs {
     pub cursor: Option<String>,
 }
 
-/// Arguments for `ready`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ReadyArgs {
-    pub snapshot: Option<String>,
-    pub epic: Option<String>,
-    pub depth: Option<u8>,
-    pub limit: Option<usize>,
-    pub cursor: Option<String>,
-}
-
-/// Arguments for `recall`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct RecallArgs {
-    pub query: String,
-    pub path: Option<String>,
-    #[serde(default)]
-    pub include_calls: bool,
-    pub limit: Option<usize>,
-    pub cursor: Option<String>,
-    /// Attach a bounded 1-hop graph (callers, siblings, tests) to each hit (RT1).
-    #[serde(default)]
-    pub graph: bool,
-    /// Attach the verified, capped and secret-screened source body to each hit (RT1).
-    #[serde(default)]
-    pub body: bool,
-    /// Optional story ID: search the story's linked files first before repo-wide matches.
-    #[serde(default)]
-    pub story: Option<String>,
-}
-
 /// Arguments for `outline`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -195,15 +128,6 @@ pub struct IndexArgs {
     pub cursor: Option<String>,
     #[serde(default)]
     pub all: bool,
-}
-
-/// Optional atomic release fence carried on `commit`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ReleaseClaimSpec {
-    pub story: String,
-    pub claim_id: String,
-    pub run: String,
 }
 
 /// One atomic change inside `commit.changes[]`.
@@ -245,8 +169,6 @@ pub enum ChangeOp {
         expires_at: Option<String>,
         #[serde(default)]
         session: Option<String>,
-        #[serde(default)]
-        predicate: Option<Predicate>,
     },
     #[serde(rename = "memory.touch")]
     MemoryTouch { id: String },
@@ -260,42 +182,6 @@ pub enum ChangeOp {
     MemoryOutcomeOp { id: String, outcome: MemoryOutcome },
     #[serde(rename = "memory.promote")]
     MemoryPromote { id: String },
-    #[serde(rename = "ticket.put")]
-    TicketPut {
-        id: String,
-        kind: TicketKind,
-        title: String,
-        #[serde(default)]
-        epic: Option<String>,
-        #[serde(default)]
-        status: Option<StoryStatus>,
-        #[serde(default)]
-        priority: Option<u8>,
-        #[serde(default)]
-        owner: Option<String>,
-        #[serde(default)]
-        acceptance: Option<String>,
-    },
-    #[serde(rename = "ticket.patch")]
-    TicketPatch {
-        id: String,
-        #[serde(default)]
-        title: Option<String>,
-        #[serde(default)]
-        status: Option<StoryStatus>,
-        #[serde(default)]
-        priority: Option<u8>,
-        #[serde(default)]
-        owner: Option<String>,
-        #[serde(default)]
-        acceptance: Option<String>,
-    },
-    #[serde(rename = "ticket.archive")]
-    TicketArchive { id: String },
-    #[serde(rename = "edge.add")]
-    EdgeAdd { story: String, requires: String },
-    #[serde(rename = "edge.remove")]
-    EdgeRemove { story: String, requires: String },
 }
 
 fn default_origin() -> String {
@@ -313,7 +199,6 @@ pub struct CommitArgs {
     #[serde(default)]
     pub actor: Option<String>,
     pub changes: Vec<ChangeOp>,
-    pub release_claim: Option<ReleaseClaimSpec>,
     #[serde(default)]
     pub dry_run: bool,
 }
@@ -348,70 +233,6 @@ pub struct DiffArgs {
     pub cursor: Option<String>,
 }
 
-/// Arguments for `claim`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ClaimArgs {
-    pub story: String,
-    pub request_id: String,
-    pub run: String,
-    pub turn: String,
-    pub session: String,
-    pub harness: String,
-    pub model: String,
-    #[serde(default)]
-    pub lease_mode: LeaseMode,
-    /// Optional lease TTL override in seconds (`30..=7200`); defaults to `lease_mode.ttl_seconds()`.
-    #[serde(default)]
-    pub ttl_seconds: Option<i64>,
-}
-
-/// Arguments for `heartbeat`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct HeartbeatArgs {
-    pub story: String,
-    pub claim_id: String,
-    pub run: String,
-    pub beat_seq: u64,
-    pub model: Option<String>,
-    /// Optional lease TTL override in seconds (`30..=7200`); defaults to the claim's lease mode TTL.
-    #[serde(default)]
-    pub ttl_seconds: Option<i64>,
-}
-
-/// Arguments for `release`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ReleaseArgs {
-    pub story: String,
-    pub claim_id: String,
-    pub run: String,
-    pub request_id: String,
-}
-
-/// Arguments for `claims`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ClaimsArgs {
-    pub story: Option<String>,
-    pub state: Option<ClaimState>,
-    /// Filter results to active (unexpired) claims only while still surfacing `staleCount` (v1.6.2).
-    #[serde(default)]
-    pub active_only: bool,
-    pub limit: Option<usize>,
-    pub cursor: Option<String>,
-}
-
-/// Arguments for `activity`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ActivityArgs {
-    pub after_event_id: Option<String>,
-    pub story: Option<String>,
-    pub limit: Option<usize>,
-}
-
 /// Arguments for `inspect`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -421,8 +242,67 @@ pub struct InspectArgs {
     pub id: String,
     #[serde(default)]
     pub verify_evidence: bool,
-    #[serde(default)]
-    pub view: InspectView,
 }
 
-pub use crate::contract::requests_session::{BriefArgs, HandoffArgs, HandoffSaveArgs, ResumeArgs};
+pub use crate::contract::requests_ops::{
+    CheckOutcome, HandoffArgs, HandoffCheck, HandoffResolveArgs, HandoffSaveArgs, ImpactArgs,
+    MAX_IMPACT_PATHS, MAX_MATCH_EXCLUDE, MatchArgs, TrackedFileRef,
+};
+
+macro_rules! operation_table {
+    ($( $variant:ident($args:ty) => $name:literal; )+) => {
+        impl OperationV1 {
+            /// Canonical wire name of the operation.
+            #[must_use]
+            pub const fn op_name(&self) -> &'static str {
+                match self {
+                    $(Self::$variant(_) => $name,)+
+                }
+            }
+
+            /// Decodes one canonical operation name and its `args` through the same declaration.
+            pub(crate) fn decode_named(
+                op_name: &str,
+                sv: serde_json::Value,
+            ) -> Result<Self, DomainError> {
+                match op_name {
+                    $($name => Ok(Self::$variant(parse_args::<$args>(sv, $name)?)),)+
+                    _ => Err(DomainError::new(
+                        ErrorCode::InvalidInput,
+                        "unknown operation name",
+                    )),
+                }
+            }
+        }
+
+        fn parse_args<T: serde::de::DeserializeOwned>(
+            sv: serde_json::Value,
+            op_name: &str,
+        ) -> Result<T, DomainError> {
+            serde_json::from_value(sv).map_err(|_| {
+                DomainError::new(
+                    ErrorCode::InvalidInput,
+                    format!("invalid or unknown fields in {op_name} args"),
+                )
+            })
+        }
+    };
+}
+
+operation_table! {
+    Boot(BootArgs) => "boot";
+    MemorySearch(MemorySearchArgs) => "memory_search";
+    Decay(DecayArgs) => "decay";
+    Outline(OutlineArgs) => "outline";
+    Index(IndexArgs) => "index";
+    Commit(CommitArgs) => "commit";
+    Rollback(RollbackArgs) => "rollback";
+    History(HistoryArgs) => "history";
+    Diff(DiffArgs) => "diff";
+    Inspect(InspectArgs) => "inspect";
+    Handoff(HandoffArgs) => "handoff";
+    HandoffSave(Box<HandoffSaveArgs>) => "handoff_save";
+    HandoffResolve(HandoffResolveArgs) => "handoff_resolve";
+    Match(MatchArgs) => "match";
+    Impact(ImpactArgs) => "impact";
+}

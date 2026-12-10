@@ -208,10 +208,11 @@ fn golden_cli_and_mcp_yield_byte_identical_envelopes_and_enforce_capabilities() 
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names.len(), 14);
+    assert_eq!(names.len(), 8);
     assert!(names.contains(&"engram_boot"));
-    assert!(names.contains(&"engram_resume"));
-    assert!(names.contains(&"engram_brief"));
+    assert!(!names.contains(&"engram_recall"));
+    assert!(!names.contains(&"engram_resume"));
+    assert!(!names.contains(&"engram_brief"));
     assert!(names.contains(&"engram_handoff"));
     assert!(!names.contains(&"engram_commit"));
     assert!(!names.contains(&"engram_handoff_save"));
@@ -267,13 +268,13 @@ fn golden_cli_and_mcp_yield_byte_identical_envelopes_and_enforce_capabilities() 
         .iter()
         .map(|t| t["name"].as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(names_c.len(), 15);
+    assert_eq!(names_c.len(), 9);
     assert!(names_c.contains(&"engram_index".to_owned()));
     assert!(!names_c.contains(&"engram_commit".to_owned()));
     assert!(!names_c.contains(&"engram_handoff_save".to_owned()));
     assert!(mcp_cache.close().success());
 
-    // Launch MCP with --allow-write ONLY: exposes 20 tools in one page, blocks index!
+    // Launch MCP with --allow-write ONLY: exposes 12 tools in one page, blocks index!
     let mut mcp_write = McpSession::spawn(&root, &data, &["--allow-write"]);
     let _ = mcp_write.send(json!({
         "jsonrpc":"2.0","id":0,"method":"initialize",
@@ -290,19 +291,19 @@ fn golden_cli_and_mcp_yield_byte_identical_envelopes_and_enforce_capabilities() 
         .map(|t| t["name"].as_str().unwrap().to_owned())
         .collect();
     all_w.sort();
-    assert_eq!(all_w.len(), 20);
+    assert_eq!(all_w.len(), 11);
     assert!(all_w.contains(&"engram_commit".to_owned()));
     assert!(all_w.contains(&"engram_handoff_save".to_owned()));
     assert!(!all_w.contains(&"engram_index".to_owned()));
 
-    // Domain error (self-edge cycle_detected) must return CallToolResult with isError:true, not -32602!
+    // Domain error (not_found on memory.archive) must return CallToolResult with isError:true, not -32602!
     let head = {
         let b = mcp_write.send(json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"engram_boot","arguments":{"args":{}}}}));
         let env: Value =
             serde_json::from_str(b["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         env["data"]["snapshot"].as_str().unwrap().to_owned()
     };
-    let cyc = mcp_write.send(json!({
+    let missing = mcp_write.send(json!({
         "jsonrpc":"2.0","id":4,"method":"tools/call",
         "params":{
             "name":"engram_commit",
@@ -310,20 +311,20 @@ fn golden_cli_and_mcp_yield_byte_identical_envelopes_and_enforce_capabilities() 
                 "args":{
                     "expectHead": head,
                     "requestId":"dddd0000-0000-4000-8000-000000000099",
-                    "message":"self edge",
-                    "changes":[{"type":"edge.add","story":"S1","requires":"S1"}]
+                    "message":"archive missing",
+                    "changes":[{"type":"memory.archive","id":"NO_SUCH_MEM"}]
                 }
             }
         }
     }));
     assert!(
-        cyc["error"].is_null(),
-        "domain error leaked as RPC error: {cyc}"
+        missing["error"].is_null(),
+        "domain error leaked as RPC error: {missing}"
     );
-    assert_eq!(cyc["result"]["isError"], true);
-    let cyc_env: Value =
-        serde_json::from_str(cyc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(cyc_env["error"]["code"], "cycle_detected");
+    assert_eq!(missing["result"]["isError"], true);
+    let missing_env: Value =
+        serde_json::from_str(missing["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(missing_env["error"]["code"], "not_found");
     assert!(mcp_write.close().success());
 
     let (st_v, rc) = run_cli(&root, &data, &["status"], None);
@@ -427,8 +428,6 @@ fn cli_ergonomics_flags_and_error_hints() {
     let head = init_v["data"]["head"].as_str().unwrap().to_owned();
 
     let changes = serde_json::to_vec(&json!([
-        { "type": "ticket.put", "id": "E1", "kind": "epic", "title": "CLI UX" },
-        { "type": "ticket.put", "id": "S1", "kind": "story", "epic": "E1", "title": "Inspect alias", "status": "todo", "priority": 1 },
         { "type": "memory.put", "id": "D1", "kind": "decision", "text": "Use Result types cleanly", "origin": "agent" }
     ]))
     .unwrap();
@@ -451,11 +450,11 @@ fn cli_ergonomics_flags_and_error_hints() {
     let (ins, rc) = run_cli(
         &root,
         &data,
-        &["inspect", "--kind", "story", "--id", "S1"],
+        &["inspect", "--kind", "decision", "--id", "D1"],
         None,
     );
     assert_eq!(rc, 0, "{ins}");
-    assert_eq!(ins["data"]["item"]["id"], "S1");
+    assert_eq!(ins["data"]["item"]["id"], "D1");
 
     let (out, rc) = run_cli(&root, &data, &["outline", "--path", "src/lib.rs"], None);
     assert_eq!(rc, 0, "{out}");
@@ -463,15 +462,6 @@ fn cli_ergonomics_flags_and_error_hints() {
         out["data"]["items"][0]["signature"],
         "pub fn greet<'a>(name: &'a str) -> Result<String, ()>"
     );
-
-    let (rec, rc) = run_cli(
-        &root,
-        &data,
-        &["recall", "--query", "greet", "--path", "src/lib.rs"],
-        None,
-    );
-    assert_eq!(rc, 0, "{rec}");
-    assert_eq!(rec["data"]["items"][0]["name"], "greet");
 
     let (ms, rc) = run_cli(&root, &data, &["memory-search", "--query", "Result"], None);
     assert_eq!(rc, 0, "{ms}");
