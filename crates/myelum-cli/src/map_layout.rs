@@ -8,7 +8,9 @@ use crate::map_topo::{compute_altitudes, compute_blast_heat, tarjan_scc};
 
 const Q15: i64 = 32_768;
 const MAX_DISK_R: i64 = 32_600;
-const RADIAL_STEPS_Q15: [i32; 5] = [17_800, 10_800, 7_600, 5_600, 4_200];
+/// Gentle hyperbolic radial steps so crates distribute evenly around `r ~ 0.45..0.84`
+/// instead of crushing onto the unit-circle boundary.
+const RADIAL_STEPS_Q15: [i32; 5] = [13_600, 10_400, 7_200, 5_000, 3_600];
 
 /// Quarter-wave sine lookup table in Q15 (`sin(i * pi / 128) * 32767` for `i in 0..=64`).
 const SIN_Q15_65: [i16; 65] = [
@@ -156,14 +158,37 @@ struct DiskSector {
     span: u32,
 }
 
+fn is_workspace_container(seg: &str) -> bool {
+    matches!(
+        seg,
+        "crates" | "packages" | "libs" | "apps" | "modules" | "services" | "workspaces"
+    )
+}
+
+/// Normalize directory path into architectural sectors so workspace containers (`crates/`,
+/// `packages/`, ...) and `src/` wrappers do not collapse an entire repository into one sliver.
+fn layout_segments(dir_path: &str) -> Vec<&str> {
+    let raw: Vec<&str> = dir_path.split('/').filter(|s| !s.is_empty()).collect();
+    if raw.is_empty() {
+        return raw;
+    }
+    let start = usize::from(raw.len() > 1 && is_workspace_container(raw[0]));
+    let mut out = Vec::with_capacity(raw.len().saturating_sub(start));
+    for &seg in &raw[start..] {
+        if seg == "src" {
+            continue;
+        }
+        out.push(seg);
+    }
+    out
+}
+
 fn compute_poincare_xy(files: &[ScannedFile]) -> Vec<(i16, i16)> {
     let mut root = DirNode::default();
     for (idx, file) in files.iter().enumerate() {
         let mut cur = &mut root;
-        if !file.dir_path.is_empty() {
-            for seg in file.dir_path.split('/') {
-                cur = cur.children.entry(seg.to_owned()).or_default();
-            }
+        for seg in layout_segments(&file.dir_path) {
+            cur = cur.children.entry(seg.to_owned()).or_default();
         }
         cur.file_indices.push(idx);
     }
@@ -197,10 +222,21 @@ fn place_dir_node(
         return;
     }
     let step_r = RADIAL_STEPS_Q15[sector.depth.min(RADIAL_STEPS_Q15.len() - 1)];
-    let wedge = (sector.span / (child_count as u32)).max(1);
+    let fan_span = if sector.depth == 1 && child_count >= 3 {
+        sector.span.clamp(18_500, 26_000)
+    } else {
+        sector.span
+    };
+    let fan_start = if fan_span > sector.span {
+        let half_extra = (fan_span - sector.span) / 2;
+        sector.start.wrapping_sub(half_extra) & 0xFFFF
+    } else {
+        sector.start
+    };
+    let wedge = (fan_span / (child_count as u32)).max(1);
     for (k, child) in dir.children.values().enumerate() {
-        let sub_start = sector.start.saturating_add(wedge.saturating_mul(k as u32));
-        let mid_angle = (sub_start.saturating_add(wedge / 2) & 0xFFFF) as u16;
+        let sub_start = fan_start.wrapping_add(wedge.saturating_mul(k as u32)) & 0xFFFF;
+        let mid_angle = (sub_start.wrapping_add(wedge / 2) & 0xFFFF) as u16;
         let child_sector = DiskSector {
             center: mobius_add(sector.center, polar_q15(step_r, mid_angle)),
             depth: sector.depth + 1,
@@ -221,19 +257,23 @@ fn place_files_around_center(
     if file_indices.is_empty() {
         return;
     }
-    let base_r = if depth == 0 { 4_800i32 } else { 3_400i32 };
+    let base_r = match depth {
+        0 => 4_800i32,
+        1 => 4_200i32,
+        _ => 3_000i32,
+    };
     let mut placed: Vec<(u16, i32, usize)> = file_indices
         .iter()
         .map(|&idx| {
             let h = fnv1a_32(files[idx].rel_path.as_bytes());
             let angle = (h & 0xFFFF) as u16;
-            let ring = ((h >> 16) % 3) as i32;
-            (angle, base_r + ring * 1_100, idx)
+            let ring = ((h >> 16) % 4) as i32;
+            (angle, base_r + ring * 1_200, idx)
         })
         .collect();
     placed.sort_by_key(|&(angle, _, idx)| (angle, idx));
 
-    let min_sep = (42_000u32 / (placed.len().max(1) as u32)).clamp(512, 3_600) as u16;
+    let min_sep = (46_000u32 / (placed.len().max(1) as u32)).clamp(512, 3_600) as u16;
     for i in 1..placed.len() {
         let prev = placed[i - 1].0;
         if placed[i].0.wrapping_sub(prev) < min_sep {

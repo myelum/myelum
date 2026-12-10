@@ -221,7 +221,6 @@ fn select_top_bvh_boxes(lbvh: &[LbvhNode], limit: usize) -> Vec<Value> {
     if lbvh.is_empty() || limit == 0 {
         return Vec::new();
     }
-    // BFS over top internal LBVH levels for clean hierarchical wireframe overlays.
     let mut out = Vec::new();
     let mut queue = std::collections::VecDeque::new();
     queue.push_back(0usize);
@@ -298,23 +297,54 @@ fn escape_html_text(raw: &str) -> String {
 fn assemble_html(repo_label: &str, escaped_json: &str) -> String {
     let title = escape_html_text(repo_label);
     format!(
-        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>myelum 3D map - {title}</title><style>{MAP_CSS}</style></head><body><canvas id="c"></canvas><div class="hud tl"><div class="hdr">myelum 3D map - {title}</div><div id="stats" class="sub"></div><input id="q" class="inp" type="search" placeholder="Filter file or crate..."><div class="row"><label><input id="t-heat" type="checkbox" checked> Blast Heat</label><label><input id="t-scar" type="checkbox" checked> Scars</label><label><input id="t-up" type="checkbox"> Upward dz&gt;0</label><label><input id="t-bvh" type="checkbox"> LBVH</label><button id="btn-rst" type="button">Reset</button></div><div class="sl"><input id="snap" type="range" min="0" max="0" value="0"><div id="snap-lbl" class="sub"></div></div></div><div id="insp" class="hud br"></div><div class="hud bl leg"><span><i class="dot h"></i>Blast Heat</span><span><i class="dot r"></i>Upward dz&gt;0</span><span><i class="dot s"></i>Scar/Stale Halo</span></div><script id="m-data" type="application/json">{escaped_json}</script><script>{MAP_WEBGL_JS}</script></body></html>"#
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>myelum 3D map - {title}</title><style>{MAP_CSS}</style></head><body><canvas id="c"></canvas><div id="lbls" class="lbls"></div><div class="hud tl"><div class="top"><span class="hdr">myelum 3D map</span><span id="stats" class="stat-pill"></span></div><input id="q" class="inp" type="search" placeholder="Filter files or crates..."><div class="row"><button id="t-heat" class="tog on-c" type="button">Heat</button><button id="t-scar" class="tog on-g" type="button">Scars</button><button id="t-up" class="tog" type="button">Upward dz&gt;0</button><button id="t-bvh" class="tog" type="button">LBVH</button><button id="t-lbl" class="tog on-c" type="button">Labels</button><button id="btn-rst" class="tog rst" type="button">Reset</button></div><div class="sl"><input id="snap" type="range" min="0" max="0" value="0"><span id="snap-lbl" class="snap-txt"></span></div></div><div id="insp" class="hud br"></div><div class="hud bl leg"><span><i class="dot h"></i>Blast Heat</span><span><i class="dot u"></i>Upward dz&gt;0</span><span><i class="dot s"></i>Scar Halo</span><span><i class="dot y"></i>Cycle SCC</span></div><script id="m-data" type="application/json">{escaped_json}</script><script>{MAP_WEBGL_JS}</script></body></html>"#
     )
 }
 
 const MAP_CSS: &str = "\
-*{box-sizing:border-box}html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#0b0f17;color:#d9e4f2;font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}\
+*{box-sizing:border-box}html,body{margin:0;width:100%;height:100%;overflow:hidden;\
+background:radial-gradient(ellipse 70% 60% at 54% 52%,#0f1c31 0%,#080d18 58%,#050810 100%);\
+color:#dce7f5;font:12px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}\
 #c{position:fixed;inset:0;width:100%;height:100%;display:block;cursor:grab}#c:active{cursor:grabbing}\
-.hud{position:fixed;background:rgba(13,19,30,.86);border:1px solid rgba(92,132,184,.28);border-radius:8px;padding:10px 12px;backdrop-filter:blur(6px);transition:opacity .25s ease}\
-.tl{top:12px;left:12px;width:332px;max-width:calc(100vw - 24px)}.br{right:12px;bottom:12px;width:348px;max-width:calc(100vw - 24px);max-height:46vh;overflow:auto}\
-.bl{left:12px;bottom:12px;display:flex;gap:12px;align-items:center;padding:6px 10px}\
-.hdr{font-weight:700;color:#8ad4ff;margin-bottom:3px}.sub{color:#8ea3bd;font-size:11px;margin-bottom:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\
-.inp{width:100%;padding:5px 8px;margin-bottom:7px;background:#121b2b;border:1px solid #2b3f5e;border-radius:5px;color:#e4eefb;font:inherit}\
-.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:7px}.row label{display:flex;gap:4px;align-items:center;cursor:pointer;color:#c2d4ea}\
-button{margin-left:auto;padding:3px 8px;background:#18263d;border:1px solid #355078;border-radius:4px;color:#cfe4ff;font:inherit;cursor:pointer}\
-.sl input{width:100%;accent-color:#53b4ff}.ititle{font-weight:700;color:#ffe08a;margin-bottom:6px;word-break:break-all}\
-.kv{display:flex;justify-content:space-between;gap:8px;margin:2px 0}.k{color:#7f95b2}.v{color:#d9e4f2;text-align:right}.ok{color:#6de0a3}.warn{color:#f5bf56}.bad{color:#ff5b69}\
-.elist{margin-top:6px;padding-top:6px;border-top:1px solid rgba(92,132,184,.22)}.ei{font-size:11px;color:#9eb5d1;word-break:break-all;margin:2px 0}.hint{color:#8ea3bd}\
-.leg span{display:inline-flex;align-items:center;gap:5px;color:#a7bdd6;font-size:11px}.dot{width:8px;height:8px;border-radius:50%;display:inline-block}\
-.dot.h{background:#ff944d}.dot.r{background:#ff4d5a}.dot.s{background:#f5bf56}\
-@media(prefers-reduced-motion:reduce){.hud{transition:none}}";
+.lbls{position:fixed;inset:0;pointer-events:none;overflow:hidden}\
+.clbl{position:fixed;transform:translate(-50%,-50%);padding:2px 8px;border-radius:6px;\
+background:rgba(9,15,27,.82);border:1px solid rgba(114,168,226,.28);color:#cfe2f7;\
+font-size:11px;white-space:nowrap;pointer-events:auto;cursor:pointer;backdrop-filter:blur(6px);\
+transition:border-color .18s ease,color .18s ease}\
+.clbl:hover,.clbl.act{border-color:rgba(56,189,248,.85);color:#fff}\
+.hud{position:fixed;background:rgba(11,17,29,.82);border:1px solid rgba(118,162,216,.22);\
+border-radius:12px;padding:12px 14px;backdrop-filter:blur(12px);\
+box-shadow:0 12px 32px rgba(2,6,14,.55);transition:opacity .2s ease}\
+.tl{top:16px;left:16px;width:404px;max-width:calc(100vw - 32px)}\
+.br{right:16px;bottom:16px;width:364px;max-width:calc(100vw - 32px);max-height:46vh;overflow:auto}\
+.bl{left:16px;bottom:16px;display:flex;gap:14px;align-items:center;padding:8px 14px;border-radius:10px}\
+.top{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px}\
+.hdr{font-size:14px;font-weight:700;color:#f1f6fc;letter-spacing:.2px;white-space:nowrap}\
+.stat-pill{padding:3px 9px;border-radius:999px;background:rgba(28,44,68,.65);\
+border:1px solid rgba(118,162,216,.22);color:#9eb6d4;font-size:10.5px;white-space:nowrap}\
+.inp{width:100%;padding:7px 10px;margin-bottom:9px;background:rgba(15,23,38,.9);\
+border:1px solid rgba(84,116,160,.36);border-radius:8px;color:#eaf2fc;font:inherit;outline:none}\
+.inp:focus{border-color:rgba(56,189,248,.7)}\
+.row{display:flex;flex-wrap:nowrap;gap:5px;align-items:center;margin-bottom:10px}\
+.tog{padding:4px 7.5px;border-radius:999px;background:rgba(20,30,48,.75);\
+border:1px solid rgba(102,134,176,.28);color:#9db2cc;font:10.5px/1.2 inherit;white-space:nowrap;cursor:pointer;\
+transition:border-color .15s ease,color .15s ease,background .15s ease}\
+.tog:hover{border-color:rgba(148,186,232,.55);color:#e2edf8}\
+.on-c{background:rgba(14,76,104,.48);border-color:rgba(56,189,248,.78);color:#b8ebff}\
+.on-g{background:rgba(92,68,18,.45);border-color:rgba(245,191,86,.78);color:#fde6a6}\
+.on-a{background:rgba(118,54,14,.52);border-color:rgba(251,146,60,.85);color:#ffd2a6}\
+.on-t{background:rgba(14,82,76,.48);border-color:rgba(45,212,191,.8);color:#b2f7ec}\
+.rst{margin-left:auto}\
+.sl{display:flex;align-items:center;gap:10px}.sl input{flex:1;accent-color:#38bdf8;cursor:pointer}\
+.snap-txt{color:#8fa6c2;font-size:11px;max-width:128px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:right}\
+.ititle{display:flex;align-items:center;gap:7px;font-weight:700;color:#f3f7fc;margin-bottom:8px;font-size:11.5px;overflow-wrap:anywhere}\
+.kv{display:flex;justify-content:space-between;gap:10px;margin:3px 0}\
+.k{color:#7d95b3}.v{color:#dde8f6;text-align:right}.ok{color:#5eead4}.warn{color:#fbbf24}.bad{color:#fb923c}\
+.elist{margin-top:8px;padding-top:7px;border-top:1px solid rgba(118,162,216,.18)}\
+.ei{font-size:10.5px;color:#9ab2ce;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin:2px 0}.hint{color:#8ea6c2;font-size:11px}\
+.leg span{display:inline-flex;align-items:center;gap:6px;color:#b2c6de;font-size:11px;white-space:nowrap}\
+.dot{width:8px;height:8px;border-radius:50%;display:inline-block;flex-shrink:0}\
+.dot.h{background:#ff6448;box-shadow:0 0 6px #ff6448}.dot.u{background:#fb923c;box-shadow:0 0 6px #fb923c}\
+.dot.s{border:1.5px solid #fbbf24;background:rgba(251,191,36,.15);box-shadow:0 0 5px rgba(251,191,36,.6)}\
+.dot.y{border:1.5px solid #60a5fa;background:rgba(96,165,250,.28);box-shadow:0 0 5px rgba(96,165,250,.7)}\
+@media(prefers-reduced-motion:reduce){.hud,.tog,.clbl{transition:none}}";

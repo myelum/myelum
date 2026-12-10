@@ -603,4 +603,25 @@ mod tests {
             "missing super:: same-dir edge foo/bar.rs -> foo/baz.rs"
         );
     }
+
+    #[test]
+    fn workspace_crates_distribute_across_poincare_quadrants() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for name in ["alpha", "beta", "gamma", "delta"] {
+            write_file(
+                dir.path(),
+                &format!("crates/{name}/src/lib.rs"),
+                "pub fn entry() -> u32 { 1 }\n",
+            );
+        }
+        let map = build_repo_map(dir.path(), 0).expect("build map");
+        let mut quadrants = std::collections::BTreeSet::new();
+        for n in &map.layout.nodes {
+            quadrants.insert((n.x_q15 >= 0, n.y_q15 >= 0));
+        }
+        assert!(
+            quadrants.len() >= 3,
+            "workspace crates collapsed into too few Poincare quadrants: {quadrants:?}"
+        );
+    }
 }

@@ -162,16 +162,16 @@ printf '{"steps":[{"file":"src/lib.rs","diff":"+fn a() { 1 }","ci_failures":2},{
 ### Map: offline 3D Poincare `D^2` x altitude architecture map
 
 <p align="center">
-  <img src="docs/assets/myelum-map-concept.jpg" alt="Architecture concept illustration of myelum map: Poincare hyperbolic disk module layout on the base plane, stacked topological altitude layers above, cyan dependency edges, and amber upward cycle or inversion arcs" width="100%">
+  <img src="docs/assets/myelum-map-live.jpg" alt="Live offline WebGL2 render of myelum map on this repository: 291 files across 7 balanced crate clusters on a Poincare hyperbolic disk, 4 translucent altitude strata rings, curved cyan dependency edges, amber upward dz>0 inversion arcs, and frosted HUD controls" width="100%">
 </p>
 
-*Architecture concept illustration of the `myelum map` layout (not a raw WebGL screenshot): modules embed onto a Q15 Poincare disk `D^2` on the base plane and rise by Tarjan SCC topological altitude; amber arcs mark `dz > 0` upward dependency inversions.*
+*Live offline WebGL2 screenshot of `myelum map` rendered from the committed `< 60 KiB` HTML artifact: crate clusters distribute across a Q15 Poincare disk `D^2` on the base plane and rise across Tarjan SCC altitude strata; amber Bezier arcs mark `dz > 0` upward dependency inversions.*
 
 ```sh
 myelum map --root . --html docs/myelum-3d-map.html
 ```
 
-The committed v2.0.0 artifact ([docs/myelum-3d-map.html](docs/myelum-3d-map.html), `50,031` bytes) indexes `288` files, `911` edges, `18` cyclic SCCs, and `575` 32-byte `#[repr(C)]` Morton LBVH nodes into a self-contained `< 60 KiB` WebGL2 HTML file with zero external URLs, `prefers-reduced-motion` support, and zero full-screen flashing (re-running on current `HEAD` indexes `291` files, `912` edges, and `581` LBVH nodes in `~49.6 KiB`).
+The committed artifact ([docs/myelum-3d-map.html](docs/myelum-3d-map.html), `58,088` bytes) indexes `291` files, `912` edges, `18` cyclic SCCs, and `581` 32-byte `#[repr(C)]` Morton LBVH nodes into a self-contained `< 60 KiB` WebGL2 HTML file with zero external URLs, `prefers-reduced-motion` support, and zero full-screen flashing.
 
 ## Harness integration
 
@@ -307,7 +307,7 @@ Full methodology, all 8 models, and reproducible micro-benchmark scripts: [docs/
 
 - **5 Rust crates** (`myelum-core`, `myelum-memory`, `myelum-lens`, `myelum-reflex`, `myelum-cli`).
 - **`#![forbid(unsafe_code)]`** in `core`, `lens`, `reflex`, and `cli`. `myelum-memory` restricts `unsafe` to SQLite C-API deadline and WAL durability hooks in `sqlite_deadline.rs` and `sidecar_restore.rs`.
-- **Verified test coverage:** `900` workspace Rust tests (`+ 2` ignored), `97` air-gapped `--no-default-features` tests, `36` Python adapter tests (`23` Claude Code + `13` Antigravity), `10` bash adapter test scripts, and `20` Pi TypeScript tests.
+- **Verified test coverage:** `901` workspace Rust tests (`+ 2` ignored), `98` air-gapped `--no-default-features` tests, `36` Python adapter tests (`23` Claude Code + `13` Antigravity), `10` bash adapter test scripts, and `20` Pi TypeScript tests.
 - **CI quality gate:** `rustfmt`, `clippy -D warnings` (workspace and air-gapped), `cargo nextest`, air-gapped `cargo tree` zero-HTTP/TLS verification, `cargo deny`, Claude Code Python hook tests, and repository hygiene checks.
 
 The name comes from the myelin sheath, which insulates axons so nerve signals jump across nodes of Ranvier instead of leaking along the way.
