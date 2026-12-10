@@ -1,26 +1,30 @@
+<p align="center">
+  <img src="docs/assets/myelum-hero.jpg" alt="myelum optical myelin conduit carrying high-speed signals across insulated nodes of Ranvier" width="100%">
+</p>
+
 # myelum
 
-**Local memory and token-budgeted code context for AI coding agents. One Rust binary, no cloud required.**
+**Local project memory, AST context packing, safety guards, and 3D architecture maps for AI coding agents. One Rust binary, zero cloud required.**
 
-`myelum` keeps your project's invariants, decisions and session handoffs in local SQLite, and packs the code an agent needs with tree-sitter folding under a token budget you set.
-Add a `.engram/no-egress` file to a repository and `myelum` makes no network calls for it, failing closed when it cannot tell.
+`myelum` stores project invariants, decisions, and session handoffs in local SQLite, packs symbol-aware code under a hard token budget, screens diffs and edit loops offline, and renders `< 60 KiB` self-contained 3D repository maps. Add a `.engram/no-egress` sentinel to a repository and `myelum` makes zero outbound network calls for it, failing closed whenever provenance is ambiguous.
 
+[![CI](https://github.com/myelum/myelum/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/myelum/myelum/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/myelum/myelum)](https://github.com/myelum/myelum/releases/latest)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
-[![Rust](https://img.shields.io/badge/rust-1.99%2B%20(edition%202024)-orange)](Cargo.toml)
+[![Rust](https://img.shields.io/badge/rust-1.99%2B%20%28edition%202024%29-orange)](Cargo.toml)
 [![Air-gapped build](https://img.shields.io/badge/air--gapped%20build-0%20HTTP%2FTLS%20crates-brightgreen)](#zero-egress-and-air-gap-guarantee)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/myelum-overview-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/myelum-overview-light.svg">
-  <img alt="Without myelum, full caller files, CI logs and prose rules are pasted into the prompt. With myelum, Memory, Lens and optional Reflex supply a compact prompt inside a token budget. Measured on v1.3.0: 36% to 46% fewer prompt tokens and 29% to 40% lower Claude API cost." src="docs/assets/myelum-overview-light.svg" width="100%">
+  <img alt="Without myelum, full caller files, raw CI logs, unscreened diffs, and stale prose rules bloat the prompt. With myelum v2.0, Memory, Lens, Guard, Map, and optional Reflex fit invariants, packed code, CI slices, guard verdicts, and 3D maps inside one token budget. Verified results: 0.17 to 0.65 holdout J, 74.5% fault@5 root-cause recall, 36% to 46% fewer prompt tokens on v1.3.0 A/B, and 0 HTTP/TLS crates in air-gapped builds." src="docs/assets/myelum-overview-light.svg" width="100%">
 </picture>
 
 ## Quick start
 
 ### Install
 
-Prebuilt binaries for Linux x86_64, Linux ARM64 and Windows x86_64 are on [GitHub Releases](https://github.com/myelum/myelum/releases/latest).
+Prebuilt binaries for Linux x86_64, Linux ARM64, and Windows x86_64 ship on [GitHub Releases](https://github.com/myelum/myelum/releases/latest).
 
 **Linux:**
 
@@ -56,35 +60,41 @@ Expand-Archive $asset -DestinationPath "$env:LOCALAPPDATA\myelum\bin" -Force
 git clone https://github.com/myelum/myelum.git && cd myelum
 cargo install --path crates/myelum-cli --locked
 
-# Or the air-gapped build, with no HTTP or TLS crates compiled in:
+# Or the air-gapped build, with zero HTTP or TLS crates compiled in:
 cargo install --path crates/myelum-cli --locked --no-default-features
 ```
 
+**Multi-call compatibility symlinks** (`myelum` dispatches on `argv[0]` so existing `engram`, `engram-lens`, and `decide` scripts keep working under the same config and egress policy):
+
+```sh
+for name in engram engram-lens decide; do ln -sf ~/.local/bin/myelum ~/.local/bin/$name; done
+```
+
 <details>
-<summary>Or let your coding agent install it (copy this prompt)</summary>
+<summary>Or let your coding agent install and verify it (copy this prompt)</summary>
 
 ```text
 Install and verify myelum v2.0.0 on this machine and set it up for the current repository:
 1. Detect OS and CPU architecture. Download the matching v2.0.0 archive and SHA256SUMS.txt from https://github.com/myelum/myelum/releases/tag/v2.0.0, or build with `cargo install --path crates/myelum-cli --locked` if none matches. Verify the SHA-256 checksum before extracting.
-2. Install `myelum` into `~/.local/bin` and make sure it is on PATH. Create symlinks `engram`, `engram-lens` and `decide` pointing to it.
-3. Run `myelum --version` and `myelum doctor --explain-egress`, and tell me what can leave this machine.
-4. Only if no user config exists, run `myelum config init --path ~/.config/myelum/config.toml`. Never overwrite one. Do not create or trust a project-local `./myelum.toml` without showing me its sensitive keys first.
+2. Install `myelum` into `~/.local/bin` and ensure it is on PATH. Create symlinks `engram`, `engram-lens`, and `decide` pointing to `myelum`.
+3. Run `myelum --version` and `myelum doctor --explain-egress`, and report what can leave this machine.
+4. Only if no user config exists, run `myelum config init --path ~/.config/myelum/config.toml`. Never overwrite an existing config, and never trust a project-local `./myelum.toml` without showing its sensitive keys first.
 5. In this Git repository, run `myelum memory admin init` and `myelum memory admin index --all`, then `myelum --offline preflight --path <main-file> --pack --compact`, and report the result.
 ```
 
 </details>
 
-### Try it in any repo
+### First 60 seconds in any repo
 
-Replace `src/lib.rs` with one of your own files.
+Replace `src/lib.rs` with any source file in your repository.
 
 ```sh
-myelum memory admin init && myelum memory admin index --all     # register the repo, index symbols
-myelum context --path src/lib.rs --budget 4000 --line-numbers   # memory + callers + packed code
-myelum memory --read-only boot                                  # what a fresh session should know
+myelum memory admin init && myelum memory admin index --all     # register repo and build L2 symbol cache
+myelum context --path src/lib.rs --budget 4000 --line-numbers   # pinned memory + blast callers + packed code
+myelum memory --read-only boot                                  # compact session-start ledger packet
 ```
 
-Then pin a rule your agent must not break, so later `context` and `boot` calls carry it:
+Pin an architectural rule so later `boot`, `context`, and `preflight` calls carry it:
 
 ```sh
 myelum memory remember --kind invariant --pin \
@@ -92,39 +102,84 @@ myelum memory remember --kind invariant --pin \
   --text "storage must never import transport; shared helpers live in core."
 ```
 
-## What it does
+## Five pillars, one binary
 
-`myelum` is the single entry point: one binary instead of wiring up separate `engram`, `engram-lens` and `decide` tools.
-
-| Pillar | Commands | What your agent gets |
+| Pillar | Commands | Mechanism and output |
 | --- | --- | --- |
-| **Memory** | `myelum memory`, or `engram` | A SQLite ledger plus a per-worktree symbol index: pinned invariants, decisions, session handoffs, Q16 heat-diffusion blast radius (`myelum impact --blast <path>`), reverse fault localization (`--reverse --error-symbol`), and a stdio MCP server. |
-| **Lens** | `myelum lens`, `myelum pack`, `myelum ci-slice` | Offline, deterministic, no ML. Submodular foveated tree-sitter folding with Ranvier outlines, change-aware packing (`--since <rev>`), opt-in line numbers (`--line-numbers`), and CI failure log slicing. |
-| **Guard** | `myelum guard antibodies`, `myelum guard loop-check` | Offline safety-invariant diff/repo screening (zero false positives on clean HEAD) and edit doom-loop detection via alpha-renamed patch IoR and integer CBF barriers. |
-| **Map** | `myelum map --html` | Offline deterministic 3D Poincare disk x altitude repository map with Tarjan SCCs, 32-byte LBVH, and self-contained `< 60 KiB` WebGL2 HTML (zero external URLs). |
-| **Reflex** (optional) | `myelum decide`, `myelum rerank` | Fast boot-memory reranking through OpenRouter, Gemini or any OpenAI-compatible endpoint, including keyless Ollama, `llama-server` or vLLM on loopback. |
+| **Memory** | `myelum memory` (`engram`), `myelum impact` | Authoritative SQLite ledger (`engram.db`) plus disposable per-worktree symbol cache (`cache.db`). Provides pinned invariants, decisions, session handoffs, 8-step Q16 heat-diffusion blast radius (`myelum impact --blast <path>`), reverse root-cause ranking (`myelum impact --reverse --error-symbol <SYM> <PATH>...`), and a stdio MCP server. |
+| **Lens** | `myelum lens`, `myelum pack`, `myelum ci-slice`, `myelum read` | Offline deterministic AST context packer (no ML, no network). Scores callers by cross-references and module proximity, reserves proportional caller budget, falls back to compact Ranvier outlines, supports `--since <rev>` and `--line-numbers`, and reduces raw CI logs into `ir.v1` JSON (`ci-slice`). |
+| **Guard** | `myelum guard antibodies`, `myelum guard loop-check` | Offline safety-invariant diff and repo scanner (`0` false positives on clean `HEAD`) plus edit doom-loop detector using alpha-renamed 3-shingle Jaccard IoR, flip-flop detection, and 3-step integer CBF barriers. |
+| **Map** | `myelum map --html <out.html>` | Offline 3D Poincare disk `D^2` x topological altitude repository map with iterative Tarjan SCCs, `dz > 0` inversion detection, 32-byte `#[repr(C)]` Morton LBVH, and self-contained `< 60 KiB` zero-URL WebGL2 HTML. |
+| **Reflex** (optional) | `myelum decide`, `myelum rerank`, `myelum preflight` | Optional boot-memory reranking through OpenRouter, Gemini, or any OpenAI-compatible endpoint, including keyless Ollama, `llama-server`, or vLLM on loopback. Compiled out completely with `--no-default-features`. |
 
-Targets stay full when the budget allows. If it is too tight, `pack` folds or clips them and says so.
+### Memory and Lens in practice
+
+Targets stay full when the token budget fits; under tight budgets, `pack` folds lower-priority callers to signatures or Ranvier outlines and reports truncation explicitly.
 
 ```sh
-# Keep what the last commit changed; unrelated functions fold to one line
+# Keep functions touched since HEAD~1 full; fold unrelated items to one line
 myelum pack --target src/lib.rs --caller src/main.rs --since HEAD~1 --budget-tokens 2500
 
-# Turn a long test log into a short structured failure report
+# Rank candidate root-cause files from a failing symbol and candidate paths
+myelum impact --reverse --error-symbol resolve_egress crates/myelum-cli/src/doctor.rs
+
+# Combine offline boot memory, blast radius, and AST-packed context in one JSON call
+myelum --offline preflight --path src/lib.rs --pack --compact
+
+# Collapse a verbose compiler or test log into structured ir.v1 failure JSON
 cargo test 2>&1 | myelum ci-slice --format ir
 ```
 
-Existing `engram`, `engram-lens` and `decide` scripts keep working, because `myelum` dispatches on `argv[0]`:
+### Guard: offline safety antibodies and doom-loop barrier
+
+`myelum guard antibodies` runs a Rust lexical state machine (`#[cfg(test)]` aware, rejecting `cfg(any(test, ...))`), tracks `@@` hunk line counts against spoofed `+++` diff headers, detects renamed Cargo dependency firewall bypasses (`package = "reqwest"`), and walks repositories with canonical-directory + `(dev, ino)` TOCTOU checks.
 
 ```sh
-for name in engram engram-lens decide; do ln -sf ~/.local/bin/myelum ~/.local/bin/$name; done
+# Screen the full repository read-only (0 hits, incomplete=false on clean myelum HEAD)
+myelum guard antibodies --root . --json
+
+# Screen a unified diff from stdin before commit or edit
+git diff --cached | myelum guard antibodies --stdin --json
 ```
 
-## Use with Claude Code, Codex, Cursor and Pi
+Live output when a diff introduces an `unsafe` block into a `#![forbid(unsafe_code)]` crate:
 
-Register the repository first (`myelum memory admin init`). In an unregistered directory the hooks stay silent and the MCP server lists no tools.
+```json
+{"data":{"blocked":true,"hits":[{"detail":"unsafe block/item introduced in safe Rust module","line":2,"path":"crates/myelum-core/src/lib.rs","rule":"forbid_unsafe"}],"incomplete":false},"ok":true,"v":1}
+```
 
-**Claude Code, native hooks.** Merge into `~/.claude/settings.json`:
+`myelum guard loop-check` reads a JSON edit/check trajectory on stdin and flags exact repeats, alpha-renamed retries, inverse flip-flops, or 3-step stalled `ci_failures` barriers:
+
+```sh
+printf '{"steps":[{"file":"src/lib.rs","diff":"+fn a() { 1 }","ci_failures":2},{"file":"src/lib.rs","diff":"+fn a() { 1 }","ci_failures":2}]}\n' \
+  | myelum guard loop-check --stdin --json
+```
+
+```json
+{"data":{"blocked":true,"reason":"exact patch repeat matching step 1 (raw_ior_q16=65536) with ci_failures=Some(2)","signals":{"alpha_repeat":false,"cbf_barrier_tripped":false,"error_stuck":false,"exact_repeat":true,"flip_flop":false,"max_alpha_ior_q16":65536},"verdict":"block"},"ok":true,"v":1}
+```
+
+### Map: offline 3D Poincare `D^2` x altitude architecture map
+
+<p align="center">
+  <img src="docs/assets/myelum-map-concept.jpg" alt="Architecture concept illustration of myelum map: Poincare hyperbolic disk module layout on the base plane, stacked topological altitude layers above, cyan dependency edges, and amber upward cycle or inversion arcs" width="100%">
+</p>
+
+*Architecture concept illustration of the `myelum map` layout (not a raw WebGL screenshot): modules embed onto a Q15 Poincare disk `D^2` on the base plane and rise by Tarjan SCC topological altitude; amber arcs mark `dz > 0` upward dependency inversions.*
+
+```sh
+myelum map --root . --html docs/myelum-3d-map.html
+```
+
+The committed v2.0.0 artifact ([docs/myelum-3d-map.html](docs/myelum-3d-map.html), `50,031` bytes) indexes `288` files, `911` edges, `18` cyclic SCCs, and `575` 32-byte `#[repr(C)]` Morton LBVH nodes into a self-contained `< 60 KiB` WebGL2 HTML file with zero external URLs, `prefers-reduced-motion` support, and zero full-screen flashing (re-running on current `HEAD` indexes `291` files, `912` edges, and `581` LBVH nodes in `~49.6 KiB`).
+
+## Harness integration
+
+Register each repository once (`myelum memory admin init`). In an unregistered directory, memory hooks exit silently and the MCP server exposes no tools.
+
+### Claude Code
+
+**Native in-process hooks.** Merge into `~/.claude/settings.json`:
 
 ```json
 {
@@ -142,36 +197,53 @@ Register the repository first (`myelum memory admin init`). In an unregistered d
 }
 ```
 
-`hook preflight` adds pinned and recent memories at session start. `hook match` adds the notes about a file when the agent reads or edits it. Remove `--offline` only if you want Reflex to rerank the memories through your provider.
+`hook preflight` injects pinned and hot ledger entries at session start; `hook match` attaches file-scoped memories when the agent reads or edits a path. Drop `--offline` only if you want Reflex reranking.
 
-**MCP server** (it cannot change the ledger unless you add `--allow-write`):
+**Portable ELR `SessionStart` adapter (`10,000` UTF-16 cap).** [adapters/claude-code/engram-elr-context.py](adapters/claude-code/engram-elr-context.py) adds optional `decide rerank-engram` pruning with fail-closed local fallback and caps the emitted `additionalContext` at `<= 9,600` UTF-16 units so Claude Code never truncates it to a 2,000-character preview. Larger boot packets trim entry by entry (preserving pinned invariants, focus, handoff summary, and valid JSON with `truncated: true`).
+
+### Antigravity
+
+Symlink the shipped plugin directory (do not copy it; hooks resolve shared scripts in `adapters/lib`):
+
+```sh
+ln -s /path/to/myelum/adapters/antigravity ~/.gemini/config/plugins/engram
+agy plugin enable engram
+```
+
+The plugin registers two top-level hook groups in [adapters/antigravity/hooks.json](adapters/antigravity/hooks.json):
+
+- **Memory hooks (`engram`)**: queues edited/viewed files on `PostToolUse`, injects file notes on `PreInvocation`, and writes a checkpoint on `Stop`.
+- **Live safety guard (`myelum-guard`)**: stdlib Python (`hooks/guard.py`), zero egress, fails open on errors.
+  - `PreToolUse` runs `myelum guard antibodies --stdin --json` on edit/write diffs and staged diffs before `git commit`. In default `auto` mode, universal security rules and strict workspaces (`.engram/guard-strict` or `engram`/`myelum` Cargo repos) return `deny`; non-strict Rust rules return `ask`; clean calls emit empty stdout so harness permissions remain untouched.
+  - `PostToolUse` records a bounded per-session trajectory in `$PLUGIN_DATA/guard-loop/` (`0700`/`0600`), and `PreInvocation` runs `myelum guard loop-check --stdin --json` to inject a debounced warning on repeats, flip-flops, or stuck CI failures.
+  - Override with `MYELUM_GUARD=off` or `MYELUM_GUARD_MODE=auto|deny|ask|warn`.
+
+### MCP server and other harnesses
+
+MCP servers run read-only by default (pass `--allow-write` to allow ledger writes):
 
 ```sh
 claude mcp add --scope user myelum -- myelum memory mcp --allow-cache-refresh
 codex mcp add myelum -- myelum memory mcp --allow-cache-refresh
 pi mcp add myelum -- myelum memory mcp --allow-cache-refresh
+grok mcp add engram -- engram admin mcp --allow-cache-refresh
 ```
 
-- **Codex:** the CLI and the MCP server are all it needs.
-- **Pi:** extensions for boot context and file notes are in [adapters/pi](adapters/pi).
-- **Cursor:** there is no dedicated adapter. Point `.cursor/mcp.json` at the same server command, and add `--root <repo>` if it lists no tools. The project's tests do not cover this path.
-- **Antigravity and Grok Build:** plugin and hook files ship in [adapters](adapters).
+- **Codex:** CLI + MCP cover full workflow; no hook adapter needed.
+- **Pi:** symlink `engram-context.ts` and `engram-match.ts` from [adapters/pi](adapters/pi) into `~/.pi/agent/extensions/`.
+- **Grok Build:** Terminal UI and Agents Window hook configs ship in [adapters/grok-build](adapters/grok-build).
+- **Cursor:** no dedicated adapter exists and CI does not test Cursor. Point `.cursor/mcp.json` at `myelum memory mcp --allow-cache-refresh` (add `--root <repo>` if no tools appear).
 
-The script adapters (Pi, Antigravity, Grok Build) call `engram`, so create the symlinks above first.
-
-Full setup: [adapters/README.md](adapters/README.md) and the [user guide](docs/USER-GUIDE.md#4-agent-harness-integration).
+Script adapters call `engram`, so create the compatibility symlinks first. Full details: [adapters/README.md](adapters/README.md) and [docs/USER-GUIDE.md](docs/USER-GUIDE.md#4-agent-harness-integration).
 
 ## Zero-egress and air-gap guarantee
 
-**Without an API key, or with `--offline`, `MYELUM_OFFLINE=1`, `DECIDE_OFFLINE=1` or a `.engram/no-egress` file, zero bytes leave your machine through `myelum`.** Your coding agent still talks to its own model provider; this guarantee covers `myelum`.
+**Without an API key, or with `--offline`, `MYELUM_OFFLINE=1`, `DECIDE_OFFLINE=1`, or a `.engram/no-egress` file, zero bytes leave your machine through `myelum`.** Your coding agent still communicates with its own model provider; this boundary governs `myelum`.
 
-Know this:
+Operational boundary details:
 
-- **A key already in your environment counts.** Reflex is enabled by default. When a provider key is available and nothing says offline, `preflight`, `hook preflight` and `rerank` call that provider. Memory, `context`, `pack`, `ci-slice` and `read` never do. To switch Reflex off, pass `--no-reflex`, set `MYELUM_NO_REFLEX=1` or set `[reflex] enabled = false`.
-
-Stronger guarantees when you need them:
-
-- **Compile it out.** `--no-default-features` drops `myelum-reflex` and every HTTP and TLS crate. CI fails if `cargo tree` finds `ureq`, `rustls`, `webpki`, `reqwest` or `hyper`:
+- **Ambient keys activate Reflex by default.** When a provider API key is present in your environment and no offline control is set, `preflight`, `hook preflight`, and `rerank` call the configured Reflex provider. `memory`, `context`, `pack`, `ci-slice`, `read`, `guard`, and `map` never open a socket. Disable Reflex globally with `--no-reflex`, `MYELUM_NO_REFLEX=1`, or `[reflex] enabled = false`.
+- **Compile-time air-gap.** Building with `--no-default-features` excludes `myelum-reflex` and every HTTP/TLS crate. CI fails if `cargo tree` finds `ureq`, `rustls`, `webpki`, `reqwest`, or `hyper`:
 
   ```sh
   TREE="$(cargo tree -p myelum-cli --no-default-features --locked)" &&
@@ -179,15 +251,31 @@ Stronger guarantees when you need them:
     echo "OK: zero HTTP/TLS crates"
   ```
 
-- **Fail closed.** The offline switches and the sentinel are checked before keys are read, DNS is resolved or a socket is opened.
-- **Trust pinning.** A cloned repository's `myelum.toml` cannot redirect your endpoint or key until you review it and run `myelum trust`, which pins its SHA-256.
-- **See for yourself.** `myelum doctor --explain-egress` prints the resolved provider, endpoint, config sources, trust state and sentinel walk.
+- **Fail closed.** Offline flags and `.engram/no-egress` ancestor walks execute before keys are read, DNS is queried, or sockets open.
+- **Trust pinning.** A cloned repository's `myelum.toml` cannot redirect endpoints or API key env vars until you inspect it and run `myelum trust`, which pins its SHA-256 hash.
+- **Audit live state.** `myelum doctor --explain-egress` prints resolved provider, endpoint, proxy policy, trust state, and every step of the sentinel walk.
 
 ## Measured benchmarks
 
-**36% to 46% fewer prompt tokens across 8 tested models** in an isolated A/B, with identical system rules in both arms (0% system-prompt confound). Claude API cost fell **29% to 40%**, with equal quality scores on Sonnet and Opus (39.15/40 in both arms).
+### v2.0.0 offline replay oracle (v1.3.1 -> v2.0.0)
 
-As for myelum's own overhead, memory, Lens, `hook match` and `--offline hook preflight` run locally with zero cloud calls ($0.00 API cost), while optional Reflex reranking with your own key typically processes about 3K tokens per call (under $0.001 on small routing models).
+Evaluated head-to-head on the frozen 90-commit offline replay oracle (62 train / 28 holdout commits from `myelum`, `ORACLE.sha256` 11/11 OK, `CANARY_PASS`, `0` false positives, `0` budget violations):
+
+| Metric | v1.3.1 (Holdout) | v2.0.0 (Holdout) | Delta |
+| --- | ---: | ---: | ---: |
+| Composite `J` | 0.1704 | 0.6522 | +0.4818 |
+| `impact_recall_at_10` | 0.2834 | 0.5095 | +0.2261 |
+| `fault_recall_at_5` | 0.1496 | 0.7446 | +0.5950 |
+| `pack_density_4k` (`fixed_4k`) | 0.2218 (0.3725) | 0.5516 (0.8080) | +0.3298 (+0.4355) |
+| `antibody_catch` (FP) | 0.0000 (0/0) | 0.7500 (0/0) | +0.7500 |
+| `doom_catch` (FP) | 0.0000 (0) | 1.0000 (0) | +1.0000 |
+| Linux x86_64 release binary | 39.65 MB | 34.96 MB | -4.70 MB (-11.8%) |
+
+Net workspace code also shrank by `54k` lines in v2.0.0. Warm CLI `p95` latency stays `<= 21 ms` on the train replay split (`guard` 10.15 ms, `impact` 19.51 ms, `pack` 20.78 ms); on holdout, `impact` (20.22 ms) and `pack` (19.67 ms) stay `<= 21 ms`, while `guard` p95 reaches `74.51 ms` because full-repo `--root` scans enter the smaller split's top 5%. In an ad-hoc v2.0.0 host measurement on Linux x86_64 (20 runs on this repository), `myelum context --budget 4000` measured **7.15 ms median** (`7.73 ms` p95).
+
+### v1.3.0 isolated 8-model coding A/B
+
+Across 8 tested models with identical system rules in both arms (`0.0%` system-prompt confound) and 100% offline preprocessing (`$0.00` myelum API cost), prompt tokens dropped **36% to 46%**. Claude API cost fell **29% to 40%** with identical `39.15/40` quality scores on Sonnet and Opus:
 
 | Claude model (medium) | Score, raw -> myelum (/40) | Prompt tokens | API cost | Wall time |
 | --- | --- | ---: | ---: | --- |
@@ -195,42 +283,45 @@ As for myelum's own overhead, memory, Lens, `hook match` and `--offline hook pre
 | Opus 5.5 | 39.15 -> 39.15 | -45.80% | -35.85% | 49.3s -> 80.7s |
 | Haiku 5.5 | 39.15 -> 38.35 | -44.79% | -29.11% | 62.8s -> 81.0s |
 
-The trade-offs, up front:
+### Offline CLI latency (Linux x86_64 release build, median of 20 runs)
 
-- This is v1.3.0 on four single-turn, zero-tool coding tasks. It is not a full agent session.
-- Wall time went **up** on 7 of the 8 models. Quality was the same on 3, higher on 2 and lower on 3 (by 0.80 to 1.58 points of 40).
-- One cause: packed blocks had range headers but no per-line numbers, so on the line-exact audit task the Claude models spent roughly twice the completion and thinking tokens counting lines. v1.3.1 adds opt-in `--line-numbers` to address that directly. The A/B has not been re-run with it.
+| Command | Median | Build |
+| --- | ---: | --- |
+| `myelum hook match` | 0.78 ms | v1.3.0 |
+| `myelum memory --read-only boot` | 2.79-3.66 ms | v1.3.0 |
+| `myelum hook preflight` | 3.60 ms | v1.3.0 |
+| `myelum context --budget 4000` | 7.15 ms | v2.0.0 (live host) |
+| `myelum preflight --offline --path <file> --pack` | 8.68 ms | v1.3.0 |
 
-Offline CLI latency (v1.3.0, Linux x86_64 release build, median of 20 runs):
+### Honest caveats
 
-| Command | Median |
-| --- | ---: |
-| `myelum hook match` | 0.78 ms |
-| `myelum memory --read-only boot` | 2.8-3.7 ms |
-| `myelum hook preflight` | 3.6 ms |
-| `myelum context` | 8.4 ms |
-| `myelum preflight --offline --pack` | 8.7 ms |
-| All preprocessing for the four A/B tasks | 31.9 ms total |
+- **Single-repo replay oracle.** The v2.0.0 replay metrics measure `myelum`'s own 90-commit history (`N=28` holdout). Independent unseen-repository benchmarks have not been published yet.
+- **Single-turn A/B scope.** The 8-model A/B evaluated v1.3.0 on four single-turn, zero-tool tasks, not multi-turn coding sessions.
+- **v1.3.0 wall-time regression.** Wall time increased on 7 of 8 models in the v1.3.0 A/B, and quality dipped on 3 models (`0.80` to `1.58` points of `40`). On the line-exact audit task, packed blocks lacked per-line numbers, so Claude models spent roughly 2x completion and thinking tokens counting lines. Opt-in `--line-numbers` shipped in v1.3.1+ to close that gap; the 8-model A/B has not yet been re-run on v2.0.0.
 
-Methodology, all 8 models, caveats and the script to reproduce the latencies: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+Full methodology, all 8 models, and reproducible micro-benchmark scripts: [docs/BENCHMARKS.md](docs/BENCHMARKS.md) and [release-notes/2.0.0.md](release-notes/2.0.0.md).
 
 ## How it was built
 
-`myelum` is mainly AI-built. Its author steered it using AI coding harnesses, primarily **Antigravity**, alongside **Codex** and **Claude**, with cross-model adversarial reviews and automated verification:
+`myelum` is predominantly AI-built. `trykA123` directed architecture, invariants, constraints, and reviews using **Antigravity**, alongside **Claude**, **Codex**, and **Gemini** for implementation and independent read-only adversarial audits:
 
-- 900 workspace Rust tests (+ 97 air-gapped `--no-default-features` tests) and 13 Python adapter tests.
-- `#![forbid(unsafe_code)]` in `core`, `lens`, `reflex` and `cli`. `myelum-memory` is the exception: it uses `unsafe` for a few SQLite C-API durability controls and deadlines.
-- A CI gate with rustfmt, clippy with warnings denied, `cargo deny` and the air-gap dependency check.
+- **5 Rust crates** (`myelum-core`, `myelum-memory`, `myelum-lens`, `myelum-reflex`, `myelum-cli`).
+- **`#![forbid(unsafe_code)]`** in `core`, `lens`, `reflex`, and `cli`. `myelum-memory` restricts `unsafe` to SQLite C-API deadline and WAL durability hooks in `sqlite_deadline.rs` and `sidecar_restore.rs`.
+- **Verified test coverage:** `900` workspace Rust tests (`+ 2` ignored), `97` air-gapped `--no-default-features` tests, `36` Python adapter tests (`23` Claude Code + `13` Antigravity), `10` bash adapter test scripts, and `20` Pi TypeScript tests.
+- **CI quality gate:** `rustfmt`, `clippy -D warnings` (workspace and air-gapped), `cargo nextest`, air-gapped `cargo tree` zero-HTTP/TLS verification, `cargo deny`, Claude Code Python hook tests, and repository hygiene checks.
 
-The name comes from the myelin sheath, which lets nerve signals jump to their destination instead of leaking along the way.
+The name comes from the myelin sheath, which insulates axons so nerve signals jump across nodes of Ranvier instead of leaking along the way.
 
 ## Documentation
 
 - [User guide](docs/USER-GUIDE.md): installation, configuration, workflows, harness integration, troubleshooting.
 - [Architecture](docs/ARCHITECTURE.md): crate firewall, storage invariants, packing, egress boundary.
-- [Benchmarks](docs/BENCHMARKS.md): latency and A/B results with their caveats.
-- [Contributing](CONTRIBUTING.md): setup, quality gate, crate boundaries, pull requests.
-- [Security](SECURITY.md): how to report a vulnerability, and what is protected.
+- [Benchmarks](docs/BENCHMARKS.md): latency baselines, 8-model A/B results, caveats, reproduction steps.
+- [Release notes (v2.0.0)](release-notes/2.0.0.md): v2.0.0 changelog, replay oracle summary, breaking changes.
+- [Harness adapters](adapters/README.md): Claude Code, Antigravity, Pi, Grok Build, and MCP setup.
+- [3D repository map](docs/myelum-3d-map.html): self-contained offline WebGL2 architecture map of `myelum`.
+- [Contributing](CONTRIBUTING.md): local setup, quality gate, crate boundaries, pull requests.
+- [Security](SECURITY.md): vulnerability reporting and security boundaries.
 
 ## License
 
