@@ -8,5 +8,22 @@
     ],
     "PreInvocation": [{ "type": "command", "command": "./hooks/pre_invocation.sh", "timeout": 8 }],
     "Stop": [{ "type": "command", "command": "./hooks/stop.sh", "timeout": 10 }]
+  },
+  "myelum-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content|run_command",
+        "hooks": [{ "type": "command", "command": "python3 ./hooks/guard.py pre-tool", "timeout": 5 }]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content|run_command",
+        "hooks": [{ "type": "command", "command": "python3 ./hooks/guard.py post-tool", "timeout": 5 }]
+      }
+    ],
+    "PreInvocation": [
+      { "type": "command", "command": "python3 ./hooks/guard.py pre-invocation", "timeout": 5 }
+    ]
   }
 }
