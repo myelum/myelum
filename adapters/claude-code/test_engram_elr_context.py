@@ -661,6 +661,68 @@ class ContextLimitTest(unittest.TestCase):
         tiny_note, tiny_packet = self.mod.fit_boot_packet(raw_boot, 100, "/tmp/repo")
         self.assertIn("Packet trimmed to fit the hook limit", tiny_note)
         self.assertEqual(tiny_packet, "")
+        self.assertLessEqual(_utf16_units(tiny_note), 100)
+
+    def test_emoji_omitted_pin_ids_stay_within_max_context_units(self) -> None:
+        emoji_id = "\U0001f525" * 32
+        pins = [
+            {"id": f"{emoji_id}-{i}", "kind": "invariant", "text": "x" * 1_500, "heat": 900, "pinned": True}
+            for i in range(14)
+        ]
+        filler = [_limit_row("DEC", i, "decision", size=40) for i in range(40)]
+
+        context = self._run(_limit_boot(pins + filler))
+
+        self.assertLessEqual(_utf16_units(context), self.mod.MAX_CONTEXT_UNITS)
+        self.assertIn("Omitted pinned or invariant:", context)
+        self.assertTrue(self._packet(context)["data"]["hot"])
+
+    def test_tiny_room_and_long_cwd_stay_within_bounds(self) -> None:
+        raw_boot, _ = _large_ledger()
+        for room in (-10, 0, 1, 20, 100):
+            note, pkt = self.mod.fit_boot_packet(raw_boot, room, "/tmp/repo")
+            total = _utf16_units(note) + (1 if note and pkt else 0) + _utf16_units(pkt)
+            self.assertLessEqual(total, max(0, room), f"overshot room={room}: {total}")
+
+        long_cwd = "/" + "/".join(["d" * 200] * 15)  # 3,015 chars
+        with (
+            mock.patch.dict(os.environ, {"DECIDE_OFFLINE": "1"}, clear=True),
+            mock.patch.object(self.mod.pathlib.Path, "is_dir", return_value=True),
+            mock.patch.object(self.mod, "git_dirty_context", return_value=([], 0)),
+            mock.patch.object(self.mod, "_run_engram_boot", return_value=(0, raw_boot)),
+        ):
+            out = self.mod.build_claude_hook_output(
+                {"cwd": long_cwd}, engram_bin="/usr/bin/engram", decide_bin=None,
+            )
+        context = out["hookSpecificOutput"]["additionalContext"]
+        self.assertLessEqual(_utf16_units(context), self.mod.MAX_CONTEXT_UNITS)
+
+    def test_fit_boot_packet_handles_non_list_hot_and_ready_and_non_dict_data(self) -> None:
+        for bad_hot, bad_ready in ((123, 456), ("not-a-list", {"k": "v"}), (True, None)):
+            raw = json.dumps(
+                {
+                    "v": 1,
+                    "ok": True,
+                    "data": {
+                        "hot": bad_hot,
+                        "ready": bad_ready,
+                        "latestHandoff": {"id": "1", "at": "2026-01-01T00:00:00Z", "summary": "s" * 12_000},
+                    },
+                    "truncated": False,
+                },
+                separators=(",", ":"),
+            )
+            note, pkt = self.mod.fit_boot_packet(raw, 4_000, "/tmp/repo")
+            total = _utf16_units(note) + (1 if note and pkt else 0) + _utf16_units(pkt)
+            self.assertLessEqual(total, 4_000)
+            parsed = json.loads(pkt)
+            self.assertEqual(parsed["data"]["hot"], [])
+            self.assertEqual(parsed["data"]["ready"], [])
+
+        non_dict_data = json.dumps({"v": 1, "ok": True, "data": ["x" * 5_000]}, separators=(",", ":"))
+        note, pkt = self.mod.fit_boot_packet(non_dict_data, 500, "/tmp/repo")
+        self.assertEqual(pkt, "")
+        self.assertLessEqual(_utf16_units(note), 500)
 
 
 if __name__ == "__main__":

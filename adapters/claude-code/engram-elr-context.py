@@ -334,6 +334,20 @@ def utf16_len(text: str) -> int:
     return len(text.encode("utf-16-le", errors="surrogatepass")) // 2
 
 
+def _clip_utf16(text: str, max_units: int) -> str:
+    """Return the longest prefix of `text` fitting within `max_units` UTF-16 code units."""
+    if max_units <= 0:
+        return ""
+    if utf16_len(text) <= max_units:
+        return text
+    units = 0
+    for idx, ch in enumerate(text[:max_units]):
+        units += 2 if ord(ch) > 0xFFFF else 1
+        if units > max_units:
+            return text[:idx]
+    return text[:max_units]
+
+
 def _compact_json(value: Any) -> str:
     return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
 
@@ -371,37 +385,21 @@ def _trim_note(root: str, shown: int, total: int, missing_ids: list[str]) -> str
         f"invariant first. Run `engram --root {root} --read-only boot` to read what was left out."
     )
     if missing_ids:
-        names = ", ".join(item[:MAX_NAMED_ID_CHARS] for item in missing_ids[:MAX_NAMED_OMISSIONS])
+        names = ", ".join(_clip_utf16(item, MAX_NAMED_ID_CHARS) for item in missing_ids[:MAX_NAMED_OMISSIONS])
         extra = len(missing_ids) - MAX_NAMED_OMISSIONS
         note += f" Omitted pinned or invariant: {names}{f' (+{extra} more)' if extra > 0 else ''}."
     return note
 
 
-def fit_boot_packet(packet_text: str, room: int, root: str) -> tuple[str, str]:
-    """Return `(note, packet)` that together take at most `room` UTF-16 units.
-
-    A packet that fits is returned untouched. Otherwise entries are admitted whole in order of
-    importance: pinned memories, invariants, focus, ready stories, the latest handoff (shortened),
-    then the other memories as engram ranked them. The result stays a valid engram envelope.
-    """
-    if utf16_len(packet_text) <= room:
-        return "", packet_text
-    packet = json.loads(packet_text)
-    compact = _compact_json(packet)
-    if utf16_len(compact) <= room:
-        return "", compact
-
-    data = packet["data"]
-    hot = [row for row in data.get("hot") or [] if isinstance(row, dict)]
-    pinned = [row for row in hot if row.get("pinned") is True]
-    invariants = [row for row in hot if row.get("pinned") is not True and row.get("kind") == "invariant"]
-    others = [row for row in hot if row.get("pinned") is not True and row.get("kind") != "invariant"]
-
-    kept = {key: value for key, value in data.items() if key not in ("focus", "latestHandoff")}
-    kept["hot"], kept["ready"] = [], []
-    trimmed = {**packet, "data": kept, "truncated": True}
-    longest_note = _trim_note(root, len(hot), len(hot), ["x" * MAX_NAMED_ID_CHARS] * len(pinned + invariants))
-    packet_room = room - utf16_len(longest_note) - 1
+def _pack_trimmed_data(
+    trimmed: dict[str, Any], data: dict[str, Any], hot: list[dict[str, Any]], packet_room: int,
+) -> tuple[bool, list[str]]:
+    """Admit entries whole by priority within `packet_room`; return `(fits, omitted_priority_ids)`."""
+    kept = trimmed["data"]
+    priority = [r for r in hot if r.get("pinned") is True] + [
+        r for r in hot if r.get("pinned") is not True and r.get("kind") == "invariant"
+    ]
+    others = [r for r in hot if r.get("pinned") is not True and r.get("kind") != "invariant"]
 
     def fits() -> bool:
         return utf16_len(_compact_json(trimmed)) <= packet_room
@@ -413,26 +411,56 @@ def fit_boot_packet(packet_text: str, room: int, root: str) -> tuple[str, str]:
 
     def put(key: str, value: Any) -> bool:
         kept[key] = value
-        if fits():
-            return True
-        del kept[key]
-        return False
+        if not fits():
+            del kept[key]
+            return False
+        return True
 
-    for row in pinned + invariants:
+    for row in priority:
         append("hot", row)
     if "focus" in data:
         put("focus", data["focus"])
-    for story in data.get("ready") or []:
+    for story in data["ready"] if isinstance(data.get("ready"), list) else ():
         append("ready", story)
     handoff = data.get("latestHandoff")
     if isinstance(handoff, dict) and not put("latestHandoff", _clip_handoff(handoff)):
         put("latestHandoff", {key: handoff[key] for key in ("id", "at") if key in handoff})
     for row in others:
         append("hot", row)
+    return fits(), [str(row.get("id")) for row in priority if row not in kept["hot"]]
 
-    missing = [str(row.get("id")) for row in pinned + invariants if row not in kept["hot"]]
+
+def fit_boot_packet(packet_text: str, room: int, root: str) -> tuple[str, str]:
+    """Return `(note, packet)` taking at most `max(0, room)` UTF-16 units combined.
+
+    A fitting packet is returned untouched; otherwise entries are admitted whole by priority
+    (pinned, invariants, focus, ready stories, shortened handoff, other hot) as valid JSON.
+    """
+    if room <= 0:
+        return "", ""
+    if utf16_len(packet_text) <= room:
+        return "", packet_text
+    packet = json.loads(packet_text)
+    compact = _compact_json(packet)
+    if utf16_len(compact) <= room:
+        return "", compact
+
+    data = packet.get("data") if isinstance(packet, dict) else None
+    if not isinstance(data, dict):
+        return _clip_utf16(_trim_note(root, 0, 0, []), room), ""
+    hot = [row for row in data["hot"] if isinstance(row, dict)] if isinstance(data.get("hot"), list) else []
+    priority_count = sum(1 for row in hot if row.get("pinned") is True or row.get("kind") == "invariant")
+    kept = {key: value for key, value in data.items() if key not in ("focus", "latestHandoff")}
+    kept["hot"], kept["ready"] = [], []
+    trimmed = {**packet, "data": kept, "truncated": True}
+    longest_note = _trim_note(root, len(hot), len(hot), ["x" * MAX_NAMED_ID_CHARS] * priority_count)
+
+    packet_fits, missing = _pack_trimmed_data(trimmed, data, hot, room - utf16_len(longest_note) - 1)
     note = _trim_note(root, len(kept["hot"]), len(hot), missing)
-    return note, _compact_json(trimmed) if fits() else ""
+    packet_out = _compact_json(trimmed) if packet_fits else ""
+    if not packet_out or utf16_len(note) + 1 + utf16_len(packet_out) > room:
+        return _clip_utf16(note, room), ""
+    return note, packet_out
 
 
 def export_claude_session_env(payload: dict[str, Any]) -> None:
@@ -537,7 +565,8 @@ def build_claude_hook_output(
         f"{warning_line}{VERIFICATION_RULE}\n"
     )
     trim_note, packet_text = fit_boot_packet(pruned_boot, MAX_CONTEXT_UNITS - utf16_len(header), cwd)
-    context_text = header + (f"{trim_note}\n" if trim_note else "") + packet_text
+    sep = "\n" if trim_note and packet_text else ""
+    context_text = _clip_utf16(header + trim_note + sep + packet_text, MAX_CONTEXT_UNITS)
     return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": context_text}}
 
 
