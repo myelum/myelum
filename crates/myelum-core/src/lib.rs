@@ -3,6 +3,8 @@
 //!
 //! Zero SQL, zero HTTP, zero `unsafe`.
 
+pub mod cfg_platform;
+mod cfg_platform_scan;
 pub mod config;
 mod config_load;
 mod config_toml;
@@ -15,6 +17,11 @@ pub mod sha256;
 pub mod trust;
 mod trust_json;
 
+pub use cfg_platform::{
+    CfgActivity, HostTarget, PlatformSpan, detect_platform_ffi_import, eval_cfg_expr,
+    find_submodule_cfg_in_parent, infer_path_platform, is_platform_active,
+    scan_rust_platform_spans,
+};
 pub use config::{
     DEFAULT_BUDGET_TOKENS, DEFAULT_PREFLIGHT_TIMEOUT_MS, DENIED_API_KEY_ENVS, LoadedConfig,
     MyelumConfig, ParsedHttpUrl, ProjectTrustReport, ReflexConfig, find_project_config_for_anchor,

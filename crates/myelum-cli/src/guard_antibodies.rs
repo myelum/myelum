@@ -249,7 +249,7 @@ fn same_file_identity(a: &fs::Metadata, b: &fs::Metadata) -> bool {
     }
 }
 
-fn parse_unified_diff(diff: &str) -> Vec<ScanUnit> {
+pub(crate) fn parse_unified_diff(diff: &str) -> Vec<ScanUnit> {
     let mut units: Vec<ScanUnit> = Vec::new();
     let mut cur_path: Option<String> = None;
     let mut cur_lines: Vec<ScanLine> = Vec::new();

@@ -156,7 +156,7 @@ fn cargo_deny_gate() -> ImpactGate {
 }
 
 fn is_windows_platform_path(lower: &str) -> bool {
-    if lower.ends_with(".ps1") || lower.ends_with(".bat") || lower.ends_with(".cmd") {
+    if myelum_core::cfg_platform::infer_path_platform(lower) == Some("windows") {
         return true;
     }
     lower.contains("windows")
@@ -169,7 +169,7 @@ fn is_windows_platform_path(lower: &str) -> bool {
         || lower.contains("os_compat")
         || lower
             .split('/')
-            .any(|seg| seg == "platform" || seg == "wsl")
+            .any(|seg| seg == "win" || seg == "platform" || seg == "wsl")
 }
 
 fn is_github_workflow_path(lower: &str) -> bool {
@@ -184,4 +184,45 @@ fn is_safe_shell_operand(path: &str) -> bool {
         && path
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '-'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_platform_path_detects_win_dir_and_win_rs() {
+        for p in [
+            "crates/navo-shell/src/shell_menu/win/mod.rs",
+            "src/win.rs",
+            "src/win_helpers.rs",
+            "src/menu_win.rs",
+            "win/bridge.rs",
+        ] {
+            let gates = compute_gates(&GateContext {
+                path: p,
+                ecosystem: Some("cargo"),
+                commands: &[],
+                line_budget: None,
+                has_no_egress_sentinel: false,
+                wincheck_script: Some("./wincheck.sh"),
+            });
+            assert!(
+                gates.iter().any(|g| g.id == "wincheck"),
+                "expected wincheck gate for {p}: {gates:?}"
+            );
+        }
+        let portable = compute_gates(&GateContext {
+            path: "crates/navo-core/src/window_state.rs",
+            ecosystem: Some("cargo"),
+            commands: &[],
+            line_budget: None,
+            has_no_egress_sentinel: false,
+            wincheck_script: Some("./wincheck.sh"),
+        });
+        assert!(
+            !portable.iter().any(|g| g.id == "wincheck"),
+            "window_state.rs must not false-trigger wincheck: {portable:?}"
+        );
+    }
 }

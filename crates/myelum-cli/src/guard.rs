@@ -7,10 +7,14 @@ use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use myelum_core::HostTarget;
 use serde_json::json;
 
-use crate::guard_antibodies::{AntibodyHit, scan_repo_root_report, scan_unified_diff};
+use crate::guard_antibodies::{
+    AntibodyHit, parse_unified_diff, scan_repo_root_report, scan_unified_diff,
+};
 use crate::guard_loop::{LoopVerdict, evaluate_trajectory, parse_trajectory};
+use crate::guard_platform::{PlatformAdvisory, scan_diff_platform_advisories};
 
 /// Maximum stdin payload accepted by `myelum guard` subcommands (2 MiB).
 pub(crate) const MAX_GUARD_STDIN_BYTES: u64 = 2 * 1024 * 1024;
@@ -19,10 +23,10 @@ const GUARD_HELP: &str = "\
 myelum guard - Offline deterministic safety invariants and commit defect risk scoring (zero-egress)
 
 USAGE:
-  myelum guard antibodies --stdin [--json]
+  myelum guard antibodies --stdin [--root <PATH>] [--json]
   myelum guard antibodies --root <PATH> [--json]
   myelum guard loop-check --stdin [--json]
-  myelum guard risk --stdin [--json] [--model small|nano] [--warn-threshold 0.65] [--fail-on-high]
+  myelum guard risk --stdin [--root <PATH>] [--json] [--model small|nano] [--warn-threshold 0.65] [--fail-on-high]
 
 SUBCOMMANDS:
   antibodies   Screen unified diffs or repository source trees for safety-invariant regressions
@@ -34,7 +38,7 @@ const ANTIBODIES_HELP: &str = "\
 myelum guard antibodies - Screen diffs or repo trees for safety-invariant violations
 
 USAGE:
-  myelum guard antibodies --stdin [--json]
+  myelum guard antibodies --stdin [--root <PATH>] [--json]
   myelum guard antibodies --root <PATH> [--json]
 ";
 
@@ -96,20 +100,42 @@ fn run_antibodies(args: &[OsString]) -> ExitCode {
         i += 1;
     }
 
-    let (hits, incomplete) = match (use_stdin, root) {
-        (true, None) => match read_bounded_stdin(MAX_GUARD_STDIN_BYTES) {
-            Ok(text) => (scan_unified_diff(&text), false),
-            Err(msg) => return emit_error(&msg),
-        },
+    let (hits, incomplete, advisories) = match (use_stdin, root) {
+        (true, opt_root) => {
+            if let Some(ref p) = opt_root
+                && !p.is_dir()
+            {
+                return emit_error("guard --root target must be a directory");
+            }
+            match read_bounded_stdin(MAX_GUARD_STDIN_BYTES) {
+                Ok(text) => {
+                    let hits = scan_unified_diff(&text);
+                    let units = parse_unified_diff(&text);
+                    let ctx_root = opt_root.or_else(default_git_cwd);
+                    let advisories = scan_diff_platform_advisories(
+                        &units,
+                        ctx_root.as_deref(),
+                        HostTarget::current(),
+                    );
+                    (hits, false, advisories)
+                }
+                Err(msg) => return emit_error(&msg),
+            }
+        }
         (false, Some(path)) => match scan_repo_root_report(&path) {
-            Ok(rep) => (rep.hits, rep.incomplete),
+            Ok(rep) => (rep.hits, rep.incomplete, Vec::new()),
             Err(msg) => return emit_error(&msg),
         },
-        (true, Some(_)) => return emit_error("specify either --stdin or --root, not both"),
         (false, None) => return emit_error("must specify either --stdin or --root <PATH>"),
     };
 
-    emit_antibodies_json(&hits, incomplete)
+    emit_antibodies_json(&hits, incomplete, &advisories)
+}
+
+pub(crate) fn default_git_cwd() -> Option<PathBuf> {
+    let cwd = std::env::current_dir().ok()?;
+    let has_git = cwd.ancestors().any(|dir| dir.join(".git").exists());
+    has_git.then_some(cwd)
 }
 
 fn run_loop_check(args: &[OsString]) -> ExitCode {
@@ -170,7 +196,11 @@ pub(crate) fn read_bounded_stdin(limit: u64) -> Result<String, String> {
     String::from_utf8(buf).map_err(|_| "stdin must be valid UTF-8".to_owned())
 }
 
-fn emit_antibodies_json(hits: &[AntibodyHit], incomplete: bool) -> ExitCode {
+fn emit_antibodies_json(
+    hits: &[AntibodyHit],
+    incomplete: bool,
+    advisories: &[PlatformAdvisory],
+) -> ExitCode {
     let payload = json!({
         "v": 1,
         "ok": true,
@@ -178,6 +208,7 @@ fn emit_antibodies_json(hits: &[AntibodyHit], incomplete: bool) -> ExitCode {
             "blocked": !hits.is_empty(),
             "incomplete": incomplete,
             "hits": hits,
+            "advisories": advisories,
         }
     });
     let _ = writeln!(io::stdout(), "{payload}");
