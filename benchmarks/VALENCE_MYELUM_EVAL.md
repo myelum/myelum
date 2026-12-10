@@ -9,7 +9,7 @@ Constraints verified: zero external deps in `crates/myelum-valence`, `#![forbid(
 | :--- | :--- | :--- | :--- |
 | **Track 1 (`myelum guard risk`)** | Frozen VALENCE v1.0 (`Small` 51.6 KiB / `Nano` 7.6 KiB) integrated into `crates/myelum-valence` + CLI | **Worth keeping (advisory/shadow opt-in)** | Zero-shot Java weights hit **0.7889** pooled / **0.7945** right-censored AUC on `myelum` + `engram` (vs Churn `0.7587`, `nf` `0.7363`), **9/9** right-censored top-risk hits were genuinely fix-inducing, **0.0%** `high` alarms on trivial edits (`<=10` LOC, docs, tests), and **117.6 us** warm p50 per single-file edit (`2.54 us` pure inference). |
 | **Track 2 (`VALENCE-Rerank`)** | Offline integer Q10 prototype in `benchmarks/valence_rerank_eval/` (`rerank.rs` untouched) | **Do NOT ship trained ML weights; consider zero-ML integer BM25+struct for offline fallback only** | Once a label-eligibility shortcut (`code_density`) is removed, trained Q10 models only edge out zero-ML `BM25 + subword + path/symbol/tag` by `+0.012..+0.019` AUC on `top-24`, lose on `handoff_exec` and full-pool `R@6`, and prune only **~11%** of candidates at `>=98%` recall in a Stage-0 cascade. By contrast, deterministic zero-ML `BM25 + struct` jumps air-gapped fallback quality from **0.5215 -> 0.7859** Macro AUC (`R@6`: `0.3365 -> 0.6899`, **54.7%** packet token savings) in **165 us** with zero weights to maintain. |
-| **Track 2B (`gpt-6-luna` head-to-head)** | Exact 137 `top-24` tasks scored live via local `opencode run --archived -m openai/gpt-6-luna` (ZERO OpenRouter, ZERO tool calls) | **Zero-ML `BM25+struct` matches LLM Macro AUC/R@6 at 45,000x-60,000x lower latency; LLM's real edge is MRR (+0.074) and zero-overlap recall (9/19 vs 0/19)** | `gpt-6-luna` hits `0.7940` Macro AUC / `0.7005` R@6 vs `B2` `0.7855` / `0.6899` (statistically tied), trails `B2` on `handoff_exec` (`0.6308` vs `0.6688`), yet decisively wins top-of-list `MRR` (`0.5668` vs `0.4932`, 99.1% win), `Pool AUC` (`0.8112` vs `0.7413`), and zero-overlap rescue (`BM25==0`: `27/39` vs `9/39`; strict `B2==0`: `9/19` vs `0/19`, 100% win) at `7,472 ms` model-step / `10,020 ms` CLI wall p50. Fusing `B2 + gpt-6-luna` beats both (`0.8138` AUC, `0.7394` R@6, `0.5829` NDCG@6). |
+| **Track 2B (`gpt-6-luna` + `pplx-decider` head-to-head)** | Exact 137 `top-24` tasks scored live via local `opencode` (`openai/gpt-6-luna`) AND OpenRouter Decisions API (`perplexity/pplx-decider-v1.3:free`, Rook-approved `:free`-only benchmark exception, `$0.00`, 0 retries) | **`pplx-decider` (`615 ms`, `$0`) beats both `B2` and `gpt-6-luna` on focused briefs & zero-overlap, but collapses on `handoff_exec` (`0.5848` vs `B2` `0.6688`); `B2` (`0.165 ms`) is ideal offline fallback & hybrid anchor** | Overall `top-24`: `pplx-decider` hits `0.8135` Macro AUC / `0.5847` MRR (`0.8697` AUC on `commit_diff`, `0.8742` Pool AUC on `BM25==0`, `0.8218` on strict `B2==0`, `8/19` vs `0/19` rescued) in `615 ms` p50 (12x faster than `gpt-6-luna`), while `B2` beats both LLMs on `handoff_exec` (`0.6688` vs `0.6308` / `0.5848`). `Hybrid (B2 + pplx-decider)` tops Macro AUC (`0.8165`, `0.7333` R@6) and rescues `handoff_exec` back to `0.6599`. |
 
 ---
 
@@ -177,90 +177,90 @@ Measured across all 171 top-24 packets x 5 warm passes (855 packet evaluations, 
 
 ---
 
-## Track 2B: Head-to-Head vs `openai/gpt-6-luna` (Local `opencode` CLI)
+## Track 2B: Head-to-Head vs `openai/gpt-6-luna` and `perplexity/pplx-decider-v1.3:free`
 
 ### 1. Setup, Anti-Leakage & Hygiene Controls
 
-Evaluated by `benchmarks/valence_rerank_eval/eval_gpt6_luna.py` on the **exact same 137 `top-24` boot packets** (`3,190` pairs, `232` exogenous positives: all `27` `handoff_exec` tasks first, then `110` `commit_diff` tasks) with the exact same exogenous post-boot ground truth:
+Evaluated on the **exact same 137 `top-24` boot packets** (`3,190` pairs, `232` exogenous positives: all `27` `handoff_exec` tasks + `110` `commit_diff` tasks) with the exact same exogenous post-boot ground truth:
 
-- **Model & transport:** `opencode run --archived -m openai/gpt-6-luna --format json` ONLY (**ZERO OpenRouter calls**; enforced by an explicit runtime guard).
-- **Zero-leakage sandbox:** Executed from an empty temporary `cwd` (no git repo, no `AGENTS.md`, no source files) with explicit no-tool instructions and NDJSON stream verification. Confirmed **0 tool calls across all 137/137 packets** (`3` transient JSON retries out of 137 packets = `97.8%` first-pass compliance, `100%` final).
-- **Prompt parity:** Imitates `crates/myelum-reflex/src/rerank.rs` (`MAX_MEMORY_SNIPPET_CHARS = 500`, `[m_i] id=... kind=... title=... | ...`, 4-level relevance rubric) requesting one batched JSON object with `relevant` (Yes/No) + continuous `score` in `[0.0, 1.0]` per candidate, tie-broken identically (`score desc, heat desc, idx asc`).
-- **Privacy & caching:** Per-task numeric scores cached outside git (`/tmp/valence_gpt6_luna_cache`); committed `benchmarks/valence_rerank_eval/results_gpt6_luna.json` (216 KiB) stores ONLY SHA-256 anonymized IDs, numeric scores, latencies, and aggregate statistics (zero raw brief/memory text, zero host paths).
+- **`openai/gpt-6-luna`** (`benchmarks/valence_rerank_eval/eval_gpt6_luna.py`): Local `opencode run --archived -m openai/gpt-6-luna --format json` ONLY (zero OpenRouter, empty temporary `cwd`, **0 tool calls across 137/137 packets**, 3 JSON retries). Batched JSON prompt mirroring `rerank.rs` (`500`-char snippets, 4-level rubric, `relevant` Yes/No + continuous `score` in `[0, 1]`).
+- **`perplexity/pplx-decider-v1.3:free`** (`benchmarks/valence_rerank_eval/eval_pplx_decider.py`): Explicit Rook-approved `:free`-only benchmark exception against the exact production `myelum-reflex` Decisions API endpoint (`POST https://openrouter.ai/api/alpha/decisions`, HTTP redirects disabled, locked exclusively to `perplexity/pplx-decider-v1.3:free` with zero paid fallback and runtime abort on any non-zero cost or non-`pplx-decider` model). Resolved `perplexity/pplx-decider-v1.3-20261112`, **137/137 complete**, **0 retries**, **0 rate limits**, **`$0.000000` total cost**. All text scrubbed of host paths, emails, and secret patterns before send.
+- **Privacy & caching:** Per-task numeric scores cached outside git (`/tmp/valence_gpt6_luna_cache`, `/tmp/valence_pplx_decider_cache`); committed `results_gpt6_luna.json` (216 KiB) and `results_pplx_decider.json` (223 KiB) store ONLY SHA-256 anonymized IDs, numeric scores, latencies, and aggregate statistics (zero raw text, zero host paths).
 - **Parity note:** All Track 2B models are evaluated jointly on the exact live `eval_rerank.py` packets (`B2` Macro AUC `0.7855` vs `0.7859` in `results.json`, a `0.0004` diff with identical `R@6 = 0.6899` and identical `137 / 3,190 / 232` counts).
 
-### 2. Main Head-to-Head Results Across Slices (1,000 Paired Bootstraps)
+### 2. Three-Way Head-to-Head Results Across Slices (1,000 Paired Bootstraps)
 
 #### Slice A: Top-24 All (`N=137` tasks, `3,190` pairs, `232` positives)
 
-| Model | Latency p50 | Macro AUC | Pool AUC | R@6 | MRR | NDCG@6 |
+| Model | Latency p50 / p95 | Macro AUC | Pool AUC | R@6 | MRR | NDCG@6 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Baseline A (`heat`)** | 0 ms | 0.5215 | 0.4846 | 0.3365 | 0.3060 | 0.2650 |
-| **Baseline B2 (`BM25 + subword + struct`, 0 B)** | **0.165 ms** | 0.7855 | 0.7413 | 0.6899 | 0.4932 | 0.5063 |
-| **VALENCE Linear Q10 (deconf, 56 B OOF)** | **0.165 ms** | **0.8042** | 0.7224 | **0.7175** | 0.5214 | 0.5283 |
-| **`openai/gpt-6-luna` (batched JSON)** | 7,472 ms step / 10,020 ms wall | 0.7940 | **0.8112** | 0.7005 | **0.5668** | **0.5622** |
-| *Diagnostic: Hybrid (50/50 rank-norm B2 + `gpt-6-luna`)* | *7,472 ms* | ***0.8138*** | ***0.8068*** | ***0.7394*** | ***0.5751*** | ***0.5829*** |
+| **Baseline A (`heat`)** | 0 ms / 0 ms | 0.5215 | 0.4846 | 0.3365 | 0.3060 | 0.2650 |
+| **Baseline B2 (`BM25 + subword + struct`, 0 B)** | **0.165 ms / 0.511 ms** | 0.7855 | 0.7413 | 0.6899 | 0.4932 | 0.5063 |
+| **VALENCE Linear Q10 (deconf, 56 B OOF)** | **0.165 ms / 0.511 ms** | 0.8042 | 0.7224 | 0.7175 | 0.5214 | 0.5283 |
+| **`openai/gpt-6-luna` (local `opencode`)** | 7,472 ms / 9,224 ms step (10,020 / 14,155 wall) | 0.7940 | 0.8112 | 0.7005 | 0.5668 | 0.5622 |
+| **`perplexity/pplx-decider-v1.3:free` (Decisions API)** | **615.0 ms / 806.1 ms** (`$0.00`) | **0.8135** | **0.8177** | 0.7050 | **0.5847** | **0.5744** |
+| *Hybrid 50/50 (`rank-norm B2 + gpt-6-luna`)* | *7,472 ms step* | *0.8138* | *0.8068* | ***0.7394*** | *0.5751* | ***0.5829*** |
+| *Hybrid 50/50 (`rank-norm B2 + pplx-decider`)* | *615.0 ms* | ***0.8165*** | *0.8050* | *0.7333* | *0.5708* | *0.5789* |
 
-Paired 1,000-bootstrap 95% CIs on Top-24 All (`N=137`):
-- `gpt-6-luna` vs `Baseline A (heat)`: MacroAUC **+0.2725** `[+0.2092, +0.3353]` (100.0% win), R@6 **+0.3641** `[+0.2686, +0.4574]` (100.0%), MRR **+0.2608** `[+0.1764, +0.3489]` (100.0%).
-- `gpt-6-luna` vs `Baseline B2 (BM25+struct)`: MacroAUC `+0.0085 [-0.0282, +0.0490]` (66.9% win, tie), R@6 `+0.0106 [-0.0666, +0.0964]` (60.1%, tie), NDCG@6 `+0.0559 [-0.0078, +0.1188]` (95.9%), **MRR +0.0736 `[+0.0132, +0.1369]` (99.1% win)**.
-- `gpt-6-luna` vs `VALENCE Linear Q10 (deconf)`: MacroAUC `-0.0102 [-0.0457, +0.0260]` (29.0%), R@6 `-0.0170 [-0.0937, +0.0584]` (33.2%), NDCG@6 `+0.0339 [-0.0283, +0.0941]` (87.1%), MRR `+0.0454 [-0.0154, +0.1057]` (92.4%).
-- `Hybrid (B2 + gpt-6-luna)` vs `Baseline B2`: MacroAUC **+0.0283** `[+0.0075, +0.0477]` (99.8% win), R@6 **+0.0495** `[+0.0051, +0.0973]` (98.4%), NDCG@6 **+0.0766** `[+0.0338, +0.1183]` (100.0%), MRR **+0.0819** `[+0.0302, +0.1349]` (99.8%).
+Key 1,000-bootstrap 95% CIs on Top-24 All (`N=137`):
+- `pplx-decider` vs `Baseline B2`: MacroAUC `+0.0281 [-0.0067, +0.0686]` (93.6% win), R@6 `+0.0151 [-0.0494, +0.1004]` (63.6%), **NDCG@6 +0.0680 `[+0.0083, +0.1357]` (98.6% win)**, **MRR +0.0915 `[+0.0292, +0.1585]` (100.0% win)**.
+- `pplx-decider` vs `gpt-6-luna`: MacroAUC `+0.0196 [-0.0072, +0.0462]` (91.6% win), R@6 `+0.0045` (55.6%), NDCG@6 `+0.0122` (75.4%), MRR `+0.0179` (80.5%) at **12x lower model latency** (`615 ms` vs `7,472 ms`).
+- `gpt-6-luna` vs `Baseline B2`: MacroAUC `+0.0085 [-0.0282, +0.0490]` (66.9% win), R@6 `+0.0106` (60.1%), NDCG@6 `+0.0559` (95.9%), **MRR +0.0736 `[+0.0132, +0.1369]` (99.1% win)**.
+- `Hybrid (B2 + pplx-decider)` vs `Baseline B2`: **MacroAUC +0.0310 `[+0.0156, +0.0455]` (100.0% win)**, **R@6 +0.0434 `[+0.0073, +0.0800]` (99.1%)**, **NDCG@6 +0.0725 `[+0.0397, +0.1065]` (100.0%)**, **MRR +0.0776 `[+0.0306, +0.1238]` (100.0%)**.
+- `Hybrid (B2 + gpt-6-luna)` vs `Baseline B2`: **MacroAUC +0.0283 `[+0.0075, +0.0477]` (99.8% win)**, **R@6 +0.0495 `[+0.0051, +0.0973]` (98.4%)**, **NDCG@6 +0.0766 `[+0.0338, +0.1183]` (100.0%)**, **MRR +0.0819 `[+0.0302, +0.1349]` (99.8%)**.
 
 #### Slices B, C & D: `handoff_exec`, `commit_diff`, and Code-Grounded Within Top-24
 
-| Slice | Baseline A (`heat`) | Baseline B2 (`BM25+struct`) | VALENCE Linear Q10 (OOF) | `openai/gpt-6-luna` | Hybrid (`B2 + gpt-6-luna`) |
+| Slice | B2 (`BM25+struct`) | `openai/gpt-6-luna` | `perplexity/pplx-decider:free` | Hybrid (`B2 + gpt-6-luna`) | Hybrid (`B2 + pplx-decider`) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`handoff_exec`** (`N=27`, 597 pairs, 54 pos) | AUC 0.6356 / Pool 0.4956 / R@6 0.5377 / **MRR 0.4456** | **AUC 0.6688** / Pool 0.5557 / **R@6 0.5685** / MRR 0.3960 | **AUC 0.6717** / Pool 0.5592 / R@6 0.5451 / MRR 0.3600 | AUC 0.6308 / **Pool 0.6298** / R@6 0.5083 / MRR 0.3639 | AUC 0.6697 / Pool 0.6285 / R@6 0.5451 / MRR 0.3722 |
-| **`commit_diff`** (`N=110`, 2,593 pairs, 178 pos) | AUC 0.4935 / R@6 0.2871 / MRR 0.2717 | AUC 0.8141 / R@6 0.7197 / MRR 0.5171 | **AUC 0.8367** / **R@6 0.7598** / MRR 0.5610 | AUC 0.8340 / Pool **0.8561** / R@6 0.7477 / **MRR 0.6166** | **AUC 0.8491** / Pool **0.8563** / **R@6 0.7871** / **MRR 0.6248** |
-| **Code-Grounded Within Top-24** (`N=133`, 2,479 pairs, 225 pos) | AUC 0.5574 / R@6 0.4942 / MRR 0.3313 | AUC 0.7746 / **R@6 0.7545** / MRR 0.5130 | AUC 0.7851 / R@6 0.7453 / MRR 0.5469 | **AUC 0.7974** / Pool **0.8144** / R@6 0.7473 / **MRR 0.6033** | **AUC 0.8120** / Pool 0.8069 / **R@6 0.7742** / **MRR 0.6066** |
+| **`handoff_exec`** (`N=27`, 597 pairs, 54 pos; `heat`: AUC 0.6356 / **MRR 0.4456**) | **AUC 0.6688 / R@6 0.5685** / MRR 0.3960 / NDCG 0.3869 | AUC 0.6308 / R@6 0.5083 / MRR 0.3639 / NDCG 0.3374 | AUC 0.5848 / R@6 0.4170 / MRR 0.3553 / NDCG 0.3187 | **AUC 0.6697** / R@6 0.5451 / MRR 0.3722 / NDCG 0.3645 | AUC 0.6599 / R@6 0.5019 / MRR 0.3630 / NDCG 0.3424 |
+| **`commit_diff`** (`N=110`, 2,593 pairs, 178 pos) | AUC 0.8141 / R@6 0.7197 / MRR 0.5171 / NDCG 0.5357 | AUC 0.8340 / R@6 0.7477 / MRR 0.6166 / NDCG 0.6174 | **AUC 0.8697** / R@6 0.7758 / **MRR 0.6411 / NDCG 0.6371** | AUC 0.8491 / R@6 0.7871 / MRR 0.6248 / NDCG 0.6365 | AUC 0.8549 / **R@6 0.7902** / MRR 0.6217 / NDCG 0.6369 |
+| **Code-Grounded Within Top-24** (`N=133`, 2,479 pairs, 225 pos) | AUC 0.7746 / R@6 0.7545 / MRR 0.5130 / NDCG 0.5438 | AUC 0.7974 / R@6 0.7473 / MRR 0.6033 / NDCG 0.6030 | **AUC 0.8215** / R@6 0.7685 / **MRR 0.6304 / NDCG 0.6279** | AUC 0.8120 / R@6 0.7742 / MRR 0.6066 / NDCG 0.6184 | AUC 0.8143 / **R@6 0.7851** / MRR 0.6097 / NDCG 0.6249 |
 
-Key slice bootstrap CIs:
-- **`handoff_exec` (`N=27`):** `gpt-6-luna` trails `B2` slightly (`dAUC -0.0381 [-0.1510, +0.0684]`, 25.6% win; `dR@6 -0.0602 [-0.2407, +0.1296]`, 26.6% win) yet raises `Pool AUC` from `0.5557 -> 0.6298`. Diagnostic cause: `23/54` (`42.6%`) of exogenous `H_t -> H_{t+1}` positives are sprint-continuation files/symbols not named in `H_t.next_steps` and receive `< 0.20` from a stateless prompt with no recency cue (`heat`), while broad checklists trigger `32.0%` false-positive `relevant=true` marks on negatives (vs `17.8%` on `commit_diff`). Notably, `Baseline A (heat)` alone has the highest `MRR` (`0.4456`) on `handoff_exec`.
-- **`commit_diff` (`N=110`):** `gpt-6-luna` cleanly beats `B2` on top-of-list ranking: **MRR +0.0996 `[+0.0279, +0.1698]` (99.9% win)**, **NDCG@6 +0.0817 `[+0.0079, +0.1550]` (98.3% win)**, Pool AUC `0.8561` vs `0.7966`.
-- **Code-Grounded Within Top-24 (`N=133`, zero prose-eligibility bias):** `gpt-6-luna` beats `B2` on **MRR +0.0904 `[+0.0211, +0.1535]` (99.6% win)** and edges Macro AUC (`+0.0228 [-0.0210, +0.0655]`, 86.0% win) and NDCG@6 (`+0.0591`, 96.1%). `Hybrid (B2 + gpt-6-luna)` beats both `B2` (`dAUC +0.0374 [+0.0122, +0.0609]`, 99.9%) and `VALENCE Linear Q10` (`dAUC +0.0268 [+0.0054, +0.0498]`, 99.5%).
-- **Per-project Top-24 Macro AUC / MRR:** `engram` (`N=44`): B2 `0.7797 / 0.4615`, Linear Q10 `0.8125 / 0.4593`, `gpt-6-luna` `0.7632 / 0.4765` (Pool AUC `0.8195`); `myelum` (`N=49`): B2 `0.8337 / 0.5683`, Linear Q10 `0.8389 / 0.5957`, `gpt-6-luna` `0.8324 / 0.6061` (Hybrid `0.8672 / 0.6556`); `navo` (`N=44`): B2 `0.7375 / 0.4413`, Linear Q10 `0.7573 / 0.5009`, `gpt-6-luna` **`0.7820 / 0.6133`** (`+0.1720` MRR over B2).
+Key slice bootstrap findings:
+- **`commit_diff` (`N=110`, focused briefs):** `pplx-decider` decisively beats BOTH `B2` (**dAUC +0.0556 `[+0.0173, +0.0924]` 99.7%**, **dMRR +0.1240 `[+0.0474, +0.1989]` 100.0%**, **dNDCG@6 +0.1015 99.3%**) AND `gpt-6-luna` (**dAUC +0.0356 `[+0.0106, +0.0608]` 99.8% win**).
+- **Code-Grounded Within Top-24 (`N=133`, zero eligibility bias):** `pplx-decider` beats `B2` significantly (**dAUC +0.0469 `[+0.0030, +0.0871]` 98.2%**, **dMRR +0.1175 `[+0.0446, +0.1821]` 99.9%**, **dNDCG@6 +0.0840 98.7%**) and edges `gpt-6-luna` (`dAUC +0.0241`, 94.5%).
+- **`handoff_exec` (`N=27`, real SessionStart `next_steps`):** BOTH stateless LLM rerankers drop behind `B2` (`0.6688` AUC / `0.5685` R@6), and `pplx-decider` drops sharpest (`0.5848` AUC, `-0.0840` vs B2; `0.4170` R@6, `-15.2 pp` vs B2). Cause: `23/54` (`42.6%`) of exogenous `H_t -> H_{t+1}` positives are sprint-continuation files/symbols not explicitly named in `H_t.next_steps` (so `Baseline A (heat)` alone achieves the highest `MRR 0.4456`). Blending `Hybrid (B2 + pplx-decider)` rescues `handoff_exec` back from `0.5848 -> 0.6599` (`+0.0751` AUC, 94.7% win over `pplx-decider` alone).
+- **Per-project Top-24 Macro AUC / MRR:** `engram` (`N=44`): B2 `0.7797 / 0.4615`, `gpt-6-luna` `0.7632 / 0.4765`, `pplx-decider` **`0.7837 / 0.4987`** (`R@6 0.7295`); `myelum` (`N=49`): B2 `0.8337 / 0.5683`, `gpt-6-luna` `0.8324 / 0.6061`, `pplx-decider` **`0.8690 / 0.6336`** (`Hybrid B2+pplx` **`0.8813 / 0.6901 / R@6 0.8112`**); `navo` (`N=44`): B2 `0.7375 / 0.4413`, `gpt-6-luna` `0.7820 / 0.6133`, `pplx-decider` **`0.7815 / 0.6165`**.
 
 ### 3. The Semantic Gap: `BM25 == 0` and Strict `B2 == 0` Zero-Overlap Slices
 
-This slice directly isolates where lexical/structural scoring goes blind and pure semantic comprehension takes over:
+| Zero-Overlap Slice | Metric | Baseline A (`heat`) | B2 (`BM25+struct`) | Linear Q10 (OOF) | `openai/gpt-6-luna` | `perplexity/pplx-decider:free` | `pplx-decider` vs B2 (1,000-boot 95% CI) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| **`bm25_full_q10 == 0`** (`1,427` pairs, `39` pos, `29` macro tasks) | Pooled AUC | 0.3609 | 0.6540 | 0.6514 | 0.8134 | **0.8742** | **+0.2202 `[+0.0988, +0.3208]` (100.0% win)** |
+| | Within-Slice Macro AUC | 0.4041 | 0.7220 | 0.7419 | 0.7895 | **0.8385** | **+0.1165 `[+0.0387, +0.1970]` (99.9% win)** |
+| | **Full-Packet Top-6 Rescue** | 10.3% (`4/39`) | 23.1% (`9/39`) | 38.5% (`15/39`) | **69.2% (`27/39`)** | **69.2% (`27/39`)** | **+46.2 pp `[+29.7, +63.4]` (100.0% win)** |
+| **Strict `B2 == 0`** (zero word/subword/path/sym/tag; `945` pairs, `19` pos = `8.2%` of all pos, `13` macro tasks) | Pooled AUC | 0.3178 | 0.5000 | 0.4672 | 0.7372 | **0.8218** | **+0.3218 `[+0.1587, +0.4185]` (100.0% win)** |
+| | Within-Slice Macro AUC | 0.2843 | 0.5000 | 0.5841 | 0.6662 | **0.7361** | **+0.2361 `[+0.0917, +0.3632]` (100.0% win)** |
+| | **Full-Packet Top-6 Rescue** | 10.5% (`2/19`) | **0.0% (`0/19`)** | **0.0% (`0/19`)** | **47.4% (`9/19`)** | 42.1% (`8/19`) | **+42.1 pp `[+21.4, +66.7]` (99.9% win)** |
 
-| Zero-Overlap Slice | Metric | Baseline A (`heat`) | Baseline B2 (`BM25+struct`) | VALENCE Linear Q10 (OOF) | `openai/gpt-6-luna` | `gpt-6-luna` vs B2 (1,000-boot 95% CI) |
-| :--- | :--- | ---: | ---: | ---: | ---: | :--- |
-| **`bm25_full_q10 == 0`** (`1,427` pairs, `39` pos, `29` macro tasks) | Pooled AUC | 0.3609 | 0.6540 | 0.6514 | **0.8134** | **+0.1594 `[+0.0463, +0.2561]` (99.7% win)** |
-| | Within-Slice Macro AUC | 0.4041 | 0.7220 | 0.7419 | **0.7895** | `+0.0675 [-0.0352, +0.1681]` (92.2% win) |
-| | **Full-Packet Top-6 Rescue of Slice Positives** | 10.3% (`4/39`) | 23.1% (`9/39`) | 38.5% (`15/39`) | **69.2% (`27/39`)** | **+46.2 pp `[+28.0, +65.9]` (100.0% win)** |
-| **Strict `B2 == 0`** (zero word BM25, zero subword, zero path/dir/symbol/tag; `945` pairs, `19` pos = `8.2%` of all pos, `13` macro tasks) | Pooled AUC | 0.3178 | 0.5000 | 0.4672 | **0.7372** | **+0.2372 `[+0.0481, +0.3628]` (99.3% win)** |
-| | Within-Slice Macro AUC | 0.2843 | 0.5000 | 0.5841 | **0.6662** | `+0.1662 [-0.0151, +0.3422]` (96.9% win) |
-| | **Full-Packet Top-6 Rescue of Slice Positives** | 10.5% (`2/19`) | **0.0% (`0/19`)** | **0.0% (`0/19`)** | **47.4% (`9/19`)** | **+47.4 pp `[+26.7, +70.0]` (100.0% win)** |
+`pplx-decider` also beats `gpt-6-luna` significantly on zero-overlap Pooled AUC:
+- On `bm25_full_q10 == 0`: **+0.0608 `[+0.0214, +0.1087]` (100.0% win)**.
+- On strict `B2 == 0`: **+0.0846 `[+0.0179, +0.1733]` (99.6% win)** (while `gpt-6-luna` slightly edges full-packet top-6 rescue `9/19` vs `8/19`).
 
-`gpt-6-luna` also beats `VALENCE Linear Q10` decisively on both zero-overlap slices:
-- On `bm25_full_q10 == 0`: Pooled AUC **+0.1620 `[+0.0200, +0.3026]` (98.4% win)**, Full-Packet R@6 **+30.8 pp `[+16.3, +45.0]` (100.0% win)**.
-- On strict `B2 == 0`: Pooled AUC **+0.2700 `[+0.0030, +0.4642]` (97.6% win)**, Full-Packet R@6 **+47.4 pp `[+26.7, +70.0]` (100.0% win)**.
-
-### 4. Latency & Yes/No Operating Points
+### 4. Latency & Production Operating Points
 
 | Engine | p50 (ms) | p95 (ms) | p99 (ms) | Mean (ms) | Relative to Rust |
 | :--- | ---: | ---: | ---: | ---: | ---: |
 | Compiled Pure-Rust `B2` / `Linear Q10` (24 cands) | **0.165** | **0.511** | **0.572** | **0.246** | 1x |
+| **`perplexity/pplx-decider-v1.3:free`** (OpenRouter Decisions API, `$0`) | **615.0** | **806.1** | **1,136.5** | **662.4** | ~3,720x slower |
 | `openai/gpt-6-luna` pure model turn (`step_start -> step_finish`) | 7,472.0 | 9,224.0 | 10,768.0 | 7,574.9 | ~45,200x slower |
 | `openai/gpt-6-luna` end-to-end `opencode run --archived` wall | 10,019.5 | 14,154.5 | 17,317.2 | 11,017.4 | ~60,600x slower |
 
-Mean token footprint per `opencode` call: `6,937` input tokens (includes `opencode` base harness prompt), `405` output tokens, `14.8` reasoning tokens. Direct OpenAI-compatible HTTP inside `myelum-reflex` avoids the ~2.5s `opencode` CLI/session wrapper and harness system prompt, but still sits 4 orders of magnitude above sub-millisecond Rust.
+**Important production threshold finding for `myelum-reflex` (`pplx-decider-v1.3:free`, native `0..3` score scale):**
+- `score >= 0.5`: keeps `54.5%` of candidates (`28.0%` pkt tokens saved), **92.24% recall**, `12.31%` precision.
+- `score >= 1.0` (`decide rerank-engram` CLI default): keeps `26.5%` (`52.5%` pkt tokens saved), **71.98% recall**, `19.76%` precision (sweet spot).
+- `score >= 1.5` (currently passed by `hook_preflight.rs`): keeps only `8.3%` (`68.8%` pkt tokens saved), **drops 65.5% of relevant memories (`34.48%` recall!)**, `30.30%` precision.
+- `score >= 2.0`: keeps `3.4%` (`72.5%` pkt tokens saved), `15.09%` recall, `32.41%` precision.
+- For comparison, `gpt-6-luna` binary Yes/No (`relevant == true`): keeps `23.7%` (`53.1%` pkt tokens saved), `65.95%` recall, `20.21%` precision.
 
-`gpt-6-luna` threshold operating points across all 3,190 top-24 pairs:
-- Binary Yes/No (`relevant == true`): keeps `23.7%` of candidates (`53.1%` packet token savings), `65.95%` recall, `20.21%` precision.
-- `score >= 0.20`: keeps `26.9%` of candidates (`50.9%` packet token savings), `71.55%` recall, `19.37%` precision.
-- `score >= 0.50`: keeps `20.6%` (`57.2%` packet token savings), `61.21%` recall, `21.58%` precision.
-- `score >= 0.65`: keeps `8.3%` (`67.6%` packet token savings), `37.93%` recall, `33.08%` precision.
+### 5. Honest VALENCE v2 Semantic Target Gap & Architecture Conclusions
 
-### 5. Honest VALENCE v2 Semantic Target Gap
+Track 2B with both `gpt-6-luna` and `perplexity/pplx-decider-v1.3:free` locks down the full picture cleanly:
 
-Track 2B resolves the central architectural question cleanly:
-
-1. **Zero-ML `BM25 + subword + struct` (`0.165 ms`, 0 B) ALREADY achieves ~99% of `gpt-6-luna`'s overall `Macro AUC` (`0.7855` vs `0.7940`) and `R@6` (`0.6899` vs `0.7005`) at 45,000x-60,000x lower latency.** That makes deterministic `BM25 + struct` a clear immediate win for `myelum-reflex` offline / air-gap fallback (and even a strong free companion signal for online reranking, since `Hybrid B2 + gpt-6-luna` lifts `gpt-6-luna` alone by `+0.0198` Macro AUC and `+0.0389` R@6).
-2. **Where the real semantic gap lives (exact VALENCE v2 target):** Tabular lexical/integer models hit a hard wall on the `8.2%` (`19/232`) of ground-truth positives with zero word/subword/structural overlap (`B2 == 0`), rescuing **`0/19` (`0.0%`)** into top-6 vs `gpt-6-luna`'s **`9/19` (`47.4%`)**, and lag on top-of-list precision (`MRR -0.0736`, `NDCG@6 -0.0559`) and cross-task calibration (`Pool AUC -0.0699`).
-3. **What VALENCE v2 must actually be to beat `B2` meaningfully:** No more hand-crafted tabular weights on top of BM25. Closing the `B2 == 0` (`0/19 -> 9/19`) and `MRR` (`0.493 -> 0.567`) gap offline requires a genuine semantic encoder (e.g. a small quantized/int8 local bi-encoder or cross-encoder over code+text, fused with `B2` + `heat` recency so it does not drop `handoff_exec` sprint continuations, optionally distilled from `Hybrid B2 + LLM` scores). Concrete ship bar for VALENCE v2: **`< 5 ms/packet` local CPU**, **`Macro AUC >= 0.82`**, **`MRR >= 0.57`**, and **strict `B2 == 0` full-packet `R@6 >= 0.35` (`>= 7/19`)** under strict zero-egress air-gap constraints.
+1. **Online primary (`perplexity/pplx-decider-v1.3:free`):** D917 picked the right online engine. At `615 ms` p50 and `$0.00`, `pplx-decider` beats `openai/gpt-6-luna` on Macro AUC (`0.8135` vs `0.7940`; `0.8697` vs `0.8340` on `commit_diff`), MRR (`0.5847` vs `0.5668`), and zero-overlap Pooled AUC (`0.8742` vs `0.8134` on `BM25==0`; `0.8218` vs `0.7372` on strict `B2==0`) while running **12x faster**. Two concrete production wins popped out of this benchmark: (a) `min_score = 1.0` preserves `72%` recall vs `1.5` dropping to `34.5%`, and (b) blending `B2` with `pplx-decider` rescues `handoff_exec` (`0.5848 -> 0.6599`) and pushes overall `R@6` from `0.7050 -> 0.7333` (`Macro AUC 0.8165`).
+2. **Offline / air-gapped fallback (`B2`, zero-ML pure-integer `BM25 + subword + struct`):** At `0.165 ms` and `0 B` weights, `B2` jumps offline fallback from `0.5215 -> 0.7855` Macro AUC (`R@6 0.3365 -> 0.6899`), actually **beats** both online LLMs on `handoff_exec` (`0.6688` vs `0.6308` / `0.5848`), and sits within `0.028` Macro AUC / `0.015` R@6 of `pplx-decider` overall. Shipping `B2` as the offline fallback in `myelum-reflex` is a clean no-brainer.
+3. **Exact VALENCE v2 semantic target (offline local neural/dense encoder):** Tabular integer models (`Linear/ODT Q10`) cannot cross the strict `B2 == 0` wall (`0/19` rescued vs `pplx-decider 8/19` / `0.8218` Pool AUC and `gpt-6-luna 9/19` / `0.7372` Pool AUC), and trail `pplx-decider` by `-0.0915 MRR` (`0.4932` vs `0.5847`) and `-0.0556` Macro AUC on focused `commit_diff` briefs (`0.8141` vs `0.8697`). To justify shipping weights offline in VALENCE v2, a local quantized dense/cross-encoder (distilled from `pplx-decider` + fused with `B2` and `heat`) should target **`< 5 ms/packet` local CPU**, **`Macro AUC >= 0.82`**, **`MRR >= 0.58`**, and **strict `B2 == 0` full-packet `R@6 >= 0.35` (`>= 7/19`)** under strict zero-egress constraints.
 
 ---
 
@@ -285,7 +285,9 @@ python3 benchmarks/valence_guard_replay.py
 python3 benchmarks/valence_rerank_eval/eval_rerank.py --synthetic-selftest
 python3 benchmarks/valence_rerank_eval/eval_rerank.py
 
-# Track 2B head-to-head vs openai/gpt-6-luna via local opencode CLI (ZERO OpenRouter)
+# Track 2B head-to-head vs openai/gpt-6-luna (local opencode CLI) & perplexity/pplx-decider-v1.3:free
 python3 benchmarks/valence_rerank_eval/eval_gpt6_luna.py --synthetic-selftest
 python3 benchmarks/valence_rerank_eval/eval_gpt6_luna.py --model openai/gpt-6-luna --workers 5
+python3 benchmarks/valence_rerank_eval/eval_pplx_decider.py --synthetic-selftest
+python3 benchmarks/valence_rerank_eval/eval_pplx_decider.py --pace 0.35
 ```
