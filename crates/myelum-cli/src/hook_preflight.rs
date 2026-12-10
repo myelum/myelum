@@ -14,6 +14,8 @@ use crate::hook::HookInput;
 use crate::hook_match::clean_text;
 use crate::hook_state::env_non_empty;
 #[cfg(feature = "reflex")]
+use crate::preflight_reflex::{DEFAULT_PREFLIGHT_MIN_SCORE, DEFAULT_PREFLIGHT_TOP_K};
+#[cfg(feature = "reflex")]
 use crate::reflex_bridge::build_reflex_client;
 
 const PREFLIGHT_CONTEXT_CAP: usize = 4096;
@@ -294,7 +296,14 @@ fn maybe_run_hook_reflex(
     } else {
         input.prompt.as_str()
     };
-    match engram_reflex::rerank_engram(&client, boot, brief, 12, 1.5, &opts) {
+    match engram_reflex::rerank_engram(
+        &client,
+        boot,
+        brief,
+        DEFAULT_PREFLIGHT_TOP_K,
+        DEFAULT_PREFLIGHT_MIN_SCORE,
+        &opts,
+    ) {
         Ok(res) => {
             let dialed = client.sockets_dialed();
             let offline = match &res {

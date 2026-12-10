@@ -15,9 +15,9 @@ use crate::dispatch::RuntimeContext;
 use crate::reflex_bridge::build_reflex_client;
 
 #[cfg(feature = "reflex")]
-const DEFAULT_PREFLIGHT_TOP_K: usize = 12;
+pub(crate) const DEFAULT_PREFLIGHT_TOP_K: usize = 12;
 #[cfg(feature = "reflex")]
-const DEFAULT_PREFLIGHT_MIN_SCORE: f64 = 1.5;
+pub(crate) const DEFAULT_PREFLIGHT_MIN_SCORE: f64 = 1.0;
 
 pub(crate) struct ReflexStageOutput {
     pub route: Value,

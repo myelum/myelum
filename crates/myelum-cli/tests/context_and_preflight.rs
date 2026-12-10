@@ -2576,3 +2576,137 @@ fn context_embeds_cfg_gates_and_targeted_tests_in_blast_radius() {
         "expected targeted_tests in Blast Radius:\n{text}"
     );
 }
+
+#[cfg(feature = "reflex")]
+#[test]
+fn preflight_retains_score_one_memories_and_drops_below_one() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    use std::thread;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().expect("addr").port();
+    listener.set_nonblocking(true).expect("nonblocking");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let (hits_bg, stop_bg) = (Arc::clone(&hits), Arc::clone(&stop));
+
+    let srv = thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                thread::sleep(std::time::Duration::from_millis(5));
+                continue;
+            };
+            hits_bg.fetch_add(1, Ordering::SeqCst);
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let mut buf = [0u8; 32768];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req_text = String::from_utf8_lossy(&buf[..n]);
+            let m0_is_keep = req_text
+                .find("m_0")
+                .zip(req_text.find("KEEP_SCORE_ONE_MARKER"))
+                .zip(req_text.find("m_1"))
+                .is_some_and(|((m0, keep), m1)| keep > m0 && keep < m1);
+            let (s0, s1) = if m0_is_keep { (1.0, 0.0) } else { (0.0, 1.0) };
+            let inner = serde_json::json!({
+                "answers": [
+                    { "id": "m_0", "score": s0 },
+                    { "id": "m_1", "score": s1 }
+                ]
+            })
+            .to_string();
+            let body = serde_json::json!({
+                "id": "chatcmpl-min-score",
+                "object": "chat.completion",
+                "model": "local-model-v1",
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": inner },
+                    "finish_reason": "stop"
+                }],
+                "usage": { "prompt_tokens": 64, "completion_tokens": 24, "total_tokens": 88 }
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = make_data_dir(&tmp);
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join("src")).expect("mkdir src");
+    fs::write(repo.join("src/ok.rs"), "pub fn ok() -> u32 { 1 }\n").expect("write ok.rs");
+    assert!(
+        run_myelum(&repo, &data_dir, &["admin", "init"])
+            .status
+            .success()
+    );
+    for (title, text) in [
+        ("Relevant note", "KEEP_SCORE_ONE_MARKER threshold check"),
+        ("Noise note", "DROP_SCORE_ZERO_MARKER unrelated chatter"),
+    ] {
+        assert!(
+            run_myelum(
+                &repo,
+                &data_dir,
+                &[
+                    "remember", "--kind", "finding", "--title", title, "--text", text
+                ],
+            )
+            .status
+            .success()
+        );
+    }
+
+    let cfg = tmp.path().join("myelum.toml");
+    fs::write(
+        &cfg,
+        format!(
+            "offline = false\n[reflex]\nenabled = true\nprovider = \"openai-compatible\"\nbase_url = \"http://127.0.0.1:{port}/v1\"\ndecision_model = \"local-model-v1\"\ntimeout_ms = 2000\n"
+        ),
+    )
+    .expect("write cfg");
+
+    let out = run_myelum(
+        &repo,
+        &data_dir,
+        &[
+            "--config",
+            cfg.to_str().expect("utf8 cfg"),
+            "preflight",
+            "--brief",
+            "verify min_score=1.0 recall threshold",
+        ],
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv.join();
+
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "expected 1 reflex call");
+    let parsed = parse_json(&out);
+    assert_eq!(parsed["offline"], false, "{parsed}");
+    assert_eq!(parsed["sockets_dialed"], 1, "{parsed}");
+    let hot_json = parsed["boot"]["data"]["hot"].to_string();
+    assert!(
+        hot_json.contains("KEEP_SCORE_ONE_MARKER"),
+        "preflight min_score=1.0 MUST retain score==1.0 memory: {hot_json}"
+    );
+    assert!(
+        !hot_json.contains("DROP_SCORE_ZERO_MARKER"),
+        "preflight min_score=1.0 MUST drop score==0.0 memory: {hot_json}"
+    );
+}

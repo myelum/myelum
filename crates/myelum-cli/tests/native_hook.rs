@@ -879,3 +879,144 @@ fn hook_preflight_loads_target_repo_config_and_trust_from_external_cwd() {
         "hook preflight dialed network despite target repo myelum.toml policy"
     );
 }
+
+#[cfg(feature = "reflex")]
+#[test]
+fn hook_preflight_retains_score_one_memories_and_drops_below_one() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = make_data_dir(&tmp);
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1");
+    let port = listener.local_addr().expect("addr").port();
+    listener.set_nonblocking(true).expect("nonblocking");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let (hits_bg, stop_bg) = (Arc::clone(&hits), Arc::clone(&stop));
+
+    let srv = std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                continue;
+            };
+            hits_bg.fetch_add(1, Ordering::SeqCst);
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let mut buf = [0u8; 32768];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req_text = String::from_utf8_lossy(&buf[..n]);
+            let m0_is_keep = req_text
+                .find("m_0")
+                .zip(req_text.find("HOOK_KEEP_SCORE_ONE"))
+                .zip(req_text.find("m_1"))
+                .is_some_and(|((m0, keep), m1)| keep > m0 && keep < m1);
+            let (s0, s1) = if m0_is_keep { (1.0, 0.0) } else { (0.0, 1.0) };
+            let inner = json!({
+                "answers": [
+                    { "id": "m_0", "score": s0 },
+                    { "id": "m_1", "score": s1 }
+                ]
+            })
+            .to_string();
+            let body = json!({
+                "id": "chatcmpl-hook-min-score",
+                "object": "chat.completion",
+                "model": "test-model",
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": inner },
+                    "finish_reason": "stop"
+                }],
+                "usage": { "prompt_tokens": 64, "completion_tokens": 24, "total_tokens": 88 }
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let cfg = tmp.path().join("myelum.toml");
+    fs::write(
+        &cfg,
+        format!(
+            "offline = false\n[reflex]\nenabled = true\nprovider = \"openai-compatible\"\nbase_url = \"http://127.0.0.1:{port}/v1\"\ndecision_model = \"test-model\"\napi_key_env = \"MYELUM_TEST_HOOK_MIN_SCORE_KEY\"\ntimeout_ms = 2000\n"
+        ),
+    )
+    .expect("write cfg");
+
+    let repo = init_registered_repo(&tmp, &data_dir);
+    for (title, text) in [
+        ("Hook keep candidate", "HOOK_KEEP_SCORE_ONE recall fix"),
+        (
+            "Hook drop candidate",
+            "HOOK_DROP_SCORE_ZERO unrelated noise",
+        ),
+    ] {
+        assert!(
+            run_myelum(
+                &repo,
+                &data_dir,
+                &[
+                    "remember", "--kind", "finding", "--title", title, "--text", text
+                ],
+            )
+            .status
+            .success()
+        );
+    }
+
+    let payload = json!({
+        "session_id": "sess-min-score",
+        "cwd": repo,
+        "prompt": "check hook preflight min_score=1.0 threshold",
+    })
+    .to_string();
+    let out = run_hook(
+        &repo,
+        &data_dir,
+        &[
+            "--config",
+            cfg.to_str().expect("utf8 cfg"),
+            "hook",
+            "preflight",
+        ],
+        &[("MYELUM_TEST_HOOK_MIN_SCORE_KEY", "sk-test-local-mock")],
+        payload.as_bytes(),
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv.join();
+
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "expected 1 reflex call");
+    let ctx = parse_json(&out)["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("additionalContext")
+        .to_owned();
+    assert!(
+        ctx.contains("offline=false") && ctx.contains("sockets_dialed=1"),
+        "expected online reflex call:\n{ctx}"
+    );
+    assert!(
+        ctx.contains("Hook keep candidate") || ctx.contains("HOOK_KEEP_SCORE_ONE"),
+        "hook preflight min_score=1.0 MUST retain score==1.0 memory:\n{ctx}"
+    );
+    assert!(
+        !ctx.contains("Hook drop candidate") && !ctx.contains("HOOK_DROP_SCORE_ZERO"),
+        "hook preflight min_score=1.0 MUST drop score==0.0 memory:\n{ctx}"
+    );
+}
