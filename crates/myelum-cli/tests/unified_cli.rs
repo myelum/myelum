@@ -1821,7 +1821,7 @@ fn cli_validation_errors_never_leak_url_path_or_query_credentials() {
     // Malformed unquoted URLs with `;` or `]` must never leak credentials via config parse errors.
     for (idx, raw_url) in [
         "https://gw.example/foo;marker_secret/v1?key=query_secret",
-        "https://user:pw;marker_secret@gw.example/v1",
+        "https://user:pw_sentinel_secret;marker_secret@gw.example/v1",
         "https://gw.example/foo]marker_secret/v1?key=query_secret",
     ]
     .iter()
@@ -1842,7 +1842,7 @@ fn cli_validation_errors_never_leak_url_path_or_query_credentials() {
         );
         assert_eq!(res.status.code(), Some(2));
         let stderr_text = String::from_utf8_lossy(&res.stderr);
-        for secret in ["marker_secret", "query_secret", "pw"] {
+        for secret in ["marker_secret", "query_secret", "pw_sentinel_secret"] {
             assert!(
                 !stderr_text.contains(secret),
                 "CLI stderr leaked {secret:?} for unquoted {raw_url:?}: {stderr_text}"
