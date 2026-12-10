@@ -67,4 +67,4 @@ jobs:
     uses: myelum/ci/.github/workflows/hygiene-gate.yml@5d853b59206784a172cc906b8ab86c4a7a4fab44
     with:
       check-plans: false
-      privkey-fixture-paths: "crates/myelum-core/src/secrets.rs,crates/myelum-memory/src/contract/secrets.rs,crates/myelum-memory/src/transport/cli_hints.rs,crates/myelum-memory/tests/conformance_v16_fr1.rs"
+      privkey-fixture-paths: "crates/myelum-core/src/secrets.rs,crates/myelum-cli/src/guard_lexer.rs,crates/myelum-memory/src/contract/secrets.rs,crates/myelum-memory/src/transport/cli_hints.rs,crates/myelum-memory/tests/conformance_v16_fr1.rs"

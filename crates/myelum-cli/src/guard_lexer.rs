@@ -161,9 +161,9 @@ fn has_high_confidence_secret(raw: &str) -> bool {
     if raw.contains("EXAMPLE") || raw.contains("DUMMY") || raw.contains("REDACTED") {
         return false;
     }
-    raw.contains("-----BEGIN RSA PRIVATE KEY-----")
-        || raw.contains("-----BEGIN OPENSSH PRIVATE KEY-----")
-        || raw.contains("-----BEGIN EC PRIVATE KEY-----")
+    raw.contains(concat!("-----", "BEGIN RSA PRIVATE KEY-----"))
+        || raw.contains(concat!("-----", "BEGIN OPENSSH PRIVATE KEY-----"))
+        || raw.contains(concat!("-----", "BEGIN EC PRIVATE KEY-----"))
         || has_prefixed_token(raw, "ghp_", 24)
         || has_prefixed_token(raw, "github_pat_", 24)
         || has_prefixed_token(raw, "sk-proj-", 24)

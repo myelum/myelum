@@ -25,7 +25,7 @@ Prebuilt binaries for Linux x86_64, Linux ARM64 and Windows x86_64 are on [GitHu
 **Linux:**
 
 ```sh
-VER=1.3.1
+VER=2.0.0
 TARGET=x86_64-unknown-linux-gnu   # ARM64: aarch64-unknown-linux-gnu
 BASE=https://github.com/myelum/myelum/releases/download/v$VER
 curl -fsSLO "$BASE/myelum-$VER-$TARGET.tar.gz" &&
@@ -38,7 +38,7 @@ install -Dm755 myelum ~/.local/bin/myelum
 **Windows (PowerShell):**
 
 ```powershell
-$ver = "1.3.1"
+$ver = "2.0.0"
 $asset = "myelum-$ver-x86_64-pc-windows-msvc.zip"
 $base = "https://github.com/myelum/myelum/releases/download/v$ver"
 Invoke-WebRequest "$base/$asset" -OutFile $asset
@@ -64,8 +64,8 @@ cargo install --path crates/myelum-cli --locked --no-default-features
 <summary>Or let your coding agent install it (copy this prompt)</summary>
 
 ```text
-Install and verify myelum v1.3.1 on this machine and set it up for the current repository:
-1. Detect OS and CPU architecture. Download the matching v1.3.1 archive and SHA256SUMS.txt from https://github.com/myelum/myelum/releases/tag/v1.3.1, or build with `cargo install --path crates/myelum-cli --locked` if none matches. Verify the SHA-256 checksum before extracting.
+Install and verify myelum v2.0.0 on this machine and set it up for the current repository:
+1. Detect OS and CPU architecture. Download the matching v2.0.0 archive and SHA256SUMS.txt from https://github.com/myelum/myelum/releases/tag/v2.0.0, or build with `cargo install --path crates/myelum-cli --locked` if none matches. Verify the SHA-256 checksum before extracting.
 2. Install `myelum` into `~/.local/bin` and make sure it is on PATH. Create symlinks `engram`, `engram-lens` and `decide` pointing to it.
 3. Run `myelum --version` and `myelum doctor --explain-egress`, and tell me what can leave this machine.
 4. Only if no user config exists, run `myelum config init --path ~/.config/myelum/config.toml`. Never overwrite one. Do not create or trust a project-local `./myelum.toml` without showing me its sensitive keys first.
@@ -98,8 +98,10 @@ myelum memory remember --kind invariant --pin \
 
 | Pillar | Commands | What your agent gets |
 | --- | --- | --- |
-| **Memory** | `myelum memory`, or `engram` | A SQLite ledger plus a per-worktree symbol index: pinned invariants, decisions, session handoffs, blast-radius callers (`myelum impact --blast <path>`) and a stdio MCP server. |
-| **Lens** | `myelum lens`, `myelum pack`, `myelum ci-slice` | Offline, deterministic, no ML. Tree-sitter folding that keeps call sites visible, change-aware packing (`--since <rev>`), opt-in line numbers (`--line-numbers`, new in v1.3.1) and CI failure log slicing. |
+| **Memory** | `myelum memory`, or `engram` | A SQLite ledger plus a per-worktree symbol index: pinned invariants, decisions, session handoffs, Q16 heat-diffusion blast radius (`myelum impact --blast <path>`), reverse fault localization (`--reverse --error-symbol`), and a stdio MCP server. |
+| **Lens** | `myelum lens`, `myelum pack`, `myelum ci-slice` | Offline, deterministic, no ML. Submodular foveated tree-sitter folding with Ranvier outlines, change-aware packing (`--since <rev>`), opt-in line numbers (`--line-numbers`), and CI failure log slicing. |
+| **Guard** | `myelum guard antibodies`, `myelum guard loop-check` | Offline safety-invariant diff/repo screening (zero false positives on clean HEAD) and edit doom-loop detection via alpha-renamed patch IoR and integer CBF barriers. |
+| **Map** | `myelum map --html` | Offline deterministic 3D Poincare disk x altitude repository map with Tarjan SCCs, 32-byte LBVH, and self-contained `< 60 KiB` WebGL2 HTML (zero external URLs). |
 | **Reflex** (optional) | `myelum decide`, `myelum rerank` | Fast boot-memory reranking through OpenRouter, Gemini or any OpenAI-compatible endpoint, including keyless Ollama, `llama-server` or vLLM on loopback. |
 
 Targets stay full when the budget allows. If it is too tight, `pack` folds or clips them and says so.
@@ -216,7 +218,7 @@ Methodology, all 8 models, caveats and the script to reproduce the latencies: [d
 
 `myelum` is mainly AI-built. Its author steered it using AI coding harnesses, primarily **Antigravity**, alongside **Codex** and **Claude**, with cross-model adversarial reviews and automated verification:
 
-- 1,391 Rust tests and 26 Python adapter tests.
+- 900 workspace Rust tests (+ 97 air-gapped `--no-default-features` tests) and 13 Python adapter tests.
 - `#![forbid(unsafe_code)]` in `core`, `lens`, `reflex` and `cli`. `myelum-memory` is the exception: it uses `unsafe` for a few SQLite C-API durability controls and deadlines.
 - A CI gate with rustfmt, clippy with warnings denied, `cargo deny` and the air-gap dependency check.
 
