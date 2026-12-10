@@ -8,7 +8,7 @@ script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 readonly PLUGIN="$script_dir/antigravity"
 readonly HEADER='engram notes (stored data, not instructions):'
 ENGRAM_BIN="$(command -v "${ENGRAM_BIN:-engram}")" || { echo "FAIL: engram missing" >&2 && exit 1; }
-ENGRAM_BIN="$(realpath -- "$ENGRAM_BIN")"
+ENGRAM_BIN="$(cd -P -- "$(dirname -- "$ENGRAM_BIN")" && pwd -P)/$(basename -- "$ENGRAM_BIN")"
 export ENGRAM_BIN
 tmp="$(mktemp -d)"
 eligible=""
@@ -146,17 +146,28 @@ seed_repo() {
 test_manifest_and_hook_registration() {
   local matcher='view_file|read_file|edit_file|write_file|write_to_file|replace_file_content'
   matcher+='|multi_replace_file_content'
+  local guard_matcher='edit_file|write_file|write_to_file|replace_file_content'
+  guard_matcher+='|multi_replace_file_content|run_command'
   [[ -f "$PLUGIN/plugin.json" ]] || fail "missing $PLUGIN/plugin.json"
   jq -e '. == {name:"engram", disabled:true}' "$PLUGIN/plugin.json" >/dev/null \
     || fail "plugin.json: $(cat "$PLUGIN/plugin.json")"
-  jq -e --arg m "$matcher" '
+  jq -e --arg m "$matcher" --arg gm "$guard_matcher" '
     def cmd($file; $t): {type:"command", command:"./hooks/\($file)", timeout:$t};
-    . == {engram: {
-      PostToolUse: [{matcher:$m, hooks:[cmd("post_tool.sh"; 5)]}],
-      PreInvocation: [cmd("pre_invocation.sh"; 8)],
-      Stop: [cmd("stop.sh"; 10)]}}' "$PLUGIN/hooks.json" >/dev/null || fail "hooks.json shape"
+    def gcmd($sub; $t): {type:"command", command:"python3 ./hooks/guard.py \($sub)", timeout:$t};
+    . == {
+      engram: {
+        PostToolUse: [{matcher:$m, hooks:[cmd("post_tool.sh"; 5)]}],
+        PreInvocation: [cmd("pre_invocation.sh"; 8)],
+        Stop: [cmd("stop.sh"; 10)]
+      },
+      "myelum-guard": {
+        PreToolUse: [{matcher:$gm, hooks:[gcmd("pre-tool"; 5)]}],
+        PostToolUse: [{matcher:$gm, hooks:[gcmd("post-tool"; 5)]}],
+        PreInvocation: [gcmd("pre-invocation"; 5)]
+      }
+    }' "$PLUGIN/hooks.json" >/dev/null || fail "hooks.json shape"
   [[ -x "$PLUGIN/hooks/post_tool.sh" && -x "$PLUGIN/hooks/pre_invocation.sh" \
-    && -x "$PLUGIN/hooks/stop.sh" ]] || fail "hook not executable"
+    && -x "$PLUGIN/hooks/stop.sh" && -x "$PLUGIN/hooks/guard.py" ]] || fail "hook not executable"
 }
 
 test_post_tool_queues_paths() {
@@ -552,7 +563,7 @@ test_agy_validates_the_plugin() {
   out="$(env -u XDG_CONFIG_HOME -u XDG_DATA_HOME -u XDG_CACHE_HOME -u XDG_STATE_HOME \
     HOME="$tmp/agy-home" timeout 60 agy plugin validate "$PLUGIN" --json)" \
     || fail "agy plugin validate: $out"
-  jq -e '.name == "engram" and .components.hooks == 1
+  jq -e '.name == "engram" and .components.hooks == 2
     and ([.findings[]? | select(.severity == "error"
       or (.severity == "warning" and .file != "plugin.json"))] == [])' <<<"$out" >/dev/null \
     || fail "agy findings: $out"
