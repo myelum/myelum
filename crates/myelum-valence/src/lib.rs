@@ -8,6 +8,7 @@
 pub mod atoms;
 pub mod bonds;
 pub mod codec;
+pub mod explain;
 pub mod extract;
 pub mod full184;
 pub mod inference;
@@ -29,6 +30,7 @@ pub use atoms::{
     ident_to_atom, is_guard_word, keyword_atom, number_atom, op_atom, split_camel_lower, verb_atom,
 };
 pub use codec::{VALENCE1_MAGIC, VALENCE1_VERSION, ValenceError, decode_model, encode_model};
+pub use explain::{FeatureGroup, GroupContribution, ValenceAttribution, score_and_explain_diff};
 pub use extract::{
     MAX_DIFF_SCAN_BYTES, MAX_LINE_BYTES, MAX_PROD_FILES_TRACKED, MAX_TOTAL_SCAN_LINES,
     MAX_VALENCE_DIFF_LINES, ValenceExtraction, extract_valence_diff,
@@ -219,7 +221,7 @@ pub fn parse_threshold_bps(raw: &str) -> Result<u16, String> {
     Ok(bps as u16)
 }
 
-fn bounded_diff_text(diff: &[u8]) -> (Cow<'_, str>, u8) {
+pub(crate) fn bounded_diff_text(diff: &[u8]) -> (Cow<'_, str>, u8) {
     let (slice, input_trunc) = if diff.len() > MAX_GUARD_STDIN_BYTES {
         let mut end = MAX_GUARD_STDIN_BYTES;
         // Back up at most 3 bytes if the 2 MiB cut landed inside a UTF-8 codepoint.

@@ -250,7 +250,20 @@ fn guard_risk_cli_schema_flags_and_shadow_exit_codes() {
     );
     assert_eq!(parsed["model"], Value::String("small_52kb".into()));
     assert_eq!(parsed["band"], Value::String("high".into()));
+    assert_eq!(parsed["effective_band"], Value::String("high".into()));
     assert_eq!(parsed["recommend_escalate"], Value::Bool(false));
+    assert_eq!(parsed["needs_attention"], Value::Bool(true));
+    let factors = parsed["factors"].as_array().expect("factors array");
+    assert!(
+        !factors.is_empty() && factors.len() <= 3,
+        "factors={factors:?}"
+    );
+    assert!(
+        parsed["verify_cmd"]
+            .as_str()
+            .is_some_and(|cmd| !cmd.is_empty()),
+        "verify_cmd missing: {parsed}"
+    );
 
     // --fail-on-high exits 1 when band == "high", and 0 when band != "high".
     let (code_hi, _, _) = run_myelum_risk(

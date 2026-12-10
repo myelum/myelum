@@ -5,25 +5,29 @@
 
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
+use myelum_core::HostTarget;
 use myelum_valence::{
     DEFAULT_WARN_THRESHOLD_BPS, MAX_GUARD_STDIN_BYTES, RiskBand, RiskReport, ValenceProfile,
-    parse_threshold_bps, score_unified_diff_with_threshold,
+    parse_threshold_bps, score_and_explain_diff,
 };
 use serde_json::json;
 
 use crate::guard::emit_error;
+use crate::guard_risk_explain::{RiskExplanation, explain_risk};
 
 const RISK_HELP: &str = "\
 myelum guard risk - Score unified diff defect risk offline with pure-integer VALENCE v1.0
 
 USAGE:
-  myelum guard risk --stdin [--json] [--model small|nano] [--warn-threshold 0.65] [--fail-on-high]
+  myelum guard risk --stdin [--root <PATH>] [--json] [--model small|nano] [--warn-threshold 0.65] [--fail-on-high]
 
 FLAGS:
   --stdin                     Read unified git diff bytes from stdin (bounded to 2 MiB)
+  --root <PATH>               Optional confined workspace root for cfg/crate/verifyCmd grounding
   --json                      Emit stable JSON (`schema: \"myelum.guard.risk.v1\"`)
   --model <small|nano>        Select embedded weights: `small` (51.6 KiB, default) or `nano` (7.6 KiB)
   --warn-threshold <0..1>     High-risk probability cutoff (default 0.65; pure integer parsing)
@@ -31,9 +35,10 @@ FLAGS:
   -h, --help                  Print this help message
 ";
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct RiskOptions {
     use_stdin: bool,
+    root: Option<PathBuf>,
     json: bool,
     profile: ValenceProfile,
     warn_threshold_bps: u16,
@@ -45,6 +50,7 @@ impl Default for RiskOptions {
     fn default() -> Self {
         Self {
             use_stdin: false,
+            root: None,
             json: false,
             profile: ValenceProfile::Small,
             warn_threshold_bps: DEFAULT_WARN_THRESHOLD_BPS,
@@ -76,12 +82,24 @@ fn parse_args(args: &[OsString]) -> Result<RiskOptions, String> {
             i += 1;
             continue;
         }
+        if let Some(val) = tok.strip_prefix("--root=") {
+            opts.root = Some(PathBuf::from(val));
+            i += 1;
+            continue;
+        }
         match tok {
             "-h" | "--help" => {
                 opts.help = true;
                 return Ok(opts);
             }
             "--stdin" => opts.use_stdin = true,
+            "--root" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    return Err("--root requires a directory path".to_owned());
+                };
+                opts.root = Some(PathBuf::from(val));
+            }
             "--json" => opts.json = true,
             "--fail-on-high" => opts.fail_on_high = true,
             "--model" => {
@@ -120,7 +138,7 @@ fn read_bounded_stdin_bytes(limit: usize) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
-fn emit_report(report: &RiskReport, elapsed_us: u64, as_json: bool) {
+fn emit_report(report: &RiskReport, exp: &RiskExplanation, elapsed_us: u64, as_json: bool) {
     if as_json {
         let payload = json!({
             "ok": true,
@@ -130,9 +148,14 @@ fn emit_report(report: &RiskReport, elapsed_us: u64, as_json: bool) {
             "prob_q16": report.prob_q16,
             "prob_bps": report.prob_bps,
             "band": report.band.as_str(),
+            "effective_band": exp.effective_band,
             "recommend_escalate": report.recommend_escalate,
+            "needs_attention": exp.needs_attention,
             "truncation_flags": report.truncation_flags,
             "elapsed_us": elapsed_us,
+            "factors": exp.factors,
+            "untested_platforms": exp.untested_platforms,
+            "verify_cmd": exp.verify_cmd,
         });
         let _ = writeln!(io::stdout(), "{payload}");
     } else {
@@ -140,14 +163,20 @@ fn emit_report(report: &RiskReport, elapsed_us: u64, as_json: bool) {
         let pct_frac = report.prob_bps % 100;
         let _ = writeln!(
             io::stdout(),
-            "risk band={} prob={pct_whole}.{pct_frac:02}% (prob_q16={} logit_q16={}) model={} escalate={} trunc=0x{:02x} elapsed_us={elapsed_us}",
+            "risk band={} effective_band={} prob={pct_whole}.{pct_frac:02}% (prob_q16={} logit_q16={}) model={} escalate={} needs_attention={} trunc=0x{:02x} elapsed_us={elapsed_us}",
             report.band.as_str(),
+            exp.effective_band,
             report.prob_q16,
             report.logit_q16,
             report.profile.wire_name(),
             report.recommend_escalate,
+            exp.needs_attention,
             report.truncation_flags,
         );
+        for factor in &exp.factors {
+            let _ = writeln!(io::stdout(), "  - [{}] {}", factor.id, factor.summary);
+        }
+        let _ = writeln!(io::stdout(), "  verify: {}", exp.verify_cmd);
     }
 }
 
@@ -164,18 +193,30 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
     if !opts.use_stdin {
         return emit_error("`myelum guard risk` requires --stdin");
     }
+    if let Some(ref p) = opts.root
+        && !p.is_dir()
+    {
+        return emit_error("guard risk --root target must be a directory");
+    }
     let raw = match read_bounded_stdin_bytes(MAX_GUARD_STDIN_BYTES) {
         Ok(bytes) => bytes,
         Err(msg) => return emit_error(&msg),
     };
     let t0 = Instant::now();
-    let report =
-        match score_unified_diff_with_threshold(&raw, opts.profile, opts.warn_threshold_bps) {
-            Ok(r) => r,
+    let (report, attribution) =
+        match score_and_explain_diff(&raw, opts.profile, opts.warn_threshold_bps) {
+            Ok(pair) => pair,
             Err(err) => return emit_error(&format!("valence scoring failed: {err}")),
         };
+    let exp = explain_risk(
+        &raw,
+        &report,
+        &attribution,
+        opts.root.as_deref(),
+        HostTarget::current(),
+    );
     let elapsed_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
-    emit_report(&report, elapsed_us, opts.json);
+    emit_report(&report, &exp, elapsed_us, opts.json);
     if opts.fail_on_high && report.band == RiskBand::High {
         ExitCode::from(1)
     } else {

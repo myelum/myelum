@@ -26,6 +26,8 @@ mod guard_loop;
 mod guard_loop_lex;
 mod guard_platform;
 mod guard_risk;
+mod guard_risk_explain;
+mod guard_risk_facts;
 mod guard_rules;
 mod hook;
 mod hook_match;
