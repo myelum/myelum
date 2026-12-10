@@ -12,6 +12,8 @@ mod client_http;
 pub mod config;
 pub mod egress;
 pub mod envelope;
+mod offline_extract;
+pub mod offline_rank;
 pub mod openai_compat;
 pub mod param_profiles;
 pub mod rerank;
@@ -37,6 +39,7 @@ pub use egress::{
 pub use envelope::{
     ENGRAM_ENVELOPE_VERSION, is_protected_memory, is_protected_tag, validate_engram_envelope,
 };
+pub use offline_rank::{OFFLINE_RANKER_MODEL, OfflineCandidateScore, rank_candidates};
 pub use openai_compat::{derive_openai_compat_chat_url, is_no_temperature_model};
 pub use param_profiles::{
     DECIDE_RERANK_MODEL_ENV, DEFAULT_RERANK_FALLBACK_MODEL, DEFAULT_RERANK_MODEL,

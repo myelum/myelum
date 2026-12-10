@@ -9,6 +9,7 @@ use serde_json::Value;
 use crate::client::Client;
 use crate::config::Provider;
 use crate::envelope::{is_protected_memory, replace_hot_items, validate_engram_envelope};
+use crate::offline_rank::{OFFLINE_RANKER_MODEL, OfflineCandidateScore, Q10, rank_candidates};
 use crate::param_profiles::{
     DECIDE_RERANK_MODEL_ENV, DEFAULT_RERANK_FALLBACK_MODEL, resolve_env_model_with,
 };
@@ -42,7 +43,7 @@ pub struct MemoryScore {
 }
 
 /// Telemetry and accounting statistics for an executed `rerank_engram` run.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RerankStats {
     pub total_hot: usize,
     pub pinned: usize,
@@ -141,17 +142,20 @@ pub fn rerank_engram(
                 .then(|| "offline mode enabled (zero-egress)".to_owned())
         })
     {
-        return Ok(build_rerank_fallback(
+        return offline_rerank(
             boot_json,
-            protected.len(),
-            candidates.len(),
-            None,
-            true,
-            Some(error),
-        ));
+            (&protected, &candidates),
+            (task, top_k, error, started),
+        );
     }
+    let counts = (protected.len(), candidates.len());
     if candidates.is_empty() {
-        return Ok(empty_rerank_result(boot_json, protected.len()));
+        let mut res = build_rerank_fallback(boot_json, counts, None, false, None);
+        if let RerankResult::Filtered { ref mut stats, .. } = res {
+            stats.kept_scores = Some(Vec::new());
+            stats.dropped_scores = Some(Vec::new());
+        }
+        return Ok(res);
     }
 
     let req = build_rerank_request(task, &candidates, opts);
@@ -162,22 +166,15 @@ pub fn rerank_engram(
         |name| std::env::var(name).ok(),
     );
     if opts.dry_run {
-        return Ok(dry_run_preview(
-            client,
-            &req,
-            primary_model,
-            protected.len(),
-            candidates.len(),
-        ));
+        return Ok(dry_run_preview(client, &req, primary_model, counts));
     }
 
     let budget_ms = opts.timeout_ms.unwrap_or(client.config().timeout_ms);
     let deadline = started + Duration::from_millis(budget_ms);
     let (eff_provider, _) = client.resolve_route(&req);
-    let fb_model = if eff_provider == Provider::OpenAiCompatible {
-        ""
-    } else {
-        DEFAULT_RERANK_FALLBACK_MODEL
+    let fb_model = match eff_provider {
+        Provider::OpenAiCompatible => "",
+        _ => DEFAULT_RERANK_FALLBACK_MODEL,
     };
     let out = client.decide_with_failover_deadline(&req, &primary_model, fb_model, deadline);
     if !out.response.ok {
@@ -188,8 +185,7 @@ pub fn rerank_engram(
             .unwrap_or_else(|| "rerank decision failed".to_owned());
         return Ok(build_rerank_fallback(
             boot_json,
-            protected.len(),
-            candidates.len(),
+            counts,
             Some(&out.response),
             out.response.offline,
             Some(err),
@@ -197,12 +193,9 @@ pub fn rerank_engram(
     }
     select_and_pack_rerank(
         boot_json,
-        &protected,
-        &candidates,
+        (&protected, &candidates),
         &out.response,
-        top_k,
-        min_score,
-        out.failover_used,
+        (top_k, min_score, out.failover_used),
     )
 }
 
@@ -210,13 +203,10 @@ fn dry_run_preview(
     client: &Client,
     req: &DecisionRequest,
     primary_model: String,
-    pinned: usize,
-    candidates: usize,
+    (pinned, candidates): (usize, usize),
 ) -> RerankResult {
     let mut preview = req.clone();
-    if preview.model.is_none() {
-        preview.model = Some(primary_model);
-    }
+    preview.model.get_or_insert(primary_model);
     let (provider, model) = client.resolve_route(&preview);
     RerankResult::DryRun {
         ok: true,
@@ -239,14 +229,16 @@ fn format_memory_line(idx: usize, mem_id: &str, kind: &str, item: &Value) -> Str
         .get("title")
         .and_then(Value::as_str)
         .map_or("", str::trim);
-    let raw_text = item.get("text").and_then(Value::as_str).unwrap_or("");
-    let collapsed = raw_text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let (snippet, was_cut) = truncate_chars_owned(&collapsed, MAX_MEMORY_SNIPPET_CHARS);
-    let ellipsis = if was_cut { "..." } else { "" };
+    let raw = item.get("text").and_then(Value::as_str).unwrap_or("");
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let snippet = match collapsed.char_indices().nth(MAX_MEMORY_SNIPPET_CHARS) {
+        Some((cut, _)) => format!("{}...", &collapsed[..cut]),
+        None => collapsed,
+    };
     if title.is_empty() {
-        format!("[m_{idx}] id={mem_id} kind={kind} | {snippet}{ellipsis}")
+        format!("[m_{idx}] id={mem_id} kind={kind} | {snippet}")
     } else {
-        format!("[m_{idx}] id={mem_id} kind={kind} title={title} | {snippet}{ellipsis}")
+        format!("[m_{idx}] id={mem_id} kind={kind} title={title} | {snippet}")
     }
 }
 
@@ -255,10 +247,12 @@ fn build_rerank_request(
     candidates: &[Value],
     opts: &WorkflowOptions,
 ) -> DecisionRequest {
-    let mut lines = Vec::with_capacity(candidates.len() + 3);
-    lines.push(format!("Task:\n{}", task.trim()));
-    lines.push(String::new());
-    lines.push("Candidate project memories:".to_owned());
+    let mut lines = vec![
+        format!("Task:\n{}", task.trim()),
+        String::new(),
+        "Candidate project memories:".to_owned(),
+    ];
+    lines.reserve(candidates.len());
 
     let mut questions = BTreeMap::new();
     for (idx, item) in candidates.iter().enumerate() {
@@ -294,36 +288,26 @@ fn compact_byte_len(val: &Value) -> usize {
     serde_json::to_vec(val).map(|b| b.len()).unwrap_or(0)
 }
 
-fn truncate_chars_owned(text: &str, max_chars: usize) -> (String, bool) {
-    match text.char_indices().nth(max_chars) {
-        Some((idx, _)) => (text[..idx].to_owned(), true),
-        None => (text.to_owned(), false),
-    }
-}
-
 fn build_rerank_fallback(
     boot_json: &Value,
-    pinned_count: usize,
-    candidates_count: usize,
+    (pinned, candidates): (usize, usize),
     resp: Option<&DecisionResponse>,
     offline: bool,
     error: Option<String>,
 ) -> RerankResult {
-    let total = pinned_count + candidates_count;
+    let total = pinned + candidates;
     let bytes_total = compact_byte_len(boot_json);
     RerankResult::Filtered {
         ok: true,
         packet: boot_json.clone(),
         stats: RerankStats {
             total_hot: total,
-            pinned: pinned_count,
-            candidates: candidates_count,
+            pinned,
+            candidates,
             kept: total,
-            kept_candidates: candidates_count,
-            dropped: 0,
+            kept_candidates: candidates,
             bytes_before: bytes_total,
             bytes_after: bytes_total,
-            est_tokens_saved: 0,
             latency_ms: resp.map_or(0, |r| r.latency_ms),
             cost_usd: resp.map_or(Some(0.0), |r| r.cost_usd),
             input_tokens: resp.map_or(Some(0), |r| r.input_tokens),
@@ -332,31 +316,41 @@ fn build_rerank_fallback(
             fallback_used: error.is_some(),
             offline,
             error,
-            kept_scores: None,
-            dropped_scores: None,
+            ..Default::default()
         },
     }
 }
 
-fn empty_rerank_result(boot_json: &Value, pinned_count: usize) -> RerankResult {
-    let mut res = build_rerank_fallback(boot_json, pinned_count, 0, None, false, None);
-    if let RerankResult::Filtered { ref mut stats, .. } = res {
-        stats.kept_scores = Some(Vec::new());
-        stats.dropped_scores = Some(Vec::new());
-    }
-    res
+fn offline_rerank(
+    boot_json: &Value,
+    (pinned, candidates): (&[Value], &[Value]),
+    (task, top_k, error, started): (&str, usize, String, Instant),
+) -> Result<RerankResult, String> {
+    let ranked = rank_candidates(task, candidates);
+    let (k, d) = ranked.split_at(top_k.min(ranked.len()));
+    let pair = |r: &OfflineCandidateScore| (r.index, f64::from(r.score_q10) / f64::from(Q10));
+    let kept: Vec<_> = k.iter().map(pair).collect();
+    let dropped: Vec<_> = d.iter().map(pair).collect();
+    let stats = RerankStats {
+        latency_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        cost_usd: Some(0.0),
+        input_tokens: Some(0),
+        model: Some(OFFLINE_RANKER_MODEL.to_owned()),
+        fallback_used: true,
+        offline: true,
+        error: Some(error),
+        ..Default::default()
+    };
+    pack_scored_rerank(boot_json, (pinned, candidates), (&kept, &dropped), stats)
 }
 
 fn select_and_pack_rerank(
     boot_json: &Value,
-    pinned: &[Value],
-    candidates: &[Value],
+    (pinned, candidates): (&[Value], &[Value]),
     resp: &DecisionResponse,
-    top_k: usize,
-    min_score: f64,
-    failover_used: bool,
+    (top_k, min_score, failover_used): (usize, f64, bool),
 ) -> Result<RerankResult, String> {
-    let mut scored: Vec<(f64, f64, usize, &Value)> = Vec::with_capacity(candidates.len());
+    let mut scored = Vec::with_capacity(candidates.len());
     for (idx, item) in candidates.iter().enumerate() {
         let qid = format!("m_{idx}");
         let Some(score) = resp
@@ -365,24 +359,21 @@ fn select_and_pack_rerank(
             .and_then(Answer::as_score)
             .filter(|s| s.is_finite())
         else {
+            let msg = format!("incomplete rerank response: missing answer {qid}");
             return Ok(build_rerank_fallback(
                 boot_json,
-                pinned.len(),
-                candidates.len(),
+                (pinned.len(), candidates.len()),
                 Some(resp),
                 false,
-                Some(format!("incomplete rerank response: missing answer {qid}")),
+                Some(msg),
             ));
         };
         let heat = item.get("heat").and_then(Value::as_f64).unwrap_or(0.0);
-        scored.push((score, heat, idx, item));
+        scored.push((score, heat, idx));
     }
 
-    let mut eligible: Vec<_> = scored
-        .iter()
-        .copied()
-        .filter(|r| r.0 >= min_score)
-        .collect();
+    let mut eligible = scored.clone();
+    eligible.retain(|r| r.0 >= min_score);
     eligible.sort_by(|a, b| {
         b.0.total_cmp(&a.0)
             .then_with(|| b.1.total_cmp(&a.1))
@@ -390,57 +381,65 @@ fn select_and_pack_rerank(
     });
     eligible.truncate(top_k);
 
-    let kept_indices: HashSet<usize> = eligible.iter().map(|r| r.2).collect();
-    let dropped_entries: Vec<_> = scored
+    let kept_ids: HashSet<usize> = eligible.iter().map(|r| r.2).collect();
+    let kept: Vec<_> = eligible.iter().map(|r| (r.2, r.0)).collect();
+    let dropped: Vec<_> = scored
         .iter()
-        .copied()
-        .filter(|r| !kept_indices.contains(&r.2))
+        .filter(|r| !kept_ids.contains(&r.2))
+        .map(|r| (r.2, r.0))
         .collect();
+    let stats = RerankStats {
+        latency_ms: resp.latency_ms,
+        cost_usd: resp.cost_usd,
+        input_tokens: resp.input_tokens,
+        provider: Some(resp.provider),
+        model: Some(resp.model.clone()),
+        fallback_used: failover_used,
+        ..Default::default()
+    };
+    pack_scored_rerank(boot_json, (pinned, candidates), (&kept, &dropped), stats)
+}
 
-    let mut filtered_packet = boot_json.clone();
-    let mut new_hot = Vec::with_capacity(pinned.len() + eligible.len());
+type ScoredPair = (usize, f64);
+
+fn pack_scored_rerank(
+    boot_json: &Value,
+    (pinned, candidates): (&[Value], &[Value]),
+    (kept, dropped): (&[ScoredPair], &[ScoredPair]),
+    mut stats: RerankStats,
+) -> Result<RerankResult, String> {
+    let mut packet = boot_json.clone();
+    let mut new_hot = Vec::with_capacity(pinned.len() + kept.len());
     new_hot.extend(pinned.iter().cloned());
-    new_hot.extend(eligible.iter().map(|row| row.3.clone()));
-    replace_hot_items(&mut filtered_packet, new_hot)?;
+    new_hot.extend(kept.iter().map(|&(idx, _)| candidates[idx].clone()));
+    replace_hot_items(&mut packet, new_hot)?;
 
     let bytes_before = compact_byte_len(boot_json);
-    let bytes_after = compact_byte_len(&filtered_packet);
-    let est_tokens_saved =
-        ((bytes_before.saturating_sub(bytes_after)) as f64 / 4.0).round() as usize;
-
-    let to_mem_score = |row: &(f64, f64, usize, &Value)| MemoryScore {
-        id: row
-            .3
+    let bytes_after = compact_byte_len(&packet);
+    let to_score = |&(idx, raw): &(usize, f64)| MemoryScore {
+        id: candidates[idx]
             .get("id")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned(),
-        score: (row.0 * 10_000.0).round() / 10_000.0,
+        score: (raw * 10_000.0).round() / 10_000.0,
     };
 
+    stats.total_hot = pinned.len() + candidates.len();
+    stats.pinned = pinned.len();
+    stats.candidates = candidates.len();
+    stats.kept = pinned.len() + kept.len();
+    stats.kept_candidates = kept.len();
+    stats.dropped = dropped.len();
+    stats.bytes_before = bytes_before;
+    stats.bytes_after = bytes_after;
+    stats.est_tokens_saved =
+        ((bytes_before.saturating_sub(bytes_after)) as f64 / 4.0).round() as usize;
+    stats.kept_scores = Some(kept.iter().map(to_score).collect());
+    stats.dropped_scores = Some(dropped.iter().map(to_score).collect());
     Ok(RerankResult::Filtered {
         ok: true,
-        packet: filtered_packet,
-        stats: RerankStats {
-            total_hot: pinned.len() + candidates.len(),
-            pinned: pinned.len(),
-            candidates: candidates.len(),
-            kept: pinned.len() + eligible.len(),
-            kept_candidates: eligible.len(),
-            dropped: dropped_entries.len(),
-            bytes_before,
-            bytes_after,
-            est_tokens_saved,
-            latency_ms: resp.latency_ms,
-            cost_usd: resp.cost_usd,
-            input_tokens: resp.input_tokens,
-            provider: Some(resp.provider),
-            model: Some(resp.model.clone()),
-            fallback_used: failover_used,
-            offline: false,
-            error: None,
-            kept_scores: Some(eligible.iter().map(to_mem_score).collect()),
-            dropped_scores: Some(dropped_entries.iter().map(to_mem_score).collect()),
-        },
+        packet,
+        stats,
     })
 }
