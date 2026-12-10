@@ -1,0 +1,27 @@
+[package]
+name = "myelum-valence"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Pure-integer zero-dependency VALENCE v1.0 commit defect risk scoring engine"
+
+[dependencies]
+
+[dev-dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+dbg_macro = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+too_many_arguments = "deny"
+too_many_lines = "deny"
+unimplemented = "deny"
+unwrap_used = "deny"

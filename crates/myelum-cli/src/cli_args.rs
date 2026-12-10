@@ -129,6 +129,7 @@ fn flag_takes_separate_value(flag: &str) -> bool {
             | "--path"
             | "--budget"
             | "--budget-bytes"
+            | "--warn-threshold"
     )
 }
 

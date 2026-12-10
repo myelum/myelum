@@ -1,4 +1,4 @@
-//! Offline deterministic safety guard subcommands (`myelum guard antibodies`, `loop-check`).
+//! Offline deterministic safety guard subcommands (`myelum guard antibodies`, `loop-check`, `risk`).
 //!
 //! Strictly read-only, zero-egress, zero-unsafe, bounded input reads.
 
@@ -16,16 +16,18 @@ use crate::guard_loop::{LoopVerdict, evaluate_trajectory, parse_trajectory};
 pub(crate) const MAX_GUARD_STDIN_BYTES: u64 = 2 * 1024 * 1024;
 
 const GUARD_HELP: &str = "\
-myelum guard - Deterministic offline safety invariants (zero-egress, zero-ML)
+myelum guard - Offline deterministic safety invariants and commit defect risk scoring (zero-egress)
 
 USAGE:
   myelum guard antibodies --stdin [--json]
   myelum guard antibodies --root <PATH> [--json]
   myelum guard loop-check --stdin [--json]
+  myelum guard risk --stdin [--json] [--model small|nano] [--warn-threshold 0.65] [--fail-on-high]
 
 SUBCOMMANDS:
   antibodies   Screen unified diffs or repository source trees for safety-invariant regressions
   loop-check   Detect edit doom loops via alpha-renamed patch IoR and integer CBF barriers
+  risk         Score unified diff defect risk offline with integer-only VALENCE v1.0
 ";
 
 const ANTIBODIES_HELP: &str = "\
@@ -56,6 +58,7 @@ pub fn run(args: &[OsString]) -> ExitCode {
         }
         "antibodies" => run_antibodies(&args[1..]),
         "loop-check" => run_loop_check(&args[1..]),
+        "risk" => crate::guard_risk::run(&args[1..]),
         other => emit_error(&format!(
             "unknown guard subcommand '{other}'; run `myelum guard --help`"
         )),

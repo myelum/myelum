@@ -5,6 +5,7 @@ members = [
     "crates/myelum-memory",
     "crates/myelum-lens",
     "crates/myelum-reflex",
+    "crates/myelum-valence",
     "crates/myelum-cli",
 ]
 

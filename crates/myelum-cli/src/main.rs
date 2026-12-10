@@ -24,6 +24,7 @@ mod guard_antibodies;
 mod guard_lexer;
 mod guard_loop;
 mod guard_loop_lex;
+mod guard_risk;
 mod guard_rules;
 mod hook;
 mod hook_match;

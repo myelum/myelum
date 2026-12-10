@@ -144,6 +144,13 @@ agy plugin enable engram
     `MYELUM_GUARD_MODE=auto|deny|ask|warn` overrides `PreToolUse` verdict policy (default `auto`);
     `MYELUM_BIN` overrides binary lookup (`PATH` `myelum`, `~/.local/bin/myelum`,
     `~/.cargo/bin/myelum`, then multi-call `ENGRAM_BIN` / `PATH` `engram`).
+  - **Opt-in commit defect risk scoring (`MYELUM_GUARD_RISK=1`, default off):**
+    `myelum guard risk --stdin --json` scores unified diffs offline in `< 1 ms` using the embedded
+    integer-only VALENCE v1.0 weights (`--model small|nano`, `--warn-threshold 0.65`, advisory
+    exit `0` unless `--fail-on-high`). To try it locally in a `PreToolUse` wrapper or Git
+    `pre-commit` hook without blocking normal edits, guard the invocation behind
+    `[ "${MYELUM_GUARD_RISK:-0}" = "1" ]` and pipe `git diff --cached` into
+    `myelum guard risk --stdin --json` (keep `--fail-on-high` off during shadow evaluation).
 
 ## Grok Build
 
