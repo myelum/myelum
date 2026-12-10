@@ -116,6 +116,12 @@ class GuardHookTest(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr.decode('utf-8', 'replace')}")
         out_text = proc.stdout.decode("utf-8").strip()
+        if subcmd == "pre-tool":
+            # Antigravity treats `{}` (missing decision) as deny; pass-through must emit empty stdout.
+            self.assertNotEqual(out_text, "{}", msg="pre-tool must emit empty stdout on pass-through, not {}")
+            if not out_text:
+                self.assertEqual(proc.stdout, b"")
+                return {}
         data = json.loads(out_text)
         self.assertIsInstance(data, dict)
         return data

@@ -392,9 +392,9 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
     out: dict[str, Any] = {}
     try:
-        args = sys.argv[1:] if argv is None else argv
         handlers = {"pre-tool": handle_pre_tool, "post-tool": handle_post_tool, "pre-invocation": handle_pre_invocation}
         if not any(os.environ.get(v, "").strip().lower() == "off" for v in ("MYELUM_GUARD", "ENGRAM_GUARD")) and args and args[0] in handlers:
             raw = sys.stdin.buffer.read(MAX_STDIN_BYTES + 1)
@@ -402,8 +402,9 @@ def main(argv: list[str] | None = None) -> int:
                 out = handlers[args[0]](payload)
     except Exception:  # noqa: BLE001 (fail open for Antigravity lifecycle hook)
         out = {}
-    sys.stdout.write(json.dumps(out, separators=(",", ":")) + "\n")
-    sys.stdout.flush()
+    if out or not (args and args[0] == "pre-tool"):
+        sys.stdout.write(json.dumps(out, separators=(",", ":")) + "\n")
+        sys.stdout.flush()
     return 0
 
 

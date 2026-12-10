@@ -132,11 +132,11 @@ agy plugin enable engram
   `ENGRAM_MATCH=off` turns that off too.
 - The checkpoint root is `ENGRAM_ROOT`, else the first workspace.
 - **Safety guard (`myelum-guard`):** registered as a separate top-level hook entry in `hooks.json`
-  (`hooks/guard.py`, stdlib Python only, zero egress, fails open `{}` on errors):
+  (`hooks/guard.py`, stdlib Python only, zero egress, fails open on errors):
   - `PreToolUse` runs `myelum guard antibodies --stdin --json` on edit/write diffs and staged diffs
     before `git commit`. In default `auto` mode, universal security rules and strict workspaces
     (`.engram/guard-strict`, `crates/myelum-cli/Cargo.toml`, or `Cargo.toml` for `engram`/`myelum`)
-    emit `deny`; non-strict Rust rules emit `ask`. Clean calls emit `{}` (never `allow`).
+    emit `deny`; non-strict Rust rules emit `ask`. Clean calls emit empty stdout (never `allow` or `{}`).
   - `PostToolUse` records a bounded per-session edit/check trajectory under `$PLUGIN_DATA/guard-loop/`
     (`0700`/`0600`), and `PreInvocation` runs `myelum guard loop-check --stdin --json` to inject a
     debounced `systemMessage` warning on edit repeats, flip-flop reverts, or stuck failures.
