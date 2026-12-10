@@ -135,8 +135,8 @@ agy plugin enable engram
     debounced `systemMessage` warning on edit repeats, flip-flop reverts, or stuck failures.
   - Env vars: `MYELUM_GUARD=off` (or `ENGRAM_GUARD=off`) disables guard hooks;
     `MYELUM_GUARD_MODE=auto|deny|ask|warn` overrides `PreToolUse` verdict policy (default `auto`);
-    `MYELUM_BIN` overrides binary lookup (`PATH` `myelum`, `ENGRAM_BIN`, `~/.local/bin/myelum`,
-    `~/.cargo/bin/myelum`, `PATH` `engram`).
+    `MYELUM_BIN` overrides binary lookup (`PATH` `myelum`, `~/.local/bin/myelum`,
+    `~/.cargo/bin/myelum`, then multi-call `ENGRAM_BIN` / `PATH` `engram`).
 
 ## Grok Build
 

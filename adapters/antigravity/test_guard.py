@@ -375,9 +375,12 @@ class GuardHookTest(unittest.TestCase):
             self.assertEqual(mod.find_myelum_bin(), str(local_myelum))
         engram_link = local_bin / "engram"
         engram_link.symlink_to(local_myelum)
+        empty_home = self.tmp / "home-empty"
+        empty_home.mkdir()
         with (
             mock.patch.dict(os.environ, {"ENGRAM_BIN": str(engram_link)}, clear=True),
             mock.patch.object(mod.shutil, "which", return_value=None),
+            mock.patch.object(mod.pathlib.Path, "home", return_value=empty_home),
         ):
             self.assertEqual(mod.find_myelum_bin(), str(local_myelum.resolve()))
 
@@ -613,6 +616,252 @@ class GuardHookTest(unittest.TestCase):
             {},
         )
         self.assertEqual(list(victim_dir.iterdir()), [])
+
+    def test_rust_cfg_test_context_avoids_false_positive_and_still_catches_prod(self) -> None:
+        (self.strict_ws / "src").mkdir(exist_ok=True)
+        rs_file = self.strict_ws / "src" / "lib.rs"
+        rs_file.write_text(
+            "pub fn prod(v: Option<i32>) -> i32 {\n"
+            "    v.unwrap_or(0)\n"
+            "}\n\n"
+            "#[allow(clippy::unwrap_used)]\n"
+            "pub fn allowed(v: Option<i32>) -> i32 {\n"
+            "    v.unwrap_or(1)\n"
+            "}\n\n"
+            "#[cfg(test)]\n"
+            "mod tests {\n"
+            "    #[test]\n"
+            "    fn sample() {\n"
+            "        let x = Some(1).unwrap_or(0);\n"
+            "        assert_eq!(x, 1);\n"
+            "    }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        # Editing .unwrap() inside #[cfg(test)] mod tests -> clean pass-through {}
+        self.assertEqual(
+            self._run_guard(
+                "pre-tool",
+                self._tool_payload(
+                    "edit_file",
+                    {"Path": str(rs_file), "Target": "Some(1).unwrap_or(0)", "Replacement": "Some(1).unwrap()"},
+                    ws=self.strict_ws,
+                ),
+            ),
+            {},
+        )
+        # replace_file_content inside #[cfg(test)] -> clean pass-through {}
+        self.assertEqual(
+            self._run_guard(
+                "pre-tool",
+                self._tool_payload(
+                    "replace_file_content",
+                    {"TargetFile": str(rs_file), "StartLine": 14, "TargetContent": "        let x = Some(1).unwrap_or(0);", "ReplacementContent": "        let x = Some(1).unwrap();"},
+                    ws=self.strict_ws,
+                ),
+            ),
+            {},
+        )
+        # Editing .unwrap() inside #[allow(clippy::unwrap_used)] -> clean pass-through {}
+        self.assertEqual(
+            self._run_guard(
+                "pre-tool",
+                self._tool_payload(
+                    "edit_file",
+                    {"Path": str(rs_file), "Target": "v.unwrap_or(1)", "Replacement": "v.unwrap()"},
+                    ws=self.strict_ws,
+                ),
+            ),
+            {},
+        )
+        # Adding .unwrap() in production code in the SAME file -> deny!
+        out_prod = self._run_guard(
+            "pre-tool",
+            self._tool_payload(
+                "edit_file",
+                {"Path": str(rs_file), "Target": "v.unwrap_or(0)", "Replacement": "v.unwrap()"},
+                ws=self.strict_ws,
+            ),
+        )
+        self.assertEqual(out_prod.get("decision"), "deny")
+        self.assertIn("store_unwrap", out_prod["reason"])
+        self.assertIn("src/lib.rs:2", out_prod["reason"])
+
+        # Multi-edit touching both #[cfg(test)] and prod still denies at prod line
+        out_both = self._run_guard(
+            "pre-tool",
+            self._tool_payload(
+                "edit_file",
+                {
+                    "Path": str(rs_file),
+                    "Edits": [
+                        {"Target": "Some(1).unwrap_or(0)", "Replacement": "Some(1).unwrap()"},
+                        {"Target": "v.unwrap_or(0)", "Replacement": "v.unwrap()"},
+                    ],
+                },
+                ws=self.strict_ws,
+            ),
+        )
+        self.assertEqual(out_both.get("decision"), "deny")
+        self.assertIn("src/lib.rs:2", out_both["reason"])
+
+    def test_shell_parsing_multiline_coalesced_env_keywords_ansic_help_and_commit_all(self) -> None:
+        repo = self.tmp / "shell-repo"
+        _init_git_repo(repo)
+        (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+        _git(repo, "add", "app.py")
+        _git(repo, "commit", "-m", "init")
+        (repo / "app.py").write_text(f'TOKEN = "{SECRET_TOKEN}"\n', encoding="utf-8")
+        _git(repo, "add", "app.py")
+
+        for cmd, ws in [
+            ('git add app.py\ngit commit -m "leak"', repo),
+            ('true &&(git commit -m "leak")', repo),
+            ('false ||(git commit -m "leak")', repo),
+            ('true;(git commit -m "leak")', repo),
+            ('env -u FOO git commit -m "leak"', repo),
+            (f'env -C "{repo}" git commit -m "leak"', self.ws),
+            ('if true; then git commit -m "leak"; fi', repo),
+            ('{ git commit -m "leak"; }', repo),
+            ('! git commit -m "leak"', repo),
+            ("git commit -m $'don\\'t leak'", repo),
+            ('git commit -m "-h"', repo),
+            ('git commit -m "--help"', repo),
+            ('git commit -m "; echo ok"', repo),
+        ]:
+            out = self._run_guard("pre-tool", self._tool_payload("run_command", {"CommandLine": cmd}, ws=ws))
+            self.assertEqual(out.get("decision"), "deny", msg=f"cmd={cmd!r} out={out}")
+            self.assertIn("hardcoded_secret", out["reason"])
+
+        # git commit -am / --all catches unstaged tracked modifications
+        repo_all = self.tmp / "all-repo"
+        _init_git_repo(repo_all)
+        (repo_all / "cfg.py").write_text("x = 1\n", encoding="utf-8")
+        _git(repo_all, "add", "cfg.py")
+        _git(repo_all, "commit", "-m", "init")
+        (repo_all / "cfg.py").write_text(f'TOKEN = "{SECRET_TOKEN}"\n', encoding="utf-8")
+        for cmd in ('git commit -am "leak"', 'git commit --all -m "leak"', 'git commit -am "-h"'):
+            out = self._run_guard("pre-tool", self._tool_payload("run_command", {"CommandLine": cmd}, ws=repo_all))
+            self.assertEqual(out.get("decision"), "deny", msg=f"cmd={cmd!r} out={out}")
+
+        # Multi-line check command in post-tool clears ci_failures
+        s_ml = "sess-ml-check"
+        edit = self._tool_payload(
+            "replace_file_content",
+            {"TargetFile": str(self.ws / "src" / "a.rs"), "StartLine": 10, "TargetContent": "let a = 1;", "ReplacementContent": "let a = 2;"},
+            session=s_ml,
+            event="PostToolUse",
+        )
+        self.assertEqual(self._run_guard("post-tool", edit), {})
+        self.assertEqual(
+            self._run_guard("post-tool", self._tool_payload("run_command", {"CommandLine": "cd /tmp\ncargo test"}, session=s_ml, event="PostToolUse")),
+            {},
+        )
+        state = json.loads((self.plugin_data / "guard-loop" / f"{s_ml}.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["steps"][-1]["ci_failures"], 0)
+
+    def test_single_line_over_max_diff_bytes_still_catches_secret(self) -> None:
+        huge_line = f'TOKEN = "{SECRET_TOKEN}" # ' + ("a" * 1_600_000) + "\n"
+        out = self._run_guard(
+            "pre-tool",
+            self._tool_payload("write_file", {"Path": str(self.ws / "src" / "huge.py"), "Content": huge_line}),
+        )
+        self.assertEqual(out.get("decision"), "deny", msg=f"out={out}")
+        self.assertIn("hardcoded_secret", out["reason"])
+
+        # Multi-byte UTF-8 boundary stays valid UTF-8 and <= limit
+        utf8_line = f'TOKEN = "{SECRET_TOKEN}" # ' + ("é" * 800_000) + "\n"
+        out_u = self._run_guard(
+            "pre-tool",
+            self._tool_payload("write_file", {"Path": str(self.ws / "src" / "utf8.py"), "Content": utf8_line}),
+        )
+        self.assertEqual(out_u.get("decision"), "deny", msg=f"out={out_u}")
+
+    def test_find_myelum_bin_prefers_user_myelum_over_standalone_engram(self) -> None:
+        mod = _load_guard_mod()
+        fake_home = self.tmp / "home-prec"
+        local_bin = fake_home / ".local" / "bin"
+        local_bin.mkdir(parents=True)
+        standalone_engram = _make_script(self.tmp / "standalone-engram", "exit 2")
+        local_myelum = _make_script(local_bin / "myelum", "exit 0")
+
+        # Standalone ENGRAM_BIN must NOT shadow ~/.local/bin/myelum
+        with (
+            mock.patch.dict(os.environ, {"ENGRAM_BIN": str(standalone_engram)}, clear=True),
+            mock.patch.object(mod.shutil, "which", return_value=None),
+            mock.patch.object(mod.pathlib.Path, "home", return_value=fake_home),
+        ):
+            self.assertEqual(mod.find_myelum_bin(), str(local_myelum))
+
+        # Standalone ENGRAM_BIN with no myelum anywhere returns None (cannot run `guard`)
+        empty_home = self.tmp / "empty-home"
+        empty_home.mkdir()
+        with (
+            mock.patch.dict(os.environ, {"ENGRAM_BIN": str(standalone_engram)}, clear=True),
+            mock.patch.object(mod.shutil, "which", return_value=None),
+            mock.patch.object(mod.pathlib.Path, "home", return_value=empty_home),
+        ):
+            self.assertIsNone(mod.find_myelum_bin())
+
+    def test_hardening_subdir_git_strict_shell_injection_and_parallel_post_tool(self) -> None:
+        # 1) git commit from subdirectory of strict repo resolves repo root -> deny
+        strict_git = self.tmp / "strict-git"
+        _init_git_repo(strict_git)
+        (strict_git / ".engram").mkdir()
+        (strict_git / ".engram" / "guard-strict").write_text("", encoding="utf-8")
+        sub = strict_git / "crates" / "sub"
+        sub.mkdir(parents=True)
+        (sub / "lib.rs").write_text("pub fn ok() {}\n", encoding="utf-8")
+        _git(strict_git, "add", ".")
+        _git(strict_git, "commit", "-m", "init")
+        (sub / "lib.rs").write_text("pub fn bad() { unsafe { core::hint::unreachable_unchecked(); } }\n", encoding="utf-8")
+        _git(strict_git, "add", ".")
+        out_sub = self._run_guard(
+            "pre-tool",
+            self._tool_payload("run_command", {"CommandLine": f'git -C "{sub}" commit -m "unsafe"'}, ws=self.ws),
+        )
+        self.assertEqual(out_sub.get("decision"), "deny", msg=f"out={out_sub}")
+        self.assertIn("forbid_unsafe", out_sub["reason"])
+
+        # 2) shell_command_injection is universal security -> deny even in non-strict plain repo
+        inj_rs = (
+            'use std::process::Command;\n'
+            'pub fn run(user: &str) {\n'
+            '    let _ = Command::new("sh")\n'
+            '        .arg("-c")\n'
+            '        .arg(format!("echo {user}"))\n'
+            '        .status();\n'
+            '}\n'
+        )
+        out_inj = self._run_guard(
+            "pre-tool",
+            self._tool_payload("write_file", {"Path": str(self.ws / "src" / "cmd.rs"), "Content": inj_rs}),
+        )
+        self.assertEqual(out_inj.get("decision"), "deny", msg=f"out={out_inj}")
+        self.assertIn("shell_command_injection", out_inj["reason"])
+
+        # 3) Parallel post-tool calls do not drop steps under flock
+        from concurrent.futures import ThreadPoolExecutor
+
+        s_par = "sess-par"
+
+        def _worker(idx: int) -> dict[str, Any]:
+            return self._run_guard(
+                "post-tool",
+                self._tool_payload(
+                    "write_file",
+                    {"Path": str(self.ws / "src" / f"p{idx}.rs"), "Content": f"pub const P{idx}: usize = {idx};\n"},
+                    session=s_par,
+                    event="PostToolUse",
+                ),
+            )
+
+        with ThreadPoolExecutor(max_workers=10) as pool:
+            results = list(pool.map(_worker, range(10)))
+        self.assertEqual(results, [{}] * 10)
+        state = json.loads((self.plugin_data / "guard-loop" / f"{s_par}.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["total_steps"], 10)
+        self.assertEqual(len(state["steps"]), 10)
 
 
 if __name__ == "__main__":
