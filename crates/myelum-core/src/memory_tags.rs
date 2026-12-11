@@ -58,7 +58,6 @@ pub const GENERIC_CATEGORY_TAGS: &[&str] = &[
     "git",
     "harness",
     "infra",
-    "invariant",
     "invariants",
     "judge",
     "lint",
@@ -211,7 +210,7 @@ fn parse_tags_block(inner: &str, seen: &mut BTreeSet<String>, out: &mut Vec<Stri
         && label.trim().eq_ignore_ascii_case("tags")
     {
         for raw in raw_tags.split(',') {
-            let norm = raw.trim().to_ascii_lowercase();
+            let norm = raw.trim().to_lowercase();
             if !norm.is_empty() && seen.insert(norm.clone()) {
                 out.push(norm);
             }
@@ -242,10 +241,27 @@ mod tests {
                 assert!(pair[0] < pair[1], "{name} not strictly sorted: {:?}", pair);
             }
         }
+        for tag in SHIELD_GLOBAL_TAGS {
+            assert!(
+                GENERIC_CATEGORY_TAGS.binary_search(tag).is_err(),
+                "SHIELD_GLOBAL_TAGS and GENERIC_CATEGORY_TAGS must be disjoint; duplicate: {tag}"
+            );
+            assert!(
+                is_generic_tag(tag),
+                "shield global tag {tag} must still count as generic via is_generic_tag"
+            );
+        }
         assert!(
             !is_generic_tag("eval"),
             "eval must stay outside GENERIC_CATEGORY_TAGS so [tags: eval, ...] matches eval contexts"
         );
+    }
+
+    #[test]
+    fn extract_memory_tags_folds_unicode_case() {
+        let tags = extract_memory_tags("Unicode tag note\n[tags: Ünï, Café]");
+        assert_eq!(tags, vec!["ünï", "café"]);
+        assert_eq!(project_tags(&tags), vec!["ünï", "café"]);
     }
 
     #[test]

@@ -1133,3 +1133,83 @@ fn hook_preflight_prompt_focus_surfaces_spinor_cpu_despite_valence_handoff() {
         "unrelated winvm/navo invariant must stay filtered out:\n{ctx}"
     );
 }
+
+#[test]
+fn hook_preflight_solo_repo_unmatched_prompt_does_not_drop_tagged_memory_before_rerank() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = make_data_dir(&tmp);
+    let repo = init_registered_repo(&tmp, &data_dir);
+
+    assert!(
+        run_myelum(
+            &repo,
+            &data_dir,
+            &[
+                "remember",
+                "--kind",
+                "invariant",
+                "--id",
+                "INV-LEXER",
+                "--title",
+                "Lexer empty input handling",
+                "--text",
+                "Return EOF cleanly without panicking on empty source buffers.",
+                "--tags",
+                "lexer,parser",
+            ],
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run_myelum(
+            &repo,
+            &data_dir,
+            &[
+                "remember",
+                "--kind",
+                "invariant",
+                "--id",
+                "INV-UNTAGGED",
+                "--title",
+                "General repo invariant",
+                "--text",
+                "Keep deterministic diagnostics across all compiler stages.",
+            ],
+        )
+        .status
+        .success()
+    );
+
+    // No handoff exists; prompt uses synonym "tokenizer" instead of literal tag "lexer".
+    let payload = json!({
+        "session_id": "sess-solo-lexer",
+        "cwd": repo,
+        "prompt": "fix tokenizer crash on empty input",
+    })
+    .to_string();
+    let out = run_hook(
+        &repo,
+        &data_dir,
+        &["--offline", "hook", "preflight"],
+        &[],
+        payload.as_bytes(),
+    );
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ctx = parse_json(&out)["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("additionalContext")
+        .to_owned();
+    assert!(
+        ctx.contains("INV-UNTAGGED"),
+        "expected INV-UNTAGGED in solo-repo hook preflight:\n{ctx}"
+    );
+    assert!(
+        ctx.contains("INV-LEXER"),
+        "unmatched free-text prompt in solo repo must NOT drop INV-LEXER before reranking:\n{ctx}"
+    );
+}

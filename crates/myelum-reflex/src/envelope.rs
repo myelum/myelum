@@ -77,7 +77,7 @@ pub fn replace_hot_items(packet: &mut Value, new_hot: Vec<Value>) -> Result<(), 
 
 /// Return `true` if a normalized tag grants mandatory retention immunity (`D911`).
 pub fn is_protected_tag(raw: &str) -> bool {
-    let norm = raw.trim().to_ascii_lowercase();
+    let norm = raw.trim().to_lowercase();
     memory_tags::is_shield_global_tag(&norm)
 }
 
@@ -118,7 +118,7 @@ fn collect_item_tags(item: &Value) -> Vec<String> {
     let mut seen = BTreeSet::new();
     if let Some(arr) = item.get("tags").and_then(Value::as_array) {
         for raw in arr.iter().filter_map(Value::as_str) {
-            let norm = raw.trim().to_ascii_lowercase();
+            let norm = raw.trim().to_lowercase();
             if !norm.is_empty() && seen.insert(norm.clone()) {
                 tags.push(norm);
             }

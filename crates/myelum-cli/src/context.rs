@@ -203,15 +203,26 @@ pub fn dispatch_on(
     })
 }
 
+const MAX_PATH_FOCUS_BYTES: usize = 192;
+
 /// Builds a sanitized single-line `BootArgs.focus` string bounded to `limits::QUERY` (512 bytes)
-/// from an optional primary prompt/brief and target paths, or `None` when both are empty.
+/// from target paths and an optional primary prompt/brief, or `None` when both are empty.
+///
+/// Target paths are appended before `primary` (capped at 192 bytes when `primary` is non-empty,
+/// or up to `limits::QUERY` otherwise) so long prompts never truncate file path signals while
+/// long path lists still leave room for prompt terms.
 pub(crate) fn derive_boot_focus(primary: &str, paths: &[String]) -> Option<String> {
     let max_bytes = engram::contract::limits::QUERY;
+    let path_budget = if primary.trim().is_empty() {
+        max_bytes
+    } else {
+        MAX_PATH_FOCUS_BYTES.min(max_bytes)
+    };
     let mut out = String::new();
-    append_focus_fragment(&mut out, primary, max_bytes);
     for path in paths.iter().take(8) {
-        append_focus_fragment(&mut out, path, max_bytes);
+        append_focus_fragment(&mut out, path, path_budget);
     }
+    append_focus_fragment(&mut out, primary, max_bytes);
     let trimmed = out.trim_end();
     if trimmed.is_empty() {
         None
@@ -348,5 +359,25 @@ mod tests {
         assert_eq!(resolved.len(), MAX_IMPACT_PATHS + 5);
         assert_eq!(resolved.first().map(String::as_str), Some("f00.rs"));
         assert_eq!(resolved.last().map(String::as_str), Some("f36.rs"));
+    }
+
+    #[test]
+    fn derive_boot_focus_preserves_target_path_ahead_of_long_prompt() {
+        let long_prompt = format!("investigate {}", "x".repeat(600));
+        let paths = vec!["crates/spinor-cpu/src/tile.rs".to_owned()];
+        let focus = derive_boot_focus(&long_prompt, &paths).expect("non-empty focus");
+        assert!(
+            focus.len() <= engram::contract::limits::QUERY,
+            "focus exceeded QUERY limit: {} bytes",
+            focus.len()
+        );
+        assert!(
+            focus.starts_with("crates/spinor-cpu/src/tile.rs "),
+            "target path must precede and survive a 600-char prompt: {focus}"
+        );
+        assert!(
+            focus.contains("investigate"),
+            "prompt prefix should still be appended within remaining budget: {focus}"
+        );
     }
 }

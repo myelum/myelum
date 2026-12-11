@@ -74,7 +74,7 @@ impl BootScopeContext {
             ctx.has_explicit_focus = !ctx.words.is_empty() || !ctx.subwords.is_empty();
         }
         for raw_tag in focus_tags {
-            let norm = raw_tag.trim().to_ascii_lowercase();
+            let norm = raw_tag.trim().to_lowercase();
             if !norm.is_empty() {
                 ctx.explicit_tags.insert(norm.clone());
                 ctx.ingest_text(&norm);
@@ -186,7 +186,7 @@ impl BootScopePlan {
             }
         }
 
-        let strong_signal = ctx.has_explicit_focus || has_on_topic;
+        let strong_signal = has_on_topic || !ctx.explicit_tags.is_empty();
         Self {
             ctx,
             active: true,
@@ -245,7 +245,7 @@ fn evidence_matches_context(evidence_path: Option<&str>, ctx: &BootScopeContext)
     let Some(path) = evidence_path else {
         return false;
     };
-    let lower = path.trim().to_ascii_lowercase();
+    let lower = path.trim().to_lowercase();
     if lower.is_empty() {
         return false;
     }
@@ -367,7 +367,7 @@ mod tests {
     }
 
     #[test]
-    fn strong_signal_from_on_topic_match_or_explicit_focus_drops_unrelated_projects() {
+    fn strong_signal_from_on_topic_match_or_explicit_tags_drops_unrelated_projects() {
         let valence = cand(
             "DEC-VAL",
             MemoryKind::Decision,
@@ -390,10 +390,53 @@ mod tests {
         assert_eq!(plan.classify(&prefs), MemoryAffinity::Global);
         assert_eq!(plan.classify(&winvm), MemoryAffinity::OffTopicDrop);
 
-        // Explicit focus also activates strong_signal even without a matching handoff.
-        let focus_plan = BootScopePlan::build(&all, None, Some("update spinor-cpu report"), &[]);
+        // Explicit --tags activates strong_signal even without a matching handoff.
+        let tags_plan = BootScopePlan::build(&all, None, None, &["spinor-cpu".to_owned()]);
+        assert_eq!(tags_plan.classify(&prefs), MemoryAffinity::Global);
+        assert_eq!(tags_plan.classify(&winvm), MemoryAffinity::OffTopicDrop);
+
+        // Unmatched free-text --focus only demotes so semantic rerankers can still match synonyms.
+        let focus_plan =
+            BootScopePlan::build(&all, None, Some("fix tokenizer crash on empty input"), &[]);
         assert_eq!(focus_plan.classify(&prefs), MemoryAffinity::Global);
-        assert_eq!(focus_plan.classify(&winvm), MemoryAffinity::OffTopicDrop);
+        assert_eq!(focus_plan.classify(&winvm), MemoryAffinity::OffTopicDemote);
+        assert_eq!(
+            focus_plan.classify(&valence),
+            MemoryAffinity::OffTopicDemote
+        );
+    }
+
+    #[test]
+    fn unicode_tags_match_case_folded_focus_and_explicit_tags() {
+        let uni = cand(
+            "INV-UNI",
+            MemoryKind::Invariant,
+            "Unicode subsystem invariant.\n[tags: Ünï]",
+        );
+        let other = cand(
+            "INV-OTHER",
+            MemoryKind::Invariant,
+            "Unrelated subsystem invariant.\n[tags: winvm]",
+        );
+        let all = [uni.clone(), other.clone()];
+
+        for focus in ["Ünï", "ünï"] {
+            let plan = BootScopePlan::build(&all, None, Some(focus), &[]);
+            assert_eq!(
+                plan.classify(&uni),
+                MemoryAffinity::OnTopic,
+                "focus={focus}"
+            );
+            assert_eq!(
+                plan.classify(&other),
+                MemoryAffinity::OffTopicDrop,
+                "focus={focus}"
+            );
+        }
+
+        let tag_plan = BootScopePlan::build(&all, None, None, &["Ünï".to_owned()]);
+        assert_eq!(tag_plan.classify(&uni), MemoryAffinity::OnTopic);
+        assert_eq!(tag_plan.classify(&other), MemoryAffinity::OffTopicDrop);
     }
 
     #[test]

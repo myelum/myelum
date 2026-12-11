@@ -96,6 +96,11 @@ impl HubProject {
     }
 
     fn seed_multi_project_hub(&self) {
+        self.seed_global_invariants();
+        self.seed_project_memories();
+    }
+
+    fn seed_global_invariants(&self) {
         self.remember(
             "invariant",
             "INV-PINNED-GATE",
@@ -138,6 +143,17 @@ impl HubProject {
             None,
             false,
         );
+        // Real tag set with `global` shield: universal judge rule must survive neutral handoffs.
+        self.remember(
+            "invariant",
+            "INV-GLOBAL-JUDGE-TAGGED",
+            (
+                "Universal blind judge policy",
+                "Always isolate blind judge runs with zero repo context.",
+            ),
+            Some("global,eval,blind-judge,claude-cli"),
+            false,
+        );
         self.remember(
             "invariant",
             "INV-SAFETY-SHIELD",
@@ -146,6 +162,20 @@ impl HubProject {
                 "Never print or commit credentials from winvm guest runs.",
             ),
             Some("winvm,security"),
+            false,
+        );
+    }
+
+    fn seed_project_memories(&self) {
+        // Real tag set without `global` shield: scoped to eval/blind-judge contexts.
+        self.remember(
+            "invariant",
+            "INV-EVAL-SCOPED",
+            (
+                "Eval harness blind judge scoring",
+                "Score blind judge eval packets with deterministic rubric checks.",
+            ),
+            Some("eval,blind-judge,claude-cli"),
             false,
         );
         // Realistic live-hub trailing-on-line project tag block.
@@ -203,6 +233,8 @@ fn boot_with_no_handoff_or_focus_preserves_backwards_compatible_heat_order() {
         "INV-GLOBAL-PREFS",
         "INV-GLOBAL-CARBON",
         "INV-GLOBAL-JUDGE",
+        "INV-GLOBAL-JUDGE-TAGGED",
+        "INV-EVAL-SCOPED",
         "INV-SAFETY-SHIELD",
         "INV-WINVM-NAVO",
         "INV-SPINOR-CPU",
@@ -231,12 +263,13 @@ fn boot_filters_unrelated_project_invariants_under_neutral_valence_handoff_and_k
     let boot = hub.ok(&["--read-only", "boot"]);
     let ids = hot_ids(&boot);
 
-    // Pinned + universal prefs + untagged + safety invariants ALWAYS survive.
+    // Pinned + universal prefs + untagged + global-tagged + safety invariants ALWAYS survive.
     assert_eq!(ids[0], "INV-PINNED-GATE", "{ids:?}");
     for kept in [
         "INV-GLOBAL-PREFS",
         "INV-GLOBAL-CARBON",
         "INV-GLOBAL-JUDGE",
+        "INV-GLOBAL-JUDGE-TAGGED",
         "INV-SAFETY-SHIELD",
         "DEC-VALENCE-M2",
     ] {
@@ -256,7 +289,7 @@ fn boot_filters_unrelated_project_invariants_under_neutral_valence_handoff_and_k
         prefs_pos < dec_pos && carbon_pos < dec_pos,
         "heat-1000 universal prefs must outrank heat-950 on-topic decision: {ids:?}"
     );
-    // Unrelated trailing-on-line winvm/navo and spinor-cpu invariants are dropped and traced.
+    // Unrelated project-scoped invariants (winvm/navo, spinor-cpu, eval-scoped) are dropped and traced.
     assert!(
         !ids.contains(&"INV-WINVM-NAVO"),
         "unrelated winvm/navo invariant leaked into VALENCE boot: {ids:?}"
@@ -266,9 +299,31 @@ fn boot_filters_unrelated_project_invariants_under_neutral_valence_handoff_and_k
         "unrelated spinor-cpu invariant leaked into VALENCE boot: {ids:?}"
     );
     assert!(
-        boot["data"]["scopedOmitted"].as_u64().unwrap_or(0) >= 2,
+        !ids.contains(&"INV-EVAL-SCOPED"),
+        "scoped eval/blind-judge invariant leaked into pure non-eval VALENCE boot: {ids:?}"
+    );
+    assert!(
+        boot["data"]["scopedOmitted"].as_u64().unwrap_or(0) >= 3,
         "dropped project-scoped invariants must be counted in scopedOmitted: {boot}"
     );
+
+    // When focus mentions `eval` or `blind-judge`, INV-EVAL-SCOPED is kept while unrelated projects stay dropped.
+    for eval_focus in ["run eval calibration rubric", "audit blind-judge prompts"] {
+        let eval_boot = hub.ok(&["--read-only", "boot", "--focus", eval_focus]);
+        let eval_ids = hot_ids(&eval_boot);
+        assert!(
+            eval_ids.contains(&"INV-EVAL-SCOPED"),
+            "eval-scoped invariant must be kept for focus {eval_focus:?}: {eval_ids:?}"
+        );
+        assert!(
+            eval_ids.contains(&"INV-GLOBAL-JUDGE-TAGGED"),
+            "global-tagged judge invariant must be kept for focus {eval_focus:?}: {eval_ids:?}"
+        );
+        assert!(
+            !eval_ids.contains(&"INV-WINVM-NAVO") && !eval_ids.contains(&"INV-SPINOR-CPU"),
+            "unrelated project invariants must stay dropped for focus {eval_focus:?}: {eval_ids:?}"
+        );
+    }
 }
 
 #[test]
@@ -400,4 +455,54 @@ fn boot_surfaces_winvm_and_spinor_invariants_at_top_when_handoff_or_focus_matche
         "spinor-cpu invariant must surface near top: {spinor_ids:?}"
     );
     assert!(!spinor_ids.contains(&"DEC-VALENCE-M2"));
+}
+
+#[test]
+fn solo_repo_unmatched_focus_without_handoff_demotes_instead_of_dropping() {
+    let hub = HubProject::init();
+    hub.remember(
+        "invariant",
+        "INV-LEXER",
+        (
+            "Lexer empty input handling",
+            "Return EOF cleanly without panicking on empty source buffers.",
+        ),
+        Some("lexer,parser"),
+        false,
+    );
+    hub.remember(
+        "invariant",
+        "INV-UNTAGGED",
+        (
+            "General repo invariant",
+            "Keep deterministic diagnostics across all compiler stages.",
+        ),
+        None,
+        false,
+    );
+
+    // No handoff exists; free-text focus uses synonym "tokenizer" that does not lexically match "lexer".
+    // Must demote INV-LEXER below INV-UNTAGGED rather than dropping it before semantic reranking.
+    let boot = hub.ok(&[
+        "--read-only",
+        "boot",
+        "--focus",
+        "fix tokenizer crash on empty input",
+    ]);
+    let ids = hot_ids(&boot);
+    assert!(
+        ids.contains(&"INV-UNTAGGED") && ids.contains(&"INV-LEXER"),
+        "unmatched free-text focus must keep both INV-UNTAGGED and INV-LEXER: {ids:?}"
+    );
+    let untagged_pos = ids.iter().position(|&id| id == "INV-UNTAGGED").unwrap();
+    let lexer_pos = ids.iter().position(|&id| id == "INV-LEXER").unwrap();
+    assert!(
+        untagged_pos < lexer_pos,
+        "INV-UNTAGGED must rank ahead of demoted INV-LEXER: {ids:?}"
+    );
+    assert_eq!(
+        boot["data"]["scopedOmitted"].as_u64().unwrap_or(0),
+        0,
+        "unmatched free-text focus must not drop memories (scopedOmitted must be 0): {boot}"
+    );
 }
