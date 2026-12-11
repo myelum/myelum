@@ -188,13 +188,20 @@ def build_rerank_task(
         parts.append("Changed files: " + ", ".join(changed_files[:12]))
     handoff = boot_json.get("data", {}).get("latestHandoff")
     if isinstance(handoff, dict):
+        story = handoff.get("story")
+        if isinstance(story, str) and story.strip():
+            parts.append("Story: " + story.strip()[:80])
+        branch = handoff.get("branch")
+        if isinstance(branch, str) and branch.strip() and branch.strip() not in {"main", "master", "HEAD", "dev", "develop"}:
+            parts.append("Branch: " + branch.strip()[:80])
+        summary = handoff.get("summary")
+        if isinstance(summary, str) and summary.strip():
+            parts.append("Handoff: " + summary.strip()[:240])
         next_steps = handoff.get("nextSteps")
         if isinstance(next_steps, list):
             steps_txt = "; ".join(str(s).strip() for s in next_steps[:3] if str(s).strip())
             if steps_txt:
-                parts.append("Next steps: " + steps_txt[:300])
-        elif isinstance(handoff.get("summary"), str) and handoff["summary"].strip():
-            parts.append("Handoff: " + handoff["summary"].strip()[:240])
+                parts.append("Next steps: " + steps_txt[:240])
     return " | ".join(parts)[:800]
 
 

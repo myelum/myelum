@@ -298,6 +298,57 @@ fn mcp_unregistered_root_exposes_tools_and_fails_closed_without_registered_root(
     assert_unbound(Mcp::start(from_cwd, tmp), &cwd);
 }
 
+fn call_boot_with_root(mcp: &mut Mcp, id: i64, root: &Path) -> Value {
+    mcp.request(
+        format!(
+            "{}\n",
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {"name": "engram_boot", "arguments": {"root": root.to_string_lossy()}}
+            })
+        )
+        .as_bytes(),
+    )
+}
+
+fn assert_unregistered_root_error(reply: &Value) {
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    let env: Value =
+        serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(env["error"]["code"], "unregistered_root", "{env}");
+}
+
+fn spawn_dynamic_mcp(cwd: &Path, data: &Path, flags: &[&str]) -> Mcp {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_engram"));
+    cmd.env("ENGRAM_DATA_DIR", data)
+        .current_dir(cwd)
+        .arg("mcp")
+        .args(flags);
+    Mcp::start(cmd, TempDir::new().unwrap())
+}
+
+fn send_init_with_params(mcp: &mut Mcp, extra: Value) -> Value {
+    let mut params = json!({
+        "protocolVersion": "2025-06-18",
+        "capabilities": {},
+        "clientInfo": {"name": "agy"}
+    });
+    if let (Some(dst), Some(src)) = (params.as_object_mut(), extra.as_object()) {
+        for (k, v) in src {
+            dst.insert(k.clone(), v.clone());
+        }
+    }
+    mcp.request(
+        format!(
+            "{}\n",
+            json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": params})
+        )
+        .as_bytes(),
+    )
+}
+
 #[test]
 fn mcp_dynamic_multi_root_routes_by_arg_and_roots_list_and_pins_explicit_root() {
     let tmp = TempDir::new().unwrap();
@@ -307,19 +358,19 @@ fn mcp_dynamic_multi_root_routes_by_arg_and_roots_list_and_pins_explicit_root() 
     std::fs::create_dir_all(&unreg).unwrap();
     let (repo, data) = registered_root(&tmp);
 
-    // 1. Dynamic server spawned in fake-home with --allow-cache-refresh --allow-write lists all 12 tools.
-    let mut dyn_cmd = Command::new(env!("CARGO_BIN_EXE_engram"));
-    dyn_cmd
-        .env("ENGRAM_DATA_DIR", &data)
-        .current_dir(&fake_home)
-        .args(["mcp", "--allow-cache-refresh", "--allow-write"]);
-    let mut mcp = Mcp::start(dyn_cmd, TempDir::new().unwrap());
-    let init = mcp.request(
-        b"{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"roots\":{}},\"clientInfo\":{\"name\":\"agy\",\"version\":\"1.0\"}}}\n",
+    let mut mcp = spawn_dynamic_mcp(
+        &fake_home,
+        &data,
+        &["--allow-cache-refresh", "--allow-write"],
     );
-    let instr = init["result"]["instructions"].as_str().unwrap_or_default();
-    assert!(!instr.contains("fake-home"), "{init}");
-    // Sending notifications/initialized triggers server->client `roots/list` request.
+    let init = send_init_with_params(&mut mcp, json!({"capabilities": {"roots": {}}}));
+    assert!(
+        !init["result"]["instructions"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("fake-home"),
+        "{init}"
+    );
     let roots_req = mcp.request(INITIALIZED);
     assert_eq!(roots_req["method"], "roots/list", "{roots_req}");
     let roots_id = roots_req["id"].as_str().unwrap().to_owned();
@@ -330,30 +381,18 @@ fn mcp_dynamic_multi_root_routes_by_arg_and_roots_list_and_pins_explicit_root() 
         "{list}"
     );
 
-    // Explicit unregistered root fails closed with unregistered_root.
-    let bad_call = mcp.request(
-        format!(
-            "{}\n",
-            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"engram_boot","arguments":{"root": unreg.to_string_lossy()}}})
-        )
-        .as_bytes(),
+    assert_unregistered_root_error(&tools_call_boot(&mut mcp));
+    assert_unregistered_root_error(&call_boot_with_root(
+        &mut mcp,
+        20,
+        &tmp.path().join("missing"),
+    ));
+    assert_unregistered_root_error(&call_boot_with_root(&mut mcp, 2, &unreg));
+    assert_eq!(
+        call_boot_with_root(&mut mcp, 3, &repo)["result"]["isError"],
+        false
     );
-    assert_eq!(bad_call["result"]["isError"], true, "{bad_call}");
-    let bad_env: Value =
-        serde_json::from_str(bad_call["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(bad_env["error"]["code"], "unregistered_root", "{bad_env}");
 
-    // Explicit registered root succeeds.
-    let ok_call = mcp.request(
-        format!(
-            "{}\n",
-            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"engram_boot","arguments":{"root": repo.to_string_lossy()}}})
-        )
-        .as_bytes(),
-    );
-    assert_eq!(ok_call["result"]["isError"], false, "{ok_call}");
-
-    // Responding to `roots/list` binds default workspace so calls omitting `root` succeed.
     let uri = format!("file://{}", repo.to_string_lossy());
     mcp.write(
         format!(
@@ -362,25 +401,143 @@ fn mcp_dynamic_multi_root_routes_by_arg_and_roots_list_and_pins_explicit_root() 
         )
         .as_bytes(),
     );
-    let via_roots = tools_call_boot(&mut mcp);
-    assert_eq!(via_roots["result"]["isError"], false, "{via_roots}");
+    assert_eq!(tools_call_boot(&mut mcp)["result"]["isError"], false);
     mcp.close();
 
-    // 2. Pinned server (`--root <repo>`) rejects `arguments.root` pointing elsewhere with -32602.
     let mut pinned = engram(&repo, &data);
     pinned.arg("mcp");
     let mut pmcp = Mcp::start(pinned, tmp);
     let _ = pmcp.request(INITIALIZE);
     pmcp.write(INITIALIZED);
-    let cross = pmcp.request(
-        format!(
-            "{}\n",
-            json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"engram_boot","arguments":{"root": unreg.to_string_lossy()}}})
-        )
-        .as_bytes(),
+    assert_eq!(
+        call_boot_with_root(&mut pmcp, 9, &unreg)["error"]["code"],
+        -32602
     );
-    assert_eq!(cross["error"]["code"], -32602, "{cross}");
+    assert_eq!(
+        call_boot_with_root(&mut pmcp, 10, &repo.join("../unregistered"))["error"]["code"],
+        -32602
+    );
     pmcp.close();
+}
+
+#[test]
+fn mcp_initialize_root_uri_and_workspace_folders_bind_default_root() {
+    let tmp = TempDir::new().unwrap();
+    let fake_home = tmp.path().join("fake-home");
+    let repo_a = tmp.path().join("repo-a");
+    let repo_b = tmp.path().join("repo-b");
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    std::fs::create_dir_all(&repo_a).unwrap();
+    std::fs::create_dir_all(&repo_b).unwrap();
+    assert!(
+        engram(&repo_a, &data)
+            .arg("init")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        engram(&repo_b, &data)
+            .arg("init")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    let mut mcp_uri = spawn_dynamic_mcp(&fake_home, &data, &[]);
+    let init_uri = send_init_with_params(
+        &mut mcp_uri,
+        json!({"rootUri": format!("file://{}", repo_a.to_string_lossy())}),
+    );
+    assert!(
+        init_uri["result"]["instructions"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("verified memory ledger"),
+        "{init_uri}"
+    );
+    mcp_uri.write(INITIALIZED);
+    assert_eq!(tools_call_boot(&mut mcp_uri)["result"]["isError"], false);
+    mcp_uri.close();
+
+    let mut mcp_ws = spawn_dynamic_mcp(&fake_home, &data, &[]);
+    let init_ws = send_init_with_params(
+        &mut mcp_ws,
+        json!({"workspaceFolders": [{"uri": format!("file://{}", repo_b.to_string_lossy()), "name": "repo-b"}]}),
+    );
+    assert!(
+        init_ws["result"]["instructions"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("verified memory ledger"),
+        "{init_ws}"
+    );
+    mcp_ws.write(INITIALIZED);
+    assert_eq!(tools_call_boot(&mut mcp_ws)["result"]["isError"], false);
+    mcp_ws.close();
+}
+
+#[test]
+fn mcp_initialize_multi_workspace_fails_closed_and_pinned_ignores_root_uri() {
+    let tmp = TempDir::new().unwrap();
+    let fake_home = tmp.path().join("fake-home");
+    let repo_a = tmp.path().join("repo-a");
+    let repo_b = tmp.path().join("repo-b");
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    std::fs::create_dir_all(&repo_a).unwrap();
+    std::fs::create_dir_all(&repo_b).unwrap();
+    assert!(
+        engram(&repo_a, &data)
+            .arg("init")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        engram(&repo_b, &data)
+            .arg("init")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    let mut mcp_multi = spawn_dynamic_mcp(&fake_home, &data, &[]);
+    let _ = send_init_with_params(
+        &mut mcp_multi,
+        json!({
+            "workspaceFolders": [
+                {"uri": format!("file://{}", repo_a.to_string_lossy())},
+                {"uri": format!("file://{}", repo_b.to_string_lossy())}
+            ]
+        }),
+    );
+    mcp_multi.write(INITIALIZED);
+    assert_unregistered_root_error(&tools_call_boot(&mut mcp_multi));
+    assert_eq!(
+        call_boot_with_root(&mut mcp_multi, 6, &repo_b)["result"]["isError"],
+        false
+    );
+    mcp_multi.close();
+
+    let mut cmd_pin = engram(&repo_a, &data);
+    cmd_pin.arg("mcp");
+    let mut mcp_pin = Mcp::start(cmd_pin, tmp);
+    let _ = send_init_with_params(
+        &mut mcp_pin,
+        json!({"rootUri": format!("file://{}", repo_b.to_string_lossy())}),
+    );
+    mcp_pin.write(INITIALIZED);
+    assert_eq!(
+        call_boot_with_root(&mut mcp_pin, 7, &repo_b)["error"]["code"],
+        -32602
+    );
+    mcp_pin.close();
 }
 
 #[test]

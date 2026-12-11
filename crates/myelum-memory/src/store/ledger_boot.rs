@@ -5,7 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use rusqlite::{Connection, TransactionBehavior};
 
 use crate::contract::{BootArgs, DomainError, EffectiveBudget, ErrorCode, parse_utc_timestamp};
-use crate::core::heat::{BootCandidate, BootPackInput, floor_to_minute_secs, pack_boot_envelope};
+use crate::core::heat::{
+    BootCandidate, BootPackInput, floor_to_minute_secs, pack_boot_envelope_with_focus,
+};
 use crate::store::handoff_store::load_latest_open_handoff_candidate_tx;
 use crate::store::ledger::{LedgerStore, decode_hex_hash, load_current_epoch_tx};
 use crate::store::ledger_read::resolve_snapshot_tx;
@@ -48,14 +50,18 @@ impl LedgerStore {
         } else {
             None
         };
-        pack_boot_envelope(BootPackInput {
-            snapshot: hex::encode(snap.hash),
-            as_of_secs,
-            latest_handoff,
-            active_memories,
-            agent_row_cap: 0,
-            budget,
-        })
+        pack_boot_envelope_with_focus(
+            BootPackInput {
+                snapshot: hex::encode(snap.hash),
+                as_of_secs,
+                latest_handoff,
+                active_memories,
+                agent_row_cap: 0,
+                budget,
+            },
+            args.focus.as_deref(),
+            &args.tags,
+        )
     }
 }
 

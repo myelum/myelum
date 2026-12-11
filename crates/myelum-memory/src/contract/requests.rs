@@ -81,6 +81,10 @@ impl OperationV1 {
 pub struct BootArgs {
     pub snapshot: Option<String>,
     pub as_of: Option<String>,
+    #[serde(default)]
+    pub focus: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 /// Arguments for `memory_search`.

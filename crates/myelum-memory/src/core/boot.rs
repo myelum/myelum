@@ -8,7 +8,7 @@ use crate::contract::{
 use crate::core::boot_pack::{PreparedHotCache, measure_boot, pack_ordinary_hot, try_fit_boot};
 pub use crate::core::boot_rank::truncate_utf8_bytes;
 use crate::core::boot_rank::{
-    build_handoff_tiers, cap_agent_rows, hint_within_cap, partition_and_rank,
+    build_handoff_tiers, cap_agent_rows, hint_within_cap, partition_and_rank_scoped,
 };
 
 /// Maximum reference tokens permitted for the `latestHandoff` hint inside `boot`.
@@ -83,11 +83,26 @@ struct OptionalInputs<'a> {
 }
 
 /// Packs the deterministic `boot` envelope in strict priority order under exact token/byte caps:
-/// mandatory pins -> live `latestHandoff` -> hot.
+/// mandatory pins -> live `latestHandoff` -> context-scoped hot.
 pub fn pack_boot_envelope(input: BootPackInput) -> Result<String, DomainError> {
+    pack_boot_envelope_with_focus(input, None, &[])
+}
+
+/// Packs the deterministic `boot` envelope with optional explicit `--focus` text and `--tag`
+/// filters in addition to `latestHandoff` context scoping.
+pub fn pack_boot_envelope_with_focus(
+    input: BootPackInput,
+    focus: Option<&str>,
+    focus_tags: &[String],
+) -> Result<String, DomainError> {
     let as_of = format_utc_timestamp(input.as_of_secs);
-    let (pins, mut ordinary, scoped_omitted) =
-        partition_and_rank(&input.active_memories, input.as_of_secs);
+    let (pins, mut ordinary, scoped_omitted) = partition_and_rank_scoped(
+        &input.active_memories,
+        input.as_of_secs,
+        input.latest_handoff.as_ref(),
+        focus,
+        focus_tags,
+    );
     let agent_rows_omitted =
         cap_agent_rows(&mut ordinary, &input.active_memories, input.agent_row_cap);
     let pin_count = pins.len();
@@ -1179,8 +1194,13 @@ mod tests {
     /// to prove byte-for-byte equivalence of the optimized incremental packer.
     fn reference_naive_pack_boot(input: BootPackInput) -> Result<String, DomainError> {
         let as_of = format_utc_timestamp(input.as_of_secs);
-        let (pins, mut ordinary, scoped_omitted) =
-            partition_and_rank(&input.active_memories, input.as_of_secs);
+        let (pins, mut ordinary, scoped_omitted) = partition_and_rank_scoped(
+            &input.active_memories,
+            input.as_of_secs,
+            input.latest_handoff.as_ref(),
+            None,
+            &[],
+        );
         let agent_rows_omitted =
             cap_agent_rows(&mut ordinary, &input.active_memories, input.agent_row_cap);
         let pin_count = pins.len();

@@ -448,3 +448,106 @@ fn decide_binary_offline_and_no_egress_rank_and_truncate_with_zero_sockets() {
 
     assert_zero_tcp_connections(&listener);
 }
+
+#[test]
+fn offline_rerank_scopes_unpinned_project_invariants_while_preserving_global_and_pinned() {
+    let client = Client::new(Config::default())
+        .expect("client")
+        .with_offline(true);
+    let boot = json!({
+        "v": 1,
+        "ok": true,
+        "data": {
+            "hot": [
+                {
+                    "id": "INV-PINNED",
+                    "kind": "invariant",
+                    "pinned": true,
+                    "heat": 1000,
+                    "text": "Quality gate before merge.\n[tags: winvm]"
+                },
+                {
+                    "id": "INV-GLOBAL-PREFS",
+                    "kind": "invariant",
+                    "heat": 995,
+                    "text": "OpenRouter Decision Models only.\n[tags: prefs, style]"
+                },
+                {
+                    "id": "INV-GLOBAL-UNTAGGED",
+                    "kind": "invariant",
+                    "heat": 994,
+                    "text": "Run blind judge from cwd=/tmp."
+                },
+                {
+                    "id": "INV-WINVM-NAVO",
+                    "kind": "invariant",
+                    "heat": 994,
+                    "text": "Use wincheck.sh inside QEMU Win11 guest for Navo.\n[tags: winvm, navo, testing]"
+                },
+                {
+                    "id": "INV-SPINOR-CPU",
+                    "kind": "invariant",
+                    "heat": 986,
+                    "text": "Keep Spinor AVX2 loops 64-byte aligned.\n[tags: spinor-cpu, prefs, style]"
+                },
+                {
+                    "id": "DEC-VALENCE",
+                    "kind": "decision",
+                    "heat": 950,
+                    "text": "Use Gemma-4 calibration set on Colab for VALENCE M2/M3.\n[tags: valence, colab]"
+                }
+            ]
+        }
+    });
+
+    // 1. VALENCE/Colab task keeps pinned + global invariants + VALENCE, drops WinVM/Spinor.
+    let val_res = rerank_engram(
+        &client,
+        &boot,
+        "Continue VALENCE M2/M3 Gemma-4 calibration on Colab",
+        6,
+        1.0,
+        &WorkflowOptions::default(),
+    )
+    .expect("valence offline rerank");
+    let RerankResult::Filtered { packet: vp, .. } = val_res else {
+        panic!("expected filtered");
+    };
+    let val_ids: Vec<&str> = vp["data"]["hot"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["id"].as_str())
+        .collect();
+    assert!(val_ids.contains(&"INV-PINNED"), "{val_ids:?}");
+    assert!(val_ids.contains(&"INV-GLOBAL-PREFS"), "{val_ids:?}");
+    assert!(val_ids.contains(&"INV-GLOBAL-UNTAGGED"), "{val_ids:?}");
+    assert!(val_ids.contains(&"DEC-VALENCE"), "{val_ids:?}");
+    assert!(!val_ids.contains(&"INV-WINVM-NAVO"), "{val_ids:?}");
+    assert!(!val_ids.contains(&"INV-SPINOR-CPU"), "{val_ids:?}");
+
+    // 2. WinVM/Navo task surfaces INV-WINVM-NAVO and drops unrelated VALENCE/Spinor.
+    let win_res = rerank_engram(
+        &client,
+        &boot,
+        "Fix winvm guest boot and Navo wincheck.sh packaging",
+        6,
+        1.0,
+        &WorkflowOptions::default(),
+    )
+    .expect("winvm offline rerank");
+    let RerankResult::Filtered { packet: wp, .. } = win_res else {
+        panic!("expected filtered");
+    };
+    let win_ids: Vec<&str> = wp["data"]["hot"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["id"].as_str())
+        .collect();
+    assert!(win_ids.contains(&"INV-PINNED"), "{win_ids:?}");
+    assert!(win_ids.contains(&"INV-GLOBAL-PREFS"), "{win_ids:?}");
+    assert!(win_ids.contains(&"INV-WINVM-NAVO"), "{win_ids:?}");
+    assert!(!win_ids.contains(&"DEC-VALENCE"), "{win_ids:?}");
+    assert!(!win_ids.contains(&"INV-SPINOR-CPU"), "{win_ids:?}");
+}

@@ -137,7 +137,12 @@ fn ledger_read_tool_specs() -> Vec<McpToolSpec> {
             "engram_boot",
             "Use first in every task to load pinned rules and the latest handoff.",
             obj(
-                json!({"snapshot":{"type":"string"},"asOf":{"type":"string"}}),
+                json!({
+                    "snapshot": {"type": "string"},
+                    "asOf": {"type": "string"},
+                    "focus": {"type": "string"},
+                    "tags": {"type": "array", "items": {"type": "string"}}
+                }),
                 &[],
             ),
         ),

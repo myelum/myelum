@@ -14,7 +14,9 @@ use crate::hook::HookInput;
 use crate::hook_match::clean_text;
 use crate::hook_state::env_non_empty;
 #[cfg(feature = "reflex")]
-use crate::preflight_reflex::{DEFAULT_PREFLIGHT_MIN_SCORE, DEFAULT_PREFLIGHT_TOP_K};
+use crate::preflight_reflex::{
+    DEFAULT_PREFLIGHT_MIN_SCORE, DEFAULT_PREFLIGHT_TOP_K, derive_preflight_task,
+};
 #[cfg(feature = "reflex")]
 use crate::reflex_bridge::build_reflex_client;
 
@@ -291,15 +293,19 @@ fn maybe_run_hook_reflex(
         dry_run: false,
         offline: false,
     };
-    let brief = if input.prompt.trim().is_empty() {
-        "session preflight"
+    let paths = if input.file_path.is_empty() {
+        Vec::new()
     } else {
-        input.prompt.as_str()
+        vec![input.file_path.clone()]
     };
+    let brief = derive_preflight_task(&input.prompt, &paths, boot);
+    if myelum_core::detect_secret(&brief).is_some() {
+        return (boot.clone(), 0, true);
+    }
     match engram_reflex::rerank_engram(
         &client,
         boot,
-        brief,
+        &brief,
         DEFAULT_PREFLIGHT_TOP_K,
         DEFAULT_PREFLIGHT_MIN_SCORE,
         &opts,

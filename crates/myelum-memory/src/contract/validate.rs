@@ -231,6 +231,18 @@ fn validate_boot(a: &BootArgs) -> Result<(), DomainError> {
     if let Some(t) = &a.as_of {
         parse_utc_timestamp(t, "asOf")?;
     }
+    if let Some(f) = &a.focus {
+        validate_text(f, "focus", limits::QUERY, false, false)?;
+    }
+    if a.tags.len() > 16 {
+        return Err(DomainError::new(
+            ErrorCode::InvalidInput,
+            "boot tags cannot exceed 16 entries",
+        ));
+    }
+    for tag in &a.tags {
+        validate_text(tag, "tags", 64, false, false)?;
+    }
     Ok(())
 }
 

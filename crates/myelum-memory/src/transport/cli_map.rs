@@ -31,7 +31,17 @@ pub(super) fn command_to_operation(command: Command) -> Result<OperationV1, Doma
 
 fn map_ledger_read_cmd(command: Command) -> Result<OperationV1, DomainError> {
     match command {
-        Command::Boot { snapshot, as_of } => Ok(OperationV1::Boot(BootArgs { snapshot, as_of })),
+        Command::Boot {
+            snapshot,
+            as_of,
+            focus,
+            tags,
+        } => Ok(OperationV1::Boot(BootArgs {
+            snapshot,
+            as_of,
+            focus,
+            tags,
+        })),
         Command::MemorySearch(a) => Ok(OperationV1::MemorySearch(MemorySearchArgs {
             query: a.query_pos.or(a.query_flag).unwrap_or_default(),
             snapshot: a.snapshot,

@@ -72,32 +72,91 @@ pub fn replace_hot_items(packet: &mut Value, new_hot: Vec<Value>) -> Result<(), 
     Ok(())
 }
 
+/// Generic cross-cutting category tags that do not scope a memory to one sub-project.
+const GENERIC_CATEGORY_TAGS: &[&str] = &[
+    "a11y",
+    "agent",
+    "agents",
+    "architecture",
+    "audit",
+    "benchmark",
+    "benchmarks",
+    "blocker",
+    "build",
+    "ci",
+    "cli",
+    "config",
+    "conventions",
+    "debug",
+    "debugging",
+    "decision",
+    "design",
+    "doc",
+    "docs",
+    "env",
+    "finding",
+    "format",
+    "git",
+    "harness",
+    "infra",
+    "invariant",
+    "invariants",
+    "judge",
+    "lint",
+    "logging",
+    "meta",
+    "ops",
+    "perf",
+    "performance",
+    "pref",
+    "preferences",
+    "prefs",
+    "process",
+    "quality",
+    "release",
+    "review",
+    "rules",
+    "setup",
+    "style",
+    "telemetry",
+    "test",
+    "testing",
+    "tests",
+    "tooling",
+    "tools",
+    "ux",
+    "workflow",
+];
+
 /// Return `true` if a normalized tag grants mandatory retention immunity (`D911`).
 pub fn is_protected_tag(raw: &str) -> bool {
     matches!(
         raw.trim().to_ascii_lowercase().as_str(),
-        "security" | "data-safety" | "invariant"
+        "security" | "data-safety" | "invariant" | "global" | "safety"
     )
+}
+
+/// Return `true` if `item` carries at least one project/domain-specific tag (and no global/safety
+/// shield tag), indicating it is scoped to a specific sub-project rather than universally global.
+pub fn has_project_scoped_tags(item: &Value) -> bool {
+    let tags = collect_item_tags(item);
+    if tags.is_empty() || tags.iter().any(|t| is_protected_tag(t)) {
+        return false;
+    }
+    tags.iter()
+        .any(|t| GENERIC_CATEGORY_TAGS.binary_search(&t.as_str()).is_err())
 }
 
 /// Return `true` if an Engram hot memory item must never be pruned (`D911`).
 ///
 /// Grants mandatory retention immunity to items with:
 /// - `pinned == true`,
-/// - `kind == "invariant"` (case-insensitive),
-/// - any normalized protected tag (`security`, `data-safety`, `invariant`) in a structured
-///   `tags` array, or
-/// - any normalized protected tag in a `[tags: ...]` footer line inside `text`.
+/// - any normalized protected tag (`security`, `data-safety`, `invariant`, `global`, `safety`)
+///   in a structured `tags` array or `[tags: ...]` footer line inside `text`, or
+/// - `kind == "invariant"` (case-insensitive) when it is global/unscoped (not tagged with
+///   project-specific tags like `[tags: winvm, navo]` or `[tags: spinor-cpu, prefs, style]`).
 pub fn is_protected_memory(item: &Value) -> bool {
     if item.get("pinned").and_then(Value::as_bool).unwrap_or(false) {
-        return true;
-    }
-
-    if item
-        .get("kind")
-        .and_then(Value::as_str)
-        .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("invariant"))
-    {
         return true;
     }
 
@@ -113,7 +172,62 @@ pub fn is_protected_memory(item: &Value) -> bool {
         return true;
     }
 
-    false
+    item.get("kind")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("invariant"))
+        && !has_project_scoped_tags(item)
+}
+
+fn collect_item_tags(item: &Value) -> Vec<String> {
+    let mut tags = Vec::new();
+    if let Some(arr) = item.get("tags").and_then(Value::as_array) {
+        for raw in arr.iter().filter_map(Value::as_str) {
+            let norm = raw.trim().to_ascii_lowercase();
+            if !norm.is_empty() {
+                tags.push(norm);
+            }
+        }
+    }
+    if let Some(text) = item.get("text").and_then(Value::as_str) {
+        collect_footer_tags(text, &mut tags);
+    }
+    tags
+}
+
+fn collect_footer_tags(text: &str, out: &mut Vec<String>) {
+    for line in text.lines() {
+        let mut rest = line.trim();
+        if !rest.starts_with('[') || !rest.ends_with(']') {
+            continue;
+        }
+        let mut line_tags = Vec::new();
+        let mut valid_footer = true;
+        while !rest.is_empty() {
+            let Some(after_open) = rest.strip_prefix('[') else {
+                valid_footer = false;
+                break;
+            };
+            let Some(close) = after_open.find(']') else {
+                valid_footer = false;
+                break;
+            };
+            let inner = &after_open[..close];
+            if let Some((label, raw_tags)) = inner.split_once(':')
+                && label.trim().eq_ignore_ascii_case("tags")
+            {
+                for raw in raw_tags.split(',') {
+                    let norm = raw.trim().to_ascii_lowercase();
+                    if !norm.is_empty() {
+                        line_tags.push(norm);
+                    }
+                }
+            }
+            rest = after_open[close + 1..].trim_start();
+        }
+        if valid_footer {
+            out.extend(line_tags);
+        }
+    }
 }
 
 fn has_protected_footer_tag(text: &str) -> bool {

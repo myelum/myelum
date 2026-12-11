@@ -11,16 +11,24 @@ use crate::core::boot::{
     BOOT_HANDOFF_SUMMARY_FALLBACK_BYTES, BOOT_HANDOFF_SUMMARY_MIN_BYTES,
     BOOT_HANDOFF_VERIFICATION_MAX_BYTES, BootCandidate, BootHandoffCandidate,
 };
+use crate::core::boot_scope::{BootScopePlan, MemoryAffinity};
 use crate::core::heat::{BOOT_MIN_HEAT, PIN_HEAT, compute_heat_with_outcomes};
 
-/// Partitions active memories into sorted mandatory pins and heat-ranked ordinary candidates.
-/// Drops scoped pins and returns their count (`scopedOmitted`).
-pub(crate) fn partition_and_rank(
+/// Partitions active memories into mandatory pins and context-scoped heat-ranked ordinary items.
+///
+/// Pinned global memories and unscoped/global/safety-tagged memories are always preserved.
+/// Unpinned project-tagged memories with zero overlap against an active handoff or explicit
+/// focus/tags are filtered or demoted so unrelated sub-projects do not crowd the boot packet.
+pub(crate) fn partition_and_rank_scoped(
     memories: &[BootCandidate],
     as_of_secs: i64,
+    latest_handoff: Option<&BootHandoffCandidate>,
+    focus: Option<&str>,
+    focus_tags: &[String],
 ) -> (Vec<BootHotItem>, Vec<BootHotItem>, u32) {
+    let scope = BootScopePlan::build(memories, latest_handoff, focus, focus_tags);
     let mut pins: Vec<BootHotItem> = Vec::new();
-    let mut ordinary_rows: Vec<(u16, i64, BootHotItem)> = Vec::new();
+    let mut ordinary_rows: Vec<(u8, u16, i64, BootHotItem)> = Vec::new();
     let mut seen_ids = BTreeSet::new();
     let mut scoped_omitted: u32 = 0;
 
@@ -43,18 +51,28 @@ pub(crate) fn partition_and_rank(
         if heat < BOOT_MIN_HEAT {
             continue;
         }
+        let priority = match scope.classify(m) {
+            MemoryAffinity::OnTopic => 2,
+            MemoryAffinity::Global => 1,
+            MemoryAffinity::OffTopicDemote => 0,
+            MemoryAffinity::OffTopicDrop => continue,
+        };
         let item = hot_row(m, heat, path, false);
-        ordinary_rows.push((heat, m.last_touch, item));
+        ordinary_rows.push((priority, heat, m.last_touch, item));
     }
 
     pins.sort_by(|a, b| a.id.as_bytes().cmp(b.id.as_bytes()));
     ordinary_rows.sort_by(|a, b| {
         b.0.cmp(&a.0)
             .then_with(|| b.1.cmp(&a.1))
-            .then_with(|| a.2.id.as_bytes().cmp(b.2.id.as_bytes()))
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.3.id.as_bytes().cmp(b.3.id.as_bytes()))
     });
 
-    let ordinary = ordinary_rows.into_iter().map(|(_, _, item)| item).collect();
+    let ordinary = ordinary_rows
+        .into_iter()
+        .map(|(_, _, _, item)| item)
+        .collect();
     (pins, ordinary, scoped_omitted)
 }
 

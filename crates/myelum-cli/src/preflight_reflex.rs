@@ -64,11 +64,14 @@ pub(crate) fn run_reflex_stage(req: &ReflexStageRequest<'_>) -> ReflexStageOutpu
         Err(err) => return reflex_error_output(req.effective_offline, &err, 0),
     };
 
-    let task = if req.brief.trim().is_empty() {
-        "session preflight"
-    } else {
-        req.brief
-    };
+    let task = derive_preflight_task(req.brief, req.paths, req.boot_value);
+    if !req.effective_offline && myelum_core::detect_secret(&task).is_some() {
+        return reflex_error_output(
+            true,
+            "reflex blocked: derived preflight task failed secret screening",
+            0,
+        );
+    }
     let opts = engram_reflex::WorkflowOptions {
         provider: None,
         model: None,
@@ -79,7 +82,7 @@ pub(crate) fn run_reflex_stage(req: &ReflexStageRequest<'_>) -> ReflexStageOutpu
     let result = engram_reflex::rerank_engram(
         &client,
         req.boot_value,
-        task,
+        &task,
         DEFAULT_PREFLIGHT_TOP_K,
         DEFAULT_PREFLIGHT_MIN_SCORE,
         &opts,
@@ -154,6 +157,67 @@ fn path_triggers_secret(target_root: &Path, canon_root: Option<&Path>, raw: &str
 }
 
 #[cfg(feature = "reflex")]
+pub(crate) fn derive_preflight_task(brief: &str, paths: &[String], boot_value: &Value) -> String {
+    const MAX_TASK_CHARS: usize = 800;
+    let mut parts: Vec<String> = Vec::new();
+    let trimmed_brief = brief.trim();
+    if !trimmed_brief.is_empty() {
+        parts.push(trimmed_brief.chars().take(400).collect());
+    }
+    if !paths.is_empty() {
+        let joined: String = paths
+            .iter()
+            .take(8)
+            .map(|p| p.trim())
+            .filter(|p| !p.is_empty())
+            .collect::<Vec<_>>()
+            .join(", ");
+        if !joined.is_empty() {
+            parts.push(format!("Paths: {joined}"));
+        }
+    }
+    if let Some(handoff) = boot_value.pointer("/data/latestHandoff") {
+        if let Some(story) = handoff.get("story").and_then(Value::as_str)
+            && !story.trim().is_empty()
+        {
+            parts.push(format!("Story: {}", story.trim()));
+        }
+        if let Some(branch) = handoff.get("branch").and_then(Value::as_str) {
+            let b = branch.trim();
+            if !b.is_empty() && !matches!(b, "main" | "master" | "HEAD" | "dev" | "develop") {
+                parts.push(format!("Branch: {b}"));
+            }
+        }
+        if let Some(summary) = handoff.get("summary").and_then(Value::as_str)
+            && !summary.trim().is_empty()
+        {
+            let s: String = summary.trim().chars().take(240).collect();
+            parts.push(format!("Handoff: {s}"));
+        }
+        if let Some(steps) = handoff.get("nextSteps").and_then(Value::as_array) {
+            let joined: String = steps
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .take(3)
+                .collect::<Vec<_>>()
+                .join("; ");
+            if !joined.is_empty() {
+                let s: String = joined.chars().take(240).collect();
+                parts.push(format!("Next steps: {s}"));
+            }
+        }
+    }
+    let combined = parts.join(" | ");
+    if combined.trim().is_empty() {
+        "session preflight".to_owned()
+    } else {
+        combined.chars().take(MAX_TASK_CHARS).collect()
+    }
+}
+
+#[cfg(feature = "reflex")]
 pub(crate) fn reflex_error_output(
     effective_offline: bool,
     err: &str,
@@ -192,5 +256,41 @@ pub(crate) fn local_fallback_route(offline: bool, reason: &str) -> ReflexStageOu
         filtered_boot: None,
         sockets_dialed: 0,
         offline,
+    }
+}
+
+#[cfg(all(test, feature = "reflex"))]
+mod tests {
+    use serde_json::json;
+
+    use super::derive_preflight_task;
+
+    #[test]
+    fn derive_preflight_task_uses_latest_handoff_when_brief_is_empty() {
+        let boot = json!({
+            "v": 1,
+            "ok": true,
+            "data": {
+                "hot": [],
+                "latestHandoff": {
+                    "id": "215",
+                    "story": "VALENCE-M2",
+                    "branch": "feat/valence-m2",
+                    "summary": "Evaluate VALENCE M2/M3 Gemma-4 calibration on Colab",
+                    "nextSteps": ["Run Colab sweep", "Compare thresholds"]
+                }
+            }
+        });
+        let task = derive_preflight_task("", &[], &boot);
+        assert!(task.contains("VALENCE-M2"), "{task}");
+        assert!(task.contains("feat/valence-m2"), "{task}");
+        assert!(task.contains("Gemma-4 calibration on Colab"), "{task}");
+        assert!(task.contains("Run Colab sweep"), "{task}");
+
+        let empty_boot = json!({"v": 1, "ok": true, "data": {"hot": []}});
+        assert_eq!(
+            derive_preflight_task("   ", &[], &empty_boot),
+            "session preflight"
+        );
     }
 }

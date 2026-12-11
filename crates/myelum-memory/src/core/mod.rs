@@ -3,6 +3,7 @@
 pub mod boot;
 mod boot_pack;
 pub mod boot_rank;
+pub mod boot_scope;
 pub mod heat;
 pub mod ident;
 pub mod impact_blast;

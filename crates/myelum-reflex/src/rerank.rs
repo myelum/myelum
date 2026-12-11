@@ -9,7 +9,7 @@ use serde_json::Value;
 use crate::client::Client;
 use crate::config::Provider;
 use crate::envelope::{is_protected_memory, replace_hot_items, validate_engram_envelope};
-use crate::offline_rank::{OFFLINE_RANKER_MODEL, OfflineCandidateScore, Q10, rank_candidates};
+use crate::offline_rank::{OFFLINE_RANKER_MODEL, partition_offline_ranked, rank_candidates};
 use crate::param_profiles::{
     DECIDE_RERANK_MODEL_ENV, DEFAULT_RERANK_FALLBACK_MODEL, resolve_env_model_with,
 };
@@ -267,8 +267,8 @@ fn build_rerank_request(
             Question::score(
                 format!(
                     "Rate how relevant memory [m_{idx}] ({mem_id}, {kind}) is to completing the Task above. \
-                     Score overlap with the task's subsystem, language, files, or bug; \
-                     score unrelated domains (e.g. website/UI notes during a database/backend task) as 0."
+                     Score overlap with the task's subsystem, language, files, project tags, or bug; \
+                     score unrelated project-scoped notes or invariants (e.g. winvm/navo or website/UI notes during an unrelated backend/ML task) as 0."
                 ),
                 RELEVANCE_RUBRIC,
             ),
@@ -327,10 +327,7 @@ fn offline_rerank(
     (task, top_k, error, started): (&str, usize, String, Instant),
 ) -> Result<RerankResult, String> {
     let ranked = rank_candidates(task, candidates);
-    let (k, d) = ranked.split_at(top_k.min(ranked.len()));
-    let pair = |r: &OfflineCandidateScore| (r.index, f64::from(r.score_q10) / f64::from(Q10));
-    let kept: Vec<_> = k.iter().map(pair).collect();
-    let dropped: Vec<_> = d.iter().map(pair).collect();
+    let (kept, dropped) = partition_offline_ranked(&ranked, candidates, top_k);
     let stats = RerankStats {
         latency_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         cost_usd: Some(0.0),

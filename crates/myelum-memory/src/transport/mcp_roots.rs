@@ -15,7 +15,7 @@ use myelum_core::MyelumConfig;
 
 use crate::app::{AppDispatcher, Capabilities, SystemClock};
 use crate::contract::{DomainError, ErrorCode};
-use crate::store::{ProjectPaths, load_root_registry, resolve_data_dir, resolve_registered_root};
+use crate::store::{ProjectPaths, resolve_data_dir, resolve_registered_root};
 
 /// Maximum concurrently open per-root dispatchers retained in the LRU cache.
 pub const MAX_CACHED_DISPATCHERS: usize = 4;
@@ -97,9 +97,21 @@ impl McpRouter {
         !self.dispatchers.is_empty()
     }
 
-    /// Replaces the client-advertised workspace roots received from MCP `roots/list`.
+    /// Replaces the client-advertised workspace roots received from MCP `initialize` or `roots/list`.
     pub fn set_client_roots(&mut self, roots: Vec<PathBuf>) {
         self.client_roots = roots;
+    }
+
+    /// True when client-advertised roots resolve unambiguously to one registered workspace.
+    #[must_use]
+    pub fn has_resolved_client_root(&self) -> bool {
+        if self.client_roots.is_empty() {
+            return false;
+        }
+        let Ok(data_dir) = resolve_data_dir() else {
+            return false;
+        };
+        matches!(self.resolve_from_client_roots(&data_dir), Some(Ok(_)))
     }
 
     /// Resolves and opens (or reuses from LRU cache) the dispatcher for one `tools/call`.
@@ -183,13 +195,6 @@ impl McpRouter {
             return Ok(found);
         }
 
-        // Priority (e): unique registered root in `roots.json` when no client roots were supplied.
-        if self.client_roots.is_empty()
-            && let Some(found) = resolve_single_registered_root(&data_dir)
-        {
-            return Ok(found);
-        }
-
         Err(RouteError::Domain(DomainError::new(
             ErrorCode::UnregisteredRoot,
             "no registered engram root matched; pass \"root\": \"/path/to/repo\" or run `engram init --root <REPO_DIR>`",
@@ -237,16 +242,7 @@ fn check_pinned_root(pinned: &Path, explicit_root: Option<&str>) -> Result<(), R
     }
 }
 
-fn resolve_single_registered_root(data_dir: &Path) -> Option<ProjectPaths> {
-    let reg = load_root_registry(data_dir).ok()?;
-    if reg.roots.len() != 1 {
-        return None;
-    }
-    let only_root = reg.roots.keys().next()?;
-    resolve_registered_root(data_dir, Path::new(only_root)).ok()
-}
-
-/// Parses a `file://` URI from MCP `roots/list` into a local filesystem `PathBuf`.
+/// Parses a `file://` URI from MCP `initialize` or `roots/list` into a local filesystem `PathBuf`.
 #[must_use]
 pub fn parse_file_uri(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;

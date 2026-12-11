@@ -58,6 +58,12 @@ pub(super) enum Command {
         snapshot: Option<String>,
         #[arg(long)]
         as_of: Option<String>,
+        /// Optional active topic/task hint for context-aware project-tag scoping.
+        #[arg(long)]
+        focus: Option<String>,
+        /// Optional active project/domain tags (comma-separated or repeatable).
+        #[arg(long = "tags", alias = "tag", value_delimiter = ',')]
+        tags: Vec<String>,
     },
     /// Search ledger memory text at a snapshot.
     #[command(name = "memory-search", alias = "memory_search", hide = true)]

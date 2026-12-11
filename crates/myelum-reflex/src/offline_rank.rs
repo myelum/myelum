@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
+use crate::envelope::has_project_scoped_tags;
 use crate::offline_extract::{
     MAX_SCAN_BYTES, StructInfo, clip_utf8_prefix, contains_exact_id, extract_struct_info,
     extract_tags, parse_heat_milli, tokenize_subwords, tokenize_words,
@@ -109,6 +110,32 @@ pub fn rank_candidates(task: &str, candidates: &[Value]) -> Vec<OfflineCandidate
             .then_with(|| a.index.cmp(&b.index))
     });
     ranked
+}
+
+/// `(index, score)` pair for offline reranking output.
+pub(crate) type ScoredIndex = (usize, f64);
+
+/// Splits ranked offline candidates into `(kept, dropped)` `(index, score)` pairs,
+/// filtering out zero-score project-scoped items when at least one candidate matched.
+#[must_use]
+pub(crate) fn partition_offline_ranked(
+    ranked: &[OfflineCandidateScore],
+    candidates: &[Value],
+    top_k: usize,
+) -> (Vec<ScoredIndex>, Vec<ScoredIndex>) {
+    let has_match = ranked.iter().any(|r| r.score_q10 > 0);
+    let (mut kept, mut dropped) = (Vec::new(), Vec::new());
+    for r in ranked {
+        let pair = (r.index, f64::from(r.score_q10) / f64::from(Q10));
+        let mismatch =
+            has_match && r.score_q10 == 0 && has_project_scoped_tags(&candidates[r.index]);
+        if !mismatch && kept.len() < top_k {
+            kept.push(pair);
+        } else {
+            dropped.push(pair);
+        }
+    }
+    (kept, dropped)
 }
 
 fn parse_query(task: &str) -> QueryFeatures {

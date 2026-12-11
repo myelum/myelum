@@ -4,7 +4,7 @@
 //! before strict `RequestV1` decoding. Every other params field, `arguments` and `args` stay strict.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
@@ -14,7 +14,7 @@ use crate::contract::{
     format_error_envelope,
 };
 use crate::transport::mcp::{
-    MCP_PROTOCOL_VERSION, McpRouter, McpSessionPhase, McpSessionState, rpc_error,
+    MCP_PROTOCOL_VERSION, McpRouter, McpSessionPhase, McpSessionState, parse_file_uri, rpc_error,
 };
 use crate::transport::mcp_roots::RouteError;
 use crate::transport::mcp_schemas::{
@@ -34,16 +34,7 @@ pub(crate) fn dispatch_mcp_method(
     params: Option<CanonicalValue>,
 ) -> Value {
     match method {
-        "initialize" => {
-            let instructions = if router.has_bound_startup() {
-                bound_instructions(router.capabilities())
-            } else if router.is_dynamic() {
-                unbound_instructions(Path::new(""))
-            } else {
-                pinned_unbound_instructions()
-            };
-            handle_initialize(session, id, params, &instructions)
-        }
+        "initialize" => handle_initialize(router, session, id, params),
         "ping" => json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -75,10 +66,10 @@ pub(crate) fn dispatch_mcp_method(
 
 /// Validates the fields engram needs and ignores unknown ones, since clients add new keys freely.
 fn handle_initialize(
+    router: &mut McpRouter,
     session: &mut McpSessionState,
     id: Value,
     params: Option<CanonicalValue>,
-    instructions: &str,
 ) -> Value {
     if session.phase != McpSessionPhase::PreInit {
         return rpc_error(id, -32600, "Session already initialized");
@@ -106,6 +97,21 @@ fn handle_initialize(
             "initialize clientInfo.name must be non-empty string",
         );
     }
+    if router.is_dynamic() {
+        let init_roots = extract_init_roots(&mut map);
+        if !init_roots.is_empty() {
+            router.set_client_roots(init_roots);
+        }
+    }
+    let instructions = if router.has_bound_startup()
+        || (router.is_dynamic() && router.has_resolved_client_root())
+    {
+        bound_instructions(router.capabilities())
+    } else if router.is_dynamic() {
+        unbound_instructions(Path::new(""))
+    } else {
+        pinned_unbound_instructions()
+    };
     session.client_supports_roots =
         matches!(caps_map.get("roots"), Some(CanonicalValue::Object(_)));
     session.phase = McpSessionPhase::AwaitingInitialized;
@@ -122,6 +128,41 @@ fn handle_initialize(
             "instructions": instructions
         }
     })
+}
+
+/// Extracts `file://` workspace roots from optional `initialize` `workspaceFolders` and `rootUri`.
+fn extract_init_roots(map: &mut BTreeMap<String, CanonicalValue>) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(CanonicalValue::Array(folders)) = map.remove("workspaceFolders") {
+        for folder in folders {
+            if let Some(uri) = folder_uri(folder) {
+                push_file_uri(&uri, &mut roots);
+            }
+        }
+    }
+    if let Some(CanonicalValue::String(uri)) = map.remove("rootUri") {
+        push_file_uri(&uri, &mut roots);
+    }
+    roots
+}
+
+fn folder_uri(folder: CanonicalValue) -> Option<String> {
+    match folder {
+        CanonicalValue::Object(mut obj) => match obj.remove("uri") {
+            Some(CanonicalValue::String(uri)) => Some(uri),
+            _ => None,
+        },
+        CanonicalValue::String(uri) => Some(uri),
+        _ => None,
+    }
+}
+
+fn push_file_uri(uri: &str, roots: &mut Vec<PathBuf>) {
+    if let Some(path) = parse_file_uri(uri)
+        && !roots.contains(&path)
+    {
+        roots.push(path);
+    }
 }
 
 /// Returns every enabled tool from the cursor offset in one page (no `nextCursor`).
