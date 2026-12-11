@@ -160,7 +160,7 @@ fn path_triggers_secret(target_root: &Path, canon_root: Option<&Path>, raw: &str
 pub(crate) fn derive_preflight_task(brief: &str, paths: &[String], boot_value: &Value) -> String {
     const MAX_TASK_CHARS: usize = 800;
     let mut parts: Vec<String> = Vec::new();
-    let trimmed_brief = brief.trim();
+    let trimmed_brief = scrub_home_paths(brief.trim());
     if !trimmed_brief.is_empty() {
         parts.push(trimmed_brief.chars().take(400).collect());
     }
@@ -168,7 +168,7 @@ pub(crate) fn derive_preflight_task(brief: &str, paths: &[String], boot_value: &
         let joined: String = paths
             .iter()
             .take(8)
-            .map(|p| p.trim())
+            .map(|p| scrub_home_paths(p.trim()))
             .filter(|p| !p.is_empty())
             .collect::<Vec<_>>()
             .join(", ");
@@ -180,25 +180,26 @@ pub(crate) fn derive_preflight_task(brief: &str, paths: &[String], boot_value: &
         if let Some(story) = handoff.get("story").and_then(Value::as_str)
             && !story.trim().is_empty()
         {
-            parts.push(format!("Story: {}", story.trim()));
+            parts.push(format!("Story: {}", scrub_home_paths(story.trim())));
         }
         if let Some(branch) = handoff.get("branch").and_then(Value::as_str) {
             let b = branch.trim();
             if !b.is_empty() && !matches!(b, "main" | "master" | "HEAD" | "dev" | "develop") {
-                parts.push(format!("Branch: {b}"));
+                parts.push(format!("Branch: {}", scrub_home_paths(b)));
             }
         }
         if let Some(summary) = handoff.get("summary").and_then(Value::as_str)
             && !summary.trim().is_empty()
         {
-            let s: String = summary.trim().chars().take(240).collect();
+            let scrubbed = scrub_home_paths(summary.trim());
+            let s: String = scrubbed.chars().take(240).collect();
             parts.push(format!("Handoff: {s}"));
         }
         if let Some(steps) = handoff.get("nextSteps").and_then(Value::as_array) {
             let joined: String = steps
                 .iter()
                 .filter_map(Value::as_str)
-                .map(str::trim)
+                .map(|s| scrub_home_paths(s.trim()))
                 .filter(|s| !s.is_empty())
                 .take(3)
                 .collect::<Vec<_>>()
@@ -209,7 +210,7 @@ pub(crate) fn derive_preflight_task(brief: &str, paths: &[String], boot_value: &
             }
         }
     }
-    let combined = parts.join(" | ");
+    let combined = scrub_home_paths(&parts.join(" | "));
     if combined.trim().is_empty() {
         "session preflight".to_owned()
     } else {
@@ -292,5 +293,40 @@ mod tests {
             derive_preflight_task("   ", &[], &empty_boot),
             "session preflight"
         );
+    }
+
+    #[test]
+    fn derive_preflight_task_scrubs_home_paths_from_handoff_and_inputs() {
+        let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+        else {
+            return;
+        };
+        let home_str = home.to_string_lossy();
+        if home_str.is_empty() || home_str == "/" {
+            return;
+        }
+        let boot = json!({
+            "v": 1,
+            "ok": true,
+            "data": {
+                "hot": [],
+                "latestHandoff": {
+                    "id": "216",
+                    "summary": format!("Inspect artifacts under {home_str}/scratch/run.json"),
+                    "nextSteps": [format!("Open {home_str}/notes.md")]
+                }
+            }
+        });
+        let task = derive_preflight_task(
+            &format!("Check {home_str}/repo/src/lib.rs"),
+            &[format!("{home_str}/repo/Cargo.toml")],
+            &boot,
+        );
+        assert!(
+            !task.contains(home_str.as_ref()),
+            "home path leaked into preflight reflex task: {task}"
+        );
+        assert!(task.contains("~/scratch/run.json"), "{task}");
+        assert!(task.contains("~/notes.md"), "{task}");
     }
 }

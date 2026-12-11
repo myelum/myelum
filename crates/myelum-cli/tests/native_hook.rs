@@ -1020,3 +1020,116 @@ fn hook_preflight_retains_score_one_memories_and_drops_below_one() {
         "hook preflight min_score=1.0 MUST drop score==0.0 memory:\n{ctx}"
     );
 }
+
+#[test]
+fn hook_preflight_prompt_focus_surfaces_spinor_cpu_despite_valence_handoff() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = make_data_dir(&tmp);
+    let repo = init_registered_repo(&tmp, &data_dir);
+
+    assert!(
+        run_myelum(
+            &repo,
+            &data_dir,
+            &[
+                "remember",
+                "--kind",
+                "invariant",
+                "--id",
+                "INV-SPINOR-CPU",
+                "--title",
+                "Spinor Romanian reporting style",
+                "--text",
+                "Report Spinor benchmark progress in plain Romanian on the 7-step scale.",
+                "--tags",
+                "spinor-cpu,prefs,style",
+            ],
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run_myelum(
+            &repo,
+            &data_dir,
+            &[
+                "remember",
+                "--kind",
+                "invariant",
+                "--id",
+                "INV-WINVM-NAVO",
+                "--title",
+                "Win11 DPI harness",
+                "--text",
+                "Bounce console session to restore 96 DPI cleanly. [tags: winvm, dpi, testing, navo]",
+            ],
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run_myelum(
+            &repo,
+            &data_dir,
+            &[
+                "remember",
+                "--kind",
+                "decision",
+                "--id",
+                "DEC-VALENCE-M3",
+                "--title",
+                "VALENCE R6 M3 sweep",
+                "--text",
+                "Gemma-4 calibration sweep on A100 GPU.",
+                "--tags",
+                "valence,r6,m3",
+            ],
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run_myelum(
+            &repo,
+            &data_dir,
+            &[
+                "handoff-save",
+                "--summary",
+                "VALENCE R6 M3 Gemma-4 calibration sweep on A100 GPU",
+            ],
+        )
+        .status
+        .success()
+    );
+
+    let payload = json!({
+        "session_id": "sess-spinor-focus",
+        "cwd": repo,
+        "prompt": "update the spinor-cpu report in Romanian",
+    })
+    .to_string();
+    let out = run_hook(
+        &repo,
+        &data_dir,
+        &["--offline", "hook", "preflight"],
+        &[],
+        payload.as_bytes(),
+    );
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ctx = parse_json(&out)["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("additionalContext")
+        .to_owned();
+    assert!(
+        ctx.contains("INV-SPINOR-CPU"),
+        "hook preflight prompt MUST pass focus into boot so INV-SPINOR-CPU survives VALENCE handoff:\n{ctx}"
+    );
+    assert!(
+        !ctx.contains("INV-WINVM-NAVO"),
+        "unrelated winvm/navo invariant must stay filtered out:\n{ctx}"
+    );
+}

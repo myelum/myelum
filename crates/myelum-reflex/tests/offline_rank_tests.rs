@@ -459,95 +459,64 @@ fn offline_rerank_scopes_unpinned_project_invariants_while_preserving_global_and
         "ok": true,
         "data": {
             "hot": [
-                {
-                    "id": "INV-PINNED",
-                    "kind": "invariant",
-                    "pinned": true,
-                    "heat": 1000,
-                    "text": "Quality gate before merge.\n[tags: winvm]"
-                },
-                {
-                    "id": "INV-GLOBAL-PREFS",
-                    "kind": "invariant",
-                    "heat": 995,
-                    "text": "OpenRouter Decision Models only.\n[tags: prefs, style]"
-                },
-                {
-                    "id": "INV-GLOBAL-UNTAGGED",
-                    "kind": "invariant",
-                    "heat": 994,
-                    "text": "Run blind judge from cwd=/tmp."
-                },
-                {
-                    "id": "INV-WINVM-NAVO",
-                    "kind": "invariant",
-                    "heat": 994,
-                    "text": "Use wincheck.sh inside QEMU Win11 guest for Navo.\n[tags: winvm, navo, testing]"
-                },
-                {
-                    "id": "INV-SPINOR-CPU",
-                    "kind": "invariant",
-                    "heat": 986,
-                    "text": "Keep Spinor AVX2 loops 64-byte aligned.\n[tags: spinor-cpu, prefs, style]"
-                },
-                {
-                    "id": "DEC-VALENCE",
-                    "kind": "decision",
-                    "heat": 950,
-                    "text": "Use Gemma-4 calibration set on Colab for VALENCE M2/M3.\n[tags: valence, colab]"
-                }
+                {"id": "INV-PINNED", "kind": "invariant", "pinned": true, "heat": 1000, "text": "Quality gate before merge.\n[tags: winvm]"},
+                {"id": "INV-GLOBAL-PREFS", "kind": "invariant", "heat": 1000, "text": "OpenRouter Decision Models only.\n[tags: prefs, style, rollover, openrouter, decision-models]"},
+                {"id": "INV-GLOBAL-CARBON", "kind": "invariant", "heat": 991, "text": "Always run Carbon via agyw, never pi-ultra API pool. [tags: prefs, carbon, agyw, pi-ultra]"},
+                {"id": "INV-GLOBAL-UNTAGGED", "kind": "invariant", "heat": 994, "text": "Run blind judge from cwd=/tmp."},
+                {"id": "INV-WINVM-NAVO", "kind": "invariant", "heat": 994, "text": "Use wincheck.sh inside QEMU Win11 guest for Navo and restore 96 DPI cleanly. [tags: winvm, dpi, testing, navo]"},
+                {"id": "INV-SPINOR-CPU", "kind": "invariant", "heat": 986, "text": "Keep Spinor AVX2 loops 64-byte aligned.\n[tags: spinor-cpu, prefs, style]"},
+                {"id": "DEC-VALENCE", "kind": "decision", "heat": 950, "text": "Use Gemma-4 calibration set on Colab for VALENCE M2/M3.\n[tags: valence, colab]"}
             ]
         }
     });
 
-    // 1. VALENCE/Colab task keeps pinned + global invariants + VALENCE, drops WinVM/Spinor.
-    let val_res = rerank_engram(
-        &client,
-        &boot,
-        "Continue VALENCE M2/M3 Gemma-4 calibration on Colab",
-        6,
-        1.0,
-        &WorkflowOptions::default(),
-    )
-    .expect("valence offline rerank");
-    let RerankResult::Filtered { packet: vp, .. } = val_res else {
-        panic!("expected filtered");
+    let rerank_ids = |task: &str| -> Vec<String> {
+        let res = rerank_engram(&client, &boot, task, 6, 1.0, &WorkflowOptions::default())
+            .expect("offline rerank");
+        let RerankResult::Filtered { packet, .. } = res else {
+            panic!("expected filtered");
+        };
+        packet["data"]["hot"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["id"].as_str().map(str::to_owned))
+            .collect()
     };
-    let val_ids: Vec<&str> = vp["data"]["hot"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|v| v["id"].as_str())
-        .collect();
-    assert!(val_ids.contains(&"INV-PINNED"), "{val_ids:?}");
-    assert!(val_ids.contains(&"INV-GLOBAL-PREFS"), "{val_ids:?}");
-    assert!(val_ids.contains(&"INV-GLOBAL-UNTAGGED"), "{val_ids:?}");
-    assert!(val_ids.contains(&"DEC-VALENCE"), "{val_ids:?}");
-    assert!(!val_ids.contains(&"INV-WINVM-NAVO"), "{val_ids:?}");
-    assert!(!val_ids.contains(&"INV-SPINOR-CPU"), "{val_ids:?}");
+
+    // 1. Neutral VALENCE task keeps pinned + universal prefs + global invariants + VALENCE, drops WinVM/Spinor.
+    let val_ids = rerank_ids("VALENCE R6 M3 Gemma-4 calibration sweep on A100 GPU");
+    for kept in [
+        "INV-PINNED",
+        "INV-GLOBAL-PREFS",
+        "INV-GLOBAL-CARBON",
+        "INV-GLOBAL-UNTAGGED",
+        "DEC-VALENCE",
+    ] {
+        assert!(val_ids.iter().any(|id| id == kept), "{val_ids:?}");
+    }
+    assert!(
+        !val_ids.iter().any(|id| id == "INV-WINVM-NAVO"),
+        "{val_ids:?}"
+    );
+    assert!(
+        !val_ids.iter().any(|id| id == "INV-SPINOR-CPU"),
+        "{val_ids:?}"
+    );
 
     // 2. WinVM/Navo task surfaces INV-WINVM-NAVO and drops unrelated VALENCE/Spinor.
-    let win_res = rerank_engram(
-        &client,
-        &boot,
-        "Fix winvm guest boot and Navo wincheck.sh packaging",
-        6,
-        1.0,
-        &WorkflowOptions::default(),
-    )
-    .expect("winvm offline rerank");
-    let RerankResult::Filtered { packet: wp, .. } = win_res else {
-        panic!("expected filtered");
-    };
-    let win_ids: Vec<&str> = wp["data"]["hot"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|v| v["id"].as_str())
-        .collect();
-    assert!(win_ids.contains(&"INV-PINNED"), "{win_ids:?}");
-    assert!(win_ids.contains(&"INV-GLOBAL-PREFS"), "{win_ids:?}");
-    assert!(win_ids.contains(&"INV-WINVM-NAVO"), "{win_ids:?}");
-    assert!(!win_ids.contains(&"DEC-VALENCE"), "{win_ids:?}");
-    assert!(!win_ids.contains(&"INV-SPINOR-CPU"), "{win_ids:?}");
+    let win_ids = rerank_ids("Fix winvm guest boot and Navo wincheck.sh packaging");
+    for kept in [
+        "INV-PINNED",
+        "INV-GLOBAL-PREFS",
+        "INV-GLOBAL-CARBON",
+        "INV-WINVM-NAVO",
+    ] {
+        assert!(win_ids.iter().any(|id| id == kept), "{win_ids:?}");
+    }
+    assert!(!win_ids.iter().any(|id| id == "DEC-VALENCE"), "{win_ids:?}");
+    assert!(
+        !win_ids.iter().any(|id| id == "INV-SPINOR-CPU"),
+        "{win_ids:?}"
+    );
 }

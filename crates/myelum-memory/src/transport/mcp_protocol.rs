@@ -16,7 +16,7 @@ use crate::contract::{
 use crate::transport::mcp::{
     MCP_PROTOCOL_VERSION, McpRouter, McpSessionPhase, McpSessionState, parse_file_uri, rpc_error,
 };
-use crate::transport::mcp_roots::RouteError;
+use crate::transport::mcp_roots::{MAX_MCP_CLIENT_ROOTS, RouteError};
 use crate::transport::mcp_schemas::{
     bound_instructions, enabled_tool_specs, pinned_unbound_instructions, resolve_enabled_tool_op,
     unbound_instructions,
@@ -100,7 +100,7 @@ fn handle_initialize(
     if router.is_dynamic() {
         let init_roots = extract_init_roots(&mut map);
         if !init_roots.is_empty() {
-            router.set_client_roots(init_roots);
+            router.set_init_roots(init_roots);
         }
     }
     let instructions = if router.has_bound_startup()
@@ -135,12 +135,17 @@ fn extract_init_roots(map: &mut BTreeMap<String, CanonicalValue>) -> Vec<PathBuf
     let mut roots = Vec::new();
     if let Some(CanonicalValue::Array(folders)) = map.remove("workspaceFolders") {
         for folder in folders {
+            if roots.len() >= MAX_MCP_CLIENT_ROOTS {
+                break;
+            }
             if let Some(uri) = folder_uri(folder) {
                 push_file_uri(&uri, &mut roots);
             }
         }
     }
-    if let Some(CanonicalValue::String(uri)) = map.remove("rootUri") {
+    if roots.len() < MAX_MCP_CLIENT_ROOTS
+        && let Some(CanonicalValue::String(uri)) = map.remove("rootUri")
+    {
         push_file_uri(&uri, &mut roots);
     }
     roots
@@ -158,7 +163,8 @@ fn folder_uri(folder: CanonicalValue) -> Option<String> {
 }
 
 fn push_file_uri(uri: &str, roots: &mut Vec<PathBuf>) {
-    if let Some(path) = parse_file_uri(uri)
+    if roots.len() < MAX_MCP_CLIENT_ROOTS
+        && let Some(path) = parse_file_uri(uri)
         && !roots.contains(&path)
     {
         roots.push(path);

@@ -7,74 +7,11 @@
 
 use std::collections::BTreeSet;
 
+pub use myelum_core::memory_tags::{
+    extract_memory_tags, is_generic_tag, is_shield_global_tag, project_tags,
+};
+
 use crate::core::boot::{BootCandidate, BootHandoffCandidate};
-
-/// Explicit global or safety shield tags: any item carrying one is never treated as cross-project.
-const SHIELD_GLOBAL_TAGS: &[&str] = &[
-    "all-projects",
-    "data-safety",
-    "global",
-    "safety",
-    "security",
-    "universal",
-    "workspace",
-];
-
-/// Generic cross-cutting category tags that do not scope a memory to one sub-project.
-const GENERIC_CATEGORY_TAGS: &[&str] = &[
-    "a11y",
-    "agent",
-    "agents",
-    "architecture",
-    "audit",
-    "benchmark",
-    "benchmarks",
-    "blocker",
-    "build",
-    "ci",
-    "cli",
-    "config",
-    "conventions",
-    "debug",
-    "debugging",
-    "decision",
-    "design",
-    "doc",
-    "docs",
-    "env",
-    "finding",
-    "format",
-    "git",
-    "harness",
-    "infra",
-    "invariant",
-    "invariants",
-    "judge",
-    "lint",
-    "logging",
-    "meta",
-    "ops",
-    "perf",
-    "performance",
-    "pref",
-    "preferences",
-    "prefs",
-    "process",
-    "quality",
-    "release",
-    "review",
-    "rules",
-    "setup",
-    "style",
-    "telemetry",
-    "test",
-    "testing",
-    "tests",
-    "tooling",
-    "tools",
-    "ux",
-    "workflow",
-];
 
 /// Generic hardware/tech suffixes excluded from standalone compound-tag prefix matching
 /// (so `spinor-cpu` does not falsely match a `VALENCE CPU` handoff via `cpu`).
@@ -188,14 +125,17 @@ impl BootScopeContext {
 
     fn ingest_token(&mut self, tok: &str) {
         let trimmed = tok.trim_matches(['.', '_', '/', '-']);
-        if trimmed.len() >= 2 {
-            let lower = trimmed.to_ascii_lowercase();
+        if trimmed.chars().nth(1).is_some() {
+            let lower = trimmed.to_lowercase();
             if !is_stopword(&lower) {
                 self.words.insert(lower);
             }
         }
-        for seg in tok.split(['_', '.', '/', '-']).filter(|s| s.len() >= 2) {
-            let lower = seg.to_ascii_lowercase();
+        for seg in tok
+            .split(['_', '.', '/', '-'])
+            .filter(|s| s.chars().nth(1).is_some())
+        {
+            let lower = seg.to_lowercase();
             if !is_stopword(&lower) {
                 self.subwords.insert(lower);
             }
@@ -228,28 +168,25 @@ impl BootScopePlan {
             };
         }
 
-        let mut namespaces: BTreeSet<String> = BTreeSet::new();
         let mut has_on_topic = false;
-
         for m in memories {
             if m.pinned {
                 continue;
             }
             let tags = extract_memory_tags(&m.text);
             let ptags = project_tags(&tags);
-            if let Some(primary) = ptags.first() {
-                namespaces.insert(primary.clone());
+            if ptags.is_empty() {
+                continue;
             }
-            if !has_on_topic
-                && (ptags.iter().any(|t| tag_matches_context(t, &ctx))
-                    || evidence_matches_context(m.evidence_path.as_deref(), &ctx)
-                    || text_overlaps_context(m.title.as_deref(), &m.text, &ctx))
+            if ptags.iter().any(|t| tag_matches_context(t, &ctx))
+                || evidence_matches_context(m.evidence_path.as_deref(), &ctx)
             {
                 has_on_topic = true;
+                break;
             }
         }
 
-        let strong_signal = ctx.has_explicit_focus || has_on_topic || namespaces.len() >= 2;
+        let strong_signal = ctx.has_explicit_focus || has_on_topic;
         Self {
             ctx,
             active: true,
@@ -281,61 +218,6 @@ impl BootScopePlan {
     }
 }
 
-/// Extracts normalized lowercase tags from `[tags: a, b, c]` segments in `text`.
-#[must_use]
-pub fn extract_memory_tags(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut seen = BTreeSet::new();
-    let mut rest = text;
-    while let Some(open) = rest.find('[') {
-        let after = &rest[open + 1..];
-        let Some(close) = after.find(']') else {
-            break;
-        };
-        let inner = &after[..close];
-        if let Some((label, raw_tags)) = inner.split_once(':')
-            && label.trim().eq_ignore_ascii_case("tags")
-        {
-            push_csv_tags(raw_tags, &mut seen, &mut out);
-        }
-        rest = &after[close + 1..];
-    }
-    out
-}
-
-fn push_csv_tags(raw_tags: &str, seen: &mut BTreeSet<String>, out: &mut Vec<String>) {
-    for raw in raw_tags.split(',') {
-        let norm = raw.trim().to_ascii_lowercase();
-        if !norm.is_empty() && seen.insert(norm.clone()) {
-            out.push(norm);
-        }
-    }
-}
-
-/// Returns project/domain-specific tags, or empty if the item is global/safety-shielded or generic.
-#[must_use]
-pub fn project_tags(tags: &[String]) -> Vec<String> {
-    if tags.iter().any(|t| is_shield_global_tag(t)) {
-        return Vec::new();
-    }
-    tags.iter()
-        .filter(|t| !is_generic_tag(t))
-        .cloned()
-        .collect()
-}
-
-/// True when `tag` is an explicit global or safety retention shield.
-#[must_use]
-pub fn is_shield_global_tag(tag: &str) -> bool {
-    SHIELD_GLOBAL_TAGS.binary_search(&tag).is_ok()
-}
-
-/// True when `tag` is a generic cross-cutting tag (not a sub-project scope).
-#[must_use]
-pub fn is_generic_tag(tag: &str) -> bool {
-    is_shield_global_tag(tag) || GENERIC_CATEGORY_TAGS.binary_search(&tag).is_ok()
-}
-
 fn tag_matches_context(tag: &str, ctx: &BootScopeContext) -> bool {
     if ctx.explicit_tags.contains(tag) || ctx.words.contains(tag) {
         return true;
@@ -346,13 +228,13 @@ fn tag_matches_context(tag: &str, ctx: &BootScopeContext) -> bool {
     }
     let parts: Vec<&str> = tag
         .split(['-', '_', '/', '.'])
-        .filter(|p| p.len() >= 2)
+        .filter(|p| p.chars().nth(1).is_some())
         .collect();
     if !parts.is_empty() && parts.iter().all(|p| ctx.subwords.contains(*p)) {
         return true;
     }
     parts.into_iter().any(|p| {
-        p.len() >= 4
+        p.chars().nth(3).is_some()
             && !is_generic_tag(p)
             && GENERIC_COMPOUND_PARTS.binary_search(&p).is_err()
             && (ctx.words.contains(p) || ctx.subwords.contains(p))
@@ -376,66 +258,76 @@ fn evidence_matches_context(evidence_path: Option<&str>, ctx: &BootScopeContext)
         .is_some_and(|base| base.len() >= 4 && ctx.words.contains(base))
 }
 
-fn text_overlaps_context(title: Option<&str>, text: &str, ctx: &BootScopeContext) -> bool {
-    let mut matched = BTreeSet::new();
-    if let Some(t) = title {
-        collect_context_overlaps(t, ctx, &mut matched);
-    }
-    collect_context_overlaps(text, ctx, &mut matched);
-    matched.len() >= 2
-}
-
-fn collect_context_overlaps(src: &str, ctx: &BootScopeContext, matched: &mut BTreeSet<String>) {
-    for_each_token(src, |tok| {
-        let trimmed = tok.trim_matches(['.', '_', '/', '-']);
-        if trimmed.len() < 3 {
-            return;
-        }
-        let lower = trimmed.to_ascii_lowercase();
-        if !is_stopword(&lower)
-            && !is_generic_tag(&lower)
-            && (ctx.words.contains(&lower) || ctx.subwords.contains(&lower))
-        {
-            matched.insert(lower);
-        }
-    });
-}
-
 fn is_stopword(word: &str) -> bool {
     CONTEXT_STOPWORDS.binary_search(&word).is_ok()
 }
 
 fn for_each_token(text: &str, mut f: impl FnMut(&str)) {
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        while i < bytes.len() && !is_tok_byte(bytes[i]) {
-            i += 1;
+    let mut start: Option<usize> = None;
+    for (idx, ch) in text.char_indices() {
+        if is_tok_char(ch) {
+            if start.is_none() {
+                start = Some(idx);
+            }
+        } else if let Some(s) = start.take()
+            && text[s..idx].chars().nth(1).is_some()
+        {
+            f(&text[s..idx]);
         }
-        let start = i;
-        while i < bytes.len() && is_tok_byte(bytes[i]) {
-            i += 1;
-        }
-        if i > start + 1 {
-            f(&text[start..i]);
-        }
+    }
+    if let Some(s) = start
+        && text[s..].chars().nth(1).is_some()
+    {
+        f(&text[s..]);
     }
 }
 
 #[inline]
-fn is_tok_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'-')
+fn is_tok_char(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, '_' | '.' | '/' | '-')
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::contract::{HandoffTier, MemoryKind, OutcomeCounts, VerificationStatus};
+
     use super::*;
+
+    fn cand(id: &str, kind: MemoryKind, text: &str) -> BootCandidate {
+        BootCandidate {
+            id: id.to_owned(),
+            kind,
+            text: text.to_owned(),
+            pinned: false,
+            last_touch: 1_000,
+            evidence_path: None,
+            title: None,
+            origin: "agent".to_owned(),
+            verification: VerificationStatus::Unverified,
+            scoped: false,
+            draft: false,
+            expires_at: None,
+            outcomes: OutcomeCounts::default(),
+            contradicted_by: Vec::new(),
+        }
+    }
+
+    fn handoff(summary: &str) -> BootHandoffCandidate {
+        BootHandoffCandidate {
+            id: "1".to_owned(),
+            at: "2026-12-11T00:00:00Z".to_owned(),
+            story: None,
+            branch: None,
+            summary: summary.to_owned(),
+            next_steps: Vec::new(),
+            verification: None,
+            tier: HandoffTier::Rich,
+        }
+    }
 
     #[test]
     fn static_lookup_tables_are_strictly_sorted_lowercase() {
         for (name, slice) in [
-            ("SHIELD_GLOBAL_TAGS", SHIELD_GLOBAL_TAGS),
-            ("GENERIC_CATEGORY_TAGS", GENERIC_CATEGORY_TAGS),
             ("GENERIC_COMPOUND_PARTS", GENERIC_COMPOUND_PARTS),
             ("CONTEXT_STOPWORDS", CONTEXT_STOPWORDS),
             ("GENERIC_BRANCHES", GENERIC_BRANCHES),
@@ -448,22 +340,73 @@ mod tests {
     }
 
     #[test]
-    fn project_tags_separates_project_scoped_from_global_and_safety_shielded() {
-        assert_eq!(
-            project_tags(&extract_memory_tags(
-                "WinVM rule\n[tags: winvm, navo, testing]"
-            )),
-            vec!["winvm", "navo"]
+    fn generic_handoff_matching_zero_project_namespaces_demotes_instead_of_dropping() {
+        let winvm = cand(
+            "INV-WINVM",
+            MemoryKind::Invariant,
+            "Win11 DPI scaling note. [tags: winvm, dpi, testing, navo]",
         );
-        assert_eq!(
-            project_tags(&extract_memory_tags(
-                "Spinor rule\n[tags: spinor-cpu, prefs, style]"
-            )),
-            vec!["spinor-cpu"]
+        let spinor = cand(
+            "INV-SPINOR",
+            MemoryKind::Invariant,
+            "Spinor reporting style.\n[tags: spinor-cpu, prefs, style]",
         );
-        assert!(project_tags(&extract_memory_tags("Prefs\n[tags: prefs, style]")).is_empty());
-        assert!(project_tags(&extract_memory_tags("Sec\n[tags: winvm, security]")).is_empty());
-        assert!(project_tags(&extract_memory_tags("Global\n[tags: navo, global]")).is_empty());
-        assert!(project_tags(&extract_memory_tags("Untagged repo invariant")).is_empty());
+        let prefs = cand(
+            "INV-PREFS",
+            MemoryKind::Invariant,
+            "OpenRouter Decision Models only.\n[tags: prefs, style, rollover, openrouter, decision-models]",
+        );
+        // Even with 2+ project namespaces and prose overlapping the handoff ("workspace", "build"),
+        // zero project tags match the generic handoff -> OffTopicDemote (never OffTopicDrop).
+        let h = handoff("Reviewed workspace build warnings and cleanup tasks");
+        let all = [winvm.clone(), spinor.clone(), prefs.clone()];
+        let plan = BootScopePlan::build(&all, Some(&h), None, &[]);
+        assert_eq!(plan.classify(&prefs), MemoryAffinity::Global);
+        assert_eq!(plan.classify(&winvm), MemoryAffinity::OffTopicDemote);
+        assert_eq!(plan.classify(&spinor), MemoryAffinity::OffTopicDemote);
+    }
+
+    #[test]
+    fn strong_signal_from_on_topic_match_or_explicit_focus_drops_unrelated_projects() {
+        let valence = cand(
+            "DEC-VAL",
+            MemoryKind::Decision,
+            "Gemma-4 calibration on A100.\n[tags: valence, r6, m3]",
+        );
+        let winvm = cand(
+            "INV-WINVM",
+            MemoryKind::Invariant,
+            "Win11 DPI scaling note. [tags: winvm, dpi, testing, navo]",
+        );
+        let prefs = cand(
+            "INV-PREFS",
+            MemoryKind::Invariant,
+            "Always run Carbon via agyw. [tags: prefs, carbon, agyw, pi-ultra]",
+        );
+        let h = handoff("VALENCE R6 M3 Gemma-4 calibration sweep on A100 GPU");
+        let all = [valence.clone(), winvm.clone(), prefs.clone()];
+        let plan = BootScopePlan::build(&all, Some(&h), None, &[]);
+        assert_eq!(plan.classify(&valence), MemoryAffinity::OnTopic);
+        assert_eq!(plan.classify(&prefs), MemoryAffinity::Global);
+        assert_eq!(plan.classify(&winvm), MemoryAffinity::OffTopicDrop);
+
+        // Explicit focus also activates strong_signal even without a matching handoff.
+        let focus_plan = BootScopePlan::build(&all, None, Some("update spinor-cpu report"), &[]);
+        assert_eq!(focus_plan.classify(&prefs), MemoryAffinity::Global);
+        assert_eq!(focus_plan.classify(&winvm), MemoryAffinity::OffTopicDrop);
+    }
+
+    #[test]
+    fn build_and_classify_never_self_drop_prose_overlap_memory() {
+        let winvm = cand(
+            "INV-WINVM",
+            MemoryKind::Invariant,
+            "Calibration sweep on A100 GPU note. [tags: winvm, navo]",
+        );
+        let h = handoff("Calibration sweep on A100 GPU");
+        let plan = BootScopePlan::build(std::slice::from_ref(&winvm), Some(&h), None, &[]);
+        // Because `build` and `classify` share the exact same predicate, prose overlap alone
+        // does not flip `strong_signal` on to drop the very memory that triggered it.
+        assert_eq!(plan.classify(&winvm), MemoryAffinity::OffTopicDemote);
     }
 }

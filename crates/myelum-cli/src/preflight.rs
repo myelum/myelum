@@ -17,7 +17,9 @@ use engram::contract::{BootArgs, OperationV1, RequestBudget};
 use myelum_core::{check_cwd_and_pwd_sentinel, check_no_egress_sentinel, scrub_home_paths};
 use serde_json::{Value, json};
 
-use crate::context::{ContextBuildParams, dispatch_on, impact_paths_for, open_gated_ro_dispatcher};
+use crate::context::{
+    ContextBuildParams, derive_boot_focus, dispatch_on, impact_paths_for, open_gated_ro_dispatcher,
+};
 use crate::context_build::{build_context_from_memory, validate_context_inputs};
 use crate::context_impact::dispatch_impact_batched;
 use crate::dispatch::{RuntimeContext, emit_cli_error};
@@ -157,10 +159,14 @@ fn run_memory_and_reflex(
 ) -> (Value, Option<Value>, ReflexStageOutput) {
     // Share ONE gated strict read-only ledger open across boot + impact --blast.
     let mut shared_dispatcher = open_gated_ro_dispatcher(args.root.as_deref());
+    let focus = derive_boot_focus(&args.brief, &args.paths);
     let boot_value = match shared_dispatcher.as_mut() {
         Ok(dispatcher) => dispatch_on(
             dispatcher,
-            OperationV1::Boot(BootArgs::default()),
+            OperationV1::Boot(BootArgs {
+                focus,
+                ..BootArgs::default()
+            }),
             RequestBudget {
                 tokens: Some(budget_tokens),
                 bytes: None,

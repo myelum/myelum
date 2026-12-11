@@ -1,12 +1,15 @@
 //! End-to-end conformance tests for context-aware `boot` project-tag scoping.
 //!
 //! Verifies that a shared multi-project memory hub:
-//! 1. Always preserves pinned invariants and global/prefs/safety/untagged invariants;
+//! 1. Always preserves pinned invariants and global/leading-prefs/safety/untagged invariants;
 //! 2. Filters out unrelated project-tagged unpinned invariants (`winvm`/`navo`, `spinor-cpu`)
-//!    during a VALENCE/Colab handoff while keeping VALENCE items and global invariants hot;
-//! 3. Surfaces `winvm`/`navo` or `spinor-cpu` invariants right at the top when the handoff or
+//!    during a neutral VALENCE handoff while recording `scopedOmitted` and keeping global heat-1000
+//!    invariants ahead of lower-heat on-topic decisions;
+//! 3. Demotes (rather than drops) project-tagged items when a generic handoff matches zero
+//!    project namespaces;
+//! 4. Surfaces `winvm`/`navo` or `spinor-cpu` invariants right at the top when the handoff or
 //!    explicit `--focus`/`--tags` targets them;
-//! 4. Preserves backwards-compatible default heat ranking when no handoff/focus exists.
+//! 5. Preserves backwards-compatible default heat ranking when no handoff/focus exists.
 
 #![allow(
     clippy::unwrap_used,
@@ -103,6 +106,7 @@ impl HubProject {
             None,
             true,
         );
+        // Realistic live-hub universal prefs footer with multiple non-generic secondary tags.
         self.remember(
             "invariant",
             "INV-GLOBAL-PREFS",
@@ -110,7 +114,18 @@ impl HubProject {
                 "Lab alias and OpenRouter prefs",
                 "Use Decision Models only on OpenRouter with at least $1 left.",
             ),
-            Some("prefs,style"),
+            Some("prefs,style,rollover,openrouter,decision-models"),
+            false,
+        );
+        // Realistic live-hub trailing-on-line universal prefs tag block.
+        self.remember(
+            "invariant",
+            "INV-GLOBAL-CARBON",
+            (
+                "Always run Carbon via AGY",
+                "Launch Carbon via agyw, never via pi-ultra API pool. [tags: prefs, carbon, agyw, pi-ultra]",
+            ),
+            None,
             false,
         );
         self.remember(
@@ -133,22 +148,23 @@ impl HubProject {
             Some("winvm,security"),
             false,
         );
+        // Realistic live-hub trailing-on-line project tag block.
         self.remember(
             "invariant",
             "INV-WINVM-NAVO",
             (
-                "Win11 VM Navo test harness",
-                "Run wincheck.sh inside QEMU Win11 guest for Navo Windows UI builds.",
+                "Win11 VM Navo DPI harness",
+                "Bounce console session to restore 96 DPI cleanly. [tags: winvm, dpi, testing, navo]",
             ),
-            Some("winvm,navo,testing"),
+            None,
             false,
         );
         self.remember(
             "invariant",
             "INV-SPINOR-CPU",
             (
-                "Spinor CPU kernel layout",
-                "Keep AVX2 tile loops aligned to 64-byte cache lines in spinor-cpu.",
+                "Spinor CPU reporting style",
+                "Report Spinor progress in plain Romanian on the 7-step scale.",
             ),
             Some("spinor-cpu,prefs,style"),
             false,
@@ -157,10 +173,10 @@ impl HubProject {
             "decision",
             "DEC-VALENCE-M2",
             (
-                "VALENCE M2/M3 Gemma-4 Colab eval",
-                "Use Gemma-4 calibration set on Colab GPU for VALENCE M2/M3 scoring.",
+                "VALENCE M2/M3 Gemma-4 calibration",
+                "Use Gemma-4 calibration sweep on A100 GPU for VALENCE R6 M3.",
             ),
-            Some("valence,colab"),
+            Some("valence,r6,m3"),
             false,
         );
     }
@@ -185,6 +201,7 @@ fn boot_with_no_handoff_or_focus_preserves_backwards_compatible_heat_order() {
     assert_eq!(ids[0], "INV-PINNED-GATE", "pinned invariant always first");
     for expected in [
         "INV-GLOBAL-PREFS",
+        "INV-GLOBAL-CARBON",
         "INV-GLOBAL-JUDGE",
         "INV-SAFETY-SHIELD",
         "INV-WINVM-NAVO",
@@ -199,43 +216,47 @@ fn boot_with_no_handoff_or_focus_preserves_backwards_compatible_heat_order() {
 }
 
 #[test]
-fn boot_filters_unrelated_project_invariants_during_valence_handoff_while_keeping_global_and_pins()
-{
+fn boot_filters_unrelated_project_invariants_under_neutral_valence_handoff_and_keeps_universal_prefs()
+ {
     let hub = HubProject::init();
     hub.seed_multi_project_hub();
 
-    // Save latest handoff 100% focused on VALENCE / M2 / M3 / Gemma-4 / Colab (mentioning CPU too,
-    // which must NOT falsely trigger `spinor-cpu`).
+    // Neutral VALENCE handoff (mentions ZERO of rollover/openrouter/carbon/agyw/pi-ultra).
     hub.ok(&[
         "handoff-save",
         "--summary",
-        "Completed VALENCE M2/M3 Gemma-4 calibration run on Colab CPU and GPU",
-        "--next-step",
-        "Evaluate VALENCE M3 thresholds on Colab",
+        "VALENCE R6 M3 Gemma-4 calibration sweep on A100 GPU",
     ]);
 
     let boot = hub.ok(&["--read-only", "boot"]);
     let ids = hot_ids(&boot);
 
-    // Pinned + global/prefs/untagged/safety invariants ALWAYS stay hot.
+    // Pinned + universal prefs + untagged + safety invariants ALWAYS survive.
     assert_eq!(ids[0], "INV-PINNED-GATE", "{ids:?}");
     for kept in [
         "INV-GLOBAL-PREFS",
+        "INV-GLOBAL-CARBON",
         "INV-GLOBAL-JUDGE",
         "INV-SAFETY-SHIELD",
         "DEC-VALENCE-M2",
     ] {
         assert!(
             ids.contains(&kept),
-            "expected {kept} in VALENCE boot packet: {ids:?}"
+            "expected {kept} in neutral VALENCE boot packet: {ids:?}"
         );
     }
-    // Active-topic VALENCE decision surfaces immediately after pinned items.
-    assert_eq!(
-        ids[1], "DEC-VALENCE-M2",
-        "on-topic VALENCE item should rank right after pins: {ids:?}"
+    // Heat-1000 global invariants MUST outrank heat-950 on-topic decision.
+    let prefs_pos = ids.iter().position(|&id| id == "INV-GLOBAL-PREFS").unwrap();
+    let carbon_pos = ids
+        .iter()
+        .position(|&id| id == "INV-GLOBAL-CARBON")
+        .unwrap();
+    let dec_pos = ids.iter().position(|&id| id == "DEC-VALENCE-M2").unwrap();
+    assert!(
+        prefs_pos < dec_pos && carbon_pos < dec_pos,
+        "heat-1000 universal prefs must outrank heat-950 on-topic decision: {ids:?}"
     );
-    // Unrelated WinVM/Navo and Spinor invariants are excluded from boot.hot.
+    // Unrelated trailing-on-line winvm/navo and spinor-cpu invariants are dropped and traced.
     assert!(
         !ids.contains(&"INV-WINVM-NAVO"),
         "unrelated winvm/navo invariant leaked into VALENCE boot: {ids:?}"
@@ -244,6 +265,88 @@ fn boot_filters_unrelated_project_invariants_during_valence_handoff_while_keepin
         !ids.contains(&"INV-SPINOR-CPU"),
         "unrelated spinor-cpu invariant leaked into VALENCE boot: {ids:?}"
     );
+    assert!(
+        boot["data"]["scopedOmitted"].as_u64().unwrap_or(0) >= 2,
+        "dropped project-scoped invariants must be counted in scopedOmitted: {boot}"
+    );
+}
+
+#[test]
+fn low_heat_on_topic_decisions_never_evict_heat_1000_global_invariants_under_tight_budget() {
+    let hub = HubProject::init();
+    hub.remember(
+        "invariant",
+        "INV-PINNED-GATE",
+        ("Gate", "Run cargo fmt, clippy, nextest, deny."),
+        None,
+        true,
+    );
+    hub.remember(
+        "invariant",
+        "INV-GLOBAL-PREFS",
+        (
+            "OpenRouter policy",
+            "OpenRouter Decision Models only, keep >= $1.00 left.",
+        ),
+        Some("prefs,style,rollover,openrouter,decision-models"),
+        false,
+    );
+    for i in 0..8 {
+        let id = format!("DEC-VALENCE-{i:02}");
+        let title = format!("VALENCE R6 sweep note {i}");
+        let text = format!(
+            "VALENCE R6 M3 Gemma-4 calibration sweep observation {i}: {}",
+            "metrics ".repeat(35)
+        );
+        hub.remember("decision", &id, (&title, &text), Some("valence,r6"), false);
+    }
+    hub.ok(&[
+        "handoff-save",
+        "--summary",
+        "VALENCE R6 M3 Gemma-4 calibration sweep on A100 GPU",
+    ]);
+
+    // Tight budget forces truncation among decisions, yet heat-1000 INV-GLOBAL-PREFS MUST survive.
+    let boot = hub.ok(&["--read-only", "boot", "--budget", "350"]);
+    let ids = hot_ids(&boot);
+    assert_eq!(ids[0], "INV-PINNED-GATE", "{ids:?}");
+    assert_eq!(
+        ids[1], "INV-GLOBAL-PREFS",
+        "heat-1000 global invariant must outrank lower-heat on-topic decisions under tight budget: {ids:?}"
+    );
+}
+
+#[test]
+fn generic_handoff_matching_zero_project_tags_demotes_instead_of_dropping() {
+    let hub = HubProject::init();
+    hub.seed_multi_project_hub();
+
+    hub.ok(&[
+        "handoff-save",
+        "--summary",
+        "Reviewed general workspace housekeeping and release checklist",
+    ]);
+
+    let boot = hub.ok(&["--read-only", "boot"]);
+    let ids = hot_ids(&boot);
+    assert!(
+        boot["data"].get("scopedOmitted").is_none(),
+        "generic handoff with zero matched project tags must demote, not drop: {boot}"
+    );
+    // All project items remain present, ranked strictly below global items.
+    let prefs_pos = ids.iter().position(|&id| id == "INV-GLOBAL-PREFS").unwrap();
+    let judge_pos = ids.iter().position(|&id| id == "INV-GLOBAL-JUDGE").unwrap();
+    let winvm_pos = ids.iter().position(|&id| id == "INV-WINVM-NAVO").unwrap();
+    let spinor_pos = ids.iter().position(|&id| id == "INV-SPINOR-CPU").unwrap();
+    let val_pos = ids.iter().position(|&id| id == "DEC-VALENCE-M2").unwrap();
+    assert!(
+        prefs_pos < winvm_pos
+            && prefs_pos < spinor_pos
+            && judge_pos < winvm_pos
+            && judge_pos < spinor_pos
+            && judge_pos < val_pos,
+        "global items must rank ahead of demoted project items: {ids:?}"
+    );
 }
 
 #[test]
@@ -251,11 +354,12 @@ fn boot_surfaces_winvm_and_spinor_invariants_at_top_when_handoff_or_focus_matche
     let hub = HubProject::init();
     hub.seed_multi_project_hub();
 
-    // 1. Handoff targeting WinVM / Navo surfaces INV-WINVM-NAVO right after pinned items.
+    // 1. Handoff targeting WinVM / Navo surfaces INV-WINVM-NAVO right after pinned items
+    // (tie-break at equal heat 1000 via is_on_topic).
     hub.ok(&[
         "handoff-save",
         "--summary",
-        "Debugging winvm.sh QEMU guest boot and Navo Windows packaging",
+        "Debugging winvm.sh QEMU guest boot and Navo Windows DPI harness",
         "--next-step",
         "Re-run wincheck.sh in Win11 guest",
     ]);
@@ -264,19 +368,20 @@ fn boot_surfaces_winvm_and_spinor_invariants_at_top_when_handoff_or_focus_matche
     assert_eq!(winvm_ids[0], "INV-PINNED-GATE", "{winvm_ids:?}");
     assert_eq!(
         winvm_ids[1], "INV-WINVM-NAVO",
-        "winvm/navo invariant must surface right at top: {winvm_ids:?}"
+        "winvm/navo invariant must surface right at top on equal heat: {winvm_ids:?}"
     );
     assert!(winvm_ids.contains(&"INV-GLOBAL-PREFS"));
+    assert!(winvm_ids.contains(&"INV-GLOBAL-CARBON"));
     assert!(winvm_ids.contains(&"INV-GLOBAL-JUDGE"));
     assert!(!winvm_ids.contains(&"INV-SPINOR-CPU"));
     assert!(!winvm_ids.contains(&"DEC-VALENCE-M2"));
 
-    // 2. Explicit --focus / --tags targeting spinor-cpu surfaces INV-SPINOR-CPU right at top.
+    // 2. Explicit --focus / --tags targeting spinor-cpu surfaces INV-SPINOR-CPU at top.
     let spinor_boot = hub.ok(&[
         "--read-only",
         "boot",
         "--focus",
-        "Optimize Spinor AVX2 kernels",
+        "update the spinor-cpu report in Romanian",
         "--tags",
         "spinor-cpu",
     ]);
@@ -284,7 +389,7 @@ fn boot_surfaces_winvm_and_spinor_invariants_at_top_when_handoff_or_focus_matche
     assert_eq!(spinor_ids[0], "INV-PINNED-GATE", "{spinor_ids:?}");
     assert!(
         spinor_ids.contains(&"INV-SPINOR-CPU"),
-        "spinor-cpu invariant must surface under --tags spinor-cpu: {spinor_ids:?}"
+        "spinor-cpu invariant must surface under --focus/--tags: {spinor_ids:?}"
     );
     assert!(
         spinor_ids

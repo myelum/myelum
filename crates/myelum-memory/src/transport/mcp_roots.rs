@@ -20,6 +20,9 @@ use crate::store::{ProjectPaths, resolve_data_dir, resolve_registered_root};
 /// Maximum concurrently open per-root dispatchers retained in the LRU cache.
 pub const MAX_CACHED_DISPATCHERS: usize = 4;
 
+/// Maximum client-advertised workspace roots retained from MCP `initialize` or `roots/list`.
+pub const MAX_MCP_CLIENT_ROOTS: usize = 64;
+
 /// Failure returned when resolving the target dispatcher for an MCP `tools/call`.
 pub enum RouteError {
     /// JSON-RPC `-32602` invalid params (e.g. caller passed a root outside a pinned server root).
@@ -32,6 +35,7 @@ pub enum RouteError {
 pub struct McpRouter {
     pinned_root: Option<PathBuf>,
     startup_cwd: PathBuf,
+    init_roots: Vec<PathBuf>,
     client_roots: Vec<PathBuf>,
     caps: Capabilities,
     dispatchers: Vec<(PathBuf, AppDispatcher)>,
@@ -53,6 +57,7 @@ impl McpRouter {
         Self {
             pinned_root: Some(canon.clone()),
             startup_cwd: canon,
+            init_roots: Vec::new(),
             client_roots: Vec::new(),
             caps,
             dispatchers,
@@ -73,6 +78,7 @@ impl McpRouter {
         Self {
             pinned_root: None,
             startup_cwd,
+            init_roots: Vec::new(),
             client_roots: Vec::new(),
             caps,
             dispatchers,
@@ -97,15 +103,32 @@ impl McpRouter {
         !self.dispatchers.is_empty()
     }
 
-    /// Replaces the client-advertised workspace roots received from MCP `initialize` or `roots/list`.
-    pub fn set_client_roots(&mut self, roots: Vec<PathBuf>) {
+    /// Records workspace roots received from MCP `initialize` (`workspaceFolders` / `rootUri`).
+    ///
+    /// Preserved as a fallback if a subsequent `roots/list` reply returns empty.
+    pub fn set_init_roots(&mut self, mut roots: Vec<PathBuf>) {
+        roots.truncate(MAX_MCP_CLIENT_ROOTS);
+        self.init_roots = roots;
+    }
+
+    /// Replaces the client-advertised workspace roots received from MCP `roots/list`.
+    pub fn set_client_roots(&mut self, mut roots: Vec<PathBuf>) {
+        roots.truncate(MAX_MCP_CLIENT_ROOTS);
         self.client_roots = roots;
+    }
+
+    fn active_client_roots(&self) -> &[PathBuf] {
+        if !self.client_roots.is_empty() {
+            &self.client_roots
+        } else {
+            &self.init_roots
+        }
     }
 
     /// True when client-advertised roots resolve unambiguously to one registered workspace.
     #[must_use]
     pub fn has_resolved_client_root(&self) -> bool {
-        if self.client_roots.is_empty() {
+        if self.active_client_roots().is_empty() {
             return false;
         }
         let Ok(data_dir) = resolve_data_dir() else {
@@ -205,12 +228,13 @@ impl McpRouter {
         &self,
         data_dir: &Path,
     ) -> Option<Result<ProjectPaths, RouteError>> {
-        if self.client_roots.is_empty() {
+        let roots = self.active_client_roots();
+        if roots.is_empty() {
             return None;
         }
         let mut matches: Vec<ProjectPaths> = Vec::new();
         let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
-        for cand in &self.client_roots {
+        for cand in roots {
             if let Ok(paths) = resolve_registered_root(data_dir, cand)
                 && seen.insert(paths.root_path.clone())
             {
@@ -323,5 +347,25 @@ mod tests {
         );
         assert!(parse_file_uri("https://example.com/repo").is_none());
         assert!(parse_file_uri("file:///tmp/bad%00path").is_none());
+    }
+
+    #[test]
+    fn client_roots_are_capped_at_64_and_empty_roots_list_preserves_init_roots() {
+        let mut router = McpRouter::dynamic(PathBuf::from("/tmp"), Capabilities::read_only(), None);
+        let many: Vec<PathBuf> = (0..100)
+            .map(|i| PathBuf::from(format!("/repo/{i}")))
+            .collect();
+        router.set_init_roots(many.clone());
+        assert_eq!(router.active_client_roots().len(), MAX_MCP_CLIENT_ROOTS);
+        assert_eq!(router.active_client_roots()[0], PathBuf::from("/repo/0"));
+
+        // Empty roots/list reply preserves initialize roots as fallback.
+        router.set_client_roots(Vec::new());
+        assert_eq!(router.active_client_roots().len(), MAX_MCP_CLIENT_ROOTS);
+        assert_eq!(router.active_client_roots()[0], PathBuf::from("/repo/0"));
+
+        // Non-empty roots/list overrides init roots and enforces the 64-root cap.
+        router.set_client_roots(many);
+        assert_eq!(router.active_client_roots().len(), MAX_MCP_CLIENT_ROOTS);
     }
 }

@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::contract::{CanonicalValue, MAX_INPUT_BYTES, parse_strict_json};
 use crate::transport::mcp_protocol::dispatch_mcp_method;
-pub use crate::transport::mcp_roots::{McpRouter, parse_file_uri};
+pub use crate::transport::mcp_roots::{MAX_MCP_CLIENT_ROOTS, McpRouter, parse_file_uri};
 
 /// MCP protocol version negotiated with clients.
 pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
@@ -197,9 +197,13 @@ fn consume_client_roots_response(
     };
     let mut parsed = Vec::new();
     for item in items {
+        if parsed.len() >= MAX_MCP_CLIENT_ROOTS {
+            break;
+        }
         if let CanonicalValue::Object(mut m) = item
             && let Some(CanonicalValue::String(uri)) = m.remove("uri")
             && let Some(path) = parse_file_uri(&uri)
+            && !parsed.contains(&path)
         {
             parsed.push(path);
         }

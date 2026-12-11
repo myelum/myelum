@@ -8,7 +8,7 @@ use engram::contract::{BootArgs, OperationV1, RequestBudget};
 use myelum_core::{MyelumConfig, check_cwd_and_pwd_sentinel, check_no_egress_sentinel};
 use serde_json::Value;
 
-use crate::context::{dispatch_on, open_gated_ro_dispatcher};
+use crate::context::{derive_boot_focus, dispatch_on, open_gated_ro_dispatcher};
 use crate::dispatch::RuntimeContext;
 use crate::hook::HookInput;
 use crate::hook_match::clean_text;
@@ -44,11 +44,26 @@ pub(super) fn run_hook_preflight(input: &HookInput, ctx: &RuntimeContext) -> Opt
             resolved_target.as_deref(),
         );
 
+    let focus_paths: Vec<String> = if let Some(target) = resolved_target.as_deref() {
+        let rel = target
+            .strip_prefix(&root)
+            .or_else(|_| target.strip_prefix(&root_raw_path))
+            .unwrap_or(target);
+        vec![rel.to_string_lossy().into_owned()]
+    } else if !input.file_path.is_empty() {
+        vec![input.file_path.clone()]
+    } else {
+        Vec::new()
+    };
+    let focus = derive_boot_focus(&input.prompt, &focus_paths);
     let mut dispatcher = open_gated_ro_dispatcher(Some(&root)).ok()?;
     let budget = target_ctx.loaded.config.default_budget_tokens;
     let boot = dispatch_on(
         &mut dispatcher,
-        OperationV1::Boot(BootArgs::default()),
+        OperationV1::Boot(BootArgs {
+            focus,
+            ..BootArgs::default()
+        }),
         RequestBudget {
             tokens: Some(budget),
             bytes: None,

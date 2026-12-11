@@ -55,7 +55,6 @@ pub(super) struct HookInput {
     pub session_id: String,
     pub cwd: String,
     pub file_path: String,
-    #[cfg_attr(not(feature = "reflex"), allow(dead_code))]
     pub prompt: String,
     #[cfg_attr(not(feature = "reflex"), allow(dead_code))]
     pub prompt_has_secret: bool,

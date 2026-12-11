@@ -106,8 +106,9 @@ pub fn run(subargs: &[OsString], ctx: &RuntimeContext) -> ExitCode {
     }
     let impact_paths = impact_paths_for(&target_root, &args.paths);
 
+    let focus = derive_boot_focus("", &args.paths);
     let (boot_value, impact_value) =
-        run_boot_and_impact_single_open(args.root.as_deref(), &impact_paths, budget_tokens);
+        run_boot_and_impact_single_open(args.root.as_deref(), &impact_paths, budget_tokens, focus);
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let params = ContextBuildParams {
         root: &target_root,
@@ -202,11 +203,50 @@ pub fn dispatch_on(
     })
 }
 
+/// Builds a sanitized single-line `BootArgs.focus` string bounded to `limits::QUERY` (512 bytes)
+/// from an optional primary prompt/brief and target paths, or `None` when both are empty.
+pub(crate) fn derive_boot_focus(primary: &str, paths: &[String]) -> Option<String> {
+    let max_bytes = engram::contract::limits::QUERY;
+    let mut out = String::new();
+    append_focus_fragment(&mut out, primary, max_bytes);
+    for path in paths.iter().take(8) {
+        append_focus_fragment(&mut out, path, max_bytes);
+    }
+    let trimmed = out.trim_end();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn append_focus_fragment(out: &mut String, fragment: &str, max_bytes: usize) {
+    let mut pending_space = !out.is_empty();
+    for ch in fragment.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        let extra = usize::from(pending_space) + ch.len_utf8();
+        if out.len().saturating_add(extra) > max_bytes {
+            break;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        out.push(ch);
+    }
+}
+
 /// Run `boot` and `impact --blast` over ONE shared strict read-only ledger open.
 pub fn run_boot_and_impact_single_open(
     root: Option<&Path>,
     impact_paths: &[String],
     boot_budget: usize,
+    focus: Option<String>,
 ) -> (Value, Option<Value>) {
     let mut dispatcher = match open_gated_ro_dispatcher(root) {
         Ok(d) => d,
@@ -214,7 +254,10 @@ pub fn run_boot_and_impact_single_open(
     };
     let boot = dispatch_on(
         &mut dispatcher,
-        OperationV1::Boot(BootArgs::default()),
+        OperationV1::Boot(BootArgs {
+            focus,
+            ..BootArgs::default()
+        }),
         RequestBudget {
             tokens: Some(boot_budget),
             bytes: None,

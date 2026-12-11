@@ -267,7 +267,7 @@ fn tool(name: &'static str, description: &'static str, args_schema: Value) -> Mc
             "properties": {
                 "root": {
                     "type": "string",
-                    "description": "Optional path inside the target registered workspace (required only when MCP server started outside a project root)."
+                    "description": "Optional path inside the target registered workspace (omit when bound via --root, startup cwd, initialize rootUri/workspaceFolders, or MCP roots/list)."
                 },
                 "args": args_schema,
                 "budget": {

@@ -185,7 +185,7 @@ command = "engram"
 args = ["admin", "mcp", "--allow-cache-refresh"]
 ```
 
-`engram admin` lists `mcp`. The hidden alias `engram mcp` is the same process. Add `--allow-write` only when the model should change the ledger. `grok mcp doctor engram` checks the launch. In an unregistered directory the server connects and lists no tools until `engram admin init`.
+`engram admin` lists `mcp`. The hidden alias `engram mcp` is the same process. Add `--allow-write` only when the model should change the ledger. `grok mcp doctor engram` checks the launch. In an unregistered directory without `--root`, the server runs in fail-closed dynamic multi-root mode: it connects, lists enabled tools with an optional `root` argument, binds via `initialize` (`rootUri`/`workspaceFolders`), `roots/list`, or explicit `root`, and rejects unbound calls until `engram init --root <REPO_DIR>`.
 
 ## Session Start Context
 
@@ -287,9 +287,7 @@ restarts. The repository therefore ships no `.mcp.json`; opt in as shown below.
 
 ## MCP Setup
 
-`engram admin mcp` (the hidden alias `engram mcp` is the same server) binds the registered root that contains its working directory (or `--root DIR`). In an
-unregistered directory it starts unbound: it connects, lists no tools, and its instructions say to run
-`engram init --root <dir>` and reconnect. A user-wide configuration is therefore possible:
+`engram admin mcp` (the hidden alias `engram mcp` is the same server) pins to one workspace when passed `--root DIR`, or runs in fail-closed dynamic multi-root mode without `--root`. In dynamic mode it always lists enabled tools with an optional `root` argument and resolves the target workspace from `arguments.root`, an absolute `args.path`, MCP `initialize` (`rootUri`/`workspaceFolders`) or `roots/list`, or the startup working directory. Unbound calls fail closed with `unregistered_root` (no single-root global fallback, so a server started in `$HOME` or `/tmp` never silently attaches to an unrelated repository). A user-wide configuration is therefore safe:
 
 ```bash
 claude mcp add --scope user engram -- engram admin mcp --allow-cache-refresh

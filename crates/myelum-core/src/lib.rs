@@ -11,6 +11,7 @@ mod config_toml;
 pub mod egress;
 mod egress_fs;
 mod egress_git;
+pub mod memory_tags;
 pub mod redact;
 pub mod secrets;
 pub mod sha256;

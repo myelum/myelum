@@ -28,7 +28,7 @@ pub(crate) fn partition_and_rank_scoped(
 ) -> (Vec<BootHotItem>, Vec<BootHotItem>, u32) {
     let scope = BootScopePlan::build(memories, latest_handoff, focus, focus_tags);
     let mut pins: Vec<BootHotItem> = Vec::new();
-    let mut ordinary_rows: Vec<(u8, u16, i64, BootHotItem)> = Vec::new();
+    let mut ordinary_rows: Vec<(u8, u16, bool, i64, BootHotItem)> = Vec::new();
     let mut seen_ids = BTreeSet::new();
     let mut scoped_omitted: u32 = 0;
 
@@ -51,14 +51,17 @@ pub(crate) fn partition_and_rank_scoped(
         if heat < BOOT_MIN_HEAT {
             continue;
         }
-        let priority = match scope.classify(m) {
-            MemoryAffinity::OnTopic => 2,
-            MemoryAffinity::Global => 1,
-            MemoryAffinity::OffTopicDemote => 0,
-            MemoryAffinity::OffTopicDrop => continue,
+        let (tier, is_on_topic) = match scope.classify(m) {
+            MemoryAffinity::OnTopic => (1u8, true),
+            MemoryAffinity::Global => (1u8, false),
+            MemoryAffinity::OffTopicDemote => (0u8, false),
+            MemoryAffinity::OffTopicDrop => {
+                scoped_omitted = scoped_omitted.saturating_add(1);
+                continue;
+            }
         };
         let item = hot_row(m, heat, path, false);
-        ordinary_rows.push((priority, heat, m.last_touch, item));
+        ordinary_rows.push((tier, heat, is_on_topic, m.last_touch, item));
     }
 
     pins.sort_by(|a, b| a.id.as_bytes().cmp(b.id.as_bytes()));
@@ -66,12 +69,13 @@ pub(crate) fn partition_and_rank_scoped(
         b.0.cmp(&a.0)
             .then_with(|| b.1.cmp(&a.1))
             .then_with(|| b.2.cmp(&a.2))
-            .then_with(|| a.3.id.as_bytes().cmp(b.3.id.as_bytes()))
+            .then_with(|| b.3.cmp(&a.3))
+            .then_with(|| a.4.id.as_bytes().cmp(b.4.id.as_bytes()))
     });
 
     let ordinary = ordinary_rows
         .into_iter()
-        .map(|(_, _, _, item)| item)
+        .map(|(_, _, _, _, item)| item)
         .collect();
     (pins, ordinary, scoped_omitted)
 }

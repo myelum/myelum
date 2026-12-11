@@ -481,6 +481,48 @@ fn mcp_initialize_root_uri_and_workspace_folders_bind_default_root() {
 }
 
 #[test]
+fn mcp_empty_roots_list_preserves_initialize_root_uri_binding() {
+    let tmp = TempDir::new().unwrap();
+    let fake_home = tmp.path().join("fake-home");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    let (repo, data) = registered_root(&tmp);
+
+    let mut mcp = spawn_dynamic_mcp(&fake_home, &data, &[]);
+    let init = send_init_with_params(
+        &mut mcp,
+        json!({
+            "capabilities": {"roots": {}},
+            "rootUri": format!("file://{}", repo.to_string_lossy())
+        }),
+    );
+    assert!(
+        init["result"]["instructions"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("verified memory ledger"),
+        "initialize with registered rootUri must return bound instructions: {init}"
+    );
+    // Server requests roots/list after notifications/initialized.
+    let roots_req = mcp.request(INITIALIZED);
+    assert_eq!(roots_req["method"], "roots/list", "{roots_req}");
+    let roots_id = roots_req["id"].as_str().unwrap().to_owned();
+    // Client replies with empty roots list: must NOT wipe the initialize rootUri binding.
+    mcp.write(
+        format!(
+            "{}\n",
+            json!({"jsonrpc": "2.0", "id": roots_id, "result": {"roots": []}})
+        )
+        .as_bytes(),
+    );
+    let boot = tools_call_boot(&mut mcp);
+    assert_eq!(
+        boot["result"]["isError"], false,
+        "engram_boot without root must succeed after empty roots/list: {boot}"
+    );
+    mcp.close();
+}
+
+#[test]
 fn mcp_initialize_multi_workspace_fails_closed_and_pinned_ignores_root_uri() {
     let tmp = TempDir::new().unwrap();
     let fake_home = tmp.path().join("fake-home");
