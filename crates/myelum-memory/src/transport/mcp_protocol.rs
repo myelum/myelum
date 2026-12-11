@@ -1,21 +1,25 @@
 //! MCP method handlers (`initialize`, `ping`, `tools/list`, `tools/call`) behind the stdio framing.
 //!
-//! Client `_meta` in params is ignored; every other params field, `arguments` and `args` stay strict.
+//! Client `_meta` in params is ignored; optional top-level `root` is extracted on `tools/call`
+//! before strict `RequestV1` decoding. Every other params field, `arguments` and `args` stay strict.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use serde_json::{Value, json};
 
-use crate::app::AppDispatcher;
+use crate::app::Capabilities;
 use crate::contract::{
-    CanonicalValue, DomainError, ErrorCode, decode_mcp_tool_call, fixed_budget_floor_error,
+    CanonicalValue, ErrorCode, decode_mcp_tool_call, fixed_budget_floor_error,
     format_error_envelope,
 };
 use crate::transport::mcp::{
-    MCP_PROTOCOL_VERSION, McpBinding, McpSessionPhase, McpSessionState, rpc_error,
+    MCP_PROTOCOL_VERSION, McpRouter, McpSessionPhase, McpSessionState, rpc_error,
 };
+use crate::transport::mcp_roots::RouteError;
 use crate::transport::mcp_schemas::{
-    bound_instructions, enabled_tool_specs, resolve_enabled_tool_op, unbound_instructions,
+    bound_instructions, enabled_tool_specs, pinned_unbound_instructions, resolve_enabled_tool_op,
+    unbound_instructions,
 };
 
 /// Optional request metadata key clients may attach to any params object.
@@ -23,7 +27,7 @@ const META_KEY: &str = "_meta";
 
 /// Routes one validated JSON-RPC request to its handler and returns the reply frame.
 pub(crate) fn dispatch_mcp_method(
-    binding: &mut McpBinding,
+    router: &mut McpRouter,
     session: &mut McpSessionState,
     id: Value,
     method: &str,
@@ -31,9 +35,12 @@ pub(crate) fn dispatch_mcp_method(
 ) -> Value {
     match method {
         "initialize" => {
-            let instructions = match binding {
-                McpBinding::Bound(dispatcher) => bound_instructions(dispatcher.capabilities()),
-                McpBinding::Unbound { cwd } => unbound_instructions(cwd),
+            let instructions = if router.has_bound_startup() {
+                bound_instructions(router.capabilities())
+            } else if router.is_dynamic() {
+                unbound_instructions(Path::new(""))
+            } else {
+                pinned_unbound_instructions()
             };
             handle_initialize(session, id, params, &instructions)
         }
@@ -50,12 +57,7 @@ pub(crate) fn dispatch_mcp_method(
                 Ok(off) => off,
                 Err(msg) => return rpc_error(id, -32602, msg),
             };
-            match binding {
-                McpBinding::Bound(dispatcher) => handle_tools_list(dispatcher, id, start_offset),
-                McpBinding::Unbound { .. } => {
-                    json!({"jsonrpc": "2.0", "id": id, "result": {"tools": []}})
-                }
-            }
+            handle_tools_list(router.capabilities(), id, start_offset)
         }
         "tools/call" => {
             if session.phase != McpSessionPhase::Ready {
@@ -65,12 +67,7 @@ pub(crate) fn dispatch_mcp_method(
                 Ok(parsed) => parsed,
                 Err(msg) => return rpc_error(id, -32602, msg),
             };
-            match binding {
-                McpBinding::Bound(dispatcher) => {
-                    handle_tools_call(dispatcher, id, &name, arguments)
-                }
-                McpBinding::Unbound { .. } => unbound_tool_result(id),
-            }
+            handle_tools_call(router, id, &name, arguments)
         }
         _ => rpc_error(id, -32601, "Method not found"),
     }
@@ -95,7 +92,7 @@ fn handle_initialize(
     if proto.is_empty() || proto.len() > 64 {
         return rpc_error(id, -32602, "invalid protocolVersion");
     }
-    let Some(CanonicalValue::Object(_)) = map.remove("capabilities") else {
+    let Some(CanonicalValue::Object(caps_map)) = map.remove("capabilities") else {
         return rpc_error(id, -32602, "initialize requires object capabilities");
     };
     let Some(CanonicalValue::Object(info_map)) = map.remove("clientInfo") else {
@@ -109,6 +106,8 @@ fn handle_initialize(
             "initialize clientInfo.name must be non-empty string",
         );
     }
+    session.client_supports_roots =
+        matches!(caps_map.get("roots"), Some(CanonicalValue::Object(_)));
     session.phase = McpSessionPhase::AwaitingInitialized;
     json!({
         "jsonrpc": "2.0",
@@ -126,8 +125,8 @@ fn handle_initialize(
 }
 
 /// Returns every enabled tool from the cursor offset in one page (no `nextCursor`).
-fn handle_tools_list(dispatcher: &AppDispatcher, id: Value, start_offset: usize) -> Value {
-    let all = enabled_tool_specs(dispatcher.capabilities());
+fn handle_tools_list(caps: Capabilities, id: Value, start_offset: usize) -> Value {
+    let all = enabled_tool_specs(caps);
     let Some(page) = all.get(start_offset..) else {
         return rpc_error(id, -32602, "Invalid tools/list cursor");
     };
@@ -159,14 +158,43 @@ fn parse_tools_call_params(
     Ok((name, arguments))
 }
 
+fn extract_root_arg(
+    arguments: &mut CanonicalValue,
+) -> Result<(Option<String>, Option<String>), &'static str> {
+    let CanonicalValue::Object(map) = arguments else {
+        return Err("tools/call arguments must be an object");
+    };
+    let explicit_root = match map.remove("root") {
+        None => None,
+        Some(CanonicalValue::String(s)) if !s.is_empty() && !s.chars().any(char::is_control) => {
+            Some(s)
+        }
+        Some(_) => return Err("tools/call arguments.root must be a non-empty string"),
+    };
+    let abs_path_hint = map.get("args").and_then(|v| {
+        let CanonicalValue::Object(args_map) = v else {
+            return None;
+        };
+        let CanonicalValue::String(p) = args_map.get("path")? else {
+            return None;
+        };
+        Path::new(p).is_absolute().then(|| p.clone())
+    });
+    Ok((explicit_root, abs_path_hint))
+}
+
 fn handle_tools_call(
-    dispatcher: &mut AppDispatcher,
+    router: &mut McpRouter,
     id: Value,
     name: &str,
-    arguments: CanonicalValue,
+    mut arguments: CanonicalValue,
 ) -> Value {
-    let Some(op_name) = resolve_enabled_tool_op(name, dispatcher.capabilities()) else {
+    let Some(op_name) = resolve_enabled_tool_op(name, router.capabilities()) else {
         return rpc_error(id, -32601, "Unknown or disabled tool");
+    };
+    let (explicit_root, abs_path_hint) = match extract_root_arg(&mut arguments) {
+        Ok(pair) => pair,
+        Err(msg) => return rpc_error(id, -32602, msg),
     };
 
     let req = match decode_mcp_tool_call(op_name, arguments) {
@@ -188,19 +216,19 @@ fn handle_tools_call(
         }
     };
 
+    let dispatcher =
+        match router.resolve_dispatcher(explicit_root.as_deref(), abs_path_hint.as_deref()) {
+            Ok(d) => d,
+            Err(RouteError::InvalidParams(msg)) => return rpc_error(id, -32602, &msg),
+            Err(RouteError::Domain(err)) => {
+                let env = format_error_envelope(&err, None);
+                return tool_result(id, env.trim_end_matches('\n'), true);
+            }
+        };
+
     let dispatched = dispatcher.dispatch(req);
     let text_no_lf = dispatched.json_with_lf.trim_end_matches('\n');
     tool_result(id, text_no_lf, !dispatched.ok)
-}
-
-/// Answers any tool call on an unbound server with the `unregistered_root` error envelope.
-fn unbound_tool_result(id: Value) -> Value {
-    let err = DomainError::new(
-        ErrorCode::UnregisteredRoot,
-        "directory is not under a registered engram root; run `engram init --root DIR` and reconnect",
-    );
-    let env = format_error_envelope(&err, None);
-    tool_result(id, env.trim_end_matches('\n'), true)
 }
 
 fn tool_result(id: Value, text_no_lf: &str, is_error: bool) -> Value {

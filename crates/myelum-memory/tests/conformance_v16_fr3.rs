@@ -286,7 +286,11 @@ fn assert_unbound_params_and_calls(mcp: &mut Mcp) {
     .enumerate()
     {
         let reply = mcp.call(payload);
-        assert_eq!(reply["result"]["tools"], json!([]), "case {i}: {reply}");
+        assert_eq!(
+            reply["result"]["tools"].as_array().map(Vec::len),
+            Some(8),
+            "case {i}: {reply}"
+        );
     }
 
     for (i, bad_params) in [json!([]), json!("bad"), json!(123), json!(null)]
@@ -337,7 +341,7 @@ fn assert_unbound_params_and_calls(mcp: &mut Mcp) {
 }
 
 #[test]
-fn v16_mcp_unbound_names_dir_and_validates_params() {
+fn v16_mcp_unbound_avoids_cwd_init_footgun_and_validates_params() {
     let tmp = TempDir::new().unwrap();
     let cwd = tmp.path().join("my-unregistered-proj");
     std::fs::create_dir_all(&cwd).unwrap();
@@ -350,10 +354,13 @@ fn v16_mcp_unbound_names_dir_and_validates_params() {
 
     let init = mcp.request(INITIALIZE);
     let instr = init["result"]["instructions"].as_str().unwrap_or_default();
-    let expected_cmd = format!("engram init --root {}", expected_shell_arg(&cwd));
     assert!(
-        instr.contains(&expected_cmd),
-        "expected {expected_cmd:?} in instructions: {instr:?}"
+        instr.contains("multi-root mode") && instr.contains("engram init --root <REPO_DIR>"),
+        "expected multi-root instructions: {instr:?}"
+    );
+    assert!(
+        !instr.contains("my-unregistered-proj"),
+        "must not recommend initializing arbitrary startup cwd: {instr:?}"
     );
     mcp.write(INITIALIZED);
     assert_unbound_params_and_calls(&mut mcp);
@@ -369,32 +376,19 @@ fn v16_mcp_unbound_names_dir_and_validates_params() {
 
     let init = mcp.request(INITIALIZE);
     let instr = init["result"]["instructions"].as_str().unwrap_or_default();
-    let expected_explicit = format!("engram init --root {}", expected_shell_arg(&explicit_root));
     assert!(
-        instr.contains(&expected_explicit),
-        "expected {expected_explicit:?} in instructions: {instr:?}"
+        instr.contains("engram init --root <REPO_DIR>"),
+        "expected safe pinned-unbound instructions: {instr:?}"
+    );
+    assert!(
+        !instr.contains("explicit-unregistered"),
+        "must not echo raw unregistered dir into init command: {instr:?}"
     );
     mcp.close();
 }
 
-/// Mirrors the quoting contract: bare only for `[A-Za-z0-9._/+:-]`, otherwise single
-/// quotes with Unix `'\''` (PowerShell `''` on Windows) escaping of embedded quotes.
-fn expected_shell_arg(path: &Path) -> String {
-    let text = path.to_string_lossy();
-    let bare_safe =
-        |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '+' | ':' | '-');
-    if text.chars().all(bare_safe) {
-        return text.into_owned();
-    }
-    #[cfg(windows)]
-    let escaped = text.replace('\'', "''");
-    #[cfg(not(windows))]
-    let escaped = text.replace('\'', r"'\''");
-    format!("'{escaped}'")
-}
-
 #[test]
-fn v16_mcp_unbound_quotes_shell_unsafe_dirs() {
+fn v16_mcp_unbound_never_echoes_shell_unsafe_dirs() {
     for name in ["my project", "it's", "$(id)", "a`id`b"] {
         let tmp = TempDir::new().unwrap();
         let cwd = tmp.path().join(name);
@@ -406,15 +400,13 @@ fn v16_mcp_unbound_quotes_shell_unsafe_dirs() {
         let mut mcp = Mcp::start(cmd, tmp);
         let init = mcp.request(INITIALIZE);
         let instr = init["result"]["instructions"].as_str().unwrap_or_default();
-        let expected = format!("engram init --root {}", expected_shell_arg(&cwd));
         assert!(
-            instr.contains(&expected),
-            "dir={name:?}: expected {expected:?} in {instr:?}"
+            !instr.contains(name),
+            "dir={name:?}: unsafe cwd leaked into instructions: {instr:?}"
         );
-        let unquoted = format!("engram init --root {}", cwd.display());
         assert!(
-            !instr.contains(&unquoted),
-            "dir={name:?}: unquoted form leaked: {instr:?}"
+            instr.contains("engram init --root <REPO_DIR>"),
+            "dir={name:?}: expected generic init guidance: {instr:?}"
         );
         mcp.close();
     }

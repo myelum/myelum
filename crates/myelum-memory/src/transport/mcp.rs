@@ -6,14 +6,13 @@
 
 use std::fmt;
 use std::io::{BufRead, Write};
-use std::path::PathBuf;
 
 use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde_json::{Value, json};
 
-use crate::app::AppDispatcher;
 use crate::contract::{CanonicalValue, MAX_INPUT_BYTES, parse_strict_json};
 use crate::transport::mcp_protocol::dispatch_mcp_method;
+pub use crate::transport::mcp_roots::{McpRouter, parse_file_uri};
 
 /// MCP protocol version negotiated with clients.
 pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
@@ -33,23 +32,32 @@ pub enum McpSessionPhase {
     Ready,
 }
 
-/// Per-connection MCP lifecycle handshake state.
-#[derive(Debug, Default, Clone, Copy)]
+/// Per-connection MCP lifecycle handshake and `roots/list` negotiation state.
+#[derive(Debug, Default, Clone)]
 pub struct McpSessionState {
     pub phase: McpSessionPhase,
+    pub client_supports_roots: bool,
+    pub pending_roots_req_id: Option<String>,
+    pub next_server_req_seq: u64,
 }
 
-/// What one `engram mcp` process serves for its lifetime.
-pub enum McpBinding {
-    /// Bound to a registered root: tool calls reach the application dispatcher.
-    Bound(Box<AppDispatcher>),
-    /// Launched outside any registered root: lists no tools and explains `engram init`.
-    Unbound { cwd: PathBuf },
+impl McpSessionState {
+    fn next_roots_request(&mut self) -> Value {
+        self.next_server_req_seq = self.next_server_req_seq.saturating_add(1);
+        let req_id = format!("engram-roots-{}", self.next_server_req_seq);
+        self.pending_roots_req_id = Some(req_id.clone());
+        json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "roots/list",
+            "params": {}
+        })
+    }
 }
 
 /// Runs the synchronous single-flight stdio MCP loop until EOF or framing loss.
 pub fn run_stdio_loop<R: BufRead, W: Write>(
-    binding: &mut McpBinding,
+    router: &mut McpRouter,
     mut reader: R,
     mut writer: W,
 ) -> Result<(), std::io::Error> {
@@ -80,7 +88,7 @@ pub fn run_stdio_loop<R: BufRead, W: Write>(
             continue;
         }
 
-        let Some(reply) = handle_mcp_frame_with_state(binding, &mut session, &line_buf) else {
+        let Some(reply) = handle_mcp_frame_with_state(router, &mut session, &line_buf) else {
             continue;
         };
         write_rpc_frame(&mut writer, &reply)?;
@@ -88,9 +96,10 @@ pub fn run_stdio_loop<R: BufRead, W: Write>(
     Ok(())
 }
 
-/// Processes one raw UTF-8 JSON-RPC line with explicit session state; returns `None` for notifications.
+/// Processes one raw UTF-8 JSON-RPC line with explicit session state; returns `None` for notifications
+/// or consumed client responses.
 pub fn handle_mcp_frame_with_state(
-    binding: &mut McpBinding,
+    router: &mut McpRouter,
     session: &mut McpSessionState,
     raw: &[u8],
 ) -> Option<Value> {
@@ -124,6 +133,11 @@ pub fn handle_mcp_frame_with_state(
         return rpc_id.map(|id| rpc_error(id, -32600, "jsonrpc must be '2.0'"));
     }
 
+    if !obj.contains_key("method") && (obj.contains_key("result") || obj.contains_key("error")) {
+        consume_client_roots_response(router, session, rpc_id.as_ref(), &mut obj);
+        return None;
+    }
+
     let Some(CanonicalValue::String(method)) = obj.remove("method") else {
         return rpc_id.map(|id| rpc_error(id, -32600, "missing string method"));
     };
@@ -133,14 +147,64 @@ pub fn handle_mcp_frame_with_state(
     }
 
     let Some(id) = rpc_id else {
-        if method == "notifications/initialized"
-            && session.phase == McpSessionPhase::AwaitingInitialized
-        {
-            session.phase = McpSessionPhase::Ready;
-        }
-        return None;
+        return handle_notification(router, session, &method);
     };
-    Some(dispatch_mcp_method(binding, session, id, &method, params))
+    Some(dispatch_mcp_method(router, session, id, &method, params))
+}
+
+fn handle_notification(
+    router: &McpRouter,
+    session: &mut McpSessionState,
+    method: &str,
+) -> Option<Value> {
+    if method == "notifications/initialized"
+        && session.phase == McpSessionPhase::AwaitingInitialized
+    {
+        session.phase = McpSessionPhase::Ready;
+        if session.client_supports_roots && router.is_dynamic() {
+            return Some(session.next_roots_request());
+        }
+    } else if method == "notifications/roots/list_changed"
+        && session.phase == McpSessionPhase::Ready
+        && session.client_supports_roots
+        && router.is_dynamic()
+    {
+        return Some(session.next_roots_request());
+    }
+    None
+}
+
+fn consume_client_roots_response(
+    router: &mut McpRouter,
+    session: &mut McpSessionState,
+    rpc_id: Option<&Value>,
+    obj: &mut std::collections::BTreeMap<String, CanonicalValue>,
+) {
+    let matches_pending = session
+        .pending_roots_req_id
+        .as_deref()
+        .zip(rpc_id.and_then(Value::as_str))
+        .is_some_and(|(pending, got)| pending == got);
+    if !matches_pending {
+        return;
+    }
+    session.pending_roots_req_id = None;
+    let Some(CanonicalValue::Object(mut result)) = obj.remove("result") else {
+        return;
+    };
+    let Some(CanonicalValue::Array(items)) = result.remove("roots") else {
+        return;
+    };
+    let mut parsed = Vec::new();
+    for item in items {
+        if let CanonicalValue::Object(mut m) = item
+            && let Some(CanonicalValue::String(uri)) = m.remove("uri")
+            && let Some(path) = parse_file_uri(&uri)
+        {
+            parsed.push(path);
+        }
+    }
+    router.set_client_roots(parsed);
 }
 
 fn validate_rpc_id(id: Option<&CanonicalValue>) -> Result<Option<Value>, &'static str> {
@@ -269,20 +333,20 @@ mod tests {
 
     use serde_json::{Value, json};
 
+    use crate::app::Capabilities;
+
     use super::{
-        MAX_MCP_FRAME_BYTES, McpBinding, McpSessionPhase, McpSessionState,
+        MAX_MCP_FRAME_BYTES, McpRouter, McpSessionPhase, McpSessionState,
         handle_mcp_frame_with_state, run_stdio_loop,
     };
 
     fn ping_frame_reply(frame_size: usize) -> Value {
-        let mut binding = McpBinding::Unbound {
-            cwd: PathBuf::from("."),
-        };
+        let mut router = McpRouter::dynamic(PathBuf::from("."), Capabilities::read_only(), None);
         let mut frame = br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#.to_vec();
         frame.resize(frame_size - 1, b' ');
         frame.push(b'\n');
         let mut out = Vec::new();
-        run_stdio_loop(&mut binding, Cursor::new(frame), &mut out).unwrap();
+        run_stdio_loop(&mut router, Cursor::new(frame), &mut out).unwrap();
         assert_eq!(out.last(), Some(&b'\n'));
         serde_json::from_slice(&out).unwrap()
     }
@@ -305,14 +369,13 @@ mod tests {
 
     #[test]
     fn notification_without_id_updates_lifecycle_and_emits_nothing() {
-        let mut binding = McpBinding::Unbound {
-            cwd: PathBuf::from("."),
-        };
+        let mut router = McpRouter::dynamic(PathBuf::from("."), Capabilities::read_only(), None);
         let mut session = McpSessionState {
             phase: McpSessionPhase::AwaitingInitialized,
+            ..McpSessionState::default()
         };
         let raw = br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
-        assert!(handle_mcp_frame_with_state(&mut binding, &mut session, raw).is_none());
+        assert!(handle_mcp_frame_with_state(&mut router, &mut session, raw).is_none());
         assert_eq!(session.phase, McpSessionPhase::Ready);
     }
 }

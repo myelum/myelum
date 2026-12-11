@@ -28,7 +28,7 @@ pub use crate::transport::cli_io::{
     read_bounded_notes_stdin, read_bounded_stdin, read_commit_changes_stdin,
     read_handoff_save_stdin,
 };
-use crate::transport::mcp::{McpBinding, run_stdio_loop};
+use crate::transport::mcp::{McpRouter, run_stdio_loop};
 
 /// Writes exact bytes to stdout and flushes, propagating I/O failures.
 pub fn write_stdout(text: &str) -> Result<(), io::Error> {
@@ -275,26 +275,20 @@ pub fn cmd_migrate(root_arg: Option<&Path>, backup_dir: &Path) -> ExitCode {
     }
 }
 
-/// Launches the stdio MCP `2025-06-18` server bound to one registered root for its lifetime.
-/// An unregistered root starts it unbound (no tools); every other startup fault exits non-zero.
+/// Launches the stdio MCP `2025-06-18` server.
+///
+/// With explicit `--root DIR`, the server is pinned fail-closed to that root.
+/// Without `--root`, the server runs in dynamic multi-root mode (always listing enabled tools and
+/// resolving registered roots via `arguments.root`, MCP `roots/list`, or startup `cwd`).
+/// Any startup fault other than `UnregisteredRoot` (such as a corrupt ledger) exits non-zero.
 pub fn cmd_mcp(root_arg: Option<&Path>, allow_cache_refresh: bool, allow_write: bool) -> ExitCode {
     let caps = Capabilities {
         allow_cache_refresh,
         allow_write,
         operator: false,
     };
-    let opened = resolve_bound_paths(root_arg)
-        .and_then(|paths| AppDispatcher::open(paths, caps, Arc::new(SystemClock)));
-    let mut binding = match opened {
-        Ok(dispatcher) => McpBinding::Bound(Box::new(dispatcher)),
-        Err(err) if err.code == ErrorCode::UnregisteredRoot => {
-            write_stderr_code("unbound", &err.message);
-            let cwd = root_arg
-                .map(Path::to_path_buf)
-                .or_else(|| std::env::current_dir().ok())
-                .unwrap_or_else(|| PathBuf::from("."));
-            McpBinding::Unbound { cwd }
-        }
+    let mut router = match open_mcp_router(root_arg, caps) {
+        Ok(r) => r,
         Err(err) => {
             write_stderr_code("startup", &err.message);
             return ExitCode::from(err.code.exit_code());
@@ -302,11 +296,44 @@ pub fn cmd_mcp(root_arg: Option<&Path>, allow_cache_refresh: bool, allow_write: 
     };
     let stdin = io::stdin();
     let stdout = io::stdout();
-    if let Err(err) = run_stdio_loop(&mut binding, stdin.lock(), stdout.lock()) {
+    if let Err(err) = run_stdio_loop(&mut router, stdin.lock(), stdout.lock()) {
         write_stderr_code("mcp_io", &err.to_string());
         return ExitCode::from(ErrorCode::IoError.exit_code());
     }
     ExitCode::SUCCESS
+}
+
+fn open_mcp_router(root_arg: Option<&Path>, caps: Capabilities) -> Result<McpRouter, DomainError> {
+    if let Some(explicit) = root_arg {
+        let opened = resolve_bound_paths(Some(explicit))
+            .and_then(|paths| AppDispatcher::open(paths, caps, Arc::new(SystemClock)));
+        return match opened {
+            Ok(dispatcher) => Ok(McpRouter::pinned(
+                explicit.to_path_buf(),
+                caps,
+                Some(dispatcher),
+            )),
+            Err(err) if err.code == ErrorCode::UnregisteredRoot => {
+                write_stderr_code("unbound", &err.message);
+                Ok(McpRouter::pinned(explicit.to_path_buf(), caps, None))
+            }
+            Err(err) => Err(err),
+        };
+    }
+
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let opened = resolve_bound_paths(None).and_then(|paths| {
+        let root_path = paths.root_path.clone();
+        AppDispatcher::open(paths, caps, Arc::new(SystemClock)).map(|d| (root_path, d))
+    });
+    match opened {
+        Ok(pair) => Ok(McpRouter::dynamic(cwd, caps, Some(pair))),
+        Err(err) if err.code == ErrorCode::UnregisteredRoot => {
+            write_stderr_code("unbound", &err.message);
+            Ok(McpRouter::dynamic(cwd, caps, None))
+        }
+        Err(err) => Err(err),
+    }
 }
 
 #[cfg(test)]

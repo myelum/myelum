@@ -41,37 +41,23 @@ impl McpToolSpec {
     }
 }
 
-/// Builds `initialize` instructions for a server that has no registered root.
+/// Builds `initialize` instructions for a dynamic multi-root server started outside a registered
+/// project. Never suggests running `engram init` on `$HOME` or an arbitrary startup `cwd`.
 #[must_use]
-pub fn unbound_instructions(cwd: &Path) -> String {
-    let clean: String = cwd
-        .to_string_lossy()
-        .chars()
-        .filter(|c| !c.is_control())
-        .collect();
-    let dir = if clean.is_empty() { "." } else { &clean };
-    let quoted = shell_quote(dir);
-    format!(
-        "engram is not available: this directory is not registered with engram, so no tools are \
-listed. Ask the user to run `engram init --root {quoted}` in a terminal, then reconnect this MCP \
-server."
-    )
+pub fn unbound_instructions(_cwd: &Path) -> String {
+    "engram MCP server is running in multi-root mode (startup cwd is not a registered project). \
+Pass \"root\": \"/absolute/path/to/repo\" in engram_* tool calls (or initialize a new repo first \
+with `engram init --root <REPO_DIR>`)."
+        .to_owned()
 }
 
-/// Quotes a directory for safe pasting into a shell: bare only when every character is in
-/// `[A-Za-z0-9._/+:-]`; otherwise single quotes, escaping `'` as `'\''` on Unix and `''`
-/// (PowerShell style) on Windows.
-fn shell_quote(dir: &str) -> String {
-    let bare_safe =
-        |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '+' | ':' | '-');
-    if dir.chars().all(bare_safe) {
-        return dir.to_string();
-    }
-    #[cfg(windows)]
-    let escaped = dir.replace('\'', "''");
-    #[cfg(not(windows))]
-    let escaped = dir.replace('\'', r"'\''");
-    format!("'{escaped}'")
+/// Builds `initialize` instructions for a server pinned via `--root` to an unregistered directory.
+#[must_use]
+pub fn pinned_unbound_instructions() -> String {
+    "engram MCP server is pinned to an unregistered root directory. Initialize the target \
+repository first with `engram init --root <REPO_DIR>` (never initialize your home directory), \
+then reconnect."
+        .to_owned()
 }
 
 /// Builds compact `initialize` instructions for a bound server; never includes stored memory.
@@ -274,6 +260,10 @@ fn tool(name: &'static str, description: &'static str, args_schema: Value) -> Mc
             "type": "object",
             "additionalProperties": false,
             "properties": {
+                "root": {
+                    "type": "string",
+                    "description": "Optional path inside the target registered workspace (required only when MCP server started outside a project root)."
+                },
                 "args": args_schema,
                 "budget": {
                     "type": "object",
@@ -305,22 +295,34 @@ fn obj(properties: Value, required: &[&str]) -> Value {
 mod tests {
     use std::path::Path;
 
-    use super::unbound_instructions;
+    use super::{enabled_tool_specs, unbound_instructions};
+    use crate::app::Capabilities;
 
     #[test]
-    fn unbound_instructions_strips_control_chars_from_path() {
-        let dir = Path::new("/tmp/proj\n\r\t\x1b[31m\x07name");
+    fn unbound_instructions_never_suggests_initializing_home_or_cwd() {
+        let dir = Path::new("/home/example");
         let text = unbound_instructions(dir);
-        assert!(
-            text.contains("engram init --root '/tmp/proj[31mname'"),
-            "{text}"
-        );
+        assert!(text.contains("multi-root mode"), "{text}");
+        assert!(text.contains("engram init --root <REPO_DIR>"), "{text}");
+        assert!(!text.contains("/home/example"), "home dir leaked: {text}");
         assert!(!text.chars().any(char::is_control), "{text:?}");
+
+        let unsafe_dir = Path::new("/tmp/proj$(id)\n\r\t\x1b[31m");
+        let text2 = unbound_instructions(unsafe_dir);
+        assert!(!text2.contains("$(id)"), "{text2}");
+        assert!(!text2.chars().any(char::is_control), "{text2:?}");
     }
 
     #[test]
-    fn unbound_instructions_falls_back_when_only_control_chars() {
-        let text = unbound_instructions(Path::new("\n\r\x1b"));
-        assert!(text.contains("engram init --root ."), "{text}");
+    fn enabled_tool_specs_include_optional_root_property() {
+        let specs = enabled_tool_specs(Capabilities::full());
+        assert_eq!(specs.len(), 12);
+        for spec in specs {
+            assert_eq!(
+                spec.input_schema["properties"]["root"]["type"], "string",
+                "missing root schema property on {}",
+                spec.name
+            );
+        }
     }
 }

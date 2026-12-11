@@ -244,15 +244,31 @@ fn tools_call_boot(mcp: &mut Mcp) -> Value {
     mcp.request(b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"engram_boot\",\"arguments\":{}}}\n")
 }
 
-/// Asserts the unbound contract: initialize explains `engram init`, no tools, calls fail.
-fn assert_unbound(mut mcp: Mcp) {
+/// Asserts the unbound contract: initialize never recommends initializing startup cwd,
+/// `tools/list` still exposes all enabled tool schemas (with optional `root`), and calls without
+/// a registered root fail closed with `unregistered_root`.
+fn assert_unbound(mut mcp: Mcp, unbound_dir: &Path) {
     let init = mcp.request(INITIALIZE);
     let text = init["result"]["instructions"].as_str().unwrap_or_default();
-    assert!(text.contains("not registered"), "{init}");
-    assert!(text.contains("engram init --root"), "{init}");
+    assert!(text.contains("engram init --root <REPO_DIR>"), "{init}");
+    assert!(
+        !text.contains(&unbound_dir.display().to_string()),
+        "unbound instructions must never suggest initializing startup cwd: {init}"
+    );
     mcp.write(INITIALIZED);
     let list = mcp.request(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n");
-    assert_eq!(list["result"]["tools"], json!([]), "{list}");
+    let tools = list["result"]["tools"].as_array().expect("tools array");
+    assert_eq!(
+        tools.len(),
+        8,
+        "unbound tools/list must expose enabled specs: {list}"
+    );
+    assert!(
+        tools
+            .iter()
+            .all(|t| t["inputSchema"]["properties"]["root"]["type"] == "string"),
+        "every MCP tool schema must declare optional string root: {list}"
+    );
     let call = tools_call_boot(&mut mcp);
     assert_eq!(call["result"]["isError"], true, "{call}");
     let envelope: Value =
@@ -262,14 +278,14 @@ fn assert_unbound(mut mcp: Mcp) {
 }
 
 #[test]
-fn mcp_unregistered_root_lists_zero_tools() {
+fn mcp_unregistered_root_exposes_tools_and_fails_closed_without_registered_root() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().join("unregistered");
     let data = tmp.path().join("data");
     std::fs::create_dir_all(&root).unwrap();
     let mut explicit = engram(&root, &data);
     explicit.arg("mcp");
-    assert_unbound(Mcp::start(explicit, tmp));
+    assert_unbound(Mcp::start(explicit, tmp), &root);
 
     let tmp = TempDir::new().unwrap();
     let cwd = tmp.path().join("unregistered");
@@ -279,7 +295,92 @@ fn mcp_unregistered_root_lists_zero_tools() {
         .env("ENGRAM_DATA_DIR", tmp.path().join("data"))
         .current_dir(&cwd)
         .arg("mcp");
-    assert_unbound(Mcp::start(from_cwd, tmp));
+    assert_unbound(Mcp::start(from_cwd, tmp), &cwd);
+}
+
+#[test]
+fn mcp_dynamic_multi_root_routes_by_arg_and_roots_list_and_pins_explicit_root() {
+    let tmp = TempDir::new().unwrap();
+    let fake_home = tmp.path().join("fake-home");
+    let unreg = tmp.path().join("unregistered");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    std::fs::create_dir_all(&unreg).unwrap();
+    let (repo, data) = registered_root(&tmp);
+
+    // 1. Dynamic server spawned in fake-home with --allow-cache-refresh --allow-write lists all 12 tools.
+    let mut dyn_cmd = Command::new(env!("CARGO_BIN_EXE_engram"));
+    dyn_cmd
+        .env("ENGRAM_DATA_DIR", &data)
+        .current_dir(&fake_home)
+        .args(["mcp", "--allow-cache-refresh", "--allow-write"]);
+    let mut mcp = Mcp::start(dyn_cmd, TempDir::new().unwrap());
+    let init = mcp.request(
+        b"{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"roots\":{}},\"clientInfo\":{\"name\":\"agy\",\"version\":\"1.0\"}}}\n",
+    );
+    let instr = init["result"]["instructions"].as_str().unwrap_or_default();
+    assert!(!instr.contains("fake-home"), "{init}");
+    // Sending notifications/initialized triggers server->client `roots/list` request.
+    let roots_req = mcp.request(INITIALIZED);
+    assert_eq!(roots_req["method"], "roots/list", "{roots_req}");
+    let roots_id = roots_req["id"].as_str().unwrap().to_owned();
+    let list = mcp.request(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n");
+    assert_eq!(
+        list["result"]["tools"].as_array().unwrap().len(),
+        12,
+        "{list}"
+    );
+
+    // Explicit unregistered root fails closed with unregistered_root.
+    let bad_call = mcp.request(
+        format!(
+            "{}\n",
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"engram_boot","arguments":{"root": unreg.to_string_lossy()}}})
+        )
+        .as_bytes(),
+    );
+    assert_eq!(bad_call["result"]["isError"], true, "{bad_call}");
+    let bad_env: Value =
+        serde_json::from_str(bad_call["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(bad_env["error"]["code"], "unregistered_root", "{bad_env}");
+
+    // Explicit registered root succeeds.
+    let ok_call = mcp.request(
+        format!(
+            "{}\n",
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"engram_boot","arguments":{"root": repo.to_string_lossy()}}})
+        )
+        .as_bytes(),
+    );
+    assert_eq!(ok_call["result"]["isError"], false, "{ok_call}");
+
+    // Responding to `roots/list` binds default workspace so calls omitting `root` succeed.
+    let uri = format!("file://{}", repo.to_string_lossy());
+    mcp.write(
+        format!(
+            "{}\n",
+            json!({"jsonrpc":"2.0","id":roots_id,"result":{"roots":[{"uri":uri}]}})
+        )
+        .as_bytes(),
+    );
+    let via_roots = tools_call_boot(&mut mcp);
+    assert_eq!(via_roots["result"]["isError"], false, "{via_roots}");
+    mcp.close();
+
+    // 2. Pinned server (`--root <repo>`) rejects `arguments.root` pointing elsewhere with -32602.
+    let mut pinned = engram(&repo, &data);
+    pinned.arg("mcp");
+    let mut pmcp = Mcp::start(pinned, tmp);
+    let _ = pmcp.request(INITIALIZE);
+    pmcp.write(INITIALIZED);
+    let cross = pmcp.request(
+        format!(
+            "{}\n",
+            json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"engram_boot","arguments":{"root": unreg.to_string_lossy()}}})
+        )
+        .as_bytes(),
+    );
+    assert_eq!(cross["error"]["code"], -32602, "{cross}");
+    pmcp.close();
 }
 
 #[test]
