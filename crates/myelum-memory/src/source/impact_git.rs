@@ -11,9 +11,11 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::contract::ImpactCoChange;
+use crate::contract::{ImpactCoChange, ImpactRankedPath};
 use crate::core::impact_blast::parse_co_changed;
-use crate::core::impact_heat::{WeightedCoChange, parse_weighted_co_changed};
+use crate::core::impact_heat::{
+    WeightedCoChange, parse_history_co_changed, parse_weighted_co_changed,
+};
 use crate::source::SourceEngine;
 
 /// Hard byte cap on `git log --name-only -z` stdout (1 MiB).
@@ -32,6 +34,7 @@ struct GitReadResult {
 pub struct CoChangeOutcome {
     pub co_changed: BTreeMap<String, Vec<ImpactCoChange>>,
     pub weighted: BTreeMap<String, Vec<WeightedCoChange>>,
+    pub history: BTreeMap<String, Vec<ImpactRankedPath>>,
     pub truncated: bool,
 }
 
@@ -110,8 +113,8 @@ impl GitCoChangeHandle {
         (out.co_changed, out.truncated)
     }
 
-    /// Collects both legacy `coChanged` counts and recency/size-weighted Q16 co-change scores
-    /// from one bounded `git log` pass.
+    /// Collects legacy `coChanged` counts, recency/size-weighted Q16 co-change scores, and
+    /// clean 1/m history-first co-change rankings from one bounded `git log` pass.
     pub fn finish_with_weights(
         self,
         target_paths: &[String],
@@ -122,12 +125,14 @@ impl GitCoChangeHandle {
             return CoChangeOutcome {
                 co_changed: empty_co_changed(target_paths),
                 weighted: empty_weighted_co_changed(target_paths),
+                history: empty_history_co_changed(target_paths),
                 truncated,
             };
         }
         CoChangeOutcome {
             co_changed: parse_co_changed(&bytes, target_paths),
             weighted: parse_weighted_co_changed(&bytes, target_paths),
+            history: parse_history_co_changed(&bytes, target_paths),
             truncated,
         }
     }
@@ -182,13 +187,15 @@ impl GitCoChangeHandle {
 }
 
 impl SourceEngine {
-    /// Spawns one bounded read-only `git log -n 200 --no-renames --full-diff --format=%x1e --name-only -z`
-    /// process covering all confined target paths. Returns `None` outside a git repo or on spawn failure.
+    /// Spawns one bounded read-only non-merge `git log` process covering all confined target paths.
+    /// Uses `--literal-pathspecs`, `GIT_OPTIONAL_LOCKS=0`, and `GIT_NO_LAZY_FETCH=1`.
+    /// Returns `None` outside a git repo or on spawn failure.
     #[must_use]
     pub fn start_co_changed(&self, paths: &[String]) -> Option<GitCoChangeHandle> {
         if self.git.git_dir.is_none() || paths.is_empty() {
             return None;
         }
+        let commit_limit = if paths.len() <= 1 { "100" } else { "200" };
         let mut cmd = Command::new("git");
         for (k, _) in std::env::vars_os() {
             if k.to_string_lossy().starts_with("GIT_") {
@@ -198,10 +205,12 @@ impl SourceEngine {
         cmd.arg("-C")
             .arg(self.root.path())
             .arg("--no-pager")
+            .arg("--literal-pathspecs")
             .args([
                 "log",
+                "--no-merges",
                 "-n",
-                "200",
+                commit_limit,
                 "--no-renames",
                 "--full-diff",
                 "--format=%x1e",
@@ -213,6 +222,7 @@ impl SourceEngine {
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
             .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_NO_LAZY_FETCH", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -240,6 +250,17 @@ pub fn empty_co_changed(target_paths: &[String]) -> BTreeMap<String, Vec<ImpactC
 pub fn empty_weighted_co_changed(
     target_paths: &[String],
 ) -> BTreeMap<String, Vec<WeightedCoChange>> {
+    target_paths
+        .iter()
+        .map(|p| (p.clone(), Vec::new()))
+        .collect()
+}
+
+/// Returns an empty history-first co-change entry per requested target path.
+#[must_use]
+pub fn empty_history_co_changed(
+    target_paths: &[String],
+) -> BTreeMap<String, Vec<ImpactRankedPath>> {
     target_paths
         .iter()
         .map(|p| (p.clone(), Vec::new()))
