@@ -1,5 +1,6 @@
 //! Boot packet loading, JSON formatting, and bounded-timeout subprocess runner for `decide`.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Read as _};
 use std::path::Path;
@@ -33,18 +34,7 @@ pub fn load_boot_packet(
         let root_path = expand_tilde(root_spec);
         let root_str = root_path.to_string_lossy().into_owned();
         let max_tok_str = max_tokens.to_string();
-        run_subprocess(
-            "engram",
-            &[
-                "--root",
-                &root_str,
-                "--read-only",
-                "boot",
-                "--max-tokens",
-                &max_tok_str,
-            ],
-            "engram boot",
-        )?
+        run_memory_boot(&root_str, &max_tok_str)?
     } else {
         return Err("rerank-engram requires --root or --boot-json".to_owned());
     };
@@ -96,7 +86,69 @@ fn read_bounded_file(path: &Path, max_bytes: usize, label: &str) -> Result<Strin
     read_bounded_reader(file, max_bytes, label)
 }
 
-fn run_subprocess(program: &str, args: &[&str], label: &str) -> Result<String, String> {
+enum SubprocessErr {
+    NotFound(String),
+    Other(String),
+}
+
+fn is_unified_myelum_exe(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| {
+            s.strip_suffix(".exe")
+                .or_else(|| s.strip_suffix(".EXE"))
+                .unwrap_or(s)
+        })
+        .is_some_and(|stem| {
+            stem.eq_ignore_ascii_case("myelum") || stem.eq_ignore_ascii_case("myelum-offline")
+        })
+}
+
+fn run_memory_boot(root_str: &str, max_tok_str: &str) -> Result<String, String> {
+    let mem_args = [
+        "memory",
+        "--root",
+        root_str,
+        "--read-only",
+        "boot",
+        "--max-tokens",
+        max_tok_str,
+    ];
+    let legacy_args = [
+        "--root",
+        root_str,
+        "--read-only",
+        "boot",
+        "--max-tokens",
+        max_tok_str,
+    ];
+
+    if let Ok(exe) = std::env::current_exe()
+        && is_unified_myelum_exe(&exe)
+    {
+        return run_subprocess(exe.as_os_str(), &mem_args, "myelum memory boot")
+            .map_err(|err| err.into_message());
+    }
+
+    match run_subprocess(OsStr::new("myelum"), &mem_args, "myelum memory boot") {
+        Ok(out) => Ok(out),
+        Err(SubprocessErr::NotFound(_)) => {
+            run_subprocess(OsStr::new("engram"), &legacy_args, "engram boot")
+                .map_err(|err| err.into_message())
+        }
+        Err(SubprocessErr::Other(err)) => Err(err),
+    }
+}
+
+impl SubprocessErr {
+    fn into_message(self) -> String {
+        match self {
+            Self::NotFound(msg) | Self::Other(msg) => msg,
+        }
+    }
+}
+
+fn run_subprocess(program: &OsStr, args: &[&str], label: &str) -> Result<String, SubprocessErr> {
     let mut child = Command::new(program)
         .args(args)
         .stdout(Stdio::piped())
@@ -104,9 +156,12 @@ fn run_subprocess(program: &str, args: &[&str], label: &str) -> Result<String, S
         .spawn()
         .map_err(|err| {
             if err.kind() == io::ErrorKind::NotFound {
-                format!("{label} binary not found: {program}")
+                SubprocessErr::NotFound(format!(
+                    "{label} binary not found: {}",
+                    Path::new(program).display()
+                ))
             } else {
-                format!("{label} failed to spawn: {err}")
+                SubprocessErr::Other(format!("{label} failed to spawn: {err}"))
             }
         })?;
 
@@ -123,17 +178,17 @@ fn run_subprocess(program: &str, args: &[&str], label: &str) -> Result<String, S
                 if started.elapsed() >= SUBPROCESS_TIMEOUT {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(format!(
+                    return Err(SubprocessErr::Other(format!(
                         "{label} timed out after {}s",
                         SUBPROCESS_TIMEOUT.as_secs()
-                    ));
+                    )));
                 }
                 thread::sleep(SUBPROCESS_POLL_INTERVAL);
             }
             Err(err) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("{label} wait error: {err}"));
+                return Err(SubprocessErr::Other(format!("{label} wait error: {err}")));
             }
         }
     };
@@ -151,7 +206,9 @@ fn run_subprocess(program: &str, args: &[&str], label: &str) -> Result<String, S
             .code()
             .map(|c| c.to_string())
             .unwrap_or_else(|| "signal".to_owned());
-        return Err(format!("{label} failed (exit {code}): {snippet}"));
+        return Err(SubprocessErr::Other(format!(
+            "{label} failed (exit {code}): {snippet}"
+        )));
     }
     Ok(stdout)
 }

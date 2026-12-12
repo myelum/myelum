@@ -12,7 +12,12 @@ on:
         type: string
         default: ""
       dry-run:
-        description: "Build, checksum, and attest without publishing"
+        description: "Build, smoke-test, checksum, and attest without publishing"
+        required: false
+        type: boolean
+        default: false
+      prerelease:
+        description: "Mark the GitHub release as a pre-release"
         required: false
         type: boolean
         default: false
@@ -24,25 +29,392 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
 jobs:
-  release:
+  check-tag:
+    name: verify tag, notes, and green CI
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
-      contents: write
+      contents: read
       actions: read
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+    steps:
+      - name: Guard main branch or version tag ref
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          if [ "$REF" = "refs/heads/main" ]; then
+            exit 0
+          fi
+          if [[ "$REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            exit 0
+          fi
+          echo "releases run from main or vX.Y.Z tags only (ref: $REF)" >&2
+          exit 1
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Resolve tag, validate manifests, release notes, and existing tag SHA
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          DRY_RUN: ${{ inputs.dry-run }}
+        run: |
+          set -euo pipefail
+
+          cargo_ver=$(python3 - <<'PY'
+          import glob, pathlib, sys, tomllib
+
+          root = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+          ws_ver = root.get("workspace", {}).get("package", {}).get("version")
+
+          def resolve_ver(manifest):
+              pkg = manifest.get("package") or {}
+              ver = pkg.get("version")
+              if isinstance(ver, str) and ver:
+                  return ver
+              if isinstance(ver, dict) and ver.get("workspace") is True and isinstance(ws_ver, str) and ws_ver:
+                  return ws_ver
+              return None
+
+          resolved = None
+          for pattern in root.get("workspace", {}).get("members", []):
+              for member_dir in sorted(glob.glob(pattern)):
+                  toml_path = pathlib.Path(member_dir) / "Cargo.toml"
+                  if not toml_path.is_file():
+                      continue
+                  manifest = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+                  if (manifest.get("package") or {}).get("name") == "myelum-cli":
+                      resolved = resolve_ver(manifest)
+          if not resolved:
+              sys.exit("could not resolve version for package 'myelum-cli' from Cargo.toml")
+          print(resolved)
+          PY
+          )
+
+          if [ -n "$INPUT_TAG" ]; then
+            tag="$INPUT_TAG"
+          elif [[ "$REF" == refs/tags/* ]]; then
+            tag="$REF_NAME"
+          else
+            tag="v$cargo_ver"
+          fi
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "bad tag: $tag" >&2; exit 1; }
+          ver="${tag#v}"
+          [ "$ver" = "$cargo_ver" ] || { echo "tag $tag does not match Cargo.toml version $cargo_ver" >&2; exit 1; }
+
+          tag_peeled=$(git ls-remote --tags origin "refs/tags/${tag}^{}" | awk '{print $1}')
+          tag_direct=$(git ls-remote --tags origin "refs/tags/${tag}" | awk '{print $1}')
+          existing_tag_sha="${tag_peeled:-$tag_direct}"
+          if [ -n "$existing_tag_sha" ] && [ "$existing_tag_sha" != "$GITHUB_SHA" ]; then
+            echo "existing tag $tag points to $existing_tag_sha, expected $GITHUB_SHA" >&2
+            exit 1
+          fi
+
+          notes_file="release-notes/$ver.md"
+          if [ ! -s "$notes_file" ]; then
+            echo "missing or empty $notes_file" >&2
+            exit 1
+          fi
+
+          if [ "$DRY_RUN" != "true" ] && gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "release $tag already exists" >&2
+            exit 1
+          fi
+
+          {
+            echo "tag=$tag"
+            echo "version=$ver"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Verify unsafe boundary and Cargo.toml manifests
+        run: python3 tools/ci/check_unsafe_boundary.py
+
+      - name: Verify green CI run on HEAD
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          n=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&status=success" --jq '.total_count')
+          [ "${n:-0}" -gt 0 ] || { echo "no green ci.yml run for $GITHUB_SHA; run CI first" >&2; exit 1; }
+
+  build:
+    name: build (${{ matrix.flavor }} / ${{ matrix.target }})
+    needs: check-tag
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            archive_ext: tar.gz
+            flavor: standard
+            packaged_bin: myelum
+            asset_prefix: myelum
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            archive_ext: tar.gz
+            flavor: offline
+            packaged_bin: myelum-offline
+            asset_prefix: myelum-offline
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            archive_ext: tar.gz
+            flavor: standard
+            packaged_bin: myelum
+            asset_prefix: myelum
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            archive_ext: tar.gz
+            flavor: offline
+            packaged_bin: myelum-offline
+            asset_prefix: myelum-offline
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive_ext: zip
+            flavor: standard
+            packaged_bin: myelum
+            asset_prefix: myelum
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive_ext: zip
+            flavor: offline
+            packaged_bin: myelum-offline
+            asset_prefix: myelum-offline
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
       id-token: write
       attestations: write
-    uses: myelum/ci/.github/workflows/rust-cli-release.yml@5d853b59206784a172cc906b8ab86c4a7a4fab44
-    with:
-      tag: ${{ inputs.tag || '' }}
-      package: myelum-cli
-      binary-name: myelum
-      asset-prefix: myelum
-      targets: '["x86_64-unknown-linux-gnu","aarch64-unknown-linux-gnu","x86_64-pc-windows-msvc"]'
-      toolchain: "1.99.0"
-      require-green-workflow: ci.yml
-      auditable: true
-      attest: true
-      dry-run: ${{ inputs.dry-run || false }}
-      release-title-prefix: myelum
-      notes-dir: release-notes
-      environment: release
+    env:
+      VERSION: ${{ needs.check-tag.outputs.version }}
+      FLAVOR: ${{ matrix.flavor }}
+      CARGO_BIN: myelum
+      PACKAGED_BIN: ${{ matrix.packaged_bin }}
+      ASSET_PREFIX: ${{ matrix.asset_prefix }}
+      TARGET: ${{ matrix.target }}
+      ARCHIVE_EXT: ${{ matrix.archive_ext }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: myelum/ci/actions/setup-rust@5d853b59206784a172cc906b8ab86c4a7a4fab44
+        with:
+          toolchain: "1.99.0"
+          targets: ${{ matrix.target }}
+          cache-key: myelum-release-${{ matrix.flavor }}-${{ matrix.target }}
+          tools: "cargo-auditable@0.7.7,cargo-audit@0.22.2"
+
+      - name: Verify offline dependency firewall (Unix)
+        if: matrix.flavor == 'offline' && runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/ci/check_firewall.py --target "$TARGET"
+
+      - name: Verify offline dependency firewall (Windows)
+        if: matrix.flavor == 'offline' && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & python tools/ci/check_firewall.py --target $env:TARGET
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build CLI binary (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          args=(build --locked --release -p myelum-cli --bin "$CARGO_BIN" --target "$TARGET")
+          if [ "$FLAVOR" = "offline" ]; then
+            args+=(--no-default-features)
+          fi
+          cargo auditable "${args[@]}"
+          cargo audit bin "target/$TARGET/release/$CARGO_BIN"
+
+      - name: Build CLI binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $args = [Collections.Generic.List[string]]::new()
+          $args.AddRange([string[]]@('build', '--locked', '--release', '-p', 'myelum-cli', '--bin', $env:CARGO_BIN, '--target', $env:TARGET))
+          if ($env:FLAVOR -eq 'offline') {
+            $args.Add('--no-default-features')
+          }
+          & cargo auditable @args
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & cargo audit bin "target/$env:TARGET/release/$env:CARGO_BIN.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Stage, rename, smoke-check, and package archive (Unix)
+        id: stage_unix
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out stage
+          cp "target/$TARGET/release/$CARGO_BIN" "stage/$PACKAGED_BIN"
+          chmod +x "stage/$PACKAGED_BIN"
+          python3 tools/ci/smoke_release_bin.py \
+            --bin "stage/$PACKAGED_BIN" \
+            --flavor "$FLAVOR" \
+            --version "$VERSION"
+          archive="${ASSET_PREFIX}-${VERSION}-${TARGET}.${ARCHIVE_EXT}"
+          tar -czf "out/$archive" -C stage "$PACKAGED_BIN"
+          (cd out && sha256sum "$archive" > "${archive}.sha256")
+          echo "archive=out/$archive" >> "$GITHUB_OUTPUT"
+
+      - name: Stage, rename, smoke-check, and package archive (Windows)
+        id: stage_win
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path out, stage | Out-Null
+          $srcExe = "$env:CARGO_BIN.exe"
+          $dstExe = "$env:PACKAGED_BIN.exe"
+          Copy-Item -LiteralPath "target/$env:TARGET/release/$srcExe" -Destination "stage/$dstExe"
+          & python tools/ci/smoke_release_bin.py --bin "stage/$dstExe" --flavor $env:FLAVOR --version $env:VERSION
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $archive = "$env:ASSET_PREFIX-$env:VERSION-$env:TARGET.$env:ARCHIVE_EXT"
+          Compress-Archive -LiteralPath "stage/$dstExe" -DestinationPath "out/$archive"
+          $hash = (Get-FileHash -LiteralPath "out/$archive" -Algorithm SHA256).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText((Join-Path (Get-Location) "out/$archive.sha256"), "$hash  $archive`n")
+          "archive=out/$archive" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.os == 'Windows' && steps.stage_win.outputs.archive || steps.stage_unix.outputs.archive }}
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: myelum-release-${{ matrix.flavor }}-${{ matrix.target }}-${{ github.sha }}
+          path: out/
+          retention-days: 7
+          if-no-files-found: error
+
+  publish:
+    name: publish consolidated release (6 archives)
+    needs: [check-tag, build]
+    environment: release
+    if: ${{ !inputs.dry-run }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.check-tag.outputs.tag }}
+      VERSION: ${{ needs.check-tag.outputs.version }}
+      PRERELEASE: ${{ inputs.prerelease }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: myelum-release-*-${{ github.sha }}
+          merge-multiple: true
+          path: out
+
+      - name: Verify all 6 archives, release notes, and unified SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          notes_file="release-notes/$VERSION.md"
+          [ -s "$notes_file" ] || { echo "missing or empty $notes_file" >&2; exit 1; }
+
+          cd out
+          shopt -s nullglob
+          expected=(
+            "myelum-${VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+            "myelum-offline-${VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+            "myelum-${VERSION}-aarch64-unknown-linux-gnu.tar.gz"
+            "myelum-offline-${VERSION}-aarch64-unknown-linux-gnu.tar.gz"
+            "myelum-${VERSION}-x86_64-pc-windows-msvc.zip"
+            "myelum-offline-${VERSION}-x86_64-pc-windows-msvc.zip"
+          )
+          for archive in "${expected[@]}"; do
+            [ -f "$archive" ] || { echo "missing expected release archive: $archive" >&2; exit 1; }
+            [ -f "${archive}.sha256" ] || { echo "missing checksum file: ${archive}.sha256" >&2; exit 1; }
+          done
+
+          sum_files=(*.sha256)
+          [ "${#sum_files[@]}" -eq 6 ] || { echo "expected 6 .sha256 files, found ${#sum_files[@]}" >&2; exit 1; }
+          LC_ALL=C cat "${sum_files[@]}" | sort -k2 > SHA256SUMS.txt
+          [ "$(wc -l < SHA256SUMS.txt)" -eq 6 ] || { echo "expected 6 lines in SHA256SUMS.txt" >&2; exit 1; }
+          sha256sum -c SHA256SUMS.txt
+          rm -f "${sum_files[@]}"
+
+      - name: Create GitHub Release
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(out/*.tar.gz out/*.zip out/SHA256SUMS.txt)
+          [ "${#files[@]}" -eq 7 ] || { echo "expected 7 release assets (6 archives + SHA256SUMS.txt), found ${#files[@]}" >&2; exit 1; }
+          args=(
+            release create "$TAG" "${files[@]}"
+            --repo "$GITHUB_REPOSITORY"
+            --target "$GITHUB_SHA"
+            --title "myelum ${VERSION}"
+            --notes-file "release-notes/${VERSION}.md"
+          )
+          if [ "$PRERELEASE" = "true" ] || [[ "$TAG" == *-* ]]; then
+            args+=(--prerelease)
+          fi
+          gh "${args[@]}"
+
+  would-publish:
+    name: verify dry-run release bundle (6 archives)
+    needs: [check-tag, build]
+    if: ${{ inputs.dry-run }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ needs.check-tag.outputs.tag }}
+      VERSION: ${{ needs.check-tag.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: myelum-release-*-${{ github.sha }}
+          merge-multiple: true
+          path: out
+
+      - name: Verify dry-run bundle and unified SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          notes_file="release-notes/$VERSION.md"
+          [ -s "$notes_file" ] || { echo "missing or empty $notes_file" >&2; exit 1; }
+
+          cd out
+          shopt -s nullglob
+          expected=(
+            "myelum-${VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+            "myelum-offline-${VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+            "myelum-${VERSION}-aarch64-unknown-linux-gnu.tar.gz"
+            "myelum-offline-${VERSION}-aarch64-unknown-linux-gnu.tar.gz"
+            "myelum-${VERSION}-x86_64-pc-windows-msvc.zip"
+            "myelum-offline-${VERSION}-x86_64-pc-windows-msvc.zip"
+          )
+          for archive in "${expected[@]}"; do
+            [ -f "$archive" ] || { echo "missing expected release archive: $archive" >&2; exit 1; }
+            [ -f "${archive}.sha256" ] || { echo "missing checksum file: ${archive}.sha256" >&2; exit 1; }
+          done
+
+          sum_files=(*.sha256)
+          [ "${#sum_files[@]}" -eq 6 ] || { echo "expected 6 .sha256 files, found ${#sum_files[@]}" >&2; exit 1; }
+          LC_ALL=C cat "${sum_files[@]}" | sort -k2 > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          echo "dry-run verified: would publish $TAG with 6 archives + SHA256SUMS.txt"

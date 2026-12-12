@@ -12,6 +12,9 @@ script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 # Optional hook logger (OP5); a missing logger must never change hook behaviour.
 # shellcheck source-path=SCRIPTDIR source=../lib/engram-log.sh
 source "$script_dir/../lib/engram-log.sh" 2>/dev/null || true
+# Shared myelum-first binary launcher (falls back to legacy engram).
+# shellcheck source-path=SCRIPTDIR source=../lib/myelum.sh
+source "$script_dir/../lib/myelum.sh" 2>/dev/null || true
 
 EVENT_NAME=""
 SESSION_ID=""
@@ -37,8 +40,7 @@ if [ "${ENGRAM_AUTO_CHECKPOINT-}" = "off" ]; then
   finish off
 fi
 
-ENGRAM_BIN="${ENGRAM_BIN:-engram}"
-command -v "$ENGRAM_BIN" >/dev/null 2>&1 || finish no_binary
+{ declare -F myelum_resolve_memory_cmd >/dev/null 2>&1 && myelum_resolve_memory_cmd; } || finish no_binary
 command -v jq >/dev/null 2>&1 || finish no_jq
 
 # Extract ONLY minimal lifecycle fields; drop prompts, tool inputs, and unrelated vendor fields.
@@ -61,7 +63,7 @@ auto_checkpoint() {
   [ -z "${ENGRAM_STORY-}" ] || args+=("--story=$ENGRAM_STORY")
   # Grok Build sets ENGRAM_HARNESS=grok-build before reusing this hook. Claude Code leaves it unset.
   out="$(ENGRAM_SESSION="$SESSION_ID" ENGRAM_HARNESS="${ENGRAM_HARNESS:-claude-code}" \
-    timeout -k "$CHECKPOINT_KILL_AFTER_SECS" "$CHECKPOINT_TIMEOUT_SECS" "$ENGRAM_BIN" "${args[@]}" \
+    timeout -k "$CHECKPOINT_KILL_AFTER_SECS" "$CHECKPOINT_TIMEOUT_SECS" "${MYELUM_MEMORY_CMD[@]}" "${args[@]}" \
     2>/dev/null </dev/null)" || rc=$?
   if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
     LOG_REASON="timeout"

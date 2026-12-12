@@ -9,6 +9,10 @@
 //! - anything else -> unified `myelum` CLI router
 
 mod cli_args;
+mod commands {
+    pub mod init;
+}
+mod consent;
 mod context;
 mod context_build;
 mod context_diag;
@@ -29,16 +33,19 @@ mod guard_risk;
 mod guard_risk_explain;
 mod guard_risk_facts;
 mod guard_rules;
+mod guard_severity;
 mod hook;
 mod hook_match;
 mod hook_preflight;
 mod hook_state;
 mod map;
+mod map_diagnostics;
 mod map_html;
 mod map_imports;
 mod map_layout;
 mod map_lbvh;
 mod map_scan;
+mod map_scan_git;
 mod map_topo;
 mod map_webgl_js;
 mod preflight;

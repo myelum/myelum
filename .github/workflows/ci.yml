@@ -49,19 +49,38 @@ jobs:
         run: cargo clippy --locked -p myelum-cli --no-default-features --all-targets -- -D warnings
       - name: nextest workspace
         run: cargo nextest run --locked --workspace
-      - name: air-gapped build and zero-HTTP tree check
+      - name: air-gapped build, tests, and offline smoke check
         run: |
           set -euo pipefail
           cargo build --locked -p myelum-cli --no-default-features
           cargo test --locked -p myelum-cli --no-default-features
-          if cargo tree --locked -p myelum-cli --no-default-features | grep -E 'ureq|rustls|webpki|reqwest|hyper'; then
-            echo "ERROR: HTTP/TLS crate leaked into air-gapped myelum-cli build" >&2
-            exit 1
-          fi
+          ver=$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"])')
+          cp target/debug/myelum "$RUNNER_TEMP/myelum-offline"
+          chmod +x "$RUNNER_TEMP/myelum-offline"
+          python3 tools/ci/smoke_release_bin.py --bin "$RUNNER_TEMP/myelum-offline" --flavor offline --version "$ver"
+          rm -f "$RUNNER_TEMP/myelum-offline"
+      - name: offline dependency firewall check
+        run: |
+          python3 tools/ci/check_firewall.py \
+            --target x86_64-unknown-linux-gnu \
+            --target aarch64-unknown-linux-gnu \
+            --target x86_64-pc-windows-msvc
+      - name: unsafe boundary and Cargo manifest check
+        run: python3 tools/ci/check_unsafe_boundary.py
+      - name: CI verification script unit tests
+        run: python3 -m unittest discover -s tools/ci -p 'test_*.py' -v
+      - name: External replay harness unit tests
+        run: python3 -m unittest discover -s tools/external_eval -p 'test_*.py' -v
+      - name: build standard myelum-cli for adapter tests
+        run: cargo build --locked -p myelum-cli
       - name: cargo deny
         run: cargo deny --locked check
       - name: Claude Code ELR Python hook tests
         run: python3 -m unittest discover -s adapters/claude-code -p 'test_*.py' -v
+      - name: Antigravity guard Python hook tests
+        env:
+          MYELUM_BIN: ${{ github.workspace }}/target/debug/myelum
+        run: python3 -m unittest discover -s adapters/antigravity -p 'test_*.py' -v
 
   hygiene:
     uses: myelum/ci/.github/workflows/hygiene-gate.yml@5d853b59206784a172cc906b8ab86c4a7a4fab44

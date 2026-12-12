@@ -6,8 +6,25 @@ use std::borrow::Cow;
 
 use tree_sitter::Node;
 
-use crate::contract::limits;
+use crate::contract::{detect_secret, limits};
 use crate::source::paths::{FileSkipReason, SourceLanguage};
+
+/// Suffix appended when an oversized sanitized signature is truncated to `limits::SIGNATURE`.
+const TRUNCATION_SUFFIX: &str = "...";
+
+/// Whether a sanitized signature fit verbatim within `limits::SIGNATURE` or was elided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SignatureCompleteness {
+    Complete,
+    Elided,
+}
+
+/// Sanitized symbol signature bounded to `limits::SIGNATURE` UTF-8 bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SanitizedSignature {
+    pub(super) text: String,
+    pub(super) completeness: SignatureCompleteness,
+}
 
 pub(super) fn extract_signature_slice<'a>(
     node: Node<'_>,
@@ -66,15 +83,19 @@ fn trim_signature_tail(raw: &str) -> &str {
         .trim_end()
 }
 
-/// Strips comments, string literals, and `= <default>` literal defaults; returns `ParseError`
-/// when the sanitized signature exceeds `limits::SIGNATURE` instead of silently truncating.
+/// Strips comments, string literals, and `= <default>` literal defaults; deterministically
+/// truncates oversized sanitized signatures to `<= limits::SIGNATURE` on a UTF-8 char boundary
+/// while still screening the full sanitized text for secrets before truncation.
 pub(super) fn sanitize_signature(
     raw: &str,
     lang: SourceLanguage,
     strip_defaults: bool,
-) -> Result<String, FileSkipReason> {
+) -> Result<SanitizedSignature, FileSkipReason> {
     if is_fast_clean_signature(raw, lang, strip_defaults) {
-        return Ok(raw.to_owned());
+        return Ok(SanitizedSignature {
+            text: raw.to_owned(),
+            completeness: SignatureCompleteness::Complete,
+        });
     }
     sanitize_signature_slow(raw, lang, strip_defaults)
 }
@@ -120,7 +141,7 @@ fn sanitize_signature_slow(
     raw: &str,
     lang: SourceLanguage,
     strip_defaults: bool,
-) -> Result<String, FileSkipReason> {
+) -> Result<SanitizedSignature, FileSkipReason> {
     let mut out = String::with_capacity(raw.len().min(limits::SIGNATURE));
     let chars: Vec<char> = raw.chars().collect();
     let mut i = 0usize;
@@ -183,10 +204,45 @@ fn sanitize_signature_slow(
 
     let trimmed = out.trim();
     if trimmed.len() <= limits::SIGNATURE {
-        Ok(trimmed.to_owned())
+        Ok(SanitizedSignature {
+            text: trimmed.to_owned(),
+            completeness: SignatureCompleteness::Complete,
+        })
     } else {
-        Err(FileSkipReason::ParseError)
+        // Screen the complete sanitized signature before truncation so secrets cannot hide across
+        // or beyond the 512-byte boundary.
+        if detect_secret(trimmed).is_some() {
+            return Err(FileSkipReason::Secret);
+        }
+        Ok(SanitizedSignature {
+            text: truncate_signature_utf8(trimmed, limits::SIGNATURE),
+            completeness: SignatureCompleteness::Elided,
+        })
     }
+}
+
+/// Deterministically truncates `text` to at most `max_bytes` UTF-8 bytes on a char boundary,
+/// appending `TRUNCATION_SUFFIX` when space permits.
+fn truncate_signature_utf8(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    if max_bytes <= TRUNCATION_SUFFIX.len() {
+        let mut end = max_bytes;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        return text[..end].to_owned();
+    }
+    let mut end = max_bytes - TRUNCATION_SUFFIX.len();
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let prefix = text[..end].trim_end();
+    let mut out = String::with_capacity(prefix.len() + TRUNCATION_SUFFIX.len());
+    out.push_str(prefix);
+    out.push_str(TRUNCATION_SUFFIX);
+    out
 }
 
 fn skip_comment_at(chars: &[char], mut i: usize, lang: SourceLanguage) -> Option<usize> {
@@ -348,5 +404,25 @@ mod tests {
             SourceLanguage::Rust,
             true
         ));
+    }
+
+    #[test]
+    fn oversized_signature_truncates_on_utf8_boundary_and_screens_tail_secrets() {
+        let long_utf8 = format!("def f({}):", "caf\u{00e9}_arg, ".repeat(70));
+        let sanitized = sanitize_signature(&long_utf8, SourceLanguage::Python, true)
+            .expect("oversized clean signature must truncate instead of erroring");
+        assert_eq!(sanitized.completeness, SignatureCompleteness::Elided);
+        assert!(sanitized.text.len() <= limits::SIGNATURE);
+        assert!(sanitized.text.ends_with(TRUNCATION_SUFFIX));
+
+        // A secret positioned past byte 500 must still fail closed with FileSkipReason::Secret.
+        let secret_tail = format!(
+            "def f({}ghp_abcdefghijklmnopqrstuvwxyz0123456789):",
+            "arg_name_pad, ".repeat(40)
+        );
+        assert_eq!(
+            sanitize_signature(&secret_tail, SourceLanguage::Python, true),
+            Err(FileSkipReason::Secret)
+        );
     }
 }

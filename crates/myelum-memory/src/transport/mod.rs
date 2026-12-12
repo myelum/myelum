@@ -15,3 +15,4 @@ pub mod mcp;
 mod mcp_protocol;
 pub mod mcp_roots;
 pub mod mcp_schemas;
+mod mcp_uri;

@@ -15,10 +15,12 @@ use crate::egress::{
     validate_base_url_with_policy, validate_openai_compat_base_url,
 };
 pub use crate::egress::{
-    SentinelCheck, check_no_egress_sentinel, find_no_egress_sentinel, validate_base_url,
+    EgressPermit, MYELUM_NO_EGRESS_SENTINEL, NO_EGRESS_PATHS, ReflexMode, SentinelCheck,
+    check_no_egress_sentinel, find_no_egress_sentinel, validate_base_url,
 };
 use crate::secret::{
-    expand_tilde, expand_tilde_with_env, has_named_api_key, is_forbidden_secrets_path,
+    expand_tilde, expand_tilde_with_env, has_api_key_configured_for_permit,
+    is_forbidden_secrets_path,
 };
 
 /// Default configuration file location.
@@ -125,6 +127,8 @@ pub struct Config {
     pub explicit_decision_model: bool,
     #[serde(skip)]
     pub explicit_timeout_ms: bool,
+    #[serde(skip)]
+    pub egress_permit: EgressPermit,
 }
 
 impl Default for Config {
@@ -146,6 +150,7 @@ impl Default for Config {
             offline: false,
             explicit_decision_model: false,
             explicit_timeout_ms: false,
+            egress_permit: EgressPermit::Denied,
         }
     }
 }
@@ -376,12 +381,9 @@ pub(crate) fn effective_api_key_env_for_url(
     }
 }
 
-/// Return `true` when the effective API key for `cfg` is configured (never exposes the secret).
+/// Return `true` when `cfg` permits egress to its resolved endpoint and its API key is configured.
 pub fn has_api_key_configured(cfg: &Config) -> bool {
-    let Some(env_var) = effective_api_key_env_for_config(cfg) else {
-        return false;
-    };
-    has_named_api_key(&env_var, &cfg.secrets_file)
+    has_api_key_configured_for_permit(cfg, cfg.egress_permit).unwrap_or(false)
 }
 
 /// Return `true` when an environment flag value represents an enabled boolean (`1`, `true`, `yes`, `on`).

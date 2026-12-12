@@ -1,9 +1,9 @@
 /** Pi hooks for file-scoped Engram context and best-effort shutdown checkpoints. */
 import { spawn } from "node:child_process";
-import { realpathSync } from "node:fs";
+import { accessSync, constants, realpathSync } from "node:fs";
 import { lstat, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
@@ -14,6 +14,40 @@ const FILE_TOOLS = new Set(["read", "edit", "write"]);
 const SESSION_ID = /^[A-Za-z0-9_-]{1,128}$/;
 
 type HookOptions = { cwd: string; signal: AbortSignal; env?: NodeJS.ProcessEnv; input?: string };
+type MemoryCmd = { binary: string; prefix: string[] };
+
+function isUnifiedMyelumName(binPath: string): boolean {
+	const base = basename(binPath).toLowerCase().replace(/\.exe$/, "");
+	return base === "myelum" || base === "myelum-offline";
+}
+
+function findExecutableOnPath(name: string): string | null {
+	const raw = process.env.PATH ?? "";
+	for (const dir of raw.split(delimiter)) {
+		if (!dir) continue;
+		const cand = join(dir, name);
+		try {
+			accessSync(cand, constants.X_OK);
+			return cand;
+		} catch {
+			// continue searching PATH
+		}
+	}
+	return null;
+}
+
+/** Resolve `myelum` first (using `memory` subcommand), falling back to legacy `engram`. */
+export function resolveMemoryCmd(): MemoryCmd {
+	const myelumEnv = process.env.MYELUM_BIN?.trim();
+	if (myelumEnv) return { binary: myelumEnv, prefix: ["memory"] };
+	const engramEnv = process.env.ENGRAM_BIN?.trim();
+	if (engramEnv) {
+		return { binary: engramEnv, prefix: isUnifiedMyelumName(engramEnv) ? ["memory"] : [] };
+	}
+	const myelumOnPath = findExecutableOnPath("myelum");
+	if (myelumOnPath) return { binary: myelumOnPath, prefix: ["memory"] };
+	return { binary: "engram", prefix: [] };
+}
 
 // Change directory in the child so a stalled mount cannot block spawn in Pi.
 const RUN_IN_CWD = 'cd -- "$1" || exit; shift; exec -- "$@"';
@@ -89,9 +123,9 @@ function untilAbort<T>(pending: Promise<T>, signal: AbortSignal): Promise<T | nu
 }
 
 /** Resolve a subdirectory to the same registered root the match command would bind. */
-async function registeredRoot(binary: string, cwd: string, signal: AbortSignal): Promise<string | null> {
+async function registeredRoot(cmd: MemoryCmd, cwd: string, signal: AbortSignal): Promise<string | null> {
 	if (await lstat(join(cwd, ".git")).catch(() => null)) return cwd;
-	const stdout = await runHookCommand(binary, ["--read-only", "status"], { cwd, signal });
+	const stdout = await runHookCommand(cmd.binary, [...cmd.prefix, "--read-only", "status"], { cwd, signal });
 	if (!stdout) return null;
 	try {
 		const out = JSON.parse(stdout) as { ok?: boolean; data?: { rootId?: string; roots?: Record<string, unknown> } };
@@ -104,12 +138,12 @@ async function registeredRoot(binary: string, cwd: string, signal: AbortSignal):
 }
 
 /** Resolve Pi's @ and ~/ paths and confine the physical file to the ledger root. */
-async function matchTarget(binary: string, cwd: string, path: string, signal: AbortSignal) {
+async function matchTarget(cmd: MemoryCmd, cwd: string, path: string, signal: AbortSignal) {
 	const name = path.replace(/^@/, "");
 	if (!name || name.includes("\0")) return null;
 	const file = await realpath(name.startsWith("~/") ? join(homedir(), name.slice(2)) : resolve(cwd, name));
 	if (signal.aborted) return null;
-	const root = await registeredRoot(binary, await realpath(cwd), signal);
+	const root = await registeredRoot(cmd, await realpath(cwd), signal);
 	if (!root) return null;
 	const rel = relative(root, file);
 	return !rel || isAbsolute(rel) || rel === ".." || rel.startsWith(`..${sep}`) ? null : { root, rel };
@@ -127,7 +161,7 @@ export default function (pi: ExtensionAPI) {
 	process.env.ENGRAM_HARNESS = "pi";
 	const lib = join(dirname(realpathSync(fileURLToPath(import.meta.url))), "..", "lib");
 	const script = resolve(process.env.ENGRAM_MATCH_SCRIPT || join(lib, "engram-match.sh"));
-	const binary = process.env.ENGRAM_BIN || "engram";
+	const memoryCmd = resolveMemoryCmd();
 	let session: string | null = null;
 
 	pi.on("session_start", (_event, ctx) => {
@@ -149,7 +183,7 @@ export default function (pi: ExtensionAPI) {
 		const abort = ctx.signal;
 		const deadline = AbortSignal.timeout(MATCH_TIMEOUT_MS);
 		const signal = abort ? AbortSignal.any([abort, deadline]) : deadline;
-		const target = await untilAbort(matchTarget(binary, cwd, path, signal), signal);
+		const target = await untilAbort(matchTarget(memoryCmd, cwd, path, signal), signal);
 		const out = target ? await runHookCommand("bash", [script, target.root, id, target.rel],
 			{ cwd, signal }) : "";
 		const text = out?.trimEnd();
@@ -173,8 +207,11 @@ export default function (pi: ExtensionAPI) {
 			return;
 		}
 		const signal = AbortSignal.timeout(CHECKPOINT_TIMEOUT_MS);
-		const out = await runHookCommand(binary, ["handoff", "save", "--auto", "--session", id],
-			{ cwd, signal });
+		const out = await runHookCommand(
+			memoryCmd.binary,
+			[...memoryCmd.prefix, "handoff", "save", "--auto", "--session", id],
+			{ cwd, signal },
+		);
 		const reason = out === null ? (signal.aborted ? "timeout" : "error:checkpoint") : "";
 		await logHook(lib, cwd, "SessionEnd:lifecycle", 0, reason);
 	});

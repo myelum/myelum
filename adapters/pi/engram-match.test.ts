@@ -11,7 +11,7 @@ import matchExtension, { runHookCommand } from "./engram-match";
 const envKeys = [
 	"ENGRAM_AUTO_CHECKPOINT", "ENGRAM_BIN", "ENGRAM_CMDLOG", "ENGRAM_CONTEXT", "ENGRAM_DATA_DIR",
 	"ENGRAM_HANDOFF_START", "ENGRAM_HARNESS", "ENGRAM_MATCH", "ENGRAM_MATCH_SCRIPT", "ENGRAM_ROOT",
-	"ENGRAM_SESSION", "ENGRAM_STORY",
+	"ENGRAM_SESSION", "ENGRAM_STORY", "MYELUM_BIN", "PATH",
 ] as const;
 const env = new Map(envKeys.map((key) => [key, process.env[key]]));
 let cwd: string;
@@ -23,7 +23,9 @@ beforeEach(() => {
 	mkdirSync(join(cwd, "src"));
 	writeFileSync(join(cwd, "src", "a b.ts"), "");
 	writeFileSync(join(cwd, "a"), "");
-	for (const key of envKeys) delete process.env[key];
+	for (const key of envKeys) {
+		if (key !== "PATH") delete process.env[key];
+	}
 	process.env.ENGRAM_DATA_DIR = join(cwd, "data");
 	process.env.ENGRAM_BIN = join(cwd, "missing-engram");
 	process.env.ENGRAM_MATCH_SCRIPT = join(cwd, "missing-match.sh");
@@ -332,4 +334,30 @@ test("handoff-start opt-out leaves the boot packet intact", async () => {
 		{ message: { customType: "engram-context", content: expect.stringContaining("boot preview"), display: false } },
 	]);
 	expect(() => readFileSync(join(cwd, "handoff-calls"))).toThrow();
+});
+
+test("prefers myelum on PATH with memory subcommand when ENGRAM_BIN and MYELUM_BIN are unset", async () => {
+	delete process.env.ENGRAM_BIN;
+	delete process.env.MYELUM_BIN;
+	const onlyMyelum = join(cwd, "only-myelum");
+	mkdirSync(onlyMyelum);
+	writeFileSync(
+		join(onlyMyelum, "myelum"),
+		`#!/bin/bash\nset -euo pipefail\nprintf '%s\\n' "$*" >> "${join(cwd, "myelum-calls")}"\nif [[ "$*" == "memory --read-only status" ]]; then\n  printf '{"ok":true,"data":{"rootId":"p","roots":{"p":"%s"}}}\\n' "${cwd}"\nelse\n  printf '{"ok":true}\\n'\nfi\n`,
+		{ mode: 0o700 },
+	);
+	process.env.PATH = `${onlyMyelum}:${process.env.PATH ?? ""}`;
+	stubScript("ENGRAM_MATCH_SCRIPT", `printf '%s\\n' "$3"`);
+	const runner = fakePi([], join(cwd, "src"));
+	matchExtension(runner.pi);
+	await runner.emit("session_start");
+	expect(await runner.emit("tool_result", fileResult("read", "a b.ts"))).toEqual([
+		{ content: [...content, { type: "text", text: "src/a b.ts" }], structuredContent },
+	]);
+	await runner.emit("session_shutdown");
+	const calls = readFileSync(join(cwd, "myelum-calls"), "utf8").trim().split("\n");
+	expect(calls).toEqual([
+		"memory --read-only status",
+		`memory handoff save --auto --session ${session}`,
+	]);
 });

@@ -10,7 +10,9 @@ pub use myelum_core::redact::{
     scrub_home_paths_with_env,
 };
 
-use crate::config::Provider;
+use crate::config::{
+    Config, EgressPermit, Provider, effective_api_key_env_for_url, effective_base_url_for_config,
+};
 
 /// Allowed secret key names when reading an env file via `parse_env_file`.
 const ALLOWED_SECRET_KEYS: [&str; 3] = ["OPENROUTER_API_KEY", "GEMINI_API_KEY", "OPENAI_API_KEY"];
@@ -162,6 +164,35 @@ where
 /// Return `true` when `env_var` resolves to a non-empty key without exposing its value.
 pub fn has_named_api_key(env_var: &str, secrets_file: &str) -> bool {
     load_named_api_key(env_var, secrets_file).is_ok()
+}
+
+/// Inspect whether the effective API key for `cfg` is configured ONLY when `!cfg.offline`
+/// and `permit` authorizes the resolved endpoint. Returns `None` (without reading env vars
+/// or `secrets_file`) when denied, offline, or the endpoint is not authorized by `permit`.
+pub fn has_api_key_configured_for_permit(cfg: &Config, permit: EgressPermit) -> Option<bool> {
+    has_api_key_configured_with_env_and_permit(cfg, permit, |name| std::env::var(name).ok())
+}
+
+/// Injectable variant of `has_api_key_configured_for_permit` for zero-read proof testing.
+pub fn has_api_key_configured_with_env_and_permit<F>(
+    cfg: &Config,
+    permit: EgressPermit,
+    env_lookup: F,
+) -> Option<bool>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if cfg.offline || !permit.is_allowed() {
+        return None;
+    }
+    let url = effective_base_url_for_config(cfg);
+    if permit.allows_url(&url).is_err() {
+        return None;
+    }
+    let Some(env_var) = effective_api_key_env_for_url(cfg, cfg.default_text_provider, &url) else {
+        return Some(false);
+    };
+    Some(load_named_api_key_with_env(&env_var, &cfg.secrets_file, env_lookup).is_ok())
 }
 
 fn read_named_key_from_env_file(
@@ -319,5 +350,96 @@ mod tests {
         })
         .expect("WORK_AI_KEY from process env must work");
         assert_eq!(from_env.expose(), "from-process-env");
+    }
+
+    #[test]
+    fn has_api_key_configured_for_permit_performs_zero_reads_when_denied_or_unauthorized() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let env_file = tmp.path().join("ai-keys.env");
+        fs::write(
+            &env_file,
+            "OPENROUTER_API_KEY=sk-or-secret\nOPENAI_API_KEY=sk-oa-secret\n",
+        )
+        .expect("write keys");
+        let secrets_file = env_file.to_string_lossy().into_owned();
+
+        let remote_cfg = Config {
+            default_text_provider: Provider::OpenAiCompatible,
+            base_url: Some("https://api.openai.com/v1".to_owned()),
+            secrets_file: secrets_file.clone(),
+            ..Config::default()
+        };
+        let env_reads = AtomicUsize::new(0);
+        let counting_env = |name: &str| {
+            env_reads.fetch_add(1, Ordering::SeqCst);
+            (name == "OPENAI_API_KEY").then(|| "sk-env-secret".to_owned())
+        };
+
+        // 1. Denied permit -> None, 0 env reads.
+        assert_eq!(
+            has_api_key_configured_with_env_and_permit(
+                &remote_cfg,
+                EgressPermit::Denied,
+                counting_env
+            ),
+            None
+        );
+        assert_eq!(env_reads.load(Ordering::SeqCst), 0);
+
+        // 2. Loopback permit with remote endpoint -> None, 0 env reads.
+        assert_eq!(
+            has_api_key_configured_with_env_and_permit(
+                &remote_cfg,
+                EgressPermit::Loopback,
+                counting_env
+            ),
+            None
+        );
+        assert_eq!(env_reads.load(Ordering::SeqCst), 0);
+
+        // 3. Offline config even with Remote permit -> None, 0 env reads.
+        let offline_cfg = Config {
+            offline: true,
+            ..remote_cfg.clone()
+        };
+        assert_eq!(
+            has_api_key_configured_with_env_and_permit(
+                &offline_cfg,
+                EgressPermit::Remote,
+                counting_env
+            ),
+            None
+        );
+        assert_eq!(env_reads.load(Ordering::SeqCst), 0);
+
+        // 4. Permitted Remote endpoint -> Some(true).
+        assert_eq!(
+            has_api_key_configured_with_env_and_permit(
+                &remote_cfg,
+                EgressPermit::Remote,
+                counting_env
+            ),
+            Some(true)
+        );
+        assert!(env_reads.load(Ordering::SeqCst) > 0);
+
+        // 5. Loopback permit with literal 127.0.0.1 + explicit api_key_env -> Some(true).
+        let local_cfg = Config {
+            default_text_provider: Provider::OpenAiCompatible,
+            base_url: Some("http://127.0.0.1:11434/v1".to_owned()),
+            api_key_env: Some("OPENAI_API_KEY".to_owned()),
+            secrets_file,
+            ..Config::default()
+        };
+        assert_eq!(
+            has_api_key_configured_with_env_and_permit(
+                &local_cfg,
+                EgressPermit::Loopback,
+                counting_env
+            ),
+            Some(true)
+        );
     }
 }

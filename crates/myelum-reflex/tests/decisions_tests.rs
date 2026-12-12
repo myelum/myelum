@@ -16,8 +16,8 @@ use engram_reflex::secret::{expand_tilde_with_env, load_api_key_with_env, parse_
 use engram_reflex::{
     Client, Config, DECIDE_ALLOW_CUSTOM_BASE_URL_ENV, DECIDE_BASE_URL_ENV,
     DECIDE_CUSTOM_API_KEY_ENV, DECIDE_OFFLINE_ENV, DEFAULT_RERANK_FALLBACK_MODEL,
-    DEFAULT_RERANK_MODEL, DecisionRequest, ENGRAM_RERANK_OFFLINE_ENV, Provider, Question,
-    RerankResult, SecretString, SentinelCheck, WorkflowOptions, check_no_egress_sentinel,
+    DEFAULT_RERANK_MODEL, DecisionRequest, ENGRAM_RERANK_OFFLINE_ENV, EgressPermit, Provider,
+    Question, RerankResult, SecretString, SentinelCheck, WorkflowOptions, check_no_egress_sentinel,
     find_no_egress_sentinel, rerank_engram, validate_base_url, validate_base_url_with_policy,
 };
 
@@ -340,6 +340,7 @@ fn openrouter_schema_criteria_normalization_and_noul_confidence_synthesis() {
 
     let client = Client::new(Config::default())
         .expect("client")
+        .with_egress_permit(EgressPermit::Loopback)
         .with_endpoints(server.url("/openrouter"), server.url("/gemini"))
         .with_api_key(
             Provider::OpenRouter,
@@ -420,6 +421,7 @@ fn gemini_direct_routing_usage_and_block_reason() {
 
     let client = Client::new(Config::default())
         .expect("client")
+        .with_egress_permit(EgressPermit::Loopback)
         .with_endpoints(server.url("/openrouter"), server.url("/gemini"))
         .with_api_key(Provider::Gemini, SecretString::new("gm-test-key-123456"));
 
@@ -477,6 +479,7 @@ fn secret_redaction_in_http_error_responses() {
 
     let client = Client::new(Config::default())
         .expect("client")
+        .with_egress_permit(EgressPermit::Loopback)
         .with_endpoints(server.url("/openrouter"), server.url("/gemini"))
         .with_api_key(Provider::OpenRouter, SecretString::new(secret));
 
@@ -527,6 +530,7 @@ fn rerank_engram_preserves_pinned_ranks_in_single_batch_and_filters() {
 
     let client = Client::new(Config::default())
         .expect("client")
+        .with_egress_permit(EgressPermit::Loopback)
         .with_endpoints(server.url("/openrouter"), server.url("/gemini"))
         .with_api_key(
             Provider::OpenRouter,
@@ -583,6 +587,7 @@ fn rerank_engram_fails_open_on_real_http_timeout() {
     };
     let client = Client::new(cfg)
         .expect("client")
+        .with_egress_permit(EgressPermit::Loopback)
         .with_endpoints(server.url("/openrouter"), server.url("/gemini"))
         .with_api_key(
             Provider::OpenRouter,
@@ -715,6 +720,7 @@ fn rerank_incomplete_answer_fails_open_and_empty_candidates_skips_http() {
 
     let client = Client::new(Config::default())
         .expect("client")
+        .with_egress_permit(EgressPermit::Loopback)
         .with_endpoints(server.url("/openrouter"), server.url("/gemini"))
         .with_api_key(
             Provider::OpenRouter,
@@ -861,6 +867,7 @@ fn rerank_engram_protects_safety_tags_and_invariants_under_heavy_noise() {
 
     let client = Client::new(Config::default())
         .expect("client")
+        .with_egress_permit(EgressPermit::Loopback)
         .with_endpoints(server.url("/openrouter"), server.url("/gemini"))
         .with_api_key(
             Provider::OpenRouter,
@@ -1562,6 +1569,7 @@ fn rerank_429_and_505_failover_chains_report_fallback_used_true() {
         });
         let client = Client::new(Config::default())
             .expect("client")
+            .with_egress_permit(EgressPermit::Loopback)
             .with_endpoints(server.url("/api/alpha/decisions"), server.url("/gemini"))
             .with_api_key(
                 Provider::OpenRouter,
@@ -1593,6 +1601,7 @@ fn shared_wall_clock_deadline_skips_failover_when_budget_exhausted() {
     });
     let client = Client::new(Config::default())
         .expect("client")
+        .with_egress_permit(EgressPermit::Loopback)
         .with_endpoints(server.url("/api/alpha/decisions"), server.url("/gemini"))
         .with_api_key(
             Provider::OpenRouter,
@@ -1682,16 +1691,25 @@ fn library_client_enforces_env_and_sentinel_even_after_with_offline_false() {
 
     let client = Client::new(Config::default())
         .expect("client")
+        .with_egress_permit(EgressPermit::Remote)
         .with_offline(false);
 
     let env_reason = client.effective_offline_reason_with(
         |name| (name == DECIDE_OFFLINE_ENV).then(|| "1".to_owned()),
         Some(root.path()),
     );
-    assert!(env_reason.is_some());
+    assert!(
+        env_reason
+            .as_deref()
+            .is_some_and(|r| r.contains(DECIDE_OFFLINE_ENV))
+    );
 
     let cwd_reason = client.effective_offline_reason_with(|_| None, Some(&protected));
-    assert!(cwd_reason.is_some());
+    assert!(
+        cwd_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("no-egress"))
+    );
 }
 
 #[test]
@@ -1720,6 +1738,7 @@ fn http_redirects_disabled_for_openrouter_and_gemini() {
 
     let client = Client::new(Config::default())
         .expect("client")
+        .with_egress_permit(EgressPermit::Loopback)
         .with_endpoints(
             format!("http://{addr}/api/alpha/decisions"),
             format!("http://{addr}/gemini"),

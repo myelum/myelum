@@ -11,7 +11,6 @@ readonly STATUS_TIMEOUT_SECS=3
 readonly KILL_AFTER_SECS=0.5
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-engram_bin="${ENGRAM_BIN:-engram}"
 export ENGRAM_HARNESS=claude-code
 session=""
 subagent=""
@@ -41,7 +40,7 @@ find_registered_root() {
     registered_root="$1"
     return 0
   fi
-  env="$(timeout -k "$KILL_AFTER_SECS" "$STATUS_TIMEOUT_SECS" "$engram_bin" --root "$1" \
+  env="$(timeout -k "$KILL_AFTER_SECS" "$STATUS_TIMEOUT_SECS" "${MYELUM_MEMORY_CMD[@]}" --root "$1" \
     --read-only status 2>/dev/null </dev/null)" || true
   registered_root="$(jq -r 'select(.ok == true) | .data.roots[.data.rootId] // "" | strings' \
     <<<"$env" 2>/dev/null)" || registered_root=""
@@ -65,7 +64,8 @@ main() {
   source "$script_dir/../lib/engram-match.sh" 2>/dev/null || { printf '{}\n' && exit 0; }
   [[ "${ENGRAM_MATCH:-}" != "off" ]] || emit_empty off
   command -v jq >/dev/null 2>&1 || emit_empty no_jq
-  { command -v timeout && command -v "$engram_bin"; } >/dev/null 2>&1 || emit_empty no_binary
+  { command -v timeout >/dev/null 2>&1 && declare -F myelum_resolve_memory_cmd >/dev/null 2>&1 \
+    && myelum_resolve_memory_cmd; } || emit_empty no_binary
 
   # One field per line; a value holding a control character is treated as absent.
   fields="$(head -c "$MAX_STDIN_BYTES" | jq -r '

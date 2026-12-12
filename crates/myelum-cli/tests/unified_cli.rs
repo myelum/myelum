@@ -707,7 +707,12 @@ fn preflight_propagates_invalid_reflex_config_fail_closed() {
     let out = run_myelum(
         &repo,
         &data_dir,
-        &["preflight", "--brief", "verify fail-closed reflex config"],
+        &[
+            "--reflex=local",
+            "preflight",
+            "--brief",
+            "verify fail-closed reflex config",
+        ],
     );
     assert!(out.status.success());
     let payload = parse_stdout_json(&out);
@@ -894,16 +899,73 @@ timeout_ms = 4500
         show_json["effective"]["reflex"]["api_key_env"],
         "MYELUM_TEST_WORK_KEY"
     );
-    assert_eq!(show_json["effective"]["reflex"]["api_key_present"], true);
+    // Without explicit consent for the remote endpoint, diagnostics MUST NOT inspect ambient credentials.
+    assert_eq!(
+        show_json["effective"]["reflex"]["api_key_present"],
+        Value::Null
+    );
+    assert_eq!(
+        show_json["effective"]["reflex"]["api_key_status"],
+        "uninspected_egress_denied"
+    );
 
     let show_human = run_with_secret(&["config", "show", "--human"]);
     assert!(show_human.status.success());
+    assert!(
+        String::from_utf8_lossy(&show_human.stdout).contains("api_key_present=uninspected"),
+        "human output should report uninspected under denied consent"
+    );
 
     let doc_json_out = run_with_secret(&["doctor", "--explain-egress", "--json"]);
     assert!(doc_json_out.status.success());
     let doc_json = parse_stdout_json(&doc_json_out);
     assert_eq!(doc_json["reflex"]["api_key_env"], "MYELUM_TEST_WORK_KEY");
-    assert_eq!(doc_json["reflex"]["api_key_present"], true);
+    assert_eq!(doc_json["reflex"]["api_key_present"], Value::Null);
+    assert_eq!(
+        doc_json["reflex"]["api_key_status"],
+        "uninspected_egress_denied"
+    );
+    assert_eq!(doc_json["egress_explain"]["api_key_present"], Value::Null);
+    assert_eq!(
+        doc_json["egress_explain"]["api_key_status"],
+        "uninspected_egress_denied"
+    );
+
+    // Local-only permit still does NOT authorize inspecting credentials for a remote gateway URL.
+    let doc_local_out = run_with_secret(&["--reflex=local", "doctor", "--json"]);
+    assert!(doc_local_out.status.success());
+    let doc_local_json = parse_stdout_json(&doc_local_out);
+    assert_eq!(doc_local_json["reflex"]["api_key_present"], Value::Null);
+    assert_eq!(
+        doc_local_json["reflex"]["api_key_status"],
+        "uninspected_egress_denied"
+    );
+
+    // Explicit `--reflex=remote` authorizes inspection on standard builds (never leaking the value).
+    let show_remote = run_with_secret(&["--reflex=remote", "config", "show"]);
+    assert!(show_remote.status.success());
+    let show_remote_json = parse_stdout_json(&show_remote);
+    let doc_remote = run_with_secret(&["--reflex=remote", "doctor", "--explain-egress", "--json"]);
+    assert!(doc_remote.status.success());
+    let doc_remote_json = parse_stdout_json(&doc_remote);
+    if cfg!(feature = "reflex") {
+        assert_eq!(
+            show_remote_json["effective"]["reflex"]["api_key_present"],
+            true
+        );
+        assert_eq!(
+            show_remote_json["effective"]["reflex"]["api_key_status"],
+            "present"
+        );
+        assert_eq!(doc_remote_json["reflex"]["api_key_present"], true);
+        assert_eq!(doc_remote_json["reflex"]["api_key_status"], "present");
+    } else {
+        assert_eq!(
+            show_remote_json["effective"]["reflex"]["api_key_present"],
+            Value::Null
+        );
+        assert_eq!(doc_remote_json["reflex"]["api_key_present"], Value::Null);
+    }
     assert_eq!(
         doc_json["egress_explain"]["resolved_provider"],
         "openai-compatible"
@@ -955,7 +1017,10 @@ timeout_ms = 4500
         &trust_status,
         &show,
         &show_human,
+        &show_remote,
         &doc_json_out,
+        &doc_local_out,
+        &doc_remote,
         &doc_human,
         &offline_pf,
     ] {
@@ -1197,6 +1262,25 @@ timeout_ms = 4000
     assert!(
         run_cli(&["trust"]).status.success(),
         "myelum trust must succeed"
+    );
+
+    // 0. Without explicit consent, `myelum preflight` makes 0 dials even with ambient key present!
+    let unconsented = run_cli(&[
+        "preflight",
+        "--brief",
+        "update alpha function",
+        "--path",
+        "src/lib.rs",
+    ]);
+    assert!(unconsented.status.success());
+    let unconsented_json = parse_stdout_json(&unconsented);
+    assert_eq!(unconsented_json["sockets_dialed"], 0);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    // Explicitly save local loopback consent (stored separately from config.toml/myelum.toml).
+    assert!(
+        run_cli(&["consent", "set", "local"]).status.success(),
+        "myelum consent set local must succeed"
     );
 
     // 1. `myelum preflight` uses [reflex] from myelum.toml to rerank hot memories!

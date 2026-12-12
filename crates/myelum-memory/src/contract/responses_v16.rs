@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::contract::requests::{HandoffCheck, TrackedFileRef};
+use crate::contract::responses_v21::{CallerCoverage, TargetFreshness};
 use crate::contract::types::MemoryKind;
 use crate::contract::types_v16::HandoffTier;
 
@@ -200,6 +201,10 @@ pub struct ImpactItem {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_status: Option<ImpactCacheStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_freshness: Option<TargetFreshness>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caller_coverage: Option<CallerCoverage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub symbols: Option<Vec<ImpactSymbol>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub callers: Option<Vec<ImpactCaller>>,
@@ -235,6 +240,8 @@ impl ImpactItem {
             unsafe_name,
             line_budget: None,
             cache_status: None,
+            target_freshness: None,
+            caller_coverage: None,
             symbols: None,
             callers: None,
             co_changed: None,

@@ -55,16 +55,28 @@ def _is_executable_file(path: pathlib.Path) -> bool:
     return path.is_file() and os.access(path, os.X_OK)
 
 
+def _is_unified_myelum_bin(path: str) -> bool:
+    base = os.path.basename(path).lower()
+    if base.endswith(".exe"):
+        base = base[:-4]
+    return base in ("myelum", "myelum-offline")
+
+
+def _resolve_override(env_var: str) -> str | None:
+    override = os.environ.get(env_var, "").strip()
+    if not override:
+        return None
+    resolved = shutil.which(override)
+    if resolved:
+        return resolved
+    candidate = pathlib.Path(override).expanduser()
+    return str(candidate) if _is_executable_file(candidate) else None
+
+
 def find_bin(name: str, env_var: str | None = None) -> str | None:
     """Locate a binary via optional env override, PATH, ~/.local/bin, or ~/.cargo/bin."""
-    if env_var:
-        override = os.environ.get(env_var, "").strip()
-        if override:
-            resolved = shutil.which(override)
-            if resolved:
-                return resolved
-            candidate = pathlib.Path(override).expanduser()
-            return str(candidate) if _is_executable_file(candidate) else None
+    if env_var and os.environ.get(env_var, "").strip():
+        return _resolve_override(env_var)
 
     found = shutil.which(name)
     if found:
@@ -79,15 +91,25 @@ def find_bin(name: str, env_var: str | None = None) -> str | None:
 
 
 def find_engram_bin() -> str | None:
-    return find_bin("engram", env_var="ENGRAM_BIN")
+    """Locate `myelum` first (falling back to legacy `engram`), honoring MYELUM_BIN/ENGRAM_BIN."""
+    if os.environ.get("MYELUM_BIN", "").strip():
+        return _resolve_override("MYELUM_BIN")
+    if os.environ.get("ENGRAM_BIN", "").strip():
+        return _resolve_override("ENGRAM_BIN")
+    return find_bin("myelum") or find_bin("engram")
 
 
 def find_decide_bin() -> str | None:
-    return find_bin("decide", env_var="DECIDE_BIN")
+    """Locate `myelum` first (falling back to legacy `decide`), honoring DECIDE_BIN/MYELUM_BIN."""
+    if os.environ.get("DECIDE_BIN", "").strip():
+        return _resolve_override("DECIDE_BIN")
+    if os.environ.get("MYELUM_BIN", "").strip():
+        return _resolve_override("MYELUM_BIN")
+    return find_bin("myelum") or find_bin("decide")
 
 
 def has_no_egress_sentinel(cwd: str) -> bool:
-    """Return True if cwd or any ancestor up to the enclosing git root has `.engram/no-egress`."""
+    """Return True if cwd or any ancestor up to the enclosing git root has `.myelum/no-egress` or `.engram/no-egress`."""
     try:
         current = pathlib.Path(cwd).expanduser().resolve()
     except OSError:
@@ -95,7 +117,7 @@ def has_no_egress_sentinel(cwd: str) -> bool:
     if not current.is_dir():
         return False
     for directory in (current, *current.parents):
-        if (directory / ".engram" / "no-egress").exists():
+        if (directory / ".myelum" / "no-egress").exists() or (directory / ".engram" / "no-egress").exists():
             return True
         if (directory / ".git").exists():
             break
@@ -248,6 +270,12 @@ def _parse_validated_rerank(
     has_stats_error = (isinstance(stats_error, str) and bool(stats_error.strip())) or (
         stats_error is not None and not isinstance(stats_error, str)
     )
+    if (
+        stats.get("offline") is True
+        and isinstance(stats_error, str)
+        and stats_error.strip().startswith(("egress denied", "offline mode"))
+    ):
+        return None, None, None
     if stats.get("fallback_used") is True or has_stats_error:
         detail = _summarize_diagnostic(str(stats_error or "fallback_used=true"))
         return None, None, f"WARNING: decide rerank-engram used fallback ({detail}){FALLBACK_SUFFIX}"
@@ -298,6 +326,9 @@ def maybe_rerank_boot(
     if (
         os.environ.get("ENGRAM_RERANK_DISABLE") == "1"
         or os.environ.get("DECIDE_OFFLINE") == "1"
+        or os.environ.get("MYELUM_OFFLINE") == "1"
+        or os.environ.get("ENGRAM_RERANK_OFFLINE") == "1"
+        or os.environ.get("MYELUM_NO_REFLEX") == "1"
         or (cwd is not None and has_no_egress_sentinel(cwd))
     ):
         return raw_boot, meta
@@ -307,15 +338,29 @@ def maybe_rerank_boot(
         return raw_boot, meta
 
     default_k = TINY_DIFF_TOP_K if tiny_diff else DEFAULT_RERANK_TOP_K
+    prefix = [decide_bin, "decide"] if _is_unified_myelum_bin(decide_bin) else [decide_bin]
     cmd = [
-        decide_bin, "rerank-engram", "--boot-json", "-", "--task", task_hint,
+        *prefix, "rerank-engram", "--require-stored-consent", "--boot-json", "-", "--task", task_hint,
         "--top-k", str(_parse_env_int("ENGRAM_RERANK_TOP_K", default_k, minimum=1)),
         "--min-score", str(_parse_env_int("ENGRAM_RERANK_MIN_SCORE", 1, minimum=0)),
         "--timeout-ms", str(_parse_env_int("ENGRAM_RERANK_TIMEOUT_MS", RERANK_TIMEOUT_MS, minimum=100)),
         "--compact",
     ]
+    run_env = dict(os.environ)
+    run_env["MYELUM_HOOK_CONTEXT"] = "1"
+    run_kwargs: dict[str, Any] = {
+        "input": raw_boot,
+        "capture_output": True,
+        "text": True,
+        "timeout": 4.5,
+        "check": False,
+        "env": run_env,
+    }
+    if cwd is not None:
+        run_kwargs["cwd"] = cwd
+        run_env["PWD"] = cwd
     try:
-        proc = subprocess.run(cmd, input=raw_boot, capture_output=True, text=True, timeout=4.5, check=False)
+        proc = subprocess.run(cmd, **run_kwargs)
     except (OSError, subprocess.SubprocessError) as exc:
         detail = _summarize_diagnostic(str(exc))
         return _record_warning(raw_boot, meta, f"WARNING: decide rerank-engram failed ({detail}){FALLBACK_SUFFIX}")
@@ -329,8 +374,10 @@ def maybe_rerank_boot(
         _emit_rerank_warning(_summarize_diagnostic(proc.stderr))
 
     packet, parsed_stats, warning = _parse_validated_rerank(proc.stdout, hot_total)
-    if warning or packet is None or parsed_stats is None:
-        return _record_warning(raw_boot, meta, warning or f"WARNING: decide rerank-engram invalid{FALLBACK_SUFFIX}")
+    if warning:
+        return _record_warning(raw_boot, meta, warning)
+    if packet is None or parsed_stats is None:
+        return raw_boot, meta
 
     meta.update({"reranked": True, **parsed_stats})
     return json.dumps(packet, separators=(",", ":")), meta
@@ -489,7 +536,8 @@ def export_claude_session_env(payload: dict[str, Any]) -> None:
 
 
 def _run_engram_boot(engram_bin: str, root: str, budget: str) -> tuple[int, str]:
-    cmd = [engram_bin, "--root", root, "--read-only", "boot", "--max-tokens", budget]
+    prefix = [engram_bin, "memory"] if _is_unified_myelum_bin(engram_bin) else [engram_bin]
+    cmd = [*prefix, "--root", root, "--read-only", "boot", "--max-tokens", budget]
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False)
     except (OSError, subprocess.SubprocessError):
@@ -500,9 +548,10 @@ def _run_engram_boot(engram_bin: str, root: str, budget: str) -> tuple[int, str]
 def _try_auto_init(engram_bin: str, root: str) -> bool:
     if os.environ.get("ENGRAM_AUTO_INIT") != "on":
         return False
+    prefix = [engram_bin, "memory"] if _is_unified_myelum_bin(engram_bin) else [engram_bin]
     try:
         proc = subprocess.run(
-            [engram_bin, "init", "--auto", "--root", root],
+            [*prefix, "init", "--auto", "--root", root],
             capture_output=True, text=True, timeout=5, check=False,
         )
         if proc.returncode != 0:

@@ -2,7 +2,11 @@
 //! full `--all` sweep, safe non-racy stat + Git OID fast-skip, batched SQLite publication, and
 //! reuse of live enumeration for deleted-path pruning (`ARCHITECTURE.md:150, 159`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+
+use myelum_core::language::{
+    PathLanguage, SUPPORTED_LANGUAGE_IDS, classify_path, format_unsupported_counts,
+};
 
 use crate::contract::{
     DomainError, EffectiveBudget, ErrorCode, IndexArgs, IndexData, SkippedCounts,
@@ -15,7 +19,8 @@ use crate::source::git::compute_worktree_baseline;
 pub use crate::source::index_batch::can_stat_skip_bulk_file;
 use crate::source::index_batch::{apply_prepared_items, prepare_batch};
 use crate::source::paths::{
-    FileSkipReason, IgnoreDecision, RepoIgnoreCache, RootHandle, stat_confined_regular_file,
+    FileSkipReason, IgnoreDecision, RepoIgnoreCache, RootHandle, is_excluded_relative_path,
+    is_ignored_by_repo_policy, stat_confined_regular_file,
 };
 use crate::source::{INDEX_PAGE_SIZE, SourceEngine};
 use crate::store::cache::WorktreeCache;
@@ -69,37 +74,59 @@ impl SourceEngine {
             index_oid: None,
             now_secs,
         };
-        let outcome = match refresh_single_file(&self.root, &self.git, &mut cache, target, skipped)
-        {
-            Ok(v) => v,
-            Err(e) if e.code == ErrorCode::Corrupt => {
-                drop(cache);
-                let mut rebuilt = self.rebuild_corrupt_writable_cache()?;
-                refresh_single_file(
-                    &self.root,
-                    &self.git,
-                    &mut rebuilt,
-                    RefreshTarget {
-                        rel_path,
-                        index_oid: None,
-                        now_secs,
-                    },
-                    skipped,
-                )?
-            }
-            Err(e) => return Err(e),
-        };
+        let (outcome, indexed_files) =
+            match refresh_single_file(&self.root, &self.git, &mut cache, target, skipped) {
+                Ok(v) => (v, cache.indexed_file_count()?),
+                Err(e) if e.code == ErrorCode::Corrupt => {
+                    drop(cache);
+                    let mut rebuilt = self.rebuild_corrupt_writable_cache()?;
+                    let v = refresh_single_file(
+                        &self.root,
+                        &self.git,
+                        &mut rebuilt,
+                        RefreshTarget {
+                            rel_path,
+                            index_oid: None,
+                            now_secs,
+                        },
+                        skipped,
+                    )?;
+                    (v, rebuilt.indexed_file_count()?)
+                }
+                Err(e) => return Err(e),
+            };
         let indexed = u32::from(matches!(outcome, RefreshOutcome::Published(_)));
+        let unsupported_languages = self.detect_single_unsupported_language(rel_path);
+        let diagnostic = build_index_diagnostic(1, indexed_files, &unsupported_languages);
         encode_fixed_envelope(
             &IndexData {
                 checked: 1,
                 indexed,
+                indexed_files,
                 skipped: skipped.clone(),
                 next_cursor: None,
+                unsupported_languages,
+                diagnostic,
             },
             false,
             budget,
         )
+    }
+
+    fn detect_single_unsupported_language(&self, rel_path: &str) -> BTreeMap<String, u32> {
+        let mut unsupported = BTreeMap::new();
+        if let PathLanguage::Unsupported(lang) = classify_path(rel_path)
+            && !is_excluded_relative_path(rel_path)
+            && !is_ignored_by_repo_policy(
+                self.root.path(),
+                self.git.common_dir.as_deref(),
+                rel_path,
+            )
+            && stat_confined_regular_file(&self.root, rel_path).is_ok()
+        {
+            unsupported.insert(lang.to_owned(), 1);
+        }
+        unsupported
     }
 
     fn index_all_sweep(
@@ -142,12 +169,18 @@ impl SourceEngine {
         } else {
             let _ = cache.clear_full_index_completed()?;
         }
+        let indexed_files = cache.indexed_file_count()?;
+        let unsupported_languages = enumerated.unsupported_languages;
+        let diagnostic = build_index_diagnostic(checked, indexed_files, &unsupported_languages);
         encode_fixed_envelope(
             &IndexData {
                 checked,
                 indexed,
+                indexed_files,
                 skipped,
                 next_cursor: None,
+                unsupported_languages,
+                diagnostic,
             },
             false,
             budget,
@@ -190,6 +223,9 @@ impl SourceEngine {
             )?;
         }
 
+        let indexed_files = cache.indexed_file_count()?;
+        let unsupported_languages = enumerated.unsupported_languages;
+        let diagnostic = build_index_diagnostic(checked, indexed_files, &unsupported_languages);
         let next_cursor = has_more
             .then(|| build_index_cursor(meta.incarnation, &last_path))
             .transpose()?;
@@ -197,8 +233,11 @@ impl SourceEngine {
             &IndexData {
                 checked,
                 indexed,
+                indexed_files,
                 skipped,
                 next_cursor,
+                unsupported_languages,
+                diagnostic,
             },
             has_more,
             budget,
@@ -326,13 +365,42 @@ fn preflight_worst_case_index_budget(
         &IndexData {
             checked: worst_count,
             indexed: worst_count,
+            indexed_files: u64::from(worst_count),
             skipped: worst_skips,
             next_cursor: paged.then(|| "X".repeat(384)),
+            unsupported_languages: BTreeMap::new(),
+            diagnostic: None,
         },
         paged,
         budget,
     )?;
     Ok(())
+}
+
+fn build_index_diagnostic(
+    checked: u32,
+    indexed_files: u64,
+    unsupported_languages: &BTreeMap<String, u32>,
+) -> Option<String> {
+    if checked == 0 && indexed_files == 0 {
+        let supported = SUPPORTED_LANGUAGE_IDS.join(", ");
+        if unsupported_languages.is_empty() {
+            return Some(format!(
+                "0 supported source files found (no indexable source files detected). Supported: {supported}"
+            ));
+        }
+        return Some(format!(
+            "0 supported source files found; detected unsupported languages: {}. Supported: {supported}",
+            format_unsupported_counts(unsupported_languages)
+        ));
+    }
+    if !unsupported_languages.is_empty() {
+        return Some(format!(
+            "skipped unsupported languages: {}",
+            format_unsupported_counts(unsupported_languages)
+        ));
+    }
+    None
 }
 
 #[cfg(test)]

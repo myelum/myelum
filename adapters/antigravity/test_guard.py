@@ -23,7 +23,25 @@ from unittest import mock
 
 PLUGIN_DIR = pathlib.Path(__file__).resolve().parent
 GUARD_PATH = PLUGIN_DIR / "hooks" / "guard.py"
-REAL_MYELUM = shutil.which("myelum") or str(pathlib.Path.home() / ".local" / "bin" / "myelum")
+
+
+def _find_test_myelum() -> str:
+    if env_bin := os.environ.get("MYELUM_BIN", "").strip():
+        return str(pathlib.Path(env_bin).expanduser().resolve())
+    repo_root = PLUGIN_DIR.parent.parent
+    for target_dir in (
+        os.environ.get("CARGO_TARGET_DIR", "").strip(),
+        str(repo_root / "target"),
+    ):
+        if target_dir:
+            for profile in ("debug", "release"):
+                cand = pathlib.Path(target_dir) / profile / "myelum"
+                if cand.is_file() and os.access(cand, os.X_OK):
+                    return str(cand)
+    return shutil.which("myelum") or str(pathlib.Path.home() / ".local" / "bin" / "myelum")
+
+
+REAL_MYELUM = _find_test_myelum()
 
 # Build trigger fixtures dynamically so this test file stays clean under `guard antibodies --root`.
 SECRET_TOKEN = "ghp_" + ("a1b2c3d4" * 4)
@@ -88,13 +106,13 @@ class GuardHookTest(unittest.TestCase):
                     p.chmod(0o600)
         self._tmp.cleanup()
 
-    def _run_guard(
+    def _run_guard_proc(
         self,
         subcmd: str,
         payload: dict[str, Any] | str,
         *,
         env_extra: dict[str, str | None] | None = None,
-    ) -> dict[str, Any]:
+    ) -> tuple[dict[str, Any], str]:
         env = {k: v for k, v in os.environ.items() if not k.startswith(("MYELUM_GUARD", "ENGRAM_GUARD"))}
         env["MYELUM_BIN"] = REAL_MYELUM
         env["PLUGIN_DATA"] = str(self.plugin_data)
@@ -114,16 +132,27 @@ class GuardHookTest(unittest.TestCase):
             timeout=10,
             check=False,
         )
-        self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr.decode('utf-8', 'replace')}")
+        stderr_text = proc.stderr.decode("utf-8", "replace")
+        self.assertEqual(proc.returncode, 0, msg=f"stderr={stderr_text}")
         out_text = proc.stdout.decode("utf-8").strip()
         if subcmd == "pre-tool":
             # Antigravity treats `{}` (missing decision) as deny; pass-through must emit empty stdout.
             self.assertNotEqual(out_text, "{}", msg="pre-tool must emit empty stdout on pass-through, not {}")
             if not out_text:
                 self.assertEqual(proc.stdout, b"")
-                return {}
+                return {}, stderr_text
         data = json.loads(out_text)
         self.assertIsInstance(data, dict)
+        return data, stderr_text
+
+    def _run_guard(
+        self,
+        subcmd: str,
+        payload: dict[str, Any] | str,
+        *,
+        env_extra: dict[str, str | None] | None = None,
+    ) -> dict[str, Any]:
+        data, _ = self._run_guard_proc(subcmd, payload, env_extra=env_extra)
         return data
 
     def _tool_payload(
@@ -868,6 +897,366 @@ class GuardHookTest(unittest.TestCase):
         state = json.loads((self.plugin_data / "guard-loop" / f"{s_par}.json").read_text(encoding="utf-8"))
         self.assertEqual(state["total_steps"], 10)
         self.assertEqual(len(state["steps"]), 10)
+
+    def test_pre_tool_denies_newly_introduced_unpinned_gha_and_allows_pinned(self) -> None:
+        wf_path = self.ws / ".github" / "workflows" / "ci.yml"
+        unpinned = (
+            "name: CI\n"
+            "on: [push]\n"
+            "jobs:\n"
+            "  test:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    steps:\n"
+            "      - uses: actions/checkout@v4\n"
+        )
+        pinned = unpinned.replace(
+            "actions/checkout@v4",
+            "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+        )
+
+        # 1) Newly added unpinned GitHub Action via write_file in a PLAIN repo -> DENIED!
+        out_write = self._run_guard(
+            "pre-tool",
+            self._tool_payload("write_file", {"Path": str(wf_path), "Content": unpinned}),
+        )
+        self.assertEqual(out_write.get("decision"), "deny", msg=f"out={out_write}")
+        self.assertIn("gha_unpinned_action", out_write["reason"])
+        self.assertIn(".github/workflows/ci.yml:7", out_write["reason"])
+
+        # 2) Newly added unpinned GitHub Action via edit_file -> DENIED!
+        wf_path.parent.mkdir(parents=True, exist_ok=True)
+        wf_path.write_text(pinned, encoding="utf-8")
+        out_edit = self._run_guard(
+            "pre-tool",
+            self._tool_payload(
+                "edit_file",
+                {
+                    "Path": str(wf_path),
+                    "Target": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+                    "Replacement": "actions/checkout@v4",
+                },
+            ),
+        )
+        self.assertEqual(out_edit.get("decision"), "deny", msg=f"out={out_edit}")
+        self.assertIn("gha_unpinned_action", out_edit["reason"])
+
+        # 3) Pinned 40-hex SHA workflow edit -> clean pass-through {}
+        self.assertEqual(
+            self._run_guard(
+                "pre-tool",
+                self._tool_payload("write_file", {"Path": str(wf_path), "Content": pinned}),
+            ),
+            {},
+        )
+
+        # 4) Staged git commit introducing unpinned action in a plain repo -> DENIED!
+        repo = self.tmp / "gha-git-repo"
+        _init_git_repo(repo)
+        (repo / ".github" / "workflows").mkdir(parents=True)
+        (repo / ".github" / "workflows" / "ci.yml").write_text(pinned, encoding="utf-8")
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-m", "init pinned")
+        (repo / ".github" / "workflows" / "ci.yml").write_text(unpinned, encoding="utf-8")
+        _git(repo, "add", ".")
+        out_commit = self._run_guard(
+            "pre-tool",
+            self._tool_payload("run_command", {"CommandLine": 'git commit -m "unpin"'}, ws=repo),
+        )
+        self.assertEqual(out_commit.get("decision"), "deny", msg=f"out={out_commit}")
+        self.assertIn("gha_unpinned_action", out_commit["reason"])
+
+        # 5) Defense-in-depth: even if a scanner stub labels gha_unpinned_action as warning/unblocked,
+        #    guard.py MUST still deny newly introduced universal security rules on a diff!
+        warn_gha_stub = _make_script(
+            self.tmp / "warn-gha-stub",
+            """cat <<'EOF'
+{"v":1,"ok":true,"data":{"blocked":false,"blockerCount":0,"warningCount":1,"infoCount":0,"incomplete":false,"hits":[{"rule":"gha_unpinned_action","path":".github/workflows/ci.yml","line":7,"severity":"warning","detail":"not pinned"}],"advisories":[]}}
+EOF""",
+        )
+        out_stub = self._run_guard(
+            "pre-tool",
+            self._tool_payload("write_file", {"Path": str(wf_path), "Content": unpinned}),
+            env_extra={"MYELUM_BIN": str(warn_gha_stub)},
+        )
+        self.assertEqual(out_stub.get("decision"), "deny", msg=f"out={out_stub}")
+        self.assertIn("gha_unpinned_action", out_stub["reason"])
+
+    def test_repo_root_unpinned_gha_is_warning_and_not_blocked(self) -> None:
+        gin_like = self.tmp / "gin-like"
+        (gin_like / ".github" / "workflows").mkdir(parents=True)
+        steps = "".join(f"      - uses: actions/checkout@v{i}\n" for i in range(1, 18))
+        (gin_like / ".github" / "workflows" / "ci.yml").write_text(
+            f"name: CI\non: [push]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n{steps}",
+            encoding="utf-8",
+        )
+        proc = subprocess.run(
+            [REAL_MYELUM, "guard", "antibodies", "--root", str(gin_like), "--json"],
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr.decode("utf-8", "replace"))
+        data = json.loads(proc.stdout.decode("utf-8"))["data"]
+        self.assertFalse(data["blocked"])
+        self.assertEqual(data["blockerCount"], 0)
+        self.assertEqual(data["warningCount"], 17)
+        self.assertTrue(all(h["severity"] == "warning" for h in data["hits"]))
+
+    def test_pre_tool_warning_only_passes_through_and_blocker_blocks(self) -> None:
+        # 1) Real myelum: store_unwrap in a plain (non-strict) repo is warning-only -> pass-through {}
+        unwrap_rs = "pub fn parse(x: Option<i32>) -> i32 {\n    x.unwrap()\n}\n"
+        out_warn, stderr_warn = self._run_guard_proc(
+            "pre-tool",
+            self._tool_payload("write_file", {"Path": str(self.ws / "src" / "lib.rs"), "Content": unwrap_rs}),
+        )
+        self.assertEqual(out_warn, {}, msg=f"warning-only diff must pass through: {out_warn}")
+        self.assertIn("store_unwrap", stderr_warn)
+
+        # 2) Stub returning warning-only output -> pass-through {} + stderr diagnostic
+        warn_stub = _make_script(
+            self.tmp / "warn-only-stub",
+            """cat <<'EOF'
+{"v":1,"ok":true,"data":{"blocked":false,"blockerCount":0,"warningCount":1,"infoCount":0,"incomplete":false,"hits":[{"rule":"style_advisory","path":"src/a.py","line":4,"severity":"warning","detail":"advisory only"}],"advisories":[]}}
+EOF""",
+        )
+        payload = self._tool_payload("write_file", {"Path": str(self.ws / "src" / "a.py"), "Content": "x = 1\n"})
+        out_stub_w, stderr_stub_w = self._run_guard_proc("pre-tool", payload, env_extra={"MYELUM_BIN": str(warn_stub)})
+        self.assertEqual(out_stub_w, {})
+        self.assertIn("style_advisory", stderr_stub_w)
+
+        # 3) Stub returning blocker output -> deny in auto mode
+        blocker_stub = _make_script(
+            self.tmp / "blocker-stub",
+            """cat <<'EOF'
+{"v":1,"ok":true,"data":{"blocked":true,"blockerCount":1,"warningCount":0,"infoCount":0,"incomplete":false,"hits":[{"rule":"policy_blocker","path":"src/a.py","line":4,"severity":"blocker","detail":"forbidden call"}],"advisories":[]}}
+EOF""",
+        )
+        out_blk = self._run_guard("pre-tool", payload, env_extra={"MYELUM_BIN": str(blocker_stub)})
+        self.assertEqual(out_blk.get("decision"), "deny", msg=f"out={out_blk}")
+        self.assertIn("policy_blocker", out_blk["reason"])
+
+        # 4) Stub returning non-universal error output -> ask in plain repo auto mode
+        err_stub = _make_script(
+            self.tmp / "error-stub",
+            """cat <<'EOF'
+{"v":1,"ok":true,"data":{"blocked":true,"blockerCount":1,"warningCount":0,"infoCount":0,"incomplete":false,"hits":[{"rule":"policy_review","path":"src/a.py","line":4,"severity":"error","detail":"needs review"}],"advisories":[]}}
+EOF""",
+        )
+        out_err = self._run_guard("pre-tool", payload, env_extra={"MYELUM_BIN": str(err_stub)})
+        self.assertEqual(out_err.get("decision"), "ask", msg=f"out={out_err}")
+        self.assertIn("policy_review", out_err["reason"])
+
+        # 5) Legacy v2.0.0 binary rejecting --strict falls back cleanly in strict workspace
+        legacy_stub = _make_script(
+            self.tmp / "legacy-stub",
+            r"""for arg in "$@"; do
+  if [ "$arg" = "--strict" ]; then
+    echo '{"v":1,"ok":false,"error":{"code":"INVALID_INPUT","message":"unknown flag '\''--strict'\'' for `myelum guard antibodies`"}}' >&2
+    exit 2
+  fi
+done
+cat <<'EOF'
+{"v":1,"ok":true,"data":{"blocked":true,"incomplete":false,"hits":[{"rule":"store_unwrap","path":"src/lib.rs","line":2,"detail":"legacy unwrap"}],"advisories":[]}}
+EOF""",
+        )
+        out_legacy = self._run_guard(
+            "pre-tool",
+            self._tool_payload("write_file", {"Path": str(self.strict_ws / "src" / "lib.rs"), "Content": unwrap_rs}, ws=self.strict_ws),
+            env_extra={"MYELUM_BIN": str(legacy_stub)},
+        )
+        self.assertEqual(out_legacy.get("decision"), "deny", msg=f"out={out_legacy}")
+        self.assertIn("store_unwrap", out_legacy["reason"])
+
+    def test_strict_sentinels_myelum_and_engram_fail_closed_on_errors(self) -> None:
+        myelum_strict = self.tmp / "myelum-strict-repo"
+        (myelum_strict / ".myelum").mkdir(parents=True)
+        (myelum_strict / ".myelum" / "guard-strict").write_text("", encoding="utf-8")
+
+        unwrap_rs = "pub fn bad(x: Option<i32>) -> i32 {\n    x.unwrap()\n}\n"
+        # .myelum/guard-strict activates strict rule enforcement just like .engram/guard-strict
+        out_rule = self._run_guard(
+            "pre-tool",
+            self._tool_payload("write_file", {"Path": str(myelum_strict / "src" / "a.rs"), "Content": unwrap_rs}, ws=myelum_strict),
+        )
+        self.assertEqual(out_rule.get("decision"), "deny", msg=f"out={out_rule}")
+        self.assertIn("store_unwrap", out_rule["reason"])
+
+        broken = _make_script(self.tmp / "strict-broken", "exit 2")
+        garbage = _make_script(self.tmp / "strict-garbage", "echo 'not json'")
+        bad_data = _make_script(self.tmp / "strict-bad-data", 'echo \'{"v":1,"ok":true,"data":"oops"}\'')
+        hung = _make_script(self.tmp / "strict-hung", "trap '' TERM\nexec sleep 30")
+
+        for sentinel_ws in (myelum_strict, self.strict_ws):
+            edit_payload = self._tool_payload(
+                "write_file",
+                {"Path": str(sentinel_ws / "src" / "clean.py"), "Content": "x = 1\n"},
+                ws=sentinel_ws,
+            )
+            for label, env_extra in [
+                ("missing binary", {"MYELUM_BIN": str(self.tmp / "does-not-exist")}),
+                ("non-zero exit", {"MYELUM_BIN": str(broken)}),
+                ("garbage output", {"MYELUM_BIN": str(garbage)}),
+                ("malformed data", {"MYELUM_BIN": str(bad_data)}),
+            ]:
+                out, stderr = self._run_guard_proc("pre-tool", edit_payload, env_extra=env_extra)
+                self.assertEqual(out.get("decision"), "deny", msg=f"ws={sentinel_ws} case={label} out={out}")
+                self.assertIn("fail-closed", out["reason"], msg=f"ws={sentinel_ws} case={label} out={out}")
+                self.assertTrue(stderr.strip(), msg=f"expected stderr diagnostic for {label}")
+
+            # Non-edit / non-commit command still fast-skips even with missing binary
+            self.assertEqual(
+                self._run_guard(
+                    "pre-tool",
+                    self._tool_payload("run_command", {"CommandLine": "git status"}, ws=sentinel_ws),
+                    env_extra={"MYELUM_BIN": str(self.tmp / "does-not-exist")},
+                ),
+                {},
+            )
+
+        # Timeout fails closed in strict sentinel repo within bounded deadline
+        t0 = time.monotonic()
+        out_timeout = self._run_guard(
+            "pre-tool",
+            self._tool_payload(
+                "write_file",
+                {"Path": str(myelum_strict / "src" / "clean.py"), "Content": "x = 1\n"},
+                ws=myelum_strict,
+            ),
+            env_extra={"MYELUM_BIN": str(hung)},
+        )
+        self.assertLess(time.monotonic() - t0, 5.0)
+        self.assertEqual(out_timeout.get("decision"), "deny", msg=f"out={out_timeout}")
+        self.assertIn("fail-closed", out_timeout["reason"])
+
+        # Explicit MYELUM_GUARD_ON_ERROR=closed denies malformed JSON input on pre-tool
+        out_bad_json, stderr_bad_json = self._run_guard_proc(
+            "pre-tool",
+            "{malformed json",
+            env_extra={"MYELUM_GUARD_ON_ERROR": "closed"},
+        )
+        self.assertEqual(out_bad_json.get("decision"), "deny", msg=f"out={out_bad_json}")
+        self.assertIn("malformed", out_bad_json["reason"])
+        self.assertIn("malformed", stderr_bad_json)
+
+    def test_isolated_myelum_only_path_works_for_guard_and_antigravity_hooks(self) -> None:
+        iso_bin = self.tmp / "iso-myelum-bin"
+        iso_bin.mkdir()
+        (iso_bin / "myelum").symlink_to(REAL_MYELUM)
+        for tool in (
+            "bash", "sh", "jq", "timeout", "git", "head", "cat", "dirname", "basename",
+            "mkdir", "chmod", "mktemp", "mv", "rm", "grep", "tail", "sed", "awk",
+            "tr", "date", "stat", "flock", "sleep", "wc", "env",
+        ):
+            if resolved := shutil.which(tool):
+                dst = iso_bin / tool
+                if not dst.exists():
+                    dst.symlink_to(resolved)
+        iso_path = str(iso_bin)
+        self.assertIsNotNone(shutil.which("myelum", path=iso_path))
+        self.assertIsNone(shutil.which("engram", path=iso_path))
+        self.assertIsNone(shutil.which("decide", path=iso_path))
+
+        empty_home = self.tmp / "iso-home"
+        data_dir = self.tmp / "iso-data"
+        state_dir = self.tmp / "iso-state"
+        p_data = self.tmp / "iso-plugin-data"
+        repo = self.tmp / "iso-repo"
+        for d in (empty_home, data_dir, state_dir, p_data, repo / "src"):
+            d.mkdir(parents=True, exist_ok=True)
+        data_dir.chmod(0o700)
+        state_dir.chmod(0o700)
+
+        iso_env = {
+            "PATH": iso_path,
+            "HOME": str(empty_home),
+            "ENGRAM_DATA_DIR": str(data_dir),
+            "XDG_STATE_HOME": str(state_dir),
+            "PLUGIN_DATA": str(p_data),
+        }
+
+        # 1) guard.py PreToolUse denies secret and passes clean edit with ONLY `myelum` on PATH
+        guard_deny = subprocess.run(
+            [sys.executable, str(GUARD_PATH), "pre-tool"],
+            input=json.dumps(
+                self._tool_payload("write_file", {"Path": str(repo / "src" / "cfg.py"), "Content": f'TOKEN = "{SECRET_TOKEN}"\n'}, ws=repo)
+            ).encode("utf-8"),
+            capture_output=True,
+            cwd=str(PLUGIN_DIR),
+            env=iso_env,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(guard_deny.returncode, 0, msg=guard_deny.stderr.decode("utf-8", "replace"))
+        deny_out = json.loads(guard_deny.stdout.decode("utf-8"))
+        self.assertEqual(deny_out["decision"], "deny")
+        self.assertIn("hardcoded_secret", deny_out["reason"])
+
+        guard_clean = subprocess.run(
+            [sys.executable, str(GUARD_PATH), "pre-tool"],
+            input=json.dumps(
+                self._tool_payload("write_file", {"Path": str(repo / "src" / "ok.py"), "Content": "x = 1\n"}, ws=repo)
+            ).encode("utf-8"),
+            capture_output=True,
+            cwd=str(PLUGIN_DIR),
+            env=iso_env,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(guard_clean.returncode, 0)
+        self.assertEqual(guard_clean.stdout, b"")
+
+        # 2) Antigravity post_tool.sh -> pre_invocation.sh -> stop.sh work with ONLY `myelum` on PATH
+        _init_git_repo(repo)
+        (repo / "src" / "mod.rs").write_text("pub fn v() -> i32 { 1 }\n", encoding="utf-8")
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-m", "init")
+        subprocess.run(["myelum", "init", "--root", str(repo)], env=iso_env, check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(
+            [
+                "myelum", "remember", "--root", str(repo),
+                "--kind", "invariant", "--pin", "--id", "INV-agym20",
+                "--title", "Antigravity isolated PATH",
+                "--text", "Antigravity hooks work with myelum only on PATH",
+                "--scope", "src/mod.rs",
+            ],
+            env=iso_env,
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
+
+        post_proc = subprocess.run(
+            [str(PLUGIN_DIR / "hooks" / "post_tool.sh")],
+            input=json.dumps({
+                "conversationId": "agy-m20",
+                "toolCall": {"args": {"AbsolutePath": str(repo / "src" / "mod.rs")}},
+            }),
+            env=iso_env, capture_output=True, text=True, timeout=10, check=False,
+        )
+        self.assertEqual(post_proc.returncode, 0, msg=post_proc.stderr)
+
+        pre_proc = subprocess.run(
+            [str(PLUGIN_DIR / "hooks" / "pre_invocation.sh")],
+            input=json.dumps({"conversationId": "agy-m20", "workspacePaths": [str(repo)]}),
+            env=iso_env, capture_output=True, text=True, timeout=10, check=False,
+        )
+        self.assertEqual(pre_proc.returncode, 0, msg=pre_proc.stderr)
+        pre_out = json.loads(pre_proc.stdout)
+        msg = self._assert_system_message(pre_out)
+        self.assertIn("INV-agym20", msg)
+
+        (repo / "src" / "mod.rs").write_text("pub fn v() -> i32 { 2 }\n", encoding="utf-8")
+        stop_proc = subprocess.run(
+            [str(PLUGIN_DIR / "hooks" / "stop.sh")],
+            input=json.dumps({"conversationId": "agy-m20", "workspacePaths": [str(repo)], "fullyIdle": True}),
+            env=iso_env, capture_output=True, text=True, timeout=10, check=False,
+        )
+        self.assertEqual(stop_proc.returncode, 0, msg=stop_proc.stderr)
+        self.assertEqual(json.loads(stop_proc.stdout), {})
+        ho = subprocess.run(
+            ["myelum", "handoff", "--root", str(repo), "--include-resolved"],
+            env=iso_env, capture_output=True, text=True, check=True,
+        )
+        self.assertIn("agy-m20", ho.stdout)
 
 
 if __name__ == "__main__":

@@ -1,8 +1,8 @@
-//! Filesystem walk of one worktree root for source discovery: `.gitignore`-aware, sorted,
-//! symlink-free traversal that prunes excluded directories and nested `.git` boundaries
-//! (nested repos, linked worktrees, submodules) before descent.
+//! Filesystem walk and exhaustive eligible-file enumeration for one worktree root:
+//! `.gitignore`-aware, sorted, symlink-free traversal that prunes excluded directories and
+//! nested `.git` boundaries before descent while recording unsupported-language diagnostics.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
@@ -10,9 +10,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use ignore::WalkBuilder;
+use myelum_core::language::{PathLanguage, classify_path};
 
+use crate::contract::SkippedCounts;
+use crate::source::git::{GitWorktreeInfo, read_git_index_hints_for_git};
 use crate::source::paths::{
-    MAX_IGNORE_FILE_BYTES, is_excluded_dir_name, is_excluded_relative_path, language_for_path,
+    IgnoreDecision, MAX_IGNORE_FILE_BYTES, RepoIgnoreCache, RootHandle, is_excluded_dir_name,
+    is_excluded_relative_path,
 };
 use crate::source::policy::is_reparse_or_symlink;
 use crate::store::roots::has_git_entry;
@@ -140,10 +144,12 @@ pub(crate) fn probe_dir_gitignore(dir: &Path, denied: &mut u32, io_other: &mut u
     }
 }
 
-/// Result of walking a worktree root: sorted eligible files plus traversal error counts.
+/// Result of walking a worktree root: sorted eligible files, recognized unsupported-language
+/// counts (post-exclusion), and traversal error counts.
 #[derive(Debug, Default)]
 pub(crate) struct WalkInventory {
     pub(crate) files: Vec<String>,
+    pub(crate) unsupported_languages: BTreeMap<String, u32>,
     pub(crate) denied_errors: u32,
     pub(crate) io_errors: u32,
 }
@@ -168,8 +174,8 @@ pub(crate) fn classify_walk_error(err: &ignore::Error, denied: &mut u32, io_othe
     }
 }
 
-/// Lists every eligible source file under `root` as sorted root-relative `/` paths alongside any
-/// traversal or ignore-rule errors that made the inventory incomplete.
+/// Lists every eligible source file under `root` as sorted root-relative `/` paths alongside
+/// recognized unsupported-language counts and any traversal or ignore-rule errors.
 pub(crate) fn walk_worktree_files(root: &Path, git_common_dir: Option<&Path>) -> WalkInventory {
     let (walker, filter_errors) = build_pruned_walker(root, git_common_dir);
     let mut inventory = WalkInventory::default();
@@ -205,10 +211,20 @@ pub(crate) fn walk_worktree_files(root: &Path, git_common_dir: Option<&Path>) ->
             continue;
         };
         let normalized = rel_str.replace('\\', "/");
-        if language_for_path(&normalized).is_none() || is_excluded_relative_path(&normalized) {
+        if is_excluded_relative_path(&normalized) {
             continue;
         }
-        inventory.files.push(normalized);
+        match classify_path(&normalized) {
+            PathLanguage::Supported(_) => inventory.files.push(normalized),
+            PathLanguage::Unsupported(lang) => {
+                let count = inventory
+                    .unsupported_languages
+                    .entry(lang.to_owned())
+                    .or_insert(0);
+                *count = count.saturating_add(1);
+            }
+            PathLanguage::NonSource => {}
+        }
     }
     let (filter_denied, filter_io) = filter_errors.snapshot();
     inventory.denied_errors = inventory.denied_errors.saturating_add(filter_denied);
@@ -217,4 +233,88 @@ pub(crate) fn walk_worktree_files(root: &Path, git_common_dir: Option<&Path>) ->
         .files
         .sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
     inventory
+}
+
+/// Result of enumerating eligible worktree files, including unsupported-language counts and
+/// whether traversal completed cleanly.
+#[derive(Debug, Default)]
+pub struct EnumeratedFiles {
+    pub entries: Vec<(String, Option<String>)>,
+    pub unsupported_languages: BTreeMap<String, u32>,
+    pub walk_denied: u32,
+    pub walk_io_errors: u32,
+}
+
+impl EnumeratedFiles {
+    /// Returns `true` when the filesystem walk encountered no permission or I/O traversal errors.
+    #[must_use]
+    pub const fn is_complete(&self) -> bool {
+        self.walk_denied == 0 && self.walk_io_errors == 0
+    }
+
+    /// Adds any walk-time traversal failures to `skipped`.
+    pub fn record_walk_skips(&self, skipped: &mut SkippedCounts) {
+        skipped.denied = skipped.denied.saturating_add(self.walk_denied);
+        skipped.busy = skipped.busy.saturating_add(self.walk_io_errors);
+    }
+}
+
+/// Enumerates all eligible source files in a worktree in deterministic binary UTF-8 path order,
+/// respecting `.gitignore`, non-overridable exclusions and nested `.git` boundaries
+/// (`ARCHITECTURE.md:150, 176`).
+#[must_use]
+pub fn enumerate_eligible_files(
+    root: &RootHandle,
+    git: &GitWorktreeInfo,
+) -> Vec<(String, Option<String>)> {
+    let mut ignore_cache = RepoIgnoreCache::new(root.path(), git.common_dir.as_deref());
+    enumerate_eligible_files_with_cache(root, git, &mut ignore_cache).entries
+}
+
+/// Enumerates all eligible source files using a caller-owned per-operation `RepoIgnoreCache`
+/// so `.gitignore` / `.git/info/exclude` files are parsed at most once across enumeration and
+/// subsequent indexing reads, while preserving walk completeness and unsupported-language metadata.
+#[must_use]
+pub fn enumerate_eligible_files_with_cache(
+    root: &RootHandle,
+    git: &GitWorktreeInfo,
+    ignore_cache: &mut RepoIgnoreCache,
+) -> EnumeratedFiles {
+    let mut merged: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut policy_denied = 0u32;
+    if let Some(hints) = read_git_index_hints_for_git(root.path(), git) {
+        let mut nested = NestedBoundaries::new(root.path());
+        for (path, hint) in hints {
+            match ignore_cache.evaluate(&path) {
+                IgnoreDecision::Allow if !nested.contains(&path) => {
+                    merged.insert(path, Some(hint.index_oid));
+                }
+                IgnoreDecision::PolicyError => {
+                    policy_denied = policy_denied.saturating_add(1);
+                }
+                _ => {}
+            }
+        }
+    }
+    let walked = walk_worktree_files(root.path(), git.common_dir.as_deref());
+    for rel in walked.files {
+        if merged.contains_key(&rel) {
+            continue;
+        }
+        match ignore_cache.evaluate(&rel) {
+            IgnoreDecision::Allow => {
+                merged.insert(rel, None);
+            }
+            IgnoreDecision::PolicyError => {
+                policy_denied = policy_denied.saturating_add(1);
+            }
+            IgnoreDecision::Ignored => {}
+        }
+    }
+    EnumeratedFiles {
+        entries: merged.into_iter().collect(),
+        unsupported_languages: walked.unsupported_languages,
+        walk_denied: walked.denied_errors.saturating_add(policy_denied),
+        walk_io_errors: walked.io_errors,
+    }
 }

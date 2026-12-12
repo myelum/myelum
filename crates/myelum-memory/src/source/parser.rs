@@ -180,7 +180,7 @@ fn process_ast_node<'a>(
     let enclosing = scope.last().copied();
     let raw_sig = extract_signature_slice(node, src, is_call, callee_end);
     let strip_defaults = !matches!(node.kind(), "type_item" | "type_alias_declaration");
-    let sig = sanitize_signature(&raw_sig, lang, strip_defaults)?;
+    let sig = sanitize_signature(&raw_sig, lang, strip_defaults)?.text;
     if detect_secret(name).is_some() || (sig != name && detect_secret(&sig).is_some()) {
         return Err(FileSkipReason::Secret);
     }

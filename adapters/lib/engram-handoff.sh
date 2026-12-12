@@ -14,7 +14,6 @@ readonly USAGE='usage: engram-handoff.sh <handoff.md> [--cwd DIR] [--session ID]
   [--previous-session ID] [--token-count N] [--harness NAME]'
 
 lib_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-engram_bin="${ENGRAM_BIN:-engram}"
 deadline=$((SECONDS + TOTAL_DEADLINE_SECS))
 # `cwd` is the session directory; `root` is the directory whose ledger is written.
 file="" cwd="$PWD" root="" session="" previous_session="" token_count="" harness="unknown"
@@ -32,6 +31,9 @@ die() {
 # step_limit and main_worktree_of.
 # shellcheck source-path=SCRIPTDIR source=engram-git.sh
 source "$lib_dir/engram-git.sh" 2>/dev/null || die "cannot load engram-git.sh"
+# Shared myelum-first binary launcher (falls back to legacy engram).
+# shellcheck source-path=SCRIPTDIR source=myelum.sh
+source "$lib_dir/myelum.sh" 2>/dev/null || die "cannot load myelum.sh"
 
 parse_args() {
   while (($# > 0)); do
@@ -70,7 +72,7 @@ parse_args() {
 call_engram() {
   local limit
   limit="$(step_limit "$CALL_TIMEOUT_SECS")" || return 0
-  timeout "$limit" "$engram_bin" --root "$root" "$@" 2>/dev/null || true
+  timeout "$limit" "${MYELUM_MEMORY_CMD[@]}" --root "$root" "$@" 2>/dev/null || true
 }
 
 # Prints "ok", the envelope's error code, or "no_response".
@@ -179,7 +181,7 @@ main() {
   parse_args "$@"
   command -v jq >/dev/null 2>&1 || skip "jq not found"
   command -v timeout >/dev/null 2>&1 || skip "timeout not found"
-  command -v "$engram_bin" >/dev/null 2>&1 || skip "engram not found"
+  myelum_resolve_memory_cmd || skip "engram not found"
   [[ -f "$file" && -r "$file" ]] || die "cannot read the handoff file"
   [[ -d "$cwd" ]] || skip "session directory does not exist"
   cwd="$(cd -- "$cwd" && pwd)"

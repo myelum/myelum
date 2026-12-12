@@ -4,7 +4,8 @@
 
 use crate::contract::{ImpactGate, ImpactGateSeverity, ImpactLineBudget, LineBudgetStatus};
 pub use crate::core::impact_lines::{
-    HARD_LINE_LIMIT, SOFT_LINE_LIMIT, SPLIT_THRESHOLD, compute_line_budget,
+    HARD_LINE_LIMIT, LineBudgetPolicy, SOFT_LINE_LIMIT, SPLIT_THRESHOLD, compute_line_budget,
+    compute_line_budget_with_policy, measure_product_lines,
 };
 
 /// Pure input signals for deterministic path-to-gate recipe calculation.
@@ -19,13 +20,22 @@ pub struct GateContext<'a> {
 }
 
 /// Computes deterministic pre-flight verification gates purely from path, ecosystem, line budget,
-/// and repo sentinel flags.
+/// and repo sentinel flags without imposing a universal house-style file-size blocker.
 #[must_use]
 pub fn compute_gates(ctx: &GateContext<'_>) -> Vec<ImpactGate> {
+    compute_gates_with_policy(ctx, None)
+}
+
+/// Computes deterministic pre-flight verification gates with an optional opt-in [`LineBudgetPolicy`].
+#[must_use]
+pub fn compute_gates_with_policy(
+    ctx: &GateContext<'_>,
+    line_policy: Option<&LineBudgetPolicy>,
+) -> Vec<ImpactGate> {
     let mut gates = Vec::new();
     let lower = ctx.path.to_ascii_lowercase();
 
-    push_line_budget_gate(&mut gates, ctx.line_budget);
+    push_line_budget_gate(&mut gates, ctx.line_budget, line_policy);
 
     for cmd in ctx.commands {
         gates.push(req_gate("tests", "Run targeted package/file tests", cmd));
@@ -61,7 +71,7 @@ pub fn compute_gates(ctx: &GateContext<'_>) -> Vec<ImpactGate> {
     if ctx.has_no_egress_sentinel {
         gates.push(req_gate(
             "no-egress",
-            ".engram/no-egress sentinel present; enforce zero outbound HTTP/LLM/telemetry",
+            ".engram/no-egress or .myelum/no-egress sentinel present; enforce zero outbound HTTP/LLM/telemetry",
             "DECIDE_OFFLINE=1",
         ));
     }
@@ -88,34 +98,43 @@ pub fn compute_gates(ctx: &GateContext<'_>) -> Vec<ImpactGate> {
     gates
 }
 
-fn push_line_budget_gate(gates: &mut Vec<ImpactGate>, line_budget: Option<&ImpactLineBudget>) {
+fn push_line_budget_gate(
+    gates: &mut Vec<ImpactGate>,
+    line_budget: Option<&ImpactLineBudget>,
+    line_policy: Option<&LineBudgetPolicy>,
+) {
     let Some(budget) = line_budget else {
         return;
     };
-    match budget.status {
-        LineBudgetStatus::SplitRequired => gates.push(ImpactGate {
-            id: "file-size-split".to_owned(),
-            severity: ImpactGateSeverity::Blocker,
-            reason: format!(
-                "SPLIT_REQUIRED: {} product lines ({} total) >= {} threshold (hard cap {})",
-                budget.product_lines, budget.total_lines, SPLIT_THRESHOLD, HARD_LINE_LIMIT
-            ),
-            command: None,
-        }),
-        LineBudgetStatus::Watch => gates.push(ImpactGate {
+    match (budget.status, line_policy) {
+        (LineBudgetStatus::SplitRequired, Some(policy)) if policy.enforce_blocker => {
+            gates.push(ImpactGate {
+                id: "file-size-split".to_owned(),
+                severity: ImpactGateSeverity::Blocker,
+                reason: format!(
+                    "SPLIT_REQUIRED: {} product lines ({} total) >= {} threshold (hard cap {})",
+                    budget.product_lines,
+                    budget.total_lines,
+                    policy.split_threshold,
+                    policy.hard_limit
+                ),
+                command: None,
+            });
+        }
+        (LineBudgetStatus::SplitRequired | LineBudgetStatus::Watch, _) => gates.push(ImpactGate {
             id: "file-size-watch".to_owned(),
             severity: ImpactGateSeverity::Warning,
             reason: format!(
                 "WATCH: {} product lines ({} total) >= {} soft limit ({} headroom to {})",
                 budget.product_lines,
                 budget.total_lines,
-                SOFT_LINE_LIMIT,
+                budget.soft_limit,
                 budget.headroom_to_hard,
-                HARD_LINE_LIMIT
+                budget.hard_limit
             ),
             command: None,
         }),
-        LineBudgetStatus::Ok => {}
+        (LineBudgetStatus::Ok, _) => {}
     }
 }
 
@@ -223,6 +242,79 @@ mod tests {
         assert!(
             !portable.iter().any(|g| g.id == "wincheck"),
             "window_state.rs must not false-trigger wincheck: {portable:?}"
+        );
+    }
+
+    #[test]
+    fn large_gin_and_flask_files_emit_no_default_blocker_gate() {
+        for (path, lines, eco) in [
+            ("gin.go", 861_usize, Some("go")),
+            ("src/flask/app.py", 1_686_usize, Some("python")),
+        ] {
+            let src = "line\n".repeat(lines);
+            let budget = compute_line_budget(path, &src);
+            let gates = compute_gates(&GateContext {
+                path,
+                ecosystem: eco,
+                commands: &[],
+                line_budget: Some(&budget),
+                has_no_egress_sentinel: false,
+                wincheck_script: None,
+            });
+            assert!(
+                !gates
+                    .iter()
+                    .any(|g| g.severity == ImpactGateSeverity::Blocker),
+                "{path} ({lines} lines) must not produce a default blocker gate: {gates:?}"
+            );
+            assert!(
+                gates
+                    .iter()
+                    .any(|g| g.id == "file-size-watch" && g.severity == ImpactGateSeverity::Warning),
+                "{path} ({lines} lines) should produce advisory warning gate: {gates:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn strict_line_budget_policy_opt_in_emits_blocker_gate() {
+        let policy = LineBudgetPolicy::strict(450, 550, 600);
+        let src = "pub fn x() {}\n".repeat(560);
+        let budget = compute_line_budget_with_policy("src/big.rs", &src, Some(&policy));
+
+        // Without policy, even a SplitRequired budget stays advisory Warning.
+        let default_gates = compute_gates(&GateContext {
+            path: "src/big.rs",
+            ecosystem: Some("cargo"),
+            commands: &[],
+            line_budget: Some(&budget),
+            has_no_egress_sentinel: false,
+            wincheck_script: None,
+        });
+        assert!(
+            !default_gates
+                .iter()
+                .any(|g| g.severity == ImpactGateSeverity::Blocker),
+            "default gates must never emit blocker: {default_gates:?}"
+        );
+
+        // With opt-in strict policy, file-size-split is emitted as Blocker.
+        let strict_gates = compute_gates_with_policy(
+            &GateContext {
+                path: "src/big.rs",
+                ecosystem: Some("cargo"),
+                commands: &[],
+                line_budget: Some(&budget),
+                has_no_egress_sentinel: false,
+                wincheck_script: None,
+            },
+            Some(&policy),
+        );
+        assert!(
+            strict_gates
+                .iter()
+                .any(|g| g.id == "file-size-split" && g.severity == ImpactGateSeverity::Blocker),
+            "opt-in strict policy must emit file-size-split blocker: {strict_gates:?}"
         );
     }
 }

@@ -11,9 +11,13 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use myelum_core::language::SUPPORTED_LANGUAGE_IDS;
 use serde_json::{Value, json};
 
 use crate::guard::emit_error;
+use crate::map_diagnostics::{
+    MapBuildError, emit_mixed_coverage_warning, emit_no_supported_sources,
+};
 use crate::map_html::render_map_html;
 use crate::map_layout::{MapLayout, compute_layout};
 use crate::map_lbvh::LbvhNode;
@@ -32,7 +36,7 @@ OPTIONS:
   --root <PATH>       Repository root to scan read-only (default: current directory)
   --html <OUT.HTML>   Write self-contained offline WebGL2 HTML map (< 60 KiB)
   --snapshots <N>     Recent git commit snapshots for timeline slider (0..=24, default: 12)
-  --json              Emit structured JSON summary on stdout (always enabled)
+  --json              Emit structured JSON envelope on stdout (including error diagnostics)
   -h, --help          Print this help message
 ";
 
@@ -41,6 +45,7 @@ struct MapCliArgs {
     root: PathBuf,
     html_out: Option<PathBuf>,
     max_snapshots: usize,
+    json_output: bool,
     show_help: bool,
 }
 
@@ -65,7 +70,10 @@ pub fn run(args: &[OsString]) -> ExitCode {
 
     let repo_map = match build_repo_map(&parsed.root, parsed.max_snapshots) {
         Ok(m) => m,
-        Err(msg) => return emit_error(&msg),
+        Err(MapBuildError::NoSupportedSources(diag)) => {
+            return emit_no_supported_sources(&diag, parsed.json_output);
+        }
+        Err(MapBuildError::Other(msg)) => return emit_error(&msg),
     };
 
     let mut html_bytes: Option<usize> = None;
@@ -79,22 +87,27 @@ pub fn run(args: &[OsString]) -> ExitCode {
         html_path_str = Some(out_path.to_string_lossy().into_owned());
     }
 
+    emit_mixed_coverage_warning(&repo_map.scan.diagnostics);
     let payload = build_json_envelope(&repo_map, html_path_str.as_deref(), html_bytes);
     let _ = writeln!(io::stdout(), "{payload}");
     ExitCode::SUCCESS
 }
 
 /// Build the full deterministic repository map for `root`.
-pub(crate) fn build_repo_map(root: &Path, max_snapshots: usize) -> Result<RepoMap, String> {
+pub(crate) fn build_repo_map(root: &Path, max_snapshots: usize) -> Result<RepoMap, MapBuildError> {
     let canon = root
         .canonicalize()
-        .map_err(|err| format!("failed to canonicalize root: {err}"))?;
+        .map_err(|err| MapBuildError::Other(format!("failed to canonicalize root: {err}")))?;
     let label = canon
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("repository")
         .to_owned();
-    let scan = scan_repository(&canon, max_snapshots.min(MAX_SNAPSHOTS))?;
+    let scan =
+        scan_repository(&canon, max_snapshots.min(MAX_SNAPSHOTS)).map_err(MapBuildError::Other)?;
+    if scan.files.is_empty() {
+        return Err(MapBuildError::NoSupportedSources(scan.diagnostics));
+    }
     let layout = compute_layout(&scan);
     Ok(RepoMap {
         label,
@@ -107,6 +120,7 @@ fn parse_args(args: &[OsString]) -> Result<MapCliArgs, String> {
     let mut root = PathBuf::from(".");
     let mut html_out: Option<PathBuf> = None;
     let mut max_snapshots = DEFAULT_SNAPSHOTS;
+    let mut json_output = false;
     let mut i = 0usize;
 
     while i < args.len() {
@@ -134,10 +148,13 @@ fn parse_args(args: &[OsString]) -> Result<MapCliArgs, String> {
                     root,
                     html_out,
                     max_snapshots,
+                    json_output,
                     show_help: true,
                 });
             }
-            "--json" => {}
+            "--json" => {
+                json_output = true;
+            }
             "--root" => {
                 i += 1;
                 root = PathBuf::from(next_arg(args, i, "--root requires a directory path")?);
@@ -168,6 +185,7 @@ fn parse_args(args: &[OsString]) -> Result<MapCliArgs, String> {
         root,
         html_out,
         max_snapshots,
+        json_output,
         show_help: false,
     })
 }
@@ -304,6 +322,8 @@ fn build_json_envelope(
             "lbvhNodeBytes": std::mem::size_of::<LbvhNode>(),
             "htmlPath": html_path,
             "htmlBytes": html_bytes,
+            "supportedLanguages": SUPPORTED_LANGUAGE_IDS,
+            "unsupportedLanguages": repo_map.scan.diagnostics.unsupported_languages,
             "upwardEdges": upward_edges,
             "nodes": nodes,
         }

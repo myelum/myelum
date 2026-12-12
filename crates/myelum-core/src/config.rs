@@ -8,10 +8,12 @@ use serde::{Deserialize, Serialize};
 
 pub use crate::config_load::find_project_config_for_anchor;
 use crate::config_load::load_config_layered;
-pub use crate::config_toml::{
-    ParsedHttpUrl, is_loopback_http_url, parse_config_toml, parse_http_url,
+pub use crate::config_toml::parse_config_toml;
+pub use crate::config_url::{
+    ParsedHttpUrl, is_literal_ipv4_loopback_http_url, is_loopback_http_url, parse_http_url,
     validate_reflex_base_url,
 };
+use crate::egress_policy::SavedReflexConsent;
 use crate::trust::TrustState;
 
 /// Default response token budget (`cl100k_base`).
@@ -161,6 +163,8 @@ pub struct LoadedConfig {
     pub project_trust: ProjectTrustReport,
     pub field_sources: BTreeMap<String, String>,
     pub offline_reasons: Vec<String>,
+    pub sentinel_blocked: bool,
+    pub saved_consent: SavedReflexConsent,
 }
 
 /// Normalize a reflex provider string to its canonical wire name.
@@ -1017,5 +1021,57 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn explicit_config_preserves_user_level_hard_blocks() {
+        let tmp = TempDir::new().expect("tempdir");
+        let home = tmp.path().join("home");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(home.join(".config/myelum")).expect("mkdir user cfg");
+        fs::create_dir_all(repo.join(".git")).expect("mkdir git");
+        let env = |name: &str| (name == "HOME").then(|| home.as_os_str().to_os_string());
+
+        let explicit_cfg = tmp.path().join("explicit.toml");
+        fs::write(
+            &explicit_cfg,
+            "offline = false\n[reflex]\nenabled = true\nprovider = \"openai-compatible\"\n",
+        )
+        .expect("write explicit");
+
+        // 1. User `reflex.enabled = false` survives explicit `--config`.
+        let user_cfg = home.join(".config/myelum/config.toml");
+        fs::write(&user_cfg, "offline = false\n[reflex]\nenabled = false\n").expect("write user");
+        let loaded =
+            MyelumConfig::load_with_env(Some(&explicit_cfg), &repo, env).expect("explicit load");
+        assert!(
+            !loaded.config.reflex_enabled,
+            "explicit --config must not defeat user reflex.enabled = false"
+        );
+        assert!(
+            loaded
+                .field_sources
+                .get("reflex.enabled")
+                .is_some_and(|s| s.starts_with("user:")),
+            "expected user provenance, got {:?}",
+            loaded.field_sources
+        );
+
+        // 2. User `offline = true` survives explicit `--config`.
+        fs::write(&user_cfg, "offline = true\n[reflex]\nenabled = true\n").expect("write user off");
+        let loaded_off = MyelumConfig::load_with_env(Some(&explicit_cfg), &repo, env)
+            .expect("explicit load off");
+        assert!(
+            loaded_off.config.offline,
+            "explicit --config must not defeat user offline = true"
+        );
+        assert!(
+            loaded_off
+                .offline_reasons
+                .iter()
+                .any(|r| r.contains("user config")),
+            "expected user offline reason: {:?}",
+            loaded_off.offline_reasons
+        );
     }
 }

@@ -3,11 +3,14 @@
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
+use myelum_core::ReflexMode;
+
 #[derive(Debug, Default)]
 pub(crate) struct TopFlags {
     pub(crate) config: Option<PathBuf>,
     pub(crate) offline: bool,
     pub(crate) no_reflex: bool,
+    pub(crate) reflex_mode: Option<ReflexMode>,
     pub(crate) help: bool,
     pub(crate) version: bool,
 }
@@ -21,9 +24,10 @@ pub(crate) fn is_help_or_version_only(subargs: &[OsString]) -> bool {
         )
 }
 
-/// Extract an explicit `--root <PATH>` (or `--repo <PATH>` when `allow_repo` is true)
+/// Extract an explicit `--root <PATH>` (or `--repo` / `--boot-json` file when `allow_repo` is true)
 /// before `--` so `myelum.toml` lookup anchors to the target repository.
 pub(crate) fn extract_anchor_root(subargs: &[OsString], allow_repo: bool) -> Option<PathBuf> {
+    let mut boot_json_fallback: Option<PathBuf> = None;
     let mut i = 0usize;
     while i < subargs.len() {
         if let Some(p) = strip_flag_eq_path(&subargs[i], b"--root=") {
@@ -31,6 +35,13 @@ pub(crate) fn extract_anchor_root(subargs: &[OsString], allow_repo: bool) -> Opt
         }
         if allow_repo && let Some(p) = strip_flag_eq_path(&subargs[i], b"--repo=") {
             return Some(p);
+        }
+        if allow_repo && let Some(p) = strip_flag_eq_path(&subargs[i], b"--boot-json=") {
+            if p.as_os_str() != "-" && boot_json_fallback.is_none() {
+                boot_json_fallback = existing_anchor_for(&p);
+            }
+            i += 1;
+            continue;
         }
         let Some(s) = subargs[i].to_str() else {
             i += 1;
@@ -42,13 +53,33 @@ pub(crate) fn extract_anchor_root(subargs: &[OsString], allow_repo: bool) -> Opt
         if s == "--root" || (allow_repo && s == "--repo") {
             return subargs.get(i + 1).map(PathBuf::from);
         }
+        if allow_repo && s == "--boot-json" {
+            if let Some(val) = subargs.get(i + 1)
+                && val != "-"
+                && boot_json_fallback.is_none()
+            {
+                boot_json_fallback = existing_anchor_for(std::path::Path::new(val));
+            }
+            i += 2;
+            continue;
+        }
         if flag_takes_separate_value(s) {
             i += 2;
             continue;
         }
         i += 1;
     }
-    None
+    boot_json_fallback
+}
+
+fn existing_anchor_for(raw: &std::path::Path) -> Option<PathBuf> {
+    let expanded = myelum_core::expand_tilde_path(raw);
+    let abs = if expanded.is_absolute() {
+        expanded
+    } else {
+        std::env::current_dir().ok()?.join(expanded)
+    };
+    abs.ancestors().find(|p| p.exists()).map(PathBuf::from)
 }
 
 pub(crate) fn resolve_lens_subcommand(subargs: &[OsString]) -> Option<(usize, &str)> {
@@ -84,6 +115,11 @@ pub(crate) fn resolve_lens_subcommand(subargs: &[OsString]) -> Option<(usize, &s
 #[cfg(any(feature = "reflex", test))]
 pub(crate) fn has_offline_flag(subargs: &[OsString]) -> bool {
     scan_bool_flag(subargs, "--offline")
+}
+
+#[cfg(any(feature = "reflex", test))]
+pub(crate) fn has_require_stored_consent_flag(subargs: &[OsString]) -> bool {
+    scan_bool_flag(subargs, "--require-stored-consent") || scan_bool_flag(subargs, "--from-hook")
 }
 
 #[cfg(any(feature = "reflex", test))]
@@ -130,6 +166,7 @@ fn flag_takes_separate_value(flag: &str) -> bool {
             | "--budget"
             | "--budget-bytes"
             | "--warn-threshold"
+            | "--reflex"
     )
 }
 
@@ -209,6 +246,18 @@ pub(crate) fn parse_top_flags(raw: &[OsString]) -> Result<(TopFlags, Vec<OsStrin
                 flags.no_reflex = true;
                 i += 1;
             }
+            "--reflex" => {
+                let Some(val) = raw.get(i + 1).and_then(|v| v.to_str()) else {
+                    return Err("--reflex requires 'off', 'local', or 'remote'".to_owned());
+                };
+                flags.reflex_mode = Some(val.parse::<ReflexMode>()?);
+                i += 2;
+            }
+            other if other.starts_with("--reflex=") => {
+                let val = other.trim_start_matches("--reflex=");
+                flags.reflex_mode = Some(val.parse::<ReflexMode>()?);
+                i += 1;
+            }
             "--config" => {
                 let Some(val) = raw.get(i + 1) else {
                     return Err("--config requires a path argument".to_owned());
@@ -276,6 +325,23 @@ mod tests {
             "--",
             "--offline"
         ])));
+        assert!(has_require_stored_consent_flag(&os(&[
+            "rerank-engram",
+            "--require-stored-consent",
+            "--task",
+            "x"
+        ])));
+        assert!(has_require_stored_consent_flag(&os(&[
+            "--from-hook",
+            "rerank-engram"
+        ])));
+        assert!(!has_require_stored_consent_flag(&os(&[
+            "rerank-engram",
+            "--task",
+            "--require-stored-consent",
+            "--",
+            "--from-hook"
+        ])));
 
         assert_eq!(
             extract_anchor_root(&os(&["--root", "/other/repo", "boot"]), false),
@@ -303,5 +369,24 @@ mod tests {
             Some(PathBuf::from(OsStr::from_bytes(b"/tmp/\xff.json")))
         );
         assert_eq!(rest, os(&["doctor"]));
+    }
+
+    #[test]
+    fn top_flags_parses_reflex_mode_eq_and_separate() {
+        let (f1, r1) =
+            parse_top_flags(&os(&["--reflex=local", "preflight"])).expect("reflex=local");
+        assert_eq!(f1.reflex_mode, Some(ReflexMode::Local));
+        assert_eq!(r1, os(&["preflight"]));
+
+        let (f2, r2) =
+            parse_top_flags(&os(&["--reflex", "remote", "hook", "preflight"])).expect("remote");
+        assert_eq!(f2.reflex_mode, Some(ReflexMode::Remote));
+        assert_eq!(r2, os(&["hook", "preflight"]));
+
+        let (f3, _) = parse_top_flags(&os(&["--reflex=off", "doctor"])).expect("off");
+        assert_eq!(f3.reflex_mode, Some(ReflexMode::Off));
+
+        assert!(parse_top_flags(&os(&["--reflex=invalid", "doctor"])).is_err());
+        assert!(parse_top_flags(&os(&["--reflex"])).is_err());
     }
 }
