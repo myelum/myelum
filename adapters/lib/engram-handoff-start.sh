@@ -17,7 +17,6 @@ readonly MAX_BUDGET_TOKENS=32768
 readonly MAX_BUDGET_BYTES=262144
 
 lib_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-engram_bin="${ENGRAM_BIN:-engram}"
 deadline=$((SECONDS + TOTAL_DEADLINE_SECS))
 story=""
 engram_log_payload=""
@@ -45,6 +44,9 @@ emit_empty() {
 # step_limit and main_worktree_of.
 # shellcheck source-path=SCRIPTDIR source=engram-git.sh
 source "$lib_dir/engram-git.sh" 2>/dev/null || emit_empty "error:missing_helper"
+# Shared myelum-first binary launcher (falls back to legacy engram).
+# shellcheck source-path=SCRIPTDIR source=myelum.sh
+source "$lib_dir/myelum.sh" 2>/dev/null || emit_empty "error:missing_helper"
 
 # Runs command `$3...` in its own process group, sending TERM after `$1` seconds and escalating
 # to KILL on the entire process group `$2` seconds later. Keeps a pgrp-leader coproc anchor alive
@@ -132,7 +134,7 @@ run_boot() {
   if ! limit="$(step_limit "$BOOT_TIMEOUT_SECS")"; then boot_reason="timeout"; return 1; fi
   args=(--root "$1" --read-only boot)
   [[ -z "${2:-}" ]] || args+=(--budget "$2")
-  boot_env="$(run_timed "$limit" "$KILL_AFTER_SECS" "$engram_bin" "${args[@]}")" || rc=$?
+  boot_env="$(run_timed "$limit" "$KILL_AFTER_SECS" "${MYELUM_MEMORY_CMD[@]}" "${args[@]}")" || rc=$?
   if ((rc == 124 || rc == 137)); then boot_env=""; boot_reason="timeout"; return 1; fi
   if [[ -z "$boot_env" ]]; then boot_reason="error:exit_${rc}"; return 1; fi
 }
@@ -159,7 +161,7 @@ read_handoff() {
   handoff_env=""
   handoff_reason=""
   if ! limit="$(step_limit "$HANDOFF_TIMEOUT_SECS")"; then handoff_reason="timeout"; return 1; fi
-  handoff_env="$(run_timed "$limit" "$KILL_AFTER_SECS" "$engram_bin" --root "$1" \
+  handoff_env="$(run_timed "$limit" "$KILL_AFTER_SECS" "${MYELUM_MEMORY_CMD[@]}" --root "$1" \
     --read-only handoff --id "$2" --budget "$MAX_BUDGET_TOKENS" \
     --budget-bytes "$MAX_BUDGET_BYTES")" || rc=$?
   if ((rc == 124 || rc == 137)); then handoff_env=""; handoff_reason="timeout"; return 1; fi
@@ -172,7 +174,7 @@ read_handoff_by_story() {
   handoff_env=""
   handoff_reason=""
   if ! limit="$(step_limit "$HANDOFF_TIMEOUT_SECS")"; then handoff_reason="timeout"; return 1; fi
-  handoff_env="$(run_timed "$limit" "$KILL_AFTER_SECS" "$engram_bin" --root "$1" \
+  handoff_env="$(run_timed "$limit" "$KILL_AFTER_SECS" "${MYELUM_MEMORY_CMD[@]}" --root "$1" \
     --read-only handoff --story "$2" --limit 1 --budget "$MAX_BUDGET_TOKENS" \
     --budget-bytes "$MAX_BUDGET_BYTES")" || rc=$?
   if ((rc == 124 || rc == 137)); then handoff_env=""; handoff_reason="timeout"; return 1; fi
@@ -208,7 +210,7 @@ main() {
   [[ "${ENGRAM_CONTEXT:-}" != "off" && "${ENGRAM_HANDOFF_START:-}" != "off" ]] || emit_empty "off"
   command -v jq >/dev/null 2>&1 || emit_empty "no_jq"
   command -v timeout >/dev/null 2>&1 || emit_empty "no_binary"
-  command -v "$engram_bin" >/dev/null 2>&1 || emit_empty "no_binary"
+  myelum_resolve_memory_cmd || emit_empty "no_binary"
 
   cwd="$(jq -r '.cwd // "" | strings' <<<"$payload" 2>/dev/null)" || emit_empty "error:bad_stdin"
   [[ -n "$cwd" ]] || cwd="$PWD"

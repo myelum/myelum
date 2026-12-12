@@ -16,7 +16,7 @@ engram error.
 | `grok-build/` | Grok Build | Agents Window boot block and file notes; auto checkpoint. Terminal UI: auto checkpoint (its passive events ignore stdout) | yes |
 | `lib/engram-handoff.sh` | any | saves a handoff file as a checkpoint | yes |
 
-All of them accept `ENGRAM_BIN` (path to `engram`; default: `engram` on `PATH`).
+All of them resolve `myelum` on `PATH` first (or `MYELUM_BIN`), falling back to legacy `engram` / `ENGRAM_BIN` only when `myelum` is absent. No `engram`, `engram-lens`, or `decide` symlinks are required.
 
 The Claude Code and Grok Build `SessionEnd` hooks need the `timeout` command. Without it no
 checkpoint is saved. On macOS, install coreutils and put its unprefixed `gnubin` directory on
@@ -60,14 +60,12 @@ D911/D912 fail-closed fallback, and zero external harness dependencies, use
 `adapters/claude-code/engram-elr-context.py` directly (or copy it to `~/.claude/hooks/engram-elr-context.py`):
 
 ```sh
-# 1. Build and install `myelum` (and create `engram`, `engram-lens`, `decide` symlinks)
+# 1. Build and install `myelum` (no legacy symlinks required)
 cargo install --path crates/myelum-cli --locked
-for name in engram engram-lens decide; do ln -sf ~/.cargo/bin/myelum ~/.cargo/bin/$name; done
 
-# 2. Register a repository and build its local code index
+# 2. Register a repository and build its local L2 code index in one command
 cd /path/to/your-repo
-engram admin init
-engram admin index --all
+myelum init
 ```
 
 Wire the standalone hook in `~/.claude/settings.json`:
@@ -86,8 +84,7 @@ Wire the standalone hook in `~/.claude/settings.json`:
 }
 ```
 
-`engram-elr-context.py` discovers `engram` and optional `decide` on `PATH` (falling back to
-`~/.local/bin` and `~/.cargo/bin`, or `ENGRAM_BIN` / `DECIDE_BIN`).
+`engram-elr-context.py` discovers `myelum` first on `PATH` (falling back to `~/.local/bin`, `~/.cargo/bin`, `MYELUM_BIN`, or legacy `engram` / `decide` / `ENGRAM_BIN` / `DECIDE_BIN`).
 
 **Size cap**: Claude Code keeps a hook's `additionalContext` whole only up to 10,000 characters
 (UTF-16 units); past that the model gets a 2,000 character preview and a file path. The hook keeps
@@ -125,7 +122,7 @@ agy plugin enable engram
 ```
 
 - **Symlink only.** A copied plugin lacks `adapters/lib` and says so instead of working.
-- `engram` must be on `agy`'s `PATH`, or set `ENGRAM_BIN`.
+- `myelum` must be on `agy`'s `PATH`, or set `MYELUM_BIN` (legacy `engram` / `ENGRAM_BIN` remains supported as fallback).
 - `PostToolUse` queues file paths, `PreInvocation` adds the notes, `Stop` (fully idle) saves the
   checkpoint. The queue needs `PLUGIN_DATA`.
 - With `ENGRAM_AUTO_INIT=on` it registers the first workspace once per conversation, without a note.
@@ -290,9 +287,9 @@ restarts. The repository therefore ships no `.mcp.json`; opt in as shown below.
 `engram admin mcp` (the hidden alias `engram mcp` is the same server) pins to one workspace when passed `--root DIR`, or runs in fail-closed dynamic multi-root mode without `--root`. In dynamic mode it always lists enabled tools with an optional `root` argument and resolves the target workspace from `arguments.root`, an absolute `args.path`, MCP `initialize` (`rootUri`/`workspaceFolders`) or `roots/list`, or the startup working directory. Unbound calls fail closed with `unregistered_root` (no single-root global fallback, so a server started in `$HOME` or `/tmp` never silently attaches to an unrelated repository). A user-wide configuration is therefore safe:
 
 ```bash
-claude mcp add --scope user engram -- engram admin mcp --allow-cache-refresh
-pi mcp add engram -- engram admin mcp --allow-cache-refresh
-grok mcp add engram -- engram admin mcp --allow-cache-refresh
+claude mcp add --scope user myelum -- myelum mcp --allow-cache-refresh
+pi mcp add myelum -- myelum mcp --allow-cache-refresh
+grok mcp add myelum -- myelum mcp --allow-cache-refresh
 ```
 
 `engram admin` lists `mcp`. `engram mcp` is the same hidden alias, so an existing config keeps working.

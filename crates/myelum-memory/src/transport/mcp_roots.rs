@@ -15,6 +15,7 @@ use myelum_core::MyelumConfig;
 
 use crate::app::{AppDispatcher, Capabilities, SystemClock};
 use crate::contract::{DomainError, ErrorCode};
+use crate::store::roots::has_git_entry;
 use crate::store::{ProjectPaths, resolve_data_dir, resolve_registered_root};
 
 /// Maximum concurrently open per-root dispatchers retained in the LRU cache.
@@ -125,6 +126,26 @@ impl McpRouter {
         }
     }
 
+    /// True when the client advertised at least one workspace root via `initialize` or `roots/list`.
+    #[must_use]
+    pub fn has_active_client_roots(&self) -> bool {
+        !self.active_client_roots().is_empty()
+    }
+
+    /// True when `initialize` should return bound instructions rather than unbound guidance.
+    #[must_use]
+    pub(crate) fn is_bound_for_instructions(&self) -> bool {
+        if self.is_dynamic() {
+            if self.has_active_client_roots() {
+                self.has_resolved_client_root()
+            } else {
+                self.has_bound_startup()
+            }
+        } else {
+            self.has_bound_startup()
+        }
+    }
+
     /// True when client-advertised roots resolve unambiguously to one registered workspace.
     #[must_use]
     pub fn has_resolved_client_root(&self) -> bool {
@@ -144,6 +165,14 @@ impl McpRouter {
         abs_path_hint: Option<&str>,
     ) -> Result<&mut AppDispatcher, RouteError> {
         let paths = self.resolve_project_paths(explicit_root, abs_path_hint)?;
+        self.open_resolved_dispatcher(paths)
+    }
+
+    /// Opens (or reuses from LRU cache) a dispatcher for already-resolved `ProjectPaths`.
+    pub(crate) fn open_resolved_dispatcher(
+        &mut self,
+        paths: ProjectPaths,
+    ) -> Result<&mut AppDispatcher, RouteError> {
         let root_key = paths.root_path.clone();
 
         if let Some(pos) = self.dispatchers.iter().position(|(p, _)| p == &root_key) {
@@ -179,14 +208,14 @@ impl McpRouter {
         })
     }
 
-    fn resolve_project_paths(
+    pub(crate) fn resolve_project_paths(
         &self,
         explicit_root: Option<&str>,
         abs_path_hint: Option<&str>,
     ) -> Result<ProjectPaths, RouteError> {
         let data_dir = resolve_data_dir().map_err(RouteError::Domain)?;
         if let Some(pinned) = &self.pinned_root {
-            check_pinned_root(pinned, explicit_root)?;
+            check_pinned_root(pinned, explicit_root, abs_path_hint)?;
             return resolve_registered_root(&data_dir, pinned).map_err(RouteError::Domain);
         }
 
@@ -196,19 +225,14 @@ impl McpRouter {
                 .map_err(RouteError::Domain);
         }
 
-        // Priority (b): absolute path inside `arguments.args.path`.
+        // Priority (b): absolute path inside `arguments.args.path` / `arguments.args.paths`.
+        // Fail closed immediately when an explicit absolute path does not belong to any
+        // registered root instead of silently falling through to another workspace.
         if let Some(abs_path) = abs_path_hint {
-            let p = Path::new(abs_path);
-            let target = p
-                .parent()
-                .filter(|par| !par.as_os_str().is_empty())
-                .unwrap_or(p);
-            if let Ok(found) = resolve_registered_root(&data_dir, target) {
-                return Ok(found);
-            }
+            return resolve_abs_path_root(&data_dir, Path::new(abs_path));
         }
 
-        // Priority (c): unique registered root in MCP `roots/list`.
+        // Priority (c): unique registered root in MCP `roots/list` or `initialize`.
         if let Some(res) = self.resolve_from_client_roots(&data_dir) {
             return res;
         }
@@ -242,7 +266,10 @@ impl McpRouter {
             }
         }
         match matches.len() {
-            0 => None,
+            0 => Some(Err(RouteError::Domain(DomainError::new(
+                ErrorCode::UnregisteredRoot,
+                "advertised workspace root is not registered; pass \"root\": \"/path/to/repo\" or run `myelum init --root <REPO_DIR>`",
+            )))),
             1 => matches.into_iter().next().map(Ok),
             _ => Some(Err(RouteError::Domain(DomainError::new(
                 ErrorCode::UnregisteredRoot,
@@ -252,18 +279,107 @@ impl McpRouter {
     }
 }
 
-fn check_pinned_root(pinned: &Path, explicit_root: Option<&str>) -> Result<(), RouteError> {
-    let Some(req_root) = explicit_root else {
-        return Ok(());
-    };
-    let ok = fs::canonicalize(req_root).is_ok_and(|c| c.starts_with(pinned));
-    if ok {
-        Ok(())
+fn resolve_abs_path_root(data_dir: &Path, abs_path: &Path) -> Result<ProjectPaths, RouteError> {
+    let target = if abs_path.is_dir() {
+        abs_path
     } else {
-        Err(RouteError::InvalidParams(
+        abs_path
+            .parent()
+            .filter(|par| !par.as_os_str().is_empty())
+            .unwrap_or(abs_path)
+    };
+    resolve_registered_root(data_dir, target).map_err(RouteError::Domain)
+}
+
+fn check_pinned_root(
+    pinned: &Path,
+    explicit_root: Option<&str>,
+    abs_path_hint: Option<&str>,
+) -> Result<(), RouteError> {
+    if let Some(req_root) = explicit_root
+        && !dir_within_pinned(pinned, Path::new(req_root))
+    {
+        return Err(RouteError::InvalidParams(
             "Invalid params: server is pinned to a single root".to_owned(),
-        ))
+        ));
     }
+    if let Some(abs_path) = abs_path_hint
+        && !abs_path_within_pinned(pinned, Path::new(abs_path))
+    {
+        return Err(RouteError::InvalidParams(
+            "Invalid params: server is pinned to a single root".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn dir_within_pinned(pinned: &Path, candidate: &Path) -> bool {
+    fs::canonicalize(candidate)
+        .is_ok_and(|canon| canon.starts_with(pinned) && no_nested_git_boundary(&canon, pinned))
+}
+
+fn resolve_abs_candidate(candidate: &Path) -> Option<PathBuf> {
+    fs::canonicalize(candidate).ok().or_else(|| {
+        let parent = candidate.parent()?;
+        let name = candidate.file_name()?;
+        fs::canonicalize(parent).ok().map(|p| p.join(name))
+    })
+}
+
+fn abs_path_within_pinned(pinned: &Path, candidate: &Path) -> bool {
+    let Some(canon) = resolve_abs_candidate(candidate) else {
+        return false;
+    };
+    let check_dir = if canon.is_dir() {
+        canon.as_path()
+    } else {
+        canon.parent().unwrap_or(canon.as_path())
+    };
+    canon.starts_with(pinned) && no_nested_git_boundary(check_dir, pinned)
+}
+
+/// Converts an absolute file path inside `root` into a clean forward-slash root-relative path.
+pub(crate) fn relativize_confined_abs_path(
+    root: &Path,
+    abs_path: &str,
+) -> Result<String, &'static str> {
+    let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let canon = resolve_abs_candidate(Path::new(abs_path))
+        .ok_or("Invalid params: absolute path cannot be resolved within workspace root")?;
+    let check_dir = if canon.is_dir() {
+        canon.as_path()
+    } else {
+        canon.parent().unwrap_or(canon.as_path())
+    };
+    if !canon.starts_with(&canon_root) {
+        return Err("Invalid params: absolute path is outside resolved workspace root");
+    }
+    if !no_nested_git_boundary(check_dir, &canon_root) {
+        return Err("Invalid params: absolute path belongs to a nested Git repository");
+    }
+    let rel = canon
+        .strip_prefix(&canon_root)
+        .map_err(|_| "Invalid params: absolute path is outside resolved workspace root")?;
+    if rel.as_os_str().is_empty() {
+        return Err("Invalid params: path must refer to a file inside workspace root");
+    }
+    Ok(rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/"))
+}
+
+fn no_nested_git_boundary(dir: &Path, pinned: &Path) -> bool {
+    for ancestor in dir.ancestors() {
+        if ancestor == pinned {
+            return true;
+        }
+        if has_git_entry(ancestor) {
+            return false;
+        }
+    }
+    false
 }
 
 /// Parses a `file://` URI from MCP `initialize` or `roots/list` into a local filesystem `PathBuf`.

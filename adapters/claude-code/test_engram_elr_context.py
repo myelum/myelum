@@ -8,8 +8,10 @@ import io
 import json
 import os
 import pathlib
+import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from typing import Any
@@ -723,6 +725,244 @@ class ContextLimitTest(unittest.TestCase):
         note, pkt = self.mod.fit_boot_packet(non_dict_data, 500, "/tmp/repo")
         self.assertEqual(pkt, "")
         self.assertLessEqual(_utf16_units(note), 500)
+
+
+def _find_test_myelum() -> str | None:
+    if env_bin := os.environ.get("MYELUM_BIN", "").strip():
+        cand = pathlib.Path(env_bin).expanduser().resolve()
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    repo_root = HOOK_PATH.parent.parent.parent
+    for target_dir in (
+        os.environ.get("CARGO_TARGET_DIR", "").strip(),
+        str(repo_root / "target"),
+    ):
+        if target_dir:
+            for profile in ("debug", "release"):
+                cand = pathlib.Path(target_dir) / profile / "myelum"
+                if cand.is_file() and os.access(cand, os.X_OK):
+                    return str(cand)
+    return shutil.which("myelum")
+
+
+def _build_myelum_only_path(bin_dir: pathlib.Path, myelum_binary: str) -> str:
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    (bin_dir / "myelum").symlink_to(myelum_binary)
+    for tool in (
+        "bash", "sh", "jq", "timeout", "git", "head", "cat", "dirname", "basename",
+        "mkdir", "chmod", "mktemp", "mv", "rm", "grep", "tail", "sed", "awk",
+        "tr", "date", "stat", "flock", "sleep", "wc", "uuidgen", "env",
+    ):
+        if resolved := shutil.which(tool):
+            dst = bin_dir / tool
+            if not dst.exists():
+                dst.symlink_to(resolved)
+    return str(bin_dir)
+
+
+class MyelumOnlyPathAdapterTest(unittest.TestCase):
+    """M20: Claude Code & Grok Build adapters work on an isolated PATH containing ONLY `myelum`."""
+
+    def setUp(self) -> None:
+        self.mod = _load_hook()
+
+    def test_prefers_myelum_on_path_uses_subcommands_and_respects_myelum_sentinel(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = pathlib.Path(tmpdir)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            fake_myelum = bin_dir / "myelum"
+            fake_myelum.write_text("#!/bin/sh\n", encoding="utf-8")
+            fake_myelum.chmod(0o755)
+            empty_home = root / "home"
+            empty_home.mkdir()
+
+            with (
+                mock.patch.dict(os.environ, {"PATH": str(bin_dir)}, clear=True),
+                mock.patch.object(self.mod.pathlib.Path, "home", return_value=empty_home),
+            ):
+                self.assertEqual(self.mod.find_engram_bin(), str(fake_myelum))
+                self.assertEqual(self.mod.find_decide_bin(), str(fake_myelum))
+
+            raw_boot = _make_boot(12)
+            raw_obj = json.loads(raw_boot)
+            rr_stdout = json.dumps(
+                {
+                    "ok": True,
+                    "packet": {"v": 1, "ok": True, "data": {"hot": raw_obj["data"]["hot"][:3]}},
+                    "stats": {"latency_ms": 15, "kept": 3, "total_hot": 12, "fallback_used": False},
+                }
+            )
+            calls: list[list[str]] = []
+
+            def fake_run(cmd: list[str], **_kwargs: object) -> mock.Mock:
+                calls.append(cmd)
+                if "boot" in cmd:
+                    return mock.Mock(returncode=0, stdout=raw_boot, stderr="")
+                return mock.Mock(returncode=0, stdout=rr_stdout, stderr="")
+
+            with (
+                mock.patch.dict(os.environ, {"PATH": str(bin_dir)}, clear=True),
+                mock.patch.object(self.mod.pathlib.Path, "home", return_value=empty_home),
+                mock.patch.object(self.mod, "git_dirty_context", return_value=([], 0)),
+                mock.patch.object(self.mod.subprocess, "run", side_effect=fake_run),
+            ):
+                out = self.mod.build_claude_hook_output({"cwd": tmpdir})
+
+            self.assertIn("hookSpecificOutput", out)
+            self.assertEqual(calls[0][:2], [str(fake_myelum), "memory"])
+            self.assertEqual(calls[1][:3], [str(fake_myelum), "decide", "rerank-engram"])
+
+            # .myelum/no-egress sentinel suppresses rerank cleanly just like .engram/no-egress
+            sentinel_repo = root / "sentinel-repo"
+            (sentinel_repo / ".git").mkdir(parents=True)
+            (sentinel_repo / ".myelum").mkdir(parents=True)
+            (sentinel_repo / ".myelum" / "no-egress").write_text("", encoding="utf-8")
+            self.assertTrue(self.mod.has_no_egress_sentinel(str(sentinel_repo)))
+
+    def test_claude_and_grok_adapters_end_to_end_with_isolated_myelum_only_path(self) -> None:
+        real_myelum = _find_test_myelum()
+        if not real_myelum:
+            self.fail("real myelum binary not found (set MYELUM_BIN)")
+
+        adapters_dir = HOOK_PATH.parent.parent
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = pathlib.Path(tmpdir).resolve()
+            iso_bin = tmp / "iso-bin"
+            iso_path = _build_myelum_only_path(iso_bin, real_myelum)
+            self.assertIsNotNone(shutil.which("myelum", path=iso_path))
+            self.assertIsNone(shutil.which("engram", path=iso_path))
+            self.assertIsNone(shutil.which("engram-lens", path=iso_path))
+            self.assertIsNone(shutil.which("decide", path=iso_path))
+
+            home = tmp / "home"
+            data_dir = tmp / "data"
+            state_dir = tmp / "state"
+            repo = tmp / "repo"
+            for d in (home, data_dir, state_dir, repo / "src"):
+                d.mkdir(parents=True, exist_ok=True)
+            data_dir.chmod(0o700)
+            state_dir.chmod(0o700)
+
+            iso_env = {
+                "PATH": iso_path,
+                "HOME": str(home),
+                "ENGRAM_DATA_DIR": str(data_dir),
+                "XDG_STATE_HOME": str(state_dir),
+                "DECIDE_OFFLINE": "1",
+            }
+            (repo / "src" / "app.rs").write_text("pub fn greet() -> i32 { 7 }\n", encoding="utf-8")
+            for git_args in (
+                ["git", "-c", "init.defaultBranch=main", "init", "-q", str(repo)],
+                ["git", "-C", str(repo), "config", "user.name", "admin"],
+                ["git", "-C", str(repo), "config", "user.email", "admin@example.invalid"],
+                ["git", "-C", str(repo), "add", "."],
+                ["git", "-C", str(repo), "commit", "-q", "-m", "init"],
+            ):
+                subprocess.run(git_args, env=iso_env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+            # Initialize, remember global + file-scoped invariants, and save a handoff using ONLY `myelum` on PATH
+            for cmd in (
+                ["myelum", "init", "--root", str(repo)],
+                [
+                    "myelum", "remember", "--root", str(repo),
+                    "--kind", "invariant", "--pin", "--id", "INV-m20boot",
+                    "--title", "Myelum only path boot",
+                    "--text", "Boot works with myelum only on PATH",
+                ],
+                [
+                    "myelum", "remember", "--root", str(repo),
+                    "--kind", "invariant", "--pin", "--id", "INV-m20path",
+                    "--title", "Myelum only path match",
+                    "--text", "Match works with myelum only on PATH",
+                    "--scope", "src/app.rs",
+                ],
+                [
+                    "myelum", "handoff-save", "--root", str(repo),
+                    "--summary", "M20 isolated PATH handoff check",
+                    "--next-step", "Verify all hooks without legacy symlinks",
+                ],
+            ):
+                res = subprocess.run(cmd, env=iso_env, capture_output=True, text=True, check=False)
+                self.assertEqual(res.returncode, 0, msg=f"cmd={cmd} stderr={res.stderr} stdout={res.stdout}")
+
+            # 1) Claude Code ELR Python hook
+            elr_proc = subprocess.run(
+                [sys.executable, str(HOOK_PATH)],
+                input=json.dumps({"cwd": str(repo), "session_id": "m20-elr"}),
+                env=iso_env, capture_output=True, text=True, timeout=10, check=False,
+            )
+            self.assertEqual(elr_proc.returncode, 0, msg=elr_proc.stderr)
+            elr_out = json.loads(elr_proc.stdout)
+            self.assertIn("INV-m20boot", elr_out["hookSpecificOutput"]["additionalContext"])
+
+            # 2) Claude Code shell context + handoff-start hooks
+            ctx_proc = subprocess.run(
+                [str(adapters_dir / "claude-code" / "engram-context.sh")],
+                input=json.dumps({"cwd": str(repo), "session_id": "m20-ctx"}),
+                env=iso_env, capture_output=True, text=True, timeout=10, check=False,
+            )
+            self.assertEqual(ctx_proc.returncode, 0, msg=ctx_proc.stderr)
+            self.assertIn("INV-m20boot", json.loads(ctx_proc.stdout)["hookSpecificOutput"]["additionalContext"])
+
+            hs_proc = subprocess.run(
+                [str(adapters_dir / "claude-code" / "engram-handoff-start.sh")],
+                input=json.dumps({"cwd": str(repo), "session_id": "m20-hs"}),
+                env=iso_env, capture_output=True, text=True, timeout=10, check=False,
+            )
+            self.assertEqual(hs_proc.returncode, 0, msg=hs_proc.stderr)
+            self.assertIn("M20 isolated PATH handoff check", json.loads(hs_proc.stdout)["hookSpecificOutput"]["additionalContext"])
+
+            # 3) Claude Code PostToolUse match hook
+            match_proc = subprocess.run(
+                [str(adapters_dir / "claude-code" / "engram-match.sh")],
+                input=json.dumps({
+                    "cwd": str(repo),
+                    "session_id": "m20-match",
+                    "tool_input": {"file_path": str(repo / "src" / "app.rs")},
+                }),
+                env=iso_env, capture_output=True, text=True, timeout=10, check=False,
+            )
+            self.assertEqual(match_proc.returncode, 0, msg=match_proc.stderr)
+            self.assertIn("INV-m20path", json.loads(match_proc.stdout)["hookSpecificOutput"]["additionalContext"])
+
+            # 4) Grok Build Agents Window sessionStart + postToolUse match
+            grok_ss = subprocess.run(
+                [str(adapters_dir / "grok-build" / "engram-session-start.sh")],
+                input=json.dumps({"cwd": str(repo), "session_id": "m20-grok", "hook_event_name": "sessionStart"}),
+                env=iso_env, capture_output=True, text=True, timeout=10, check=False,
+            )
+            self.assertEqual(grok_ss.returncode, 0, msg=grok_ss.stderr)
+            self.assertIn("INV-m20boot", json.loads(grok_ss.stdout)["additional_context"])
+
+            grok_match = subprocess.run(
+                [str(adapters_dir / "grok-build" / "engram-match.sh")],
+                input=json.dumps({
+                    "cwd": str(repo),
+                    "session_id": "m20-grok-m",
+                    "hook_event_name": "postToolUse",
+                    "tool_name": "Read",
+                    "tool_input": {"file_path": str(repo / "src" / "app.rs")},
+                }),
+                env=iso_env, capture_output=True, text=True, timeout=10, check=False,
+            )
+            self.assertEqual(grok_match.returncode, 0, msg=grok_match.stderr)
+            self.assertIn("INV-m20path", json.loads(grok_match.stdout)["additional_context"])
+
+            # 5) Claude Code SessionEnd auto-checkpoint hook on dirty worktree
+            (repo / "src" / "app.rs").write_text("pub fn greet() -> i32 { 8 }\n", encoding="utf-8")
+            se_proc = subprocess.run(
+                [str(adapters_dir / "claude-code" / "engram-hook.sh")],
+                input=json.dumps({"hook_event_name": "SessionEnd", "cwd": str(repo), "session_id": "m20-end"}),
+                env=iso_env, capture_output=True, text=True, timeout=10, check=False,
+            )
+            self.assertEqual(se_proc.returncode, 0, msg=se_proc.stderr)
+            self.assertEqual(json.loads(se_proc.stdout), {})
+            ho = subprocess.run(
+                ["myelum", "handoff", "--root", str(repo), "--include-resolved"],
+                env=iso_env, capture_output=True, text=True, check=True,
+            )
+            self.assertIn("m20-end", ho.stdout)
 
 
 if __name__ == "__main__":

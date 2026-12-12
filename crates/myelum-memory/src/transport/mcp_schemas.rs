@@ -86,6 +86,7 @@ pub fn resolve_enabled_tool_op(tool_name: &str, caps: Capabilities) -> Option<&'
         "engram_memory_search" => ("memory_search", false, false),
         "engram_decay" => ("decay", false, false),
         "engram_outline" => ("outline", false, false),
+        "engram_impact" | "myelum_impact" => ("impact", false, false),
         "engram_history" => ("history", false, false),
         "engram_diff" => ("diff", false, false),
         "engram_inspect" => ("inspect", false, false),
@@ -189,6 +190,27 @@ fn source_and_inspect_read_specs() -> Vec<McpToolSpec> {
             obj(
                 json!({"path":{"type":"string"},"includeCalls":{"type":"boolean"},"limit":{"type":"integer"},"cursor":{"type":"string"}}),
                 &["path"],
+            ),
+        ),
+        tool(
+            "engram_impact",
+            "Use to predict affected tests and optional blast callers for changed paths.",
+            obj(
+                json!({
+                    "paths": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "minItems": 1,
+                        "maxItems": 32
+                    },
+                    "blast": {"type": "boolean"},
+                    "reverse": {"type": "boolean"},
+                    "errorSymbols": {
+                        "type": "array",
+                        "items": {"type": "string"}
+                    }
+                }),
+                &["paths"],
             ),
         ),
         tool(
@@ -321,7 +343,7 @@ mod tests {
     #[test]
     fn enabled_tool_specs_include_optional_root_property() {
         let specs = enabled_tool_specs(Capabilities::full());
-        assert_eq!(specs.len(), 12);
+        assert_eq!(specs.len(), 13);
         for spec in specs {
             assert_eq!(
                 spec.input_schema["properties"]["root"]["type"], "string",

@@ -13,7 +13,6 @@ source "$script_dir/payload.sh" 2>/dev/null || { printf '{}\n' && exit 0; }
 # shellcheck source-path=SCRIPTDIR source=../lib/engram-match.sh
 source "$script_dir/../lib/engram-match.sh" 2>/dev/null || { printf '{}\n' && exit 0; }
 
-engram_bin="${ENGRAM_BIN:-engram}"
 export ENGRAM_HARNESS=grok-build
 registered_root=""
 
@@ -24,7 +23,7 @@ find_registered_root() {
     registered_root="$1"
     return 0
   fi
-  env="$(timeout -k "$KILL_AFTER_SECS" "$STATUS_TIMEOUT_SECS" "$engram_bin" --root "$1" \
+  env="$(timeout -k "$KILL_AFTER_SECS" "$STATUS_TIMEOUT_SECS" "${MYELUM_MEMORY_CMD[@]}" --root "$1" \
     --read-only status 2>/dev/null </dev/null)" || true
   registered_root="$(jq -r 'select(.ok == true) | .data.roots[.data.rootId] // "" | strings' \
     <<<"$env" 2>/dev/null)" || registered_root=""
@@ -58,7 +57,8 @@ main() {
   esac
   [[ -n "$ENGRAM_GROK_FILE" && -n "$ENGRAM_GROK_CWD" ]] || emit_empty
   cwd="$(cd -P -- "$ENGRAM_GROK_CWD" 2>/dev/null && pwd -P)" || emit_empty
-  { command -v timeout && command -v "$engram_bin"; } >/dev/null 2>&1 || emit_empty
+  { command -v timeout >/dev/null 2>&1 && declare -F myelum_resolve_memory_cmd >/dev/null 2>&1 \
+    && myelum_resolve_memory_cmd; } || emit_empty
 
   find_registered_root "$cwd" || emit_empty
   path="$(physical_path "$cwd" "$ENGRAM_GROK_FILE")" || emit_empty

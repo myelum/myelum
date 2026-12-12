@@ -16,7 +16,7 @@ use crate::contract::{
 use crate::transport::mcp::{
     MCP_PROTOCOL_VERSION, McpRouter, McpSessionPhase, McpSessionState, parse_file_uri, rpc_error,
 };
-use crate::transport::mcp_roots::{MAX_MCP_CLIENT_ROOTS, RouteError};
+use crate::transport::mcp_roots::{MAX_MCP_CLIENT_ROOTS, RouteError, relativize_confined_abs_path};
 use crate::transport::mcp_schemas::{
     bound_instructions, enabled_tool_specs, pinned_unbound_instructions, resolve_enabled_tool_op,
     unbound_instructions,
@@ -103,9 +103,7 @@ fn handle_initialize(
             router.set_init_roots(init_roots);
         }
     }
-    let instructions = if router.has_bound_startup()
-        || (router.is_dynamic() && router.has_resolved_client_root())
-    {
+    let instructions = if router.is_bound_for_instructions() {
         bound_instructions(router.capabilities())
     } else if router.is_dynamic() {
         unbound_instructions(Path::new(""))
@@ -206,6 +204,7 @@ fn parse_tools_call_params(
 }
 
 fn extract_root_arg(
+    op_name: &str,
     arguments: &mut CanonicalValue,
 ) -> Result<(Option<String>, Option<String>), &'static str> {
     let CanonicalValue::Object(map) = arguments else {
@@ -218,16 +217,114 @@ fn extract_root_arg(
         }
         Some(_) => return Err("tools/call arguments.root must be a non-empty string"),
     };
-    let abs_path_hint = map.get("args").and_then(|v| {
-        let CanonicalValue::Object(args_map) = v else {
-            return None;
-        };
-        let CanonicalValue::String(p) = args_map.get("path")? else {
-            return None;
-        };
-        Path::new(p).is_absolute().then(|| p.clone())
-    });
+    if map.keys().any(|k| k != "args" && k != "budget") {
+        return Err("unknown field in MCP tool arguments (expected only args and optional budget)");
+    }
+    let abs_path_hint = extract_first_abs_path_hint(op_name, map.get("args"));
     Ok((explicit_root, abs_path_hint))
+}
+
+fn extract_first_abs_path_hint(op_name: &str, args_val: Option<&CanonicalValue>) -> Option<String> {
+    let CanonicalValue::Object(args_map) = args_val? else {
+        return None;
+    };
+    if let Some(CanonicalValue::String(p)) = args_map.get("path")
+        && Path::new(p).is_absolute()
+    {
+        return Some(p.clone());
+    }
+    if op_name != "impact" {
+        return None;
+    }
+    let Some(CanonicalValue::Array(items)) = args_map.get("paths") else {
+        return None;
+    };
+    let allow_sym = allows_impact_symbol_suffix(args_map);
+    items.iter().find_map(|item| {
+        let CanonicalValue::String(raw) = item else {
+            return None;
+        };
+        let (path_part, _) = split_optional_symbol(raw, allow_sym);
+        Path::new(path_part)
+            .is_absolute()
+            .then(|| path_part.to_owned())
+    })
+}
+
+fn allows_impact_symbol_suffix(args_map: &BTreeMap<String, CanonicalValue>) -> bool {
+    let blast = matches!(args_map.get("blast"), Some(CanonicalValue::Bool(true)));
+    let reverse = matches!(args_map.get("reverse"), Some(CanonicalValue::Bool(true)));
+    blast && !reverse
+}
+
+fn split_optional_symbol(raw: &str, allow_sym: bool) -> (&str, Option<&str>) {
+    if !allow_sym {
+        return (raw, None);
+    }
+    let search_from = raw.rfind(['/', '\\']).map_or(0, |idx| idx + 1);
+    let bytes = &raw.as_bytes()[search_from..];
+    let mut i = bytes.len();
+    while i > 0 {
+        i -= 1;
+        if bytes[i] != b':' {
+            continue;
+        }
+        let prev = i > 0 && bytes[i - 1] == b':';
+        let next = i + 1 < bytes.len() && bytes[i + 1] == b':';
+        if !prev && !next {
+            let colon = search_from + i;
+            return (&raw[..colon], Some(&raw[colon + 1..]));
+        }
+    }
+    (raw, None)
+}
+
+fn relativize_abs_args(
+    op_name: &str,
+    root: &Path,
+    arguments: &mut CanonicalValue,
+) -> Result<(), &'static str> {
+    let CanonicalValue::Object(map) = arguments else {
+        return Ok(());
+    };
+    let Some(CanonicalValue::Object(args_map)) = map.get_mut("args") else {
+        return Ok(());
+    };
+    if let Some(CanonicalValue::String(p)) = args_map.get_mut("path")
+        && Path::new(p.as_str()).is_absolute()
+    {
+        *p = relativize_one_abs_path(root, p, false)?;
+    }
+    if op_name != "impact" {
+        return Ok(());
+    }
+    let allow_sym = allows_impact_symbol_suffix(args_map);
+    let Some(CanonicalValue::Array(items)) = args_map.get_mut("paths") else {
+        return Ok(());
+    };
+    for item in items {
+        let CanonicalValue::String(raw) = item else {
+            continue;
+        };
+        let (path_part, _) = split_optional_symbol(raw, allow_sym);
+        if Path::new(path_part).is_absolute() {
+            *raw = relativize_one_abs_path(root, raw, allow_sym)?;
+        }
+    }
+    Ok(())
+}
+
+fn relativize_one_abs_path(
+    root: &Path,
+    raw: &str,
+    allow_sym: bool,
+) -> Result<String, &'static str> {
+    let (path_part, sym_part) = split_optional_symbol(raw, allow_sym);
+    let rel_str = relativize_confined_abs_path(root, path_part)?;
+    Ok(match sym_part {
+        Some(sym) => format!("{rel_str}:{sym}"),
+        None => rel_str,
+    })
 }
 
 fn handle_tools_call(
@@ -239,9 +336,27 @@ fn handle_tools_call(
     let Some(op_name) = resolve_enabled_tool_op(name, router.capabilities()) else {
         return rpc_error(id, -32601, "Unknown or disabled tool");
     };
-    let (explicit_root, abs_path_hint) = match extract_root_arg(&mut arguments) {
+    let (explicit_root, abs_path_hint) = match extract_root_arg(op_name, &mut arguments) {
         Ok(pair) => pair,
         Err(msg) => return rpc_error(id, -32602, msg),
+    };
+
+    let resolved_paths = if abs_path_hint.is_some() {
+        match router.resolve_project_paths(explicit_root.as_deref(), abs_path_hint.as_deref()) {
+            Ok(paths) => {
+                if let Err(msg) = relativize_abs_args(op_name, &paths.root_path, &mut arguments) {
+                    return rpc_error(id, -32602, msg);
+                }
+                Some(paths)
+            }
+            Err(RouteError::InvalidParams(msg)) => return rpc_error(id, -32602, &msg),
+            Err(RouteError::Domain(err)) => {
+                let env = format_error_envelope(&err, None);
+                return tool_result(id, env.trim_end_matches('\n'), true);
+            }
+        }
+    } else {
+        None
     };
 
     let req = match decode_mcp_tool_call(op_name, arguments) {
@@ -263,15 +378,18 @@ fn handle_tools_call(
         }
     };
 
-    let dispatcher =
-        match router.resolve_dispatcher(explicit_root.as_deref(), abs_path_hint.as_deref()) {
-            Ok(d) => d,
-            Err(RouteError::InvalidParams(msg)) => return rpc_error(id, -32602, &msg),
-            Err(RouteError::Domain(err)) => {
-                let env = format_error_envelope(&err, None);
-                return tool_result(id, env.trim_end_matches('\n'), true);
-            }
-        };
+    let dispatcher_res = match resolved_paths {
+        Some(paths) => router.open_resolved_dispatcher(paths),
+        None => router.resolve_dispatcher(explicit_root.as_deref(), None),
+    };
+    let dispatcher = match dispatcher_res {
+        Ok(d) => d,
+        Err(RouteError::InvalidParams(msg)) => return rpc_error(id, -32602, &msg),
+        Err(RouteError::Domain(err)) => {
+            let env = format_error_envelope(&err, None);
+            return tool_result(id, env.trim_end_matches('\n'), true);
+        }
+    };
 
     let dispatched = dispatcher.dispatch(req);
     let text_no_lf = dispatched.json_with_lf.trim_end_matches('\n');
