@@ -62,6 +62,10 @@ jobs:
         run: cargo deny --locked check
       - name: Claude Code ELR Python hook tests
         run: python3 -m unittest discover -s adapters/claude-code -p 'test_*.py' -v
+      - name: Antigravity guard Python hook tests
+        env:
+          MYELUM_BIN: ${{ github.workspace }}/target/debug/myelum
+        run: python3 -m unittest discover -s adapters/antigravity -p 'test_*.py' -v
 
   hygiene:
     uses: myelum/ci/.github/workflows/hygiene-gate.yml@5d853b59206784a172cc906b8ab86c4a7a4fab44

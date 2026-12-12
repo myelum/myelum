@@ -4,25 +4,53 @@
 
 use crate::contract::{ImpactLineBudget, LineBudgetStatus};
 
-/// Soft product-line threshold (`AGENTS.md` size gate).
+/// Reference soft product-line limit (advisory unless a repo opts in to strict enforcement).
 pub const SOFT_LINE_LIMIT: usize = 450;
-/// Threshold at or above which a file is flagged `SPLIT_REQUIRED`.
+/// Reference split threshold used only when a repo enables strict line-budget enforcement.
 pub const SPLIT_THRESHOLD: usize = 550;
-/// Hard product-line cap (`AGENTS.md` size gate).
+/// Reference hard product-line cap (advisory headroom unless a repo enables strict enforcement).
 pub const HARD_LINE_LIMIT: usize = 600;
 
-/// Computes `ImpactLineBudget` purely from file path and UTF-8 text.
+/// Optional repository-configured file-size thresholds and enforcement mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LineBudgetPolicy {
+    pub soft_limit: usize,
+    pub split_threshold: usize,
+    pub hard_limit: usize,
+    pub enforce_blocker: bool,
+}
+
+impl LineBudgetPolicy {
+    /// Default advisory measurement policy (never emits a universal `SPLIT_REQUIRED` blocker).
+    #[must_use]
+    pub const fn advisory() -> Self {
+        Self {
+            soft_limit: SOFT_LINE_LIMIT,
+            split_threshold: SPLIT_THRESHOLD,
+            hard_limit: HARD_LINE_LIMIT,
+            enforce_blocker: false,
+        }
+    }
+
+    /// Opt-in strict repository policy that flags `SPLIT_REQUIRED` at `split_threshold`.
+    #[must_use]
+    pub const fn strict(soft_limit: usize, split_threshold: usize, hard_limit: usize) -> Self {
+        Self {
+            soft_limit,
+            split_threshold,
+            hard_limit,
+            enforce_blocker: true,
+        }
+    }
+}
+
+/// Measures `(total_lines, product_lines)` for a file.
 ///
 /// For Rust (`.rs`) files, `product_lines` counts every line outside actual inline
-/// `#[cfg(test)]` `mod ... { ... }` blocks (maintaining full lexical state across block comments,
-/// strings, and raw strings before recognizing `#[cfg(test)]`, and recognizing same-line
-/// `#[cfg(test)] mod tests { ... }` as well as multi-line attributes). `status` is evaluated
-/// strictly on `product_lines`:
-/// - `SPLIT_REQUIRED` when `product_lines >= 550`
-/// - `WATCH` when `product_lines >= 450`
-/// - `OK` otherwise.
+/// `#[cfg(test)]` `mod ... { ... }` blocks (preserving lexical state across block comments,
+/// strings, and raw strings). For non-Rust files, `product_lines == total_lines`.
 #[must_use]
-pub fn compute_line_budget(path: &str, text: &str) -> ImpactLineBudget {
+pub fn measure_product_lines(path: &str, text: &str) -> (usize, usize) {
     let lines: Vec<&str> = text.lines().collect();
     let total_lines = lines.len();
     let product_lines = if path.ends_with(".rs") {
@@ -30,12 +58,33 @@ pub fn compute_line_budget(path: &str, text: &str) -> ImpactLineBudget {
     } else {
         total_lines
     };
-    let hard_i64 = i64::try_from(HARD_LINE_LIMIT).unwrap_or(600);
+    (total_lines, product_lines)
+}
+
+/// Computes advisory `ImpactLineBudget` purely from file path and UTF-8 text.
+///
+/// Without an explicit opt-in [`LineBudgetPolicy`], large files are reported as `WATCH`
+/// (advisory measurement) and never trigger a hard-coded `SPLIT_REQUIRED` blocker.
+#[must_use]
+pub fn compute_line_budget(path: &str, text: &str) -> ImpactLineBudget {
+    compute_line_budget_with_policy(path, text, None)
+}
+
+/// Computes `ImpactLineBudget` using an optional repository-configured [`LineBudgetPolicy`].
+#[must_use]
+pub fn compute_line_budget_with_policy(
+    path: &str,
+    text: &str,
+    policy: Option<&LineBudgetPolicy>,
+) -> ImpactLineBudget {
+    let (total_lines, product_lines) = measure_product_lines(path, text);
+    let active = policy.copied().unwrap_or_else(LineBudgetPolicy::advisory);
+    let hard_i64 = i64::try_from(active.hard_limit).unwrap_or(i64::MAX);
     let prod_i64 = i64::try_from(product_lines).unwrap_or(i64::MAX);
     let headroom_to_hard = hard_i64.saturating_sub(prod_i64);
-    let status = if product_lines >= SPLIT_THRESHOLD {
+    let status = if active.enforce_blocker && product_lines >= active.split_threshold {
         LineBudgetStatus::SplitRequired
-    } else if product_lines >= SOFT_LINE_LIMIT {
+    } else if product_lines >= active.soft_limit {
         LineBudgetStatus::Watch
     } else {
         LineBudgetStatus::Ok
@@ -43,8 +92,8 @@ pub fn compute_line_budget(path: &str, text: &str) -> ImpactLineBudget {
     ImpactLineBudget {
         total_lines,
         product_lines,
-        soft_limit: SOFT_LINE_LIMIT,
-        hard_limit: HARD_LINE_LIMIT,
+        soft_limit: active.soft_limit,
+        hard_limit: active.hard_limit,
         headroom_to_hard,
         status,
     }
@@ -386,4 +435,45 @@ fn try_skip_char_literal(b: &[u8], i: usize) -> Option<usize> {
     let ch = rest.chars().next()?;
     let close_idx = i + 1 + ch.len_utf8();
     (b.get(close_idx) == Some(&b'\'')).then_some(close_idx + 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_external_files_are_advisory_watch_by_default_never_split_required() {
+        let gin_go = "func handle() {}\n".repeat(861);
+        let gin_budget = compute_line_budget("gin.go", &gin_go);
+        assert_eq!(gin_budget.total_lines, 861);
+        assert_eq!(gin_budget.product_lines, 861);
+        assert_eq!(gin_budget.status, LineBudgetStatus::Watch);
+
+        let flask_app = "def route():\n    pass\n".repeat(843);
+        let flask_budget = compute_line_budget("src/flask/app.py", &flask_app);
+        assert_eq!(flask_budget.total_lines, 1_686);
+        assert_eq!(flask_budget.product_lines, 1_686);
+        assert_eq!(flask_budget.status, LineBudgetStatus::Watch);
+    }
+
+    #[test]
+    fn opt_in_strict_policy_enforces_configured_split_threshold() {
+        let policy = LineBudgetPolicy::strict(450, 550, 600);
+        let rust_560 = "pub fn f() {}\n".repeat(560);
+        let strict = compute_line_budget_with_policy("src/big.rs", &rust_560, Some(&policy));
+        assert_eq!(strict.status, LineBudgetStatus::SplitRequired);
+
+        let custom = LineBudgetPolicy::strict(800, 1_000, 1_200);
+        let gin_go = "func handle() {}\n".repeat(861);
+        let gin_custom = compute_line_budget_with_policy("gin.go", &gin_go, Some(&custom));
+        assert_eq!(gin_custom.status, LineBudgetStatus::Watch);
+        assert_eq!(gin_custom.soft_limit, 800);
+        assert_eq!(gin_custom.hard_limit, 1_200);
+        assert_eq!(gin_custom.headroom_to_hard, 339);
+
+        let flask_app = "x = 1\n".repeat(1_686);
+        let flask_custom =
+            compute_line_budget_with_policy("src/flask/app.py", &flask_app, Some(&custom));
+        assert_eq!(flask_custom.status, LineBudgetStatus::SplitRequired);
+    }
 }

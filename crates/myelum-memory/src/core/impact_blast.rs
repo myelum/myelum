@@ -12,8 +12,9 @@ use crate::contract::{
 };
 use crate::core::boot::truncate_utf8_bytes;
 pub use crate::core::impact_gates::{
-    GateContext, HARD_LINE_LIMIT, SOFT_LINE_LIMIT, SPLIT_THRESHOLD, compute_gates,
-    compute_line_budget,
+    GateContext, HARD_LINE_LIMIT, LineBudgetPolicy, SOFT_LINE_LIMIT, SPLIT_THRESHOLD,
+    compute_gates, compute_gates_with_policy, compute_line_budget, compute_line_budget_with_policy,
+    measure_product_lines,
 };
 use crate::core::matching::MatchCandidate;
 
@@ -454,9 +455,16 @@ mod tests {
             LineBudgetStatus::Watch
         );
 
+        // By default, files >= 550 lines stay advisory WATCH (no hard-coded universal blocker).
         let split_src = "pub fn a() {}\n".repeat(550);
         assert_eq!(
             compute_line_budget("src/split.rs", &split_src).status,
+            LineBudgetStatus::Watch
+        );
+        let strict_policy = LineBudgetPolicy::strict(450, 550, 600);
+        assert_eq!(
+            compute_line_budget_with_policy("src/split.rs", &split_src, Some(&strict_policy))
+                .status,
             LineBudgetStatus::SplitRequired
         );
 
@@ -604,16 +612,18 @@ mod tests {
             headroom_to_hard: 40,
             status: LineBudgetStatus::SplitRequired,
         };
-        let gates = compute_gates(&GateContext {
+        let ctx = GateContext {
             path: "src/durable_replace_windows.rs",
             ecosystem: Some("cargo"),
             commands: &["cargo nextest run -p navo".to_owned()],
             line_budget: Some(&split_budget),
             has_no_egress_sentinel: true,
             wincheck_script: Some("scripts/wincheck.sh"),
-        });
+        };
+        let gates = compute_gates(&ctx);
         let ids: Vec<&str> = gates.iter().map(|g| g.id.as_str()).collect();
-        assert!(ids.contains(&"file-size-split"));
+        assert!(ids.contains(&"file-size-watch"));
+        assert!(!ids.contains(&"file-size-split"));
         assert!(ids.contains(&"tests"));
         assert!(ids.contains(&"cargo-fmt"));
         assert!(ids.contains(&"cargo-clippy"));
@@ -623,6 +633,11 @@ mod tests {
         assert!(ids.contains(&"no-egress"));
         let win_gate = gates.iter().find(|g| g.id == "wincheck").unwrap();
         assert_eq!(win_gate.command.as_deref(), Some("scripts/wincheck.sh"));
+
+        let strict_policy = LineBudgetPolicy::strict(450, 550, 600);
+        let strict_gates = compute_gates_with_policy(&ctx, Some(&strict_policy));
+        assert!(strict_gates.iter().any(|g| g.id == "file-size-split"
+            && g.severity == crate::contract::ImpactGateSeverity::Blocker));
 
         let wf_gates = compute_gates(&GateContext {
             path: ".github/workflows/ci.yml",

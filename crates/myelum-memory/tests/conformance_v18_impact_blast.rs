@@ -515,19 +515,24 @@ fn v18_impact_blast_line_budget_and_path_gates() {
     let items = resp["data"]["items"].as_array().unwrap();
     assert_eq!(items.len(), 5, "resp={resp}");
 
-    // 1. big_module.rs -> SPLIT_REQUIRED + file-size-split blocker gate.
+    // 1. big_module.rs -> advisory WATCH + file-size-watch warning (no default hard-coded blocker).
     let big_item = &items[0];
     assert_eq!(big_item["lineBudget"]["totalLines"], 560);
     assert_eq!(big_item["lineBudget"]["productLines"], 560);
     assert_eq!(big_item["lineBudget"]["headroomToHard"], 40);
-    assert_eq!(big_item["lineBudget"]["status"], "SPLIT_REQUIRED");
+    assert_eq!(big_item["lineBudget"]["status"], "WATCH");
+    let big_gates = big_item["gates"].as_array().expect("big_item gates array");
     assert!(
-        big_item["gates"]
-            .as_array()
-            .unwrap()
+        big_gates
             .iter()
-            .any(|g| g["id"] == "file-size-split" && g["severity"] == "blocker"),
+            .any(|g| g["id"] == "file-size-watch" && g["severity"] == "warning"),
         "big_item={big_item}"
+    );
+    assert!(
+        !big_gates
+            .iter()
+            .any(|g| g["severity"] == "blocker" || g["id"] == "file-size-split"),
+        "big_item must not emit a default file-size blocker: {big_item}"
     );
 
     // 2. mixed_tests.rs -> productLines == 300, totalLines == 601, status == OK (no false blocker).
@@ -570,6 +575,41 @@ fn v18_impact_blast_line_budget_and_path_gates() {
         "wf_item={wf_item}"
     );
     assert_scripts_wincheck_discovery(&root, &data);
+}
+
+#[test]
+fn v21_impact_blast_large_external_go_and_python_files_have_no_default_blocker() {
+    let (_tmp, root, data) = build_git_fixture();
+    let gin_go = "func handle() {}\n".repeat(861);
+    let flask_py = "def view():\n    return None\n".repeat(843);
+    write_file(&root, "gin.go", &gin_go);
+    write_file(&root, "src/flask/app.py", &flask_py);
+
+    let (resp, code) = run_json(
+        &root,
+        &data,
+        &[
+            "--read-only",
+            "impact",
+            "--blast",
+            "gin.go",
+            "src/flask/app.py",
+        ],
+        None,
+    );
+    assert_eq!(code, 0, "resp={resp}");
+    let items = resp["data"]["items"].as_array().expect("items array");
+    assert_eq!(items.len(), 2, "resp={resp}");
+    for (item, expected_lines) in [(&items[0], 861_u64), (&items[1], 1_686_u64)] {
+        assert_eq!(item["lineBudget"]["totalLines"], expected_lines);
+        assert_eq!(item["lineBudget"]["productLines"], expected_lines);
+        assert_eq!(item["lineBudget"]["status"], "WATCH");
+        let gates = item["gates"].as_array().expect("item gates array");
+        assert!(
+            !gates.iter().any(|g| g["severity"] == "blocker"),
+            "large external file must not trigger default blocker: {item}"
+        );
+    }
 }
 
 fn assert_scripts_wincheck_discovery(root: &Path, data: &Path) {
