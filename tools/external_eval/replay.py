@@ -212,7 +212,7 @@ def resolve_commit_sha(repo_dir: str, rev: str, env: dict[str, str]) -> str:
 
 def load_excluded_revisions(
     paths: list[str],
-    allowed_repos: set[str] | None,
+    allowed_repos: set[str] | None = None,
 ) -> dict[str, list[str]]:
     """Strictly load excluded (repository, commit) revisions from one or more JSONL files."""
     by_repo: dict[str, list[str]] = collections.defaultdict(list)
@@ -253,21 +253,47 @@ def load_excluded_revisions(
     return by_repo
 
 
-def resolve_excluded_commits(
+def resolve_excluded_commits_for_repo(
     repo_name: str,
-    repo_dir: str,
-    raw_revs: list[str],
+    repos_dir: str,
+    real_src: str,
+    local_repo: str,
+    excluded_by_repo: dict[str, list[str]],
     env: dict[str, str],
 ) -> set[str]:
-    """Canonicalize every excluded revision for a repository to its 40-char commit SHA."""
+    """Canonicalize excluded repo identities by realpath and resolve all matching commit SHAs."""
+    matched_revs: list[str] = []
+    unmapped_revs: list[str] = []
+    for excl_repo, revs in excluded_by_repo.items():
+        excl_path = os.path.join(repos_dir, excl_repo)
+        if os.path.isdir(excl_path):
+            if os.path.realpath(excl_path) == real_src:
+                matched_revs.extend(revs)
+        elif excl_repo == repo_name:
+            matched_revs.extend(revs)
+        else:
+            unmapped_revs.extend(revs)
+
     resolved: set[str] = set()
-    for rev in raw_revs:
+    for rev in matched_revs:
         try:
-            resolved.add(resolve_commit_sha(repo_dir, rev, env))
+            resolved.add(resolve_commit_sha(local_repo, rev, env))
         except ValueError as exc:
             raise ValueError(
                 f"invalid excluded commit {rev!r} for repository {repo_name!r}: {exc}"
             ) from exc
+
+    # Defense-in-depth: also catch any renamed/unmapped repo entry whose commit SHA exists in local_repo.
+    for rev in unmapped_revs:
+        res = run_cmd(
+            ["git", "rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}"],
+            cwd=local_repo,
+            env=env,
+        )
+        sha = res.stdout.strip().lower()
+        if res.returncode == 0 and len(sha) == 40 and all(ch in "0123456789abcdef" for ch in sha):
+            resolved.add(sha)
+
     return resolved
 
 
@@ -974,8 +1000,8 @@ def main(argv: list[str] | None = None) -> int:
 
     allowed = set(repo_names)
     pinned = load_manifest(args.manifest, allowed) if args.manifest else None
-    excluded_raw = (
-        load_excluded_revisions(args.exclude_manifest, allowed)
+    excluded_all = (
+        load_excluded_revisions(args.exclude_manifest, None)
         if args.exclude_manifest
         else {}
     )
@@ -1014,10 +1040,12 @@ def main(argv: list[str] | None = None) -> int:
             env = scrubbed_env(data_dir)
             t0 = time.perf_counter()
             local_repo, tip = prepare_local_clone(repo_name, src_repo, scratch, env)
-            excluded_shas = resolve_excluded_commits(
+            excluded_shas = resolve_excluded_commits_for_repo(
                 repo_name,
+                args.repos_dir,
+                real_src,
                 local_repo,
-                excluded_raw.get(repo_name, []),
+                excluded_all,
                 env,
             )
             if args.exclude_manifest and not excluded_shas:

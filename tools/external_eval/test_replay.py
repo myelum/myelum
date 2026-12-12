@@ -544,7 +544,7 @@ class ReplayHarnessTests(unittest.TestCase):
 
             unrelated_exclude = os.path.join(tmp, "exclude_unrelated.jsonl")
             with open(unrelated_exclude, "w", encoding="utf-8") as fh:
-                fh.write(json.dumps({"repository": "other_repo", "commit": tip}) + "\n")
+                fh.write(json.dumps({"repository": "other_repo", "commit": "0" * 40}) + "\n")
             with self.assertRaisesRegex(ValueError, "0 commits for evaluated repository 'repo_a'"):
                 replay.main(
                     [
@@ -554,6 +554,45 @@ class ReplayHarnessTests(unittest.TestCase):
                         "--cases-per-repo", "1",
                         "--manifest", manifest,
                         "--exclude-manifest", unrelated_exclude,
+                        "--enforce-holdout-gate",
+                    ]
+                )
+
+            # 5. Symlink-aliased repo name in --exclude-manifest MUST still catch overlap even when
+            #    another disjoint exclusion keeps repo_a's exclusion set non-empty!
+            repo_alias = os.path.join(repos_dir, "repo_alias")
+            os.symlink(repo_a, repo_alias)
+            symlink_exclude = os.path.join(tmp, "exclude_symlink_alias.jsonl")
+            with open(symlink_exclude, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"repository": "repo_a", "commit": parent}) + "\n")
+                fh.write(json.dumps({"repository": "repo_alias", "commit": tip[:8]}) + "\n")
+            with self.assertRaisesRegex(ValueError, "holdout overlap"):
+                replay.main(
+                    [
+                        "--myelum-bin", good_bin,
+                        "--repos-dir", repos_dir,
+                        "--repos", "repo_a",
+                        "--cases-per-repo", "1",
+                        "--manifest", manifest,
+                        "--exclude-manifest", symlink_exclude,
+                        "--enforce-holdout-gate",
+                    ]
+                )
+
+            # 6. Renamed/unmapped repo entry sharing an actual commit SHA MUST also catch overlap!
+            renamed_exclude = os.path.join(tmp, "exclude_renamed.jsonl")
+            with open(renamed_exclude, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"repository": "repo_a", "commit": parent}) + "\n")
+                fh.write(json.dumps({"repository": "renamed_external", "commit": tip}) + "\n")
+            with self.assertRaisesRegex(ValueError, "holdout overlap"):
+                replay.main(
+                    [
+                        "--myelum-bin", good_bin,
+                        "--repos-dir", repos_dir,
+                        "--repos", "repo_a",
+                        "--cases-per-repo", "1",
+                        "--manifest", manifest,
+                        "--exclude-manifest", renamed_exclude,
                         "--enforce-holdout-gate",
                     ]
                 )
