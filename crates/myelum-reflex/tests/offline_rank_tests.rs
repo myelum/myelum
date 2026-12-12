@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use engram_reflex::{
     Client, Config, DECIDE_ALLOW_CUSTOM_BASE_URL_ENV, DECIDE_BASE_URL_ENV, DECIDE_OFFLINE_ENV,
-    ENGRAM_RERANK_OFFLINE_ENV, OFFLINE_RANKER_MODEL, Provider, RerankResult, SecretString,
-    WorkflowOptions, rerank_engram,
+    ENGRAM_RERANK_OFFLINE_ENV, EgressPermit, OFFLINE_RANKER_MODEL, Provider, RerankResult,
+    SecretString, WorkflowOptions, rerank_engram,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -333,6 +333,7 @@ fn online_http_error_fail_open_remains_pass_through_without_offline_ranker() {
     };
     let client = Client::new(cfg)
         .expect("client")
+        .with_egress_permit(EgressPermit::Loopback)
         .with_endpoints(&endpoint, &endpoint)
         .with_api_key(Provider::OpenRouter, SecretString::new("or-live-test-key"));
 

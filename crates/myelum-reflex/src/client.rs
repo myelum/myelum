@@ -6,11 +6,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::client_http::{
-    AttemptOutcome, DecisionCallMeta, ExecuteErr, build_provider_call, error_attempt,
-    is_retryable_status, offline_attempt, resolve_optional_api_key_for_url,
+    AttemptOutcome, DecisionCallMeta, DecisionTransport, ExecuteErr, build_provider_call,
+    error_attempt, is_retryable_status, offline_attempt, resolve_optional_api_key_for_url,
     resolve_validated_target_url, send_decision_call,
 };
-use crate::config::{Config, OPENAI_COMPAT_DEFAULT_BASE_URL, Provider};
+use crate::config::{Config, EgressPermit, OPENAI_COMPAT_DEFAULT_BASE_URL, Provider};
 use crate::egress::check_cwd_and_pwd_sentinel_with;
 use crate::openai_compat::derive_openai_compat_chat_url;
 use crate::param_profiles::derive_chat_completions_url;
@@ -48,6 +48,8 @@ pub struct Client {
     gemini_url: String,
     allow_custom_endpoints: bool,
     api_key_overrides: HashMap<Provider, SecretString>,
+    egress_permit: EgressPermit,
+    custom_transport: Option<Arc<dyn DecisionTransport>>,
     offline: bool,
     offline_reason: Option<String>,
     sockets_dialed: Arc<AtomicU64>,
@@ -65,6 +67,7 @@ impl Client {
             .unwrap_or(OPENROUTER_URL)
             .to_owned();
         let allow_custom_endpoints = config.allow_custom_base_url;
+        let egress_permit = config.egress_permit;
         let offline = config.offline;
         let offline_reason = offline.then(|| "offline mode enabled (zero-egress)".to_owned());
         let agent: ureq::Agent = ureq::Agent::config_builder()
@@ -80,6 +83,8 @@ impl Client {
             gemini_url: GEMINI_URL.to_owned(),
             allow_custom_endpoints,
             api_key_overrides: HashMap::new(),
+            egress_permit,
+            custom_transport: None,
             offline,
             offline_reason,
             sockets_dialed: Arc::new(AtomicU64::new(0)),
@@ -89,6 +94,26 @@ impl Client {
     /// Create a client by loading default or `DECIDE_CONFIG` configuration.
     pub fn from_default_config() -> Result<Self, String> {
         Self::new(Config::load(None)?)
+    }
+
+    /// Authorize this client with an explicit resolved `EgressPermit`.
+    ///
+    /// Hard offline flags, env vars, and `.engram/no-egress` / `.myelum/no-egress` sentinels
+    /// still unconditionally override any permit.
+    pub fn with_egress_permit(mut self, permit: EgressPermit) -> Self {
+        self.egress_permit = permit;
+        self
+    }
+
+    /// Return the configured `EgressPermit` on this client.
+    pub const fn egress_permit(&self) -> EgressPermit {
+        self.egress_permit
+    }
+
+    /// Inject a custom `DecisionTransport` (e.g., a counting mock transport in tests).
+    pub fn with_transport(mut self, transport: Arc<dyn DecisionTransport>) -> Self {
+        self.custom_transport = Some(transport);
+        self
     }
 
     /// Override provider base URLs (explicit opt-in for local loopback integration tests).
@@ -167,10 +192,20 @@ impl Client {
         if let Some(reason) = myelum_core::offline_env_reason_with_env(&env_lookup) {
             return Some(reason);
         }
-        match cwd {
+        if let Some(reason) = match cwd {
             Some(dir) => check_cwd_and_pwd_sentinel_with(dir, &env_lookup).offline_reason(),
             None => Some("offline mode (fail-closed): failed to read current_dir".to_owned()),
+        } {
+            return Some(reason);
         }
+        if !self.egress_permit.is_allowed() {
+            return Some(
+                "egress denied: explicit reflex consent is required \
+                 (run `myelum consent set local|remote` or pass `--reflex=local|remote`)"
+                    .to_owned(),
+            );
+        }
+        None
     }
 
     pub fn is_offline(&self) -> bool {
@@ -342,13 +377,16 @@ impl Client {
         let questions = normalize_questions(&spec.req.questions).map_err(pre_err)?;
         let content = build_input_content(spec.req).map_err(pre_err)?;
         let target_url = self.validated_target_url(spec.provider).map_err(pre_err)?;
+        self.egress_permit
+            .allows_url(&target_url)
+            .map_err(ExecuteErr::PermitDenied)?;
         let api_key = resolve_optional_api_key_for_url(
             &self.api_key_overrides,
             &self.config,
             spec.provider,
             &target_url,
-        )
-        .map_err(pre_err)?;
+            self.egress_permit,
+        )?;
         loaded_secrets.extend(api_key.iter().cloned());
         let timeout_ms = spec.req.timeout_ms.unwrap_or(self.config.timeout_ms);
         if timeout_ms == 0 {
@@ -370,6 +408,8 @@ impl Client {
             deadline: spec.deadline,
             timeout_ms,
             started: spec.started,
+            permit: self.egress_permit,
+            custom_transport: self.custom_transport.as_deref(),
             sockets_dialed: &self.sockets_dialed,
         };
         send_decision_call(&self.agent, &call, &meta)

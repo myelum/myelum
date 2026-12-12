@@ -2009,7 +2009,7 @@ timeout_ms = 2000
     let run_online = |args: &[&str]| -> Output {
         let mut cmd = Command::new(myelum_bin());
         cmd.current_dir(&repo)
-            .args(["--config", cfg_str])
+            .args(["--config", cfg_str, "--reflex=local"])
             .args(args)
             .env("ENGRAM_DATA_DIR", &data_dir)
             .env("HOME", &data_dir)
@@ -2468,7 +2468,7 @@ fn preflight_screens_secret_brief_before_dialing_reflex() {
     for args in &cases {
         let out = Command::new(myelum_bin())
             .current_dir(&repo)
-            .args(["--config", cfg_str])
+            .args(["--config", cfg_str, "--reflex=local"])
             .args(args)
             .env("ENGRAM_DATA_DIR", &data_dir)
             .env("HOME", &data_dir)
@@ -2682,6 +2682,7 @@ fn preflight_retains_score_one_memories_and_drops_below_one() {
         &[
             "--config",
             cfg.to_str().expect("utf8 cfg"),
+            "--reflex=local",
             "preflight",
             "--brief",
             "verify min_score=1.0 recall threshold",

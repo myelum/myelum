@@ -77,7 +77,9 @@ impl SourceEngine {
         .find(|(probe, _)| self.confined_exists(probe))
         .map(|(_, cmd)| cmd.to_owned());
         RepoGateSignals {
-            has_no_egress_sentinel: self.confined_exists(".engram/no-egress"),
+            has_no_egress_sentinel: myelum_core::NO_EGRESS_PATHS
+                .iter()
+                .any(|rel| self.confined_exists(rel)),
             wincheck_script,
         }
     }
@@ -471,5 +473,42 @@ mod tests {
             incomplete,
             "expired deadline on ready cache must mark result incomplete"
         );
+    }
+
+    #[test]
+    fn repo_gate_signals_detects_both_engram_and_myelum_no_egress_sentinels()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for rel in myelum_core::NO_EGRESS_PATHS {
+            let tmp = tempfile::TempDir::new()?;
+            let root = tmp.path().join("repo");
+            let data = tmp.path().join("data");
+            fs::create_dir_all(&root)?;
+            let root_canon = fs::canonicalize(&root)?;
+            let fs_id = path_fs_identity(&root_canon)?;
+            let project_key = compute_project_key(None, &root_canon);
+            let root_id = compute_root_id(&root_canon);
+            let paths = build_project_paths(data, project_key, root_id.clone(), root_canon.clone());
+            let (project_id, _head, _created) =
+                LedgerStore::init_or_register_root(&paths, 1_795_700_000)?;
+            let engine = SourceEngine::new(
+                root_canon.clone(),
+                paths.cache_db,
+                project_id,
+                root_id,
+                fs_id,
+            )?;
+            assert!(!engine.repo_gate_signals().has_no_egress_sentinel);
+
+            let sentinel = root_canon.join(rel);
+            if let Some(parent) = sentinel.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&sentinel, "offline\n")?;
+            assert!(
+                engine.repo_gate_signals().has_no_egress_sentinel,
+                "repo_gate_signals must detect {rel}"
+            );
+        }
+        Ok(())
     }
 }

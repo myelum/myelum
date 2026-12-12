@@ -6,11 +6,16 @@
 pub mod cfg_platform;
 mod cfg_platform_scan;
 pub mod config;
+mod config_discover;
 mod config_load;
 mod config_toml;
+mod config_url;
 pub mod egress;
+mod egress_consent;
 mod egress_fs;
 mod egress_git;
+mod egress_git_config;
+pub mod egress_policy;
 pub mod language;
 pub mod memory_tags;
 pub mod redact;
@@ -28,16 +33,23 @@ pub use cfg_platform::{
 pub use config::{
     DEFAULT_BUDGET_TOKENS, DEFAULT_PREFLIGHT_TIMEOUT_MS, DENIED_API_KEY_ENVS, LoadedConfig,
     MyelumConfig, ParsedHttpUrl, ProjectTrustReport, ReflexConfig, find_project_config_for_anchor,
-    is_loopback_http_url, normalize_provider_name, parse_config_toml, parse_http_url,
-    render_default_config_toml, validate_api_key_env_name, validate_model_slug,
-    validate_reflex_base_url,
+    is_literal_ipv4_loopback_http_url, is_loopback_http_url, normalize_provider_name,
+    parse_config_toml, parse_http_url, render_default_config_toml, validate_api_key_env_name,
+    validate_model_slug, validate_reflex_base_url,
 };
 pub use egress::{
-    DECIDE_OFFLINE_ENV, ENGRAM_RERANK_OFFLINE_ENV, MYELUM_OFFLINE_ENV, NO_EGRESS_SENTINEL,
-    SentinelCheck, SentinelTrace, SentinelTraceStep, check_cwd_and_pwd_sentinel,
-    check_cwd_and_pwd_sentinel_with, check_egress_allowed, check_egress_allowed_with,
-    check_no_egress_sentinel, is_offline_env, is_truthy_flag, offline_env_reason_with_env,
-    trace_cwd_and_pwd_sentinel_with, trace_no_egress_sentinel,
+    DECIDE_OFFLINE_ENV, ENGRAM_RERANK_OFFLINE_ENV, MYELUM_NO_EGRESS_SENTINEL, MYELUM_OFFLINE_ENV,
+    NO_EGRESS_PATHS, NO_EGRESS_SENTINEL, SentinelCheck, SentinelTrace, SentinelTraceStep,
+    check_cwd_and_pwd_sentinel, check_cwd_and_pwd_sentinel_with, check_egress_allowed,
+    check_egress_allowed_with, check_no_egress_sentinel, is_offline_env, is_truthy_flag,
+    offline_env_reason_with_env, trace_cwd_and_pwd_sentinel_with, trace_no_egress_sentinel,
+};
+pub use egress_policy::{
+    ConsentSource, DEFAULT_CONSENT_PATH, EgressPermit, EgressPolicy, EgressResolveInput,
+    ReflexMode, ResolvedEgress, SavedReflexConsent, load_reflex_consent,
+    load_reflex_consent_from_path, load_reflex_consent_with_env, parse_reflex_consent_toml,
+    resolve_consent_path, resolve_consent_path_with_env, resolve_egress_policy,
+    revoke_reflex_consent, save_reflex_consent,
 };
 pub use language::{
     LanguageCapabilities, PathLanguage, SUPPORTED_EXTENSIONS, SUPPORTED_LANGUAGE_IDS,

@@ -45,6 +45,16 @@ pub(crate) fn run_reflex_stage(req: &ReflexStageRequest<'_>) -> ReflexStageOutpu
             "reflex disabled by config or --no-reflex",
         );
     }
+    let resolved = req
+        .ctx
+        .resolve_egress(false, req.effective_offline, req.effective_offline);
+    if !resolved.permit.is_allowed() {
+        let note = resolved
+            .denial_reason
+            .as_deref()
+            .unwrap_or("explicit reflex consent is off");
+        return local_fallback_route(true, note);
+    }
     if req.boot_value.get("ok").and_then(Value::as_bool) != Some(true) {
         return local_fallback_route(
             req.effective_offline,
@@ -59,7 +69,11 @@ pub(crate) fn run_reflex_stage(req: &ReflexStageRequest<'_>) -> ReflexStageOutpu
         );
     }
 
-    let client = match build_reflex_client(&req.ctx.loaded.config.reflex, req.effective_offline) {
+    let client = match build_reflex_client(
+        &req.ctx.loaded.config.reflex,
+        resolved.permit,
+        req.effective_offline,
+    ) {
         Ok(c) => c,
         Err(err) => return reflex_error_output(req.effective_offline, &err, 0),
     };
@@ -238,9 +252,9 @@ pub(crate) fn reflex_error_output(
 }
 
 #[cfg(not(feature = "reflex"))]
-pub(crate) fn run_reflex_stage(req: &ReflexStageRequest<'_>) -> ReflexStageOutput {
+pub(crate) fn run_reflex_stage(_req: &ReflexStageRequest<'_>) -> ReflexStageOutput {
     local_fallback_route(
-        req.effective_offline,
+        true,
         "air-gapped build without reflex feature; using deterministic local fallback",
     )
 }

@@ -5,10 +5,15 @@ use std::collections::BTreeMap;
 use std::io::Write;
 
 #[cfg(feature = "reflex")]
+use myelum_core::EgressPermit;
+#[cfg(feature = "reflex")]
 use myelum_core::sanitize_urls_in_text;
-use myelum_core::{SentinelTrace, is_truthy_flag, sanitize_url_for_display, scrub_home_paths};
+use myelum_core::{
+    NO_EGRESS_PATHS, SentinelTrace, is_truthy_flag, sanitize_url_for_display, scrub_home_paths,
+};
 use serde_json::{Value, json};
 
+use crate::consent::CONSENT_MANAGE_HINT;
 use crate::dispatch::RuntimeContext;
 
 /// Explicit proxy policy enforced across both `myelum-reflex` (ureq) and `myelum-lens` (curl).
@@ -18,20 +23,45 @@ pub const PROXY_POLICY_SUMMARY: &str =
 #[cfg(feature = "reflex")]
 pub fn build_reflex_client(
     reflex: &myelum_core::ReflexConfig,
+    permit: EgressPermit,
     effective_offline: bool,
 ) -> Result<engram_reflex::Client, String> {
     let mut cfg =
         engram_reflex::Config::load_with_os_env_and_overrides(None, Some(reflex), |name| {
             std::env::var_os(name)
         })?;
-    if effective_offline {
+    if effective_offline || !permit.is_allowed() {
         cfg.offline = true;
     }
     let client = engram_reflex::Client::new(cfg)?;
-    Ok(if effective_offline {
-        client.with_offline_reason("offline mode active in myelum preflight")
+    if effective_offline {
+        Ok(client
+            .with_egress_permit(EgressPermit::Denied)
+            .with_offline_reason("offline mode active in myelum preflight"))
+    } else if !permit.is_allowed() {
+        Ok(client
+            .with_egress_permit(EgressPermit::Denied)
+            .with_offline_reason("explicit reflex consent is off (zero-egress)"))
     } else {
-        client
+        Ok(client.with_egress_permit(permit))
+    }
+}
+
+/// Build a secret-safe JSON summary of saved and effective reflex egress consent.
+pub fn consent_status_json(ctx: &RuntimeContext, extra_sentinel_blocked: bool) -> Value {
+    let resolved = ctx.resolve_egress(false, false, extra_sentinel_blocked);
+    let saved = &ctx.loaded.saved_consent;
+    json!({
+        "saved_mode": saved.mode.as_str(),
+        "saved_present": saved.present,
+        "saved_trusted": saved.trusted,
+        "consent_path": scrub_home_paths(&saved.path.display().to_string()),
+        "effective_mode": resolved.mode.as_str(),
+        "effective_permit": resolved.permit.as_str(),
+        "source": resolved.source.as_str(),
+        "denial_reason": resolved.denial_reason,
+        "error": saved.error,
+        "manage_hint": CONSENT_MANAGE_HINT,
     })
 }
 
@@ -145,8 +175,11 @@ pub fn build_egress_explain_json(
         .as_ref()
         .map(|p| scrub_home_paths(&p.display().to_string()));
 
+    let consent = consent_status_json(ctx, sentinel_trace.check.is_blocked());
     json!({
         "effective_offline": ctx.effective_offline() || sentinel_trace.check.is_blocked(),
+        "effective_permit": consent["effective_permit"],
+        "consent": consent,
         "offline_reasons": ctx.offline_reasons(),
         "env_offline_reason": env_offline,
         "resolved_provider": reflex["provider"],
@@ -167,6 +200,7 @@ pub fn build_egress_explain_json(
             "error": trust.error.as_deref().map(scrub_home_paths),
         },
         "proxy_policy": PROXY_POLICY_SUMMARY,
+        "sentinel_paths": NO_EGRESS_PATHS,
         "sentinel": sentinel_json,
         "sentinel_walk_trace": sentinel_trace.steps,
     })
@@ -175,6 +209,18 @@ pub fn build_egress_explain_json(
 /// Render human-readable `--explain-egress` section (never prints secret values).
 pub fn print_egress_explain_human<W: Write>(out: &mut W, explain: &Value) {
     let _ = writeln!(out, "  egress_explain:");
+    let consent = &explain["consent"];
+    let _ = writeln!(
+        out,
+        "    consent:      permit={} mode={} source={} path={}",
+        consent["effective_permit"].as_str().unwrap_or("denied"),
+        consent["effective_mode"].as_str().unwrap_or("off"),
+        consent["source"].as_str().unwrap_or("default_off"),
+        consent["consent_path"].as_str().unwrap_or("unknown"),
+    );
+    if let Some(reason) = consent["denial_reason"].as_str() {
+        let _ = writeln!(out, "    deny_reason:  {reason}");
+    }
     let _ = writeln!(
         out,
         "    provider:     {} (source: {})",

@@ -15,7 +15,8 @@ use crate::egress::{
     validate_base_url_with_policy, validate_openai_compat_base_url,
 };
 pub use crate::egress::{
-    SentinelCheck, check_no_egress_sentinel, find_no_egress_sentinel, validate_base_url,
+    EgressPermit, MYELUM_NO_EGRESS_SENTINEL, NO_EGRESS_PATHS, ReflexMode, SentinelCheck,
+    check_no_egress_sentinel, find_no_egress_sentinel, validate_base_url,
 };
 use crate::secret::{
     expand_tilde, expand_tilde_with_env, has_named_api_key, is_forbidden_secrets_path,
@@ -125,6 +126,8 @@ pub struct Config {
     pub explicit_decision_model: bool,
     #[serde(skip)]
     pub explicit_timeout_ms: bool,
+    #[serde(skip)]
+    pub egress_permit: EgressPermit,
 }
 
 impl Default for Config {
@@ -146,6 +149,7 @@ impl Default for Config {
             offline: false,
             explicit_decision_model: false,
             explicit_timeout_ms: false,
+            egress_permit: EgressPermit::Denied,
         }
     }
 }

@@ -364,7 +364,13 @@ fn hook_preflight_enforces_fail_closed_zero_egress_under_no_egress_sentinel() {
     let out = run_hook(
         &repo,
         &data_dir,
-        &["--config", cfg.to_str().unwrap(), "hook", "preflight"],
+        &[
+            "--config",
+            cfg.to_str().expect("utf8 cfg"),
+            "--reflex=local",
+            "hook",
+            "preflight",
+        ],
         &[],
         payload.as_bytes(),
     );
@@ -579,7 +585,13 @@ fn hook_preflight_detects_nested_target_no_egress_sentinel_from_external_cwd() {
     let out = run_hook(
         &outside_cwd,
         &data_dir,
-        &["--config", cfg.to_str().unwrap(), "hook", "preflight"],
+        &[
+            "--config",
+            cfg.to_str().expect("utf8 cfg"),
+            "--reflex=local",
+            "hook",
+            "preflight",
+        ],
         &[("OPENROUTER_API_KEY", "sk-test-local-mock")],
         payload.as_bytes(),
     );
@@ -686,7 +698,13 @@ fn hook_preflight_screens_secret_prompt_and_file_path_before_outbound_http() {
     let out1 = run_hook(
         &repo,
         &data_dir,
-        &["--config", cfg.to_str().unwrap(), "hook", "preflight"],
+        &[
+            "--config",
+            cfg.to_str().expect("utf8 cfg"),
+            "--reflex=local",
+            "hook",
+            "preflight",
+        ],
         &[("OPENROUTER_API_KEY", "sk-test-local-mock")],
         prompt_payload.as_bytes(),
     );
@@ -703,7 +721,13 @@ fn hook_preflight_screens_secret_prompt_and_file_path_before_outbound_http() {
     let out2 = run_hook(
         &repo,
         &data_dir,
-        &["--config", cfg.to_str().unwrap(), "hook", "preflight"],
+        &[
+            "--config",
+            cfg.to_str().expect("utf8 cfg"),
+            "--reflex=local",
+            "hook",
+            "preflight",
+        ],
         &[("OPENROUTER_API_KEY", "sk-test-local-mock")],
         path_payload.as_bytes(),
     );
@@ -812,7 +836,7 @@ fn hook_preflight_loads_target_repo_config_and_trust_from_external_cwd() {
     let out_off = run_hook(
         &outside_cwd,
         &data_dir,
-        &["hook", "preflight"],
+        &["--reflex=local", "hook", "preflight"],
         &[("OPENROUTER_API_KEY", "sk-test-local-mock")],
         payload.as_bytes(),
     );
@@ -832,7 +856,7 @@ fn hook_preflight_loads_target_repo_config_and_trust_from_external_cwd() {
     let out_dis = run_hook(
         &outside_cwd,
         &data_dir,
-        &["hook", "preflight"],
+        &["--reflex=local", "hook", "preflight"],
         &[("OPENROUTER_API_KEY", "sk-test-local-mock")],
         payload.as_bytes(),
     );
@@ -857,7 +881,7 @@ fn hook_preflight_loads_target_repo_config_and_trust_from_external_cwd() {
     let out_untrusted = run_hook(
         &outside_cwd,
         &data_dir,
-        &["hook", "preflight"],
+        &["--reflex=local", "hook", "preflight"],
         &[("OPENROUTER_API_KEY", "sk-test-local-mock")],
         payload.as_bytes(),
     );
@@ -987,6 +1011,7 @@ fn hook_preflight_retains_score_one_memories_and_drops_below_one() {
         &[
             "--config",
             cfg.to_str().expect("utf8 cfg"),
+            "--reflex=local",
             "hook",
             "preflight",
         ],

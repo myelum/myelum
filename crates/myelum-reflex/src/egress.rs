@@ -4,9 +4,11 @@
 use std::path::{Path, PathBuf};
 
 pub use myelum_core::egress::{
-    SentinelCheck, check_cwd_and_pwd_sentinel, check_cwd_and_pwd_sentinel_with,
-    check_no_egress_sentinel,
+    MYELUM_NO_EGRESS_SENTINEL, NO_EGRESS_PATHS, SentinelCheck, check_cwd_and_pwd_sentinel,
+    check_cwd_and_pwd_sentinel_with, check_no_egress_sentinel,
 };
+pub use myelum_core::egress_policy::{EgressPermit, EgressPolicy, ReflexMode};
+pub use myelum_core::is_literal_ipv4_loopback_http_url;
 
 /// Environment variable opting into a custom Decisions/Chat gateway URL (`DECIDE_BASE_URL`).
 pub const DECIDE_ALLOW_CUSTOM_BASE_URL_ENV: &str = "DECIDE_ALLOW_CUSTOM_BASE_URL";

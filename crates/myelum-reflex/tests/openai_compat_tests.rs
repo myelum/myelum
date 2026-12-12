@@ -11,8 +11,9 @@ use std::thread;
 use std::time::Duration;
 
 use engram_reflex::{
-    Client, Config, DecisionRequest, Provider, Question, RerankResult, WorkflowOptions,
-    apply_myelum_reflex_overrides, parse_http_url, rerank_engram, validate_openai_compat_base_url,
+    Client, Config, DecisionRequest, EgressPermit, Provider, Question, RerankResult,
+    WorkflowOptions, apply_myelum_reflex_overrides, parse_http_url, rerank_engram,
+    validate_openai_compat_base_url,
 };
 use myelum_core::ReflexConfig;
 use serde_json::{Value, json};
@@ -231,7 +232,9 @@ fn openai_compat_keyless_loopback_handles_all_question_types_and_rerank() {
         timeout_ms: 4000,
         ..Config::default()
     };
-    let client = Client::new(cfg).expect("loopback openai-compat client");
+    let client = Client::new(cfg)
+        .expect("loopback openai-compat client")
+        .with_egress_permit(EgressPermit::Loopback);
 
     // 1. Direct `decide` with yes_no, choice, and score questions (markdown fenced JSON).
     let mut questions = BTreeMap::new();
@@ -403,7 +406,9 @@ fn openai_compat_malformed_out_of_range_invalid_choice_and_http_500_fail_closed(
             timeout_ms: 3000,
             ..Config::default()
         };
-        let client = Client::new(cfg).expect("client");
+        let client = Client::new(cfg)
+            .expect("client")
+            .with_egress_permit(EgressPermit::Loopback);
 
         if label == "invalid_choice" {
             let mut qs = BTreeMap::new();
@@ -646,7 +651,8 @@ fn p1_1_error_diagnostics_never_echo_untrusted_upstream_values() {
         timeout_ms: 3000,
         ..Config::default()
     })
-    .expect("client");
+    .expect("client")
+    .with_egress_permit(EgressPermit::Loopback);
 
     let mut q_id = BTreeMap::new();
     q_id.insert("q".to_owned(), Question::noul("Is safe?"));
@@ -708,7 +714,8 @@ fn p1_2_duplicate_json_keys_in_outer_or_inner_response_fail_closed() {
             timeout_ms: 3000,
             ..Config::default()
         })
-        .expect("client");
+        .expect("client")
+        .with_egress_permit(EgressPermit::Loopback);
 
         let mut qs = BTreeMap::new();
         qs.insert("q".to_owned(), Question::noul("Safe?"));
@@ -851,6 +858,7 @@ fn p1_3_and_p1_4_api_key_env_honored_all_providers_and_loopback_errors_fail_clos
         ..Config::default()
     })
     .expect("gem missing client")
+    .with_egress_permit(EgressPermit::Loopback)
     .with_endpoints(endpoint.clone(), endpoint.clone());
     let gem_missing_resp = gem_missing.decide(&DecisionRequest {
         text: "hi".to_owned(),
@@ -873,6 +881,7 @@ fn p1_3_and_p1_4_api_key_env_honored_all_providers_and_loopback_errors_fail_clos
         ..Config::default()
     })
     .expect("gem client")
+    .with_egress_permit(EgressPermit::Loopback)
     .with_endpoints(endpoint.clone(), endpoint)
     .with_api_key(Provider::Gemini, gem_env_key);
     let gem_resp = gem_client.decide(&DecisionRequest {
@@ -915,6 +924,7 @@ fn p1_3_empty_and_p1_4_missing_api_key_env_fail_closed_without_dialing() {
         ..Config::default()
     })
     .expect("empty or")
+    .with_egress_permit(EgressPermit::Loopback)
     .with_endpoints(endpoint.clone(), endpoint.clone());
     let r_empty = empty_or.decide(&DecisionRequest {
         text: "hi".to_owned(),
@@ -941,7 +951,8 @@ fn p1_3_empty_and_p1_4_missing_api_key_env_fail_closed_without_dialing() {
         secrets_file: secrets_str,
         ..Config::default()
     })
-    .expect("missing local");
+    .expect("missing local")
+    .with_egress_permit(EgressPermit::Loopback);
     let r_missing = missing_local.decide(&DecisionRequest {
         text: "hi".to_owned(),
         questions: qs,
@@ -1050,6 +1061,7 @@ fn p2_3_explicit_openrouter_decision_model_and_timeout_honored() {
 
     let client = Client::new(cfg)
         .expect("client")
+        .with_egress_permit(EgressPermit::Loopback)
         .with_endpoints(
             format!("{}/decisions", server.base_url),
             format!("{}/gemini", server.base_url),
@@ -1096,7 +1108,8 @@ fn openai_compat_uses_exact_string_keys_caps_max_tokens_and_hoists_rubric() {
         timeout_ms: 3000,
         ..Config::default()
     })
-    .expect("client");
+    .expect("client")
+    .with_egress_permit(EgressPermit::Loopback);
 
     let rubric = [
         "0: irrelevant to the task",
@@ -1140,7 +1153,8 @@ fn openai_compat_uses_exact_string_keys_caps_max_tokens_and_hoists_rubric() {
         timeout_ms: 3000,
         ..Config::default()
     })
-    .expect("client");
+    .expect("client")
+    .with_egress_permit(EgressPermit::Loopback);
 
     let resp = client.decide(&DecisionRequest {
         text: "Check exact keys".to_owned(),

@@ -71,7 +71,7 @@ pub fn compute_gates_with_policy(
     if ctx.has_no_egress_sentinel {
         gates.push(req_gate(
             "no-egress",
-            ".engram/no-egress sentinel present; enforce zero outbound HTTP/LLM/telemetry",
+            ".engram/no-egress or .myelum/no-egress sentinel present; enforce zero outbound HTTP/LLM/telemetry",
             "DECIDE_OFFLINE=1",
         ));
     }

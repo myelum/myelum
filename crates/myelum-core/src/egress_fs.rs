@@ -6,12 +6,37 @@ use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Component, Path, PathBuf};
 
-use crate::egress::SentinelTraceStep;
+use crate::egress::{NO_EGRESS_COMPONENTS, SentinelCheck, SentinelTraceStep};
 pub(crate) use crate::egress_git::{
     GitMarkerKind, classify_git_marker, resolve_git_pointer_parent_roots,
     resolve_git_symlink_dir_parent_roots,
 };
 use crate::redact::scrub_home_paths;
+
+/// Check a single directory for any supported zero-egress sentinel path
+/// (`.engram/no-egress` or `.myelum/no-egress`), failing closed on indeterminate I/O errors.
+pub(crate) fn check_dir_sentinel(dir: &Path, state: &mut WalkState<'_>) -> Option<SentinelCheck> {
+    for (subdir, name) in NO_EGRESS_COMPONENTS {
+        let sentinel = dir.join(subdir).join(name);
+        match fs::symlink_metadata(&sentinel) {
+            Ok(_) => {
+                state.record(&sentinel, "sentinel_found", None);
+                return Some(SentinelCheck::Found(sentinel));
+            }
+            Err(err) if is_absent_error(&err) => {}
+            Err(err) => {
+                let reason = err.to_string();
+                state.record(&sentinel, "sentinel_indeterminate", Some(&reason));
+                return Some(SentinelCheck::Indeterminate {
+                    path: sentinel,
+                    reason,
+                });
+            }
+        }
+    }
+    state.record(dir, "checked_clear", None);
+    None
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum GitFileVisitAction {

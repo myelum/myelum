@@ -13,14 +13,16 @@ use clap::{Parser, Subcommand};
 use engram::app::{AppDispatcher, SystemClock};
 use engram::transport::cli_ops::resolve_bound_paths;
 use myelum_core::{
-    SentinelCheck, expand_tilde_path, offline_env_reason_with_env, render_default_config_toml,
-    scrub_home_paths, trace_cwd_and_pwd_sentinel_with, trace_no_egress_sentinel,
+    NO_EGRESS_PATHS, SentinelCheck, expand_tilde_path, offline_env_reason_with_env,
+    render_default_config_toml, scrub_home_paths, trace_cwd_and_pwd_sentinel_with,
+    trace_no_egress_sentinel,
 };
 use serde_json::{Value, json};
 
+use crate::consent::CONSENT_MANAGE_HINT;
 use crate::dispatch::{RuntimeContext, emit_cli_error};
 use crate::reflex_bridge::{
-    build_egress_explain_json, print_egress_explain_human, reflex_status_json,
+    build_egress_explain_json, consent_status_json, print_egress_explain_human, reflex_status_json,
 };
 
 #[derive(Debug, Parser)]
@@ -96,6 +98,7 @@ fn show_config(ctx: &RuntimeContext, human: bool) -> ExitCode {
         .map(|p| scrub_home_paths(&p.display().to_string()));
     let reasons = ctx.offline_reasons();
     let reflex = reflex_status_json(ctx);
+    let consent = consent_status_json(ctx, false);
 
     if human {
         let mut out = io::stdout().lock();
@@ -133,6 +136,14 @@ fn show_config(ctx: &RuntimeContext, human: bool) -> ExitCode {
             reflex["api_key_env"].as_str().unwrap_or("none"),
             reflex["api_key_present"].as_bool().unwrap_or(false),
         );
+        let _ = writeln!(
+            out,
+            "  consent: permit={} saved_mode={} source={} path={}",
+            consent["effective_permit"].as_str().unwrap_or("denied"),
+            consent["saved_mode"].as_str().unwrap_or("off"),
+            consent["source"].as_str().unwrap_or("default_off"),
+            consent["consent_path"].as_str().unwrap_or("unknown"),
+        );
         return ExitCode::SUCCESS;
     }
 
@@ -148,6 +159,7 @@ fn show_config(ctx: &RuntimeContext, human: bool) -> ExitCode {
             "default_budget_tokens": ctx.loaded.config.default_budget_tokens,
             "preflight_timeout_ms": ctx.loaded.config.preflight_timeout_ms,
             "reflex": reflex,
+            "consent": consent,
         },
         "offline_reasons": reasons,
     });
@@ -263,13 +275,15 @@ fn build_doctor_report(
     explain_egress: bool,
 ) -> (bool, Value, Option<Value>) {
     let sqlite_ok = sqlite_check["ok"].as_bool().unwrap_or(false);
-    let overall_ok = sqlite_ok && !ctx.loaded.project_trust.blocked;
+    let consent_ok = ctx.loaded.saved_consent.error.is_none();
+    let overall_ok = sqlite_ok && !ctx.loaded.project_trust.blocked && consent_ok;
     let source = ctx
         .loaded
         .source_path
         .as_ref()
         .map(|p| scrub_home_paths(&p.display().to_string()));
     let reflex = reflex_status_json(ctx);
+    let consent = consent_status_json(ctx, sentinel_trace.check.is_blocked());
     let explain = explain_egress.then(|| {
         build_egress_explain_json(ctx, &reflex, sentinel_json, sentinel_trace, env_offline)
     });
@@ -292,7 +306,9 @@ fn build_doctor_report(
         "reflex": reflex,
         "egress": {
             "sentinel": sentinel_json,
+            "sentinel_paths": NO_EGRESS_PATHS,
             "env_offline_reason": env_offline,
+            "consent": consent,
         },
         "sqlite": sqlite_check,
     });
@@ -350,11 +366,22 @@ fn print_doctor_human(
             .as_bool()
             .unwrap_or(false),
     );
+    let consent = &report["egress"]["consent"];
     let _ = writeln!(
         out,
-        "  egress:   sentinel={} env_offline={}",
+        "  egress:   sentinel={} env_offline={} permit={} mode={}",
         sentinel_json["status"].as_str().unwrap_or("unknown"),
-        env_offline.unwrap_or("none")
+        env_offline.unwrap_or("none"),
+        consent["effective_permit"].as_str().unwrap_or("denied"),
+        consent["effective_mode"].as_str().unwrap_or("off"),
+    );
+    let _ = writeln!(
+        out,
+        "  consent:  saved={} source={} path={} ({})",
+        consent["saved_mode"].as_str().unwrap_or("off"),
+        consent["source"].as_str().unwrap_or("default_off"),
+        consent["consent_path"].as_str().unwrap_or("unknown"),
+        CONSENT_MANAGE_HINT,
     );
     let _ = writeln!(
         out,

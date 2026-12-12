@@ -1,8 +1,8 @@
 //! Shared zero-egress offline guard for all `myelum` crates.
 //!
 //! Enforces `MYELUM_OFFLINE`, `DECIDE_OFFLINE`, and `ENGRAM_RERANK_OFFLINE`
-//! environment flags plus per-repository `.engram/no-egress` sentinels using
-//! OS-accurate symlink-before-`..` resolution, lexical ancestry, and Git
+//! environment flags plus per-repository `.engram/no-egress` and `.myelum/no-egress`
+//! sentinels using OS-accurate symlink-before-`..` resolution, lexical ancestry, and Git
 //! worktree/submodule `.git` file (`gitdir`/`commondir`) parent resolution,
 //! failing closed on indeterminate filesystem or CWD errors.
 
@@ -14,15 +14,20 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::egress_fs::{
-    DirCompare, GitFileVisitAction, GitMarkerKind, WalkState, classify_git_marker,
-    compare_directories, is_absent_error, normalize_lexical, record_trace_step, resolve_fs_aware,
-    resolve_git_pointer_parent_roots, resolve_git_symlink_dir_parent_roots,
+    DirCompare, GitFileVisitAction, GitMarkerKind, WalkState, check_dir_sentinel,
+    classify_git_marker, compare_directories, is_absent_error, normalize_lexical,
+    record_trace_step, resolve_fs_aware, resolve_git_pointer_parent_roots,
+    resolve_git_symlink_dir_parent_roots,
 };
 
 pub const MYELUM_OFFLINE_ENV: &str = "MYELUM_OFFLINE";
 pub const DECIDE_OFFLINE_ENV: &str = "DECIDE_OFFLINE";
 pub const ENGRAM_RERANK_OFFLINE_ENV: &str = "ENGRAM_RERANK_OFFLINE";
 pub const NO_EGRESS_SENTINEL: &str = ".engram/no-egress";
+pub const MYELUM_NO_EGRESS_SENTINEL: &str = ".myelum/no-egress";
+pub const NO_EGRESS_PATHS: [&str; 2] = [NO_EGRESS_SENTINEL, MYELUM_NO_EGRESS_SENTINEL];
+pub(crate) const NO_EGRESS_COMPONENTS: [(&str, &str); 2] =
+    [(".engram", "no-egress"), (".myelum", "no-egress")];
 const MAX_SYMLINK_HOPS: usize = 40;
 const MAX_GIT_POINTER_DEPTH: usize = 8;
 
@@ -329,25 +334,6 @@ fn walk_ancestors(
         }
     }
     SentinelCheck::Clear
-}
-
-fn check_dir_sentinel(dir: &Path, state: &mut WalkState<'_>) -> Option<SentinelCheck> {
-    let sentinel = dir.join(".engram").join("no-egress");
-    match fs::symlink_metadata(&sentinel) {
-        Ok(_) => {
-            state.record(&sentinel, "sentinel_found", None);
-            Some(SentinelCheck::Found(sentinel))
-        }
-        Err(err) if is_absent_error(&err) => {
-            state.record(dir, "checked_clear", None);
-            None
-        }
-        Err(err) => {
-            let reason = err.to_string();
-            state.record(&sentinel, "sentinel_indeterminate", Some(&reason));
-            Some(SentinelCheck::indeterminate(sentinel, reason))
-        }
-    }
 }
 
 enum GitWalkAction {
@@ -1063,5 +1049,87 @@ mod tests {
             matches!(broken_check, SentinelCheck::Indeterminate { .. }),
             "broken core.worktree must fail closed, got: {broken_check:?}"
         );
+    }
+
+    #[test]
+    fn myelum_no_egress_sentinel_enforced_across_ancestors_and_linked_worktrees() {
+        let tmp = TempDir::new().expect("tempdir");
+        let parent_repo = tmp.path().join("parent-repo");
+        let nested = parent_repo.join("crates/core/src");
+        let git_wt_dir = parent_repo.join(".git/worktrees/feature-a");
+        fs::create_dir_all(&nested).expect("nested");
+        fs::create_dir_all(&git_wt_dir).expect("git_wt_dir");
+        fs::write(git_wt_dir.join("commondir"), "../..\n").expect("commondir");
+        fs::create_dir_all(parent_repo.join(".myelum")).expect(".myelum");
+        fs::write(parent_repo.join(".myelum/no-egress"), "").expect("myelum sentinel");
+
+        let nested_check = check_no_egress_sentinel(&nested);
+        assert!(
+            matches!(nested_check, SentinelCheck::Found(ref p) if p.ends_with(".myelum/no-egress")),
+            "nested dir must find ancestor .myelum/no-egress, got: {nested_check:?}"
+        );
+
+        let wt = tmp.path().join("linked-wt");
+        let wt_sub = wt.join("sub");
+        fs::create_dir_all(&wt_sub).expect("wt_sub");
+        fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}\n", git_wt_dir.display()),
+        )
+        .expect("wt .git");
+        let wt_check = check_no_egress_sentinel(&wt_sub);
+        assert!(
+            matches!(wt_check, SentinelCheck::Found(ref p) if p.ends_with(".myelum/no-egress")),
+            "linked worktree must inherit parent repo .myelum/no-egress, got: {wt_check:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_myelum_sentinel_dir_and_symlink_target_fail_closed() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let tmp = TempDir::new().expect("tempdir");
+        let protected = tmp.path().join("protected");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(protected.join(".git")).expect("protected .git");
+        fs::create_dir_all(protected.join(".myelum")).expect("protected .myelum");
+        fs::write(protected.join(".myelum/no-egress"), "").expect("sentinel");
+        fs::create_dir_all(&outside).expect("outside");
+
+        let link = outside.join("alias");
+        symlink(&protected, &link).expect("symlink");
+        let sym_check = check_no_egress_sentinel(&link);
+        assert!(
+            matches!(sym_check, SentinelCheck::Found(ref p) if p.ends_with(".myelum/no-egress")),
+            "symlink to .myelum/no-egress repo must block, got: {sym_check:?}"
+        );
+
+        // Unreadable `.myelum` directory fails closed as Indeterminate (skipped if running as root).
+        let locked_repo = tmp.path().join("locked");
+        let locked_myelum = locked_repo.join(".myelum");
+        fs::create_dir_all(locked_repo.join(".git")).expect("locked .git");
+        fs::create_dir_all(&locked_myelum).expect("locked .myelum");
+        fs::set_permissions(&locked_myelum, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+        let res = check_no_egress_sentinel(&locked_repo);
+        let _ = fs::set_permissions(&locked_myelum, fs::Permissions::from_mode(0o700));
+        if unsafe_is_non_root(&locked_myelum) {
+            assert!(
+                matches!(res, SentinelCheck::Indeterminate { .. }),
+                "unreadable .myelum dir must fail closed as Indeterminate, got: {res:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    fn unsafe_is_non_root(dir: &Path) -> bool {
+        use std::os::unix::fs::PermissionsExt as _;
+        let probe = dir.join("probe-perm-test");
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o000));
+        let denied = fs::symlink_metadata(&probe)
+            .err()
+            .is_some_and(|e| e.kind() == ErrorKind::PermissionDenied);
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        denied
     }
 }

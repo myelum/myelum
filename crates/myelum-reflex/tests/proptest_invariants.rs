@@ -13,8 +13,8 @@ use engram_reflex::egress::{
 };
 use engram_reflex::envelope::is_protected_memory;
 use engram_reflex::{
-    Client, Config, DecisionRequest, Provider, Question, SecretString, WorkflowOptions,
-    rerank_engram,
+    Client, Config, DecisionRequest, EgressPermit, Provider, Question, SecretString,
+    WorkflowOptions, rerank_engram,
 };
 use proptest::prelude::*;
 use serde_json::json;
@@ -39,6 +39,7 @@ fn inv_reflex_2_gemini_rejects_plaintext_non_loopback_without_dialing() {
     };
     let client = Client::new(cfg)
         .expect("client")
+        .with_egress_permit(EgressPermit::Remote)
         .with_endpoints(
             "https://openrouter.ai/api/alpha/decisions",
             "http://evil.example/v1beta/decisions",
