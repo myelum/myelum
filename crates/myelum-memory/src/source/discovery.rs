@@ -13,18 +13,17 @@ use crate::source::git::{
 pub use crate::source::indexing::can_stat_skip_bulk_file;
 use crate::source::parser::PARSER_VERSION;
 use crate::source::paths::{
-    IgnoreDecision, RepoIgnoreCache, RootHandle, is_excluded_relative_path, language_for_path,
-    stat_confined_regular_file,
+    RootHandle, is_excluded_relative_path, language_for_path, stat_confined_regular_file,
 };
 use crate::source::refresh::refresh_deferring_restamp;
 pub use crate::source::refresh::{
     PublishFileInput, RefreshOutcome, RefreshTarget, publish_verified_read, refresh_single_file,
 };
 pub(crate) use crate::source::refresh::{build_cached_rows, is_cached_row_unchanged};
-use crate::source::walk::{
-    NestedBoundaries, build_pruned_walker, classify_walk_error, probe_dir_gitignore,
-    walk_worktree_files,
+pub use crate::source::walk::{
+    EnumeratedFiles, enumerate_eligible_files, enumerate_eligible_files_with_cache,
 };
+use crate::source::walk::{build_pruned_walker, classify_walk_error, probe_dir_gitignore};
 use crate::store::cache::{RowRestamp, WorktreeCache};
 
 /// Maximum time reserved for pre-FTS dirty discovery inside the 50 ms service deadline.
@@ -357,87 +356,6 @@ fn visit_discovery_candidate(
         RefreshOutcome::Skipped | RefreshOutcome::Unchanged => {}
     }
     Ok(true)
-}
-
-/// Result of enumerating eligible worktree files, including whether traversal completed cleanly.
-#[derive(Debug, Default)]
-pub struct EnumeratedFiles {
-    pub entries: Vec<(String, Option<String>)>,
-    pub walk_denied: u32,
-    pub walk_io_errors: u32,
-}
-
-impl EnumeratedFiles {
-    /// Returns `true` when the filesystem walk encountered no permission or I/O traversal errors.
-    #[must_use]
-    pub const fn is_complete(&self) -> bool {
-        self.walk_denied == 0 && self.walk_io_errors == 0
-    }
-
-    /// Adds any walk-time traversal failures to `skipped`.
-    pub fn record_walk_skips(&self, skipped: &mut SkippedCounts) {
-        skipped.denied = skipped.denied.saturating_add(self.walk_denied);
-        skipped.busy = skipped.busy.saturating_add(self.walk_io_errors);
-    }
-}
-
-/// Enumerates all eligible source files in a worktree in deterministic binary UTF-8 path order,
-/// respecting `.gitignore`, non-overridable exclusions and nested `.git` boundaries
-/// (`ARCHITECTURE.md:150, 176`).
-#[must_use]
-pub fn enumerate_eligible_files(
-    root: &RootHandle,
-    git: &GitWorktreeInfo,
-) -> Vec<(String, Option<String>)> {
-    let mut ignore_cache = RepoIgnoreCache::new(root.path(), git.common_dir.as_deref());
-    enumerate_eligible_files_with_cache(root, git, &mut ignore_cache).entries
-}
-
-/// Enumerates all eligible source files using a caller-owned per-operation `RepoIgnoreCache`
-/// so `.gitignore` / `.git/info/exclude` files are parsed at most once across enumeration and
-/// subsequent indexing reads, while preserving walk completeness metadata.
-#[must_use]
-pub fn enumerate_eligible_files_with_cache(
-    root: &RootHandle,
-    git: &GitWorktreeInfo,
-    ignore_cache: &mut RepoIgnoreCache,
-) -> EnumeratedFiles {
-    let mut merged: BTreeMap<String, Option<String>> = BTreeMap::new();
-    let mut policy_denied = 0u32;
-    if let Some(hints) = read_git_index_hints_for_git(root.path(), git) {
-        let mut nested = NestedBoundaries::new(root.path());
-        for (path, hint) in hints {
-            match ignore_cache.evaluate(&path) {
-                IgnoreDecision::Allow if !nested.contains(&path) => {
-                    merged.insert(path, Some(hint.index_oid));
-                }
-                IgnoreDecision::PolicyError => {
-                    policy_denied = policy_denied.saturating_add(1);
-                }
-                _ => {}
-            }
-        }
-    }
-    let walked = walk_worktree_files(root.path(), git.common_dir.as_deref());
-    for rel in walked.files {
-        if merged.contains_key(&rel) {
-            continue;
-        }
-        match ignore_cache.evaluate(&rel) {
-            IgnoreDecision::Allow => {
-                merged.insert(rel, None);
-            }
-            IgnoreDecision::PolicyError => {
-                policy_denied = policy_denied.saturating_add(1);
-            }
-            IgnoreDecision::Ignored => {}
-        }
-    }
-    EnumeratedFiles {
-        entries: merged.into_iter().collect(),
-        walk_denied: walked.denied_errors.saturating_add(policy_denied),
-        walk_io_errors: walked.io_errors,
-    }
 }
 
 /// Probes whether `rel_path` needs refresh; returns `Some(estimated_bytes)` if dirty/deleted, else `None`.

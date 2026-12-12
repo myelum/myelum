@@ -11,6 +11,7 @@ mod config_toml;
 pub mod egress;
 mod egress_fs;
 mod egress_git;
+pub mod language;
 pub mod memory_tags;
 pub mod redact;
 pub mod secrets;
@@ -36,6 +37,11 @@ pub use egress::{
     check_cwd_and_pwd_sentinel_with, check_egress_allowed, check_egress_allowed_with,
     check_no_egress_sentinel, is_offline_env, is_truthy_flag, offline_env_reason_with_env,
     trace_cwd_and_pwd_sentinel_with, trace_no_egress_sentinel,
+};
+pub use language::{
+    LanguageCapabilities, PathLanguage, SUPPORTED_EXTENSIONS, SUPPORTED_LANGUAGE_IDS,
+    SUPPORTED_LANGUAGES, ScanDiagnostics, SourceLanguage, classify_extension, classify_path,
+    format_unsupported_counts, supported_language_for_path, unsupported_language_for_path,
 };
 pub use redact::{
     expand_tilde, expand_tilde_path, expand_tilde_with_env, sanitize_url_for_display,

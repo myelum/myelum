@@ -1,5 +1,7 @@
 //! Compact wire response payloads with deterministic field ordering.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::contract::responses_v16::BootHandoffHint;
@@ -214,8 +216,12 @@ pub struct RecallData {
 pub struct IndexData {
     pub checked: u32,
     pub indexed: u32,
+    pub indexed_files: u64,
     pub skipped: SkippedCounts,
     pub next_cursor: Option<String>,
+    pub unsupported_languages: BTreeMap<String, u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<String>,
 }
 
 /// Structured mutation summary emitted by both real `commit` and `commit --dry-run`.

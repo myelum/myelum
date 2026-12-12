@@ -15,6 +15,7 @@ mod indexing;
 pub mod parser;
 pub mod paths;
 pub mod policy;
+mod policy_ignore;
 mod refresh;
 mod signature;
 pub mod span;

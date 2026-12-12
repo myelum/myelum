@@ -5,23 +5,22 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+
+use myelum_core::language::{PathLanguage, ScanDiagnostics, SourceLanguage, classify_path};
 
 use crate::guard_antibodies::{read_bounded_utf8, scan_repo_root};
 use crate::map_imports::resolve_import_edges;
+use crate::map_scan_git::{collect_git_history, mark_churn_and_stale_scars};
 
 /// Maximum source files included in a repository map.
 pub(crate) const MAX_MAP_FILES: usize = 2_048;
+/// Maximum recognized source candidates inspected for coverage diagnostics.
+const MAX_DIAGNOSTIC_CANDIDATES: usize = 32_768;
 /// Maximum file size read per source file (512 KiB).
 const MAX_MAP_FILE_BYTES: u64 = 512 * 1024;
 /// Maximum recursion depth when walking a repository tree.
 const MAX_WALK_DEPTH: usize = 24;
-/// Maximum bytes read from `git log` stdout (2 MiB).
-const MAX_GIT_LOG_BYTES: u64 = 2 * 1024 * 1024;
-/// Maximum commits inspected for churn/staleness signals.
-const CHURN_LOG_LIMIT: usize = 64;
 
 pub(crate) const SCAR_LARGE_FILE: u8 = 1 << 0;
 pub(crate) const SCAR_ANTIBODY: u8 = 1 << 1;
@@ -69,6 +68,12 @@ pub(crate) struct RepoScan {
     pub(crate) files: Vec<ScannedFile>,
     pub(crate) edges: Vec<RawEdge>,
     pub(crate) snapshots: Vec<CommitSnapshot>,
+    pub(crate) diagnostics: ScanDiagnostics,
+}
+
+struct WalkSink {
+    entries: Vec<(String, PathBuf, SourceLanguage)>,
+    diagnostics: ScanDiagnostics,
 }
 
 /// Scan `root` read-only and extract files, intra-repo import edges, git snapshots, and scars.
@@ -80,16 +85,21 @@ pub(crate) fn scan_repository(root: &Path, max_snapshots: usize) -> Result<RepoS
         return Err("map --root target must be a directory".to_owned());
     }
 
-    let mut entries = Vec::new();
-    collect_source_files(&canon_root, &canon_root, 0, &mut entries);
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut sink = WalkSink {
+        entries: Vec::new(),
+        diagnostics: ScanDiagnostics::default(),
+    };
+    collect_source_files(&canon_root, &canon_root, 0, &mut sink);
+    sink.entries.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let mut files = Vec::with_capacity(entries.len());
-    let mut raw_texts = Vec::with_capacity(entries.len());
-    for (rel, full, lang) in entries {
+    let mut files = Vec::with_capacity(sink.entries.len());
+    let mut raw_texts = Vec::with_capacity(sink.entries.len());
+    for (rel, full, src_lang) in sink.entries {
         let Some(text) = read_bounded_utf8(&full, MAX_MAP_FILE_BYTES) else {
+            sink.diagnostics.parse_failures = sink.diagnostics.parse_failures.saturating_add(1);
             continue;
         };
+        let lang = src_lang.map_family_tag();
         let (loc, symbol_count) = count_loc_and_symbols(&text, lang);
         let scar_flags = if loc > 450 { SCAR_LARGE_FILE } else { 0 };
         files.push(ScannedFile {
@@ -108,6 +118,16 @@ pub(crate) fn scan_repository(root: &Path, max_snapshots: usize) -> Result<RepoS
         });
         raw_texts.push(text);
     }
+    sink.diagnostics.supported_files = files.len();
+
+    if files.is_empty() {
+        return Ok(RepoScan {
+            files,
+            edges: Vec::new(),
+            snapshots: Vec::new(),
+            diagnostics: sink.diagnostics,
+        });
+    }
 
     let edges = resolve_import_edges(&files, &raw_texts);
     apply_antibody_scars(&canon_root, &mut files);
@@ -118,16 +138,16 @@ pub(crate) fn scan_repository(root: &Path, max_snapshots: usize) -> Result<RepoS
         files,
         edges,
         snapshots,
+        diagnostics: sink.diagnostics,
     })
 }
 
-fn collect_source_files(
-    canon_root: &Path,
-    dir: &Path,
-    depth: usize,
-    out: &mut Vec<(String, PathBuf, &'static str)>,
-) {
-    if depth > MAX_WALK_DEPTH || out.len() >= MAX_MAP_FILES {
+fn collect_source_files(canon_root: &Path, dir: &Path, depth: usize, sink: &mut WalkSink) {
+    if depth > MAX_WALK_DEPTH
+        || sink.entries.len() >= MAX_MAP_FILES
+        || sink.diagnostics.candidates >= MAX_DIAGNOSTIC_CANDIDATES
+    {
+        sink.diagnostics.incomplete = true;
         return;
     }
     if dir
@@ -143,7 +163,10 @@ fn collect_source_files(
     entries.sort_by_key(std::fs::DirEntry::file_name);
 
     for entry in entries {
-        if out.len() >= MAX_MAP_FILES {
+        if sink.entries.len() >= MAX_MAP_FILES
+            || sink.diagnostics.candidates >= MAX_DIAGNOSTIC_CANDIDATES
+        {
+            sink.diagnostics.incomplete = true;
             break;
         }
         let Ok(ft) = entry.file_type() else {
@@ -162,40 +185,42 @@ fn collect_source_files(
         };
         let rel = rel_path.to_string_lossy().replace('\\', "/");
         if ft.is_dir() {
-            if !is_skipped_dir(name_str, &rel) {
-                collect_source_files(canon_root, &path, depth + 1, out);
+            if is_skipped_dir(name_str, &rel) {
+                sink.diagnostics.excluded = sink.diagnostics.excluded.saturating_add(1);
+            } else {
+                collect_source_files(canon_root, &path, depth + 1, sink);
             }
             continue;
         }
-        if ft.is_file()
-            && let Some(lang) = classify_source_lang(&rel)
-        {
-            out.push((rel, path, lang));
+        if !ft.is_file() || is_excluded_leaf(name_str) {
+            continue;
+        }
+        match classify_path(&rel) {
+            PathLanguage::Supported(lang) => {
+                sink.diagnostics.record_supported_candidate();
+                sink.entries.push((rel, path, lang));
+            }
+            PathLanguage::Unsupported(lang_id) => sink.diagnostics.record_unsupported(lang_id),
+            PathLanguage::NonSource => {}
         }
     }
 }
 
-const SKIP_DIRS: &str = ".git target node_modules dist build .venv venv fixtures testdata \
-    experiments __pycache__ .next .svelte-kit";
+const SKIP_DIRS: &str = ".git .hg .svn target node_modules dist build .venv venv fixtures \
+    testdata experiments __pycache__ .next .svelte-kit .cache vendor";
 
 fn is_skipped_dir(name: &str, rel: &str) -> bool {
-    SKIP_DIRS.split(' ').any(|d| d == name)
+    SKIP_DIRS
+        .split_whitespace()
+        .any(|d| name.eq_ignore_ascii_case(d))
         || rel == "tools/rsi_oracle"
         || rel.starts_with("tools/rsi_oracle/")
         || rel == "data"
         || rel.starts_with("data/")
 }
 
-fn classify_source_lang(rel: &str) -> Option<&'static str> {
-    if rel.ends_with(".rs") {
-        Some("rs")
-    } else if ".ts .tsx .js .jsx".split(' ').any(|e| rel.ends_with(e)) {
-        Some("ts")
-    } else if rel.ends_with(".py") {
-        Some("py")
-    } else {
-        None
-    }
+fn is_excluded_leaf(name: &str) -> bool {
+    name.len() >= 4 && name[..4].eq_ignore_ascii_case(".env")
 }
 
 fn count_loc_and_symbols(text: &str, lang: &str) -> (u32, u16) {
@@ -238,6 +263,20 @@ fn is_decl_line(t: &str, lang: &str) -> bool {
         "py" => ["def ", "async def ", "class "]
             .iter()
             .any(|k| t.starts_with(k)),
+        "sql" => {
+            let lower = t.to_ascii_lowercase();
+            [
+                "create table ",
+                "create view ",
+                "create index ",
+                "create unique index ",
+                "create function ",
+                "create trigger ",
+                "create or replace ",
+            ]
+            .iter()
+            .any(|k| lower.starts_with(k))
+        }
         _ => false,
     }
 }
@@ -296,148 +335,6 @@ fn apply_antibody_scars(canon_root: &Path, files: &mut [ScannedFile]) {
             file.scar_flags |= SCAR_ANTIBODY;
         }
     }
-}
-
-fn collect_git_history(
-    canon_root: &Path,
-    files: &mut [ScannedFile],
-    max_snapshots: usize,
-) -> (Vec<CommitSnapshot>, bool) {
-    if max_snapshots == 0 {
-        return (Vec::new(), false);
-    }
-    let Some(output) = run_git_log_bounded(canon_root, CHURN_LOG_LIMIT) else {
-        return (Vec::new(), false);
-    };
-    let path_to_idx: BTreeMap<&str, u32> = files
-        .iter()
-        .enumerate()
-        .filter_map(|(i, f)| u32::try_from(i).ok().map(|idx| (f.rel_path.as_str(), idx)))
-        .collect();
-
-    let commits = parse_git_log_commits(&output, &path_to_idx);
-    let mut snapshots = Vec::new();
-    for (rank, (hash, subject, mut touched)) in commits.into_iter().enumerate() {
-        touched.sort_unstable();
-        touched.dedup();
-        let rank_u16 = u16::try_from(rank).unwrap_or(u16::MAX);
-        apply_commit_churn(files, &touched, rank_u16);
-        if !touched.is_empty() && snapshots.len() < max_snapshots {
-            snapshots.push(CommitSnapshot {
-                hash,
-                subject,
-                touched,
-            });
-        }
-    }
-    (snapshots, true)
-}
-
-fn parse_git_log_commits(
-    output: &str,
-    path_to_idx: &BTreeMap<&str, u32>,
-) -> Vec<(String, String, Vec<u32>)> {
-    let mut commits: Vec<(String, String, Vec<u32>)> = Vec::new();
-    for line in output.lines() {
-        if let Some(header) = line.strip_prefix("COMMIT:") {
-            let (hash, subj) = header.split_once('|').unwrap_or((header, ""));
-            commits.push((
-                hash.chars().take(12).collect(),
-                sanitize_subject(subj),
-                Vec::new(),
-            ));
-            continue;
-        }
-        if let Some(last) = commits.last_mut()
-            && let Some(&idx) = path_to_idx.get(line.trim())
-        {
-            last.2.push(idx);
-        }
-    }
-    commits
-}
-
-fn apply_commit_churn(files: &mut [ScannedFile], touched: &[u32], rank_u16: u16) {
-    for &idx in touched {
-        let Some(f) = files.get_mut(idx as usize) else {
-            continue;
-        };
-        f.churn_commits = f.churn_commits.saturating_add(1);
-        f.last_touch_rank = f.last_touch_rank.min(rank_u16);
-    }
-}
-
-fn run_git_log_bounded(canon_root: &Path, limit: usize) -> Option<String> {
-    let mut cmd = Command::new("git");
-    cmd.env_remove("GIT_DIR").env_remove("GIT_WORK_TREE");
-    for (k, _) in std::env::vars_os() {
-        if k.to_string_lossy().starts_with("GIT_") {
-            cmd.env_remove(k);
-        }
-    }
-    let mut child = cmd
-        .args(["-c", "core.quotePath=false"])
-        .arg("-C")
-        .arg(canon_root)
-        .args([
-            "log",
-            "--no-renames",
-            "--name-only",
-            "--format=COMMIT:%h|%s",
-            "-n",
-            &limit.to_string(),
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let stdout = child.stdout.take()?;
-    let (tx, rx) = std::sync::mpsc::sync_channel::<Option<Vec<u8>>>(1);
-    let reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let ok = stdout
-            .take(MAX_GIT_LOG_BYTES.saturating_add(1))
-            .read_to_end(&mut buf)
-            .is_ok();
-        let _ = tx.send(ok.then_some(buf));
-    });
-    let deadline = std::time::Duration::from_secs(5);
-    let buf = match rx.recv_timeout(deadline) {
-        Ok(Some(b)) if (b.len() as u64) <= MAX_GIT_LOG_BYTES => b,
-        _ => {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = reader.join();
-            return None;
-        }
-    };
-    let _ = reader.join();
-    let status = child.wait().ok()?;
-    status
-        .success()
-        .then(|| String::from_utf8(buf).ok())
-        .flatten()
-}
-
-fn mark_churn_and_stale_scars(files: &mut [ScannedFile], has_git: bool) {
-    if !has_git {
-        return;
-    }
-    for f in files {
-        let churn = u8::from(f.churn_commits >= 4) * SCAR_HIGH_CHURN;
-        let stale = u8::from(f.last_touch_rank == u16::MAX && f.loc >= 120) * SCAR_STALE;
-        f.scar_flags |= churn | stale;
-    }
-}
-
-fn sanitize_subject(s: &str) -> String {
-    s.chars()
-        .filter(|c| !c.is_control())
-        .take(68)
-        .collect::<String>()
-        .trim()
-        .to_owned()
 }
 
 pub(crate) fn parent_dir(path: &str) -> &str {
