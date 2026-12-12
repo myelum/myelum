@@ -29,6 +29,7 @@ mod guard_risk;
 mod guard_risk_explain;
 mod guard_risk_facts;
 mod guard_rules;
+mod guard_severity;
 mod hook;
 mod hook_match;
 mod hook_preflight;

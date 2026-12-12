@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Antigravity hook wiring `myelum guard` (antibodies + loop-check). Stdlib only, fail-open."""
+"""Antigravity hook wiring `myelum guard` (antibodies + loop-check). Stdlib only."""
 
 from __future__ import annotations
 
@@ -88,15 +88,62 @@ def find_myelum_bin() -> str | None:
     return _multicall_myelum(shutil.which("engram"))
 
 
-def _run_myelum_json(binary: str, args: list[str], stdin_text: str, timeout_s: float) -> dict[str, Any] | None:
+def _diag(msg: str) -> None:
+    with contextlib.suppress(OSError):
+        sys.stderr.write(f"myelum guard: {msg}\n")
+        sys.stderr.flush()
+
+
+def _on_error_policy() -> str:
+    raw = os.environ.get("MYELUM_GUARD_ON_ERROR", "").strip().lower()
+    return raw if raw in ("open", "warn", "closed") else "open"
+
+
+def _fail_closed_verdict(reason: str) -> dict[str, Any]:
+    return {"decision": "deny", "reason": f"myelum guard fail-closed (strict): {reason}"}
+
+
+def _run_myelum_json_status(
+    binary: str, args: list[str], stdin_text: str, timeout_s: float
+) -> tuple[dict[str, Any] | None, str, str]:
     try:
         proc = subprocess.run(
             [binary, *args], input=stdin_text.encode("utf-8"), capture_output=True, timeout=timeout_s, check=False
         )
-        parsed = json.loads(proc.stdout.decode("utf-8")) if proc.returncode == 0 and proc.stdout else None
-    except (OSError, subprocess.SubprocessError, UnicodeDecodeError, json.JSONDecodeError):
-        return None
-    return parsed if isinstance(parsed, dict) and parsed.get("ok") is True else None
+    except subprocess.TimeoutExpired:
+        return None, f"timed out after {timeout_s:.1f}s", ""
+    except (OSError, subprocess.SubprocessError):
+        return None, "failed to execute myelum binary", ""
+    stderr_text = proc.stderr.decode("utf-8", errors="replace").strip() if proc.stderr else ""
+    if proc.returncode != 0:
+        return None, f"myelum exited {proc.returncode}", stderr_text
+    if not proc.stdout:
+        return None, "empty guard output", stderr_text
+    try:
+        parsed = json.loads(proc.stdout.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None, "malformed JSON from myelum", stderr_text
+    if not isinstance(parsed, dict) or parsed.get("ok") is not True:
+        return None, "guard returned error envelope", stderr_text
+    return parsed, "", stderr_text
+
+
+def _run_myelum_json(binary: str, args: list[str], stdin_text: str, timeout_s: float) -> dict[str, Any] | None:
+    parsed, _, _ = _run_myelum_json_status(binary, args, stdin_text, timeout_s)
+    return parsed
+
+
+def _run_antibodies(binary: str, diff: str, strict: bool) -> tuple[dict[str, Any] | None, str]:
+    base_args = ["guard", "antibodies", "--stdin", "--json"]
+    if strict:
+        parsed, err, stderr_text = _run_myelum_json_status(
+            binary, ["guard", "antibodies", "--stdin", "--strict", "--json"], diff, ANTIBODIES_TIMEOUT_S
+        )
+        if parsed is None and "unknown flag '--strict'" in stderr_text:
+            parsed, err, _ = _run_myelum_json_status(binary, base_args, diff, ANTIBODIES_TIMEOUT_S)
+        return parsed, err
+    parsed, err, _ = _run_myelum_json_status(binary, base_args, diff, ANTIBODIES_TIMEOUT_S)
+    return parsed, err
 
 
 def _normalized_workspaces(payload: dict[str, Any]) -> tuple[list[pathlib.Path], str]:
@@ -125,8 +172,21 @@ def _resolve_tool_target(
     return (tp.relative_to(best).as_posix(), real_target, best) if best else (os.path.basename(real_target), real_target, None)
 
 
+def _has_strict_sentinel_dir(ws: pathlib.Path) -> bool:
+    return (ws / ".myelum" / "guard-strict").exists() or (ws / ".engram" / "guard-strict").exists()
+
+
+def _has_strict_sentinel(ws: pathlib.Path) -> bool:
+    if _has_strict_sentinel_dir(ws):
+        return True
+    for ancestor in ws.parents:
+        if (ancestor / ".git").exists():
+            return _has_strict_sentinel_dir(ancestor)
+    return False
+
+
 def _check_strict_dir(ws: pathlib.Path) -> bool:
-    if (ws / ".engram" / "guard-strict").exists() or (ws / "crates" / "myelum-cli" / "Cargo.toml").is_file():
+    if _has_strict_sentinel_dir(ws) or (ws / "crates" / "myelum-cli" / "Cargo.toml").is_file():
         return True
     raw = guard_diff.read_regular_bounded(ws / "Cargo.toml", 65536)
     if not raw:
@@ -285,12 +345,27 @@ def _save_loop_state(guard_dir: str, session: str, state: dict[str, Any]) -> boo
         return False
 
 
-def _verdict_from_hits(hits: list[dict[str, Any]], strict: bool) -> dict[str, Any]:
-    mode = os.environ.get("MYELUM_GUARD_MODE", "auto").strip().lower()
-    if (mode := mode if mode in ("auto", "deny", "ask", "warn") else "auto") == "warn":
-        return {}
-    is_univ = any(isinstance(h, dict) and h.get("rule") in UNIVERSAL_SECURITY_RULES for h in hits)
-    decision = ("deny" if (is_univ or strict) else "ask") if mode == "auto" else mode
+def _classify_antibody_hits(
+    data: dict[str, Any], strict: bool
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    raw_hits = data.get("hits")
+    hits = [h for h in raw_hits if isinstance(h, dict)] if isinstance(raw_hits, list) else []
+    data_blocked = data.get("blocked") is True
+    blocking: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+    for h in hits:
+        sev = h.get("severity")
+        is_univ = h.get("rule") in UNIVERSAL_SECURITY_RULES
+        if is_univ or sev in ("blocker", "error") or (strict and sev == "warning") or (sev is None and data_blocked):
+            blocking.append(h)
+        elif sev == "warning":
+            warnings.append(h)
+    if not blocking and data_blocked and hits:
+        blocking = hits
+    return blocking, warnings
+
+
+def _format_hits(hits: list[dict[str, Any]]) -> str:
     parts = [
         f"{h.get('rule', 'unknown')} at {h.get('path', '?')}:{h.get('line', 1)}"
         + (f" ({h['detail']})" if h.get("detail") else "")
@@ -298,9 +373,69 @@ def _verdict_from_hits(hits: list[dict[str, Any]], strict: bool) -> dict[str, An
         if isinstance(h, dict)
     ]
     if not parts:
-        return {}
+        return ""
     suffix = f" (+{len(hits) - 3} more)" if len(hits) > 3 else ""
-    return {"decision": decision, "reason": f"myelum guard antibodies: {'; '.join(parts)}{suffix}"}
+    return f"{'; '.join(parts)}{suffix}"
+
+
+def _verdict_from_hits(hits: list[dict[str, Any]], strict: bool) -> dict[str, Any]:
+    mode = os.environ.get("MYELUM_GUARD_MODE", "auto").strip().lower()
+    if (mode := mode if mode in ("auto", "deny", "ask", "warn") else "auto") == "warn":
+        if summary := _format_hits(hits):
+            _diag(f"warn mode bypassed antibodies: {summary}")
+        return {}
+    is_deny = strict or any(
+        isinstance(h, dict)
+        and (h.get("rule") in UNIVERSAL_SECURITY_RULES or h.get("severity") == "blocker")
+        for h in hits
+    )
+    decision = ("deny" if is_deny else "ask") if mode == "auto" else mode
+    summary = _format_hits(hits)
+    if not summary:
+        return {}
+    return {"decision": decision, "reason": f"myelum guard antibodies: {summary}"}
+
+
+def _payload_has_strict_sentinel(payload: dict[str, Any] | None) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    workspaces, _ = _normalized_workspaces(payload)
+    return any(_has_strict_sentinel(ws) for ws in workspaces)
+
+
+def _build_pre_tool_diff(tool_name: str, args: dict[str, Any], rel: str, real_t: str) -> str:
+    if real_t and not rel.endswith(".rs") and tool_name not in ("write_file", "write_to_file"):
+        chunks = guard_diff._extract_chunks(tool_name, args)
+        raw = guard_diff.read_regular_bounded(real_t, guard_diff.MAX_FILE_SCAN_BYTES)
+        if chunks and raw:
+            file_text = raw.decode("utf-8", errors="ignore").replace("\r\n", "\n")
+            match_all = tool_name == "edit_file"
+            hunks: list[str] = []
+            for old_t, new_t, start_hint in chunks:
+                spans = guard_diff._find_line_spans(file_text, old_t, new_t, start_hint, match_all=match_all)
+                if spans:
+                    for s_idx, _, old_l, new_l in spans:
+                        start = s_idx + 1
+                        hunks.append("\n".join([
+                            f"@@ -{start},{len(old_l)} +{start},{len(new_l)} @@",
+                            *(f"-{x}" for x in old_l),
+                            *(f"+{x}" for x in new_l),
+                        ]))
+                else:
+                    old_l, new_l = guard_diff._split_lines(old_t), guard_diff._split_lines(new_t)
+                    if old_l or new_l:
+                        start = start_hint or 1
+                        hunks.append("\n".join([
+                            f"@@ -{start},{len(old_l)} +{start},{len(new_l)} @@",
+                            *(f"-{x}" for x in old_l),
+                            *(f"+{x}" for x in new_l),
+                        ]))
+            if hunks:
+                return guard_diff.truncate_utf8_lines(
+                    f"--- a/{rel}\n+++ b/{rel}\n" + "\n".join(hunks) + "\n",
+                    guard_diff.MAX_DIFF_BYTES,
+                )
+    return guard_diff.build_edit_diff(tool_name, args, rel, real_t, guard_diff.MAX_DIFF_BYTES, rust_context=True)
 
 
 def handle_pre_tool(payload: dict[str, Any]) -> dict[str, Any]:
@@ -309,23 +444,50 @@ def handle_pre_tool(payload: dict[str, Any]) -> dict[str, Any]:
         return {}
     tool_name, args = tc["name"], tc["args"]
     workspaces, base_cwd = _normalized_workspaces(payload)
-    diffs: list[tuple[str, bool]] = []
+    diffs: list[tuple[str, bool, bool]] = []
     if tool_name in EDIT_TOOLS:
         rel, real_t, ws_root = _resolve_tool_target(tool_name, args, workspaces, base_cwd)
-        if rel and (diff := guard_diff.build_edit_diff(tool_name, args, rel, real_t, guard_diff.MAX_DIFF_BYTES, rust_context=True)):
+        if rel and (diff := _build_pre_tool_diff(tool_name, args, rel, real_t)):
             strict = _is_strict_workspace(ws_root) if ws_root else any(_is_strict_workspace(w) for w in workspaces)
-            diffs.append((diff, strict))
+            strict_sentinel = (
+                _has_strict_sentinel(ws_root) if ws_root else any(_has_strict_sentinel(w) for w in workspaces)
+            )
+            diffs.append((diff, strict, strict_sentinel))
     elif tool_name == "run_command" and isinstance(args.get("CommandLine"), str):
         for gdir, commit_all in guard_diff.extract_git_commits(args["CommandLine"], base_cwd):
             diff, repo_root = guard_diff.run_git_diff(gdir, commit_all=commit_all)
             if diff:
-                diffs.append((diff, _is_strict_workspace(pathlib.Path(repo_root))))
-    binary = find_myelum_bin() if diffs else None
-    for diff, strict in diffs if binary else ():
-        reply = _run_myelum_json(binary, ["guard", "antibodies", "--stdin", "--json"], diff, ANTIBODIES_TIMEOUT_S)
-        data = reply.get("data") if reply else None
-        if isinstance(data, dict) and data.get("blocked") is True and isinstance(data.get("hits"), list) and data["hits"]:
-            return _verdict_from_hits(data["hits"], strict)
+                root_path = pathlib.Path(repo_root)
+                diffs.append((diff, _is_strict_workspace(root_path), _has_strict_sentinel(root_path)))
+    if not diffs:
+        return {}
+    on_error = _on_error_policy()
+    binary = find_myelum_bin()
+    if not binary:
+        _diag("myelum binary not found")
+        if on_error == "closed" or any(sentinel for _, _, sentinel in diffs):
+            return _fail_closed_verdict("myelum binary not found")
+        return {}
+    for diff, strict, strict_sentinel in diffs:
+        fail_closed = strict_sentinel or on_error == "closed"
+        reply, err = _run_antibodies(binary, diff, strict)
+        if reply is None:
+            _diag(err)
+            if fail_closed:
+                return _fail_closed_verdict(err)
+            continue
+        data = reply.get("data")
+        if not isinstance(data, dict):
+            _diag("malformed guard response payload")
+            if fail_closed:
+                return _fail_closed_verdict("malformed guard response payload")
+            continue
+        blocking, warnings = _classify_antibody_hits(data, strict)
+        if blocking:
+            return _verdict_from_hits(blocking, strict)
+        if warnings:
+            if summary := _format_hits(warnings):
+                _diag(f"advisory warning(s): {summary}")
     return {}
 
 
@@ -394,15 +556,40 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
     out: dict[str, Any] = {}
+    is_pre_tool = bool(args and args[0] == "pre-tool")
+    on_error = _on_error_policy()
+    payload: dict[str, Any] | None = None
     try:
         handlers = {"pre-tool": handle_pre_tool, "post-tool": handle_post_tool, "pre-invocation": handle_pre_invocation}
         if not any(os.environ.get(v, "").strip().lower() == "off" for v in ("MYELUM_GUARD", "ENGRAM_GUARD")) and args and args[0] in handlers:
             raw = sys.stdin.buffer.read(MAX_STDIN_BYTES + 1)
-            if raw and len(raw) <= MAX_STDIN_BYTES and isinstance((payload := json.loads(raw.decode("utf-8"))), dict):
-                out = handlers[args[0]](payload)
-    except Exception:  # noqa: BLE001 (fail open for Antigravity lifecycle hook)
-        out = {}
-    if out or not (args and args[0] == "pre-tool"):
+            if not raw:
+                if is_pre_tool and on_error == "closed":
+                    _diag("empty hook JSON input")
+                    out = _fail_closed_verdict("empty hook JSON input")
+            elif len(raw) > MAX_STDIN_BYTES:
+                _diag("hook stdin exceeds byte limit")
+                if is_pre_tool and on_error == "closed":
+                    out = _fail_closed_verdict("hook stdin exceeds byte limit")
+            else:
+                try:
+                    parsed = json.loads(raw.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    parsed = None
+                if not isinstance(parsed, dict):
+                    _diag("malformed hook JSON input")
+                    if is_pre_tool and on_error == "closed":
+                        out = _fail_closed_verdict("malformed hook JSON input")
+                else:
+                    payload = parsed
+                    out = handlers[args[0]](payload)
+    except Exception:  # noqa: BLE001 (bounded lifecycle hook boundary)
+        _diag("unexpected hook error")
+        if is_pre_tool and (on_error == "closed" or _payload_has_strict_sentinel(payload)):
+            out = _fail_closed_verdict("unexpected hook error")
+        else:
+            out = {}
+    if out or not is_pre_tool:
         sys.stdout.write(json.dumps(out, separators=(",", ":")) + "\n")
         sys.stdout.flush()
     return 0

@@ -14,6 +14,7 @@ mod egress_git;
 pub mod language;
 pub mod memory_tags;
 pub mod redact;
+pub mod rule_types;
 pub mod secrets;
 pub mod sha256;
 pub mod trust;
@@ -47,6 +48,7 @@ pub use redact::{
     expand_tilde, expand_tilde_path, expand_tilde_with_env, sanitize_url_for_display,
     sanitize_urls_in_text, scrub_home_paths, scrub_home_paths_with_env,
 };
+pub use rule_types::{Finding, FindingSeverity, RuleOrigin, Severity};
 pub use secrets::{
     HintRoot, REDACTED_SECRET_LABEL, SecretMatch, detect_secret, resolve_hint_root,
     safe_path_label, safe_text_label,
