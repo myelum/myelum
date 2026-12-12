@@ -175,6 +175,26 @@ def resolve_tip_commit(src_repo: str, env: dict[str, str]) -> str:
     raise RuntimeError(f"failed to resolve tip commit in {src_repo}")
 
 
+def validate_repo_name(repo: Any, context: str) -> str:
+    """Validate a canonical single-segment repository identifier (no path traversal or ./ aliases)."""
+    if not isinstance(repo, str):
+        raise ValueError(f"{context}: repository name must be a non-empty string")
+    if (
+        not repo
+        or repo != repo.strip()
+        or repo in {".", ".."}
+        or "/" in repo
+        or "\\" in repo
+        or "\x00" in repo
+        or any(ch.isspace() for ch in repo)
+    ):
+        raise ValueError(
+            f"{context}: invalid repository identifier {repo!r} "
+            "(must be a canonical single-segment name with no path separators)"
+        )
+    return repo
+
+
 def resolve_commit_sha(repo_dir: str, rev: str, env: dict[str, str]) -> str:
     """Resolve any Git revision string to its canonical lowercase 40-char commit SHA."""
     res = run_cmd(
@@ -215,10 +235,7 @@ def load_excluded_revisions(
                     )
                 repo = row.get("repository") if "repository" in row else row.get("repo")
                 commit = row.get("commit") if "commit" in row else row.get("c")
-                if not isinstance(repo, str) or not repo.strip():
-                    raise ValueError(
-                        f"exclude manifest {path}:{line_no}: missing non-empty 'repository'/'repo'"
-                    )
+                repo = validate_repo_name(repo, f"exclude manifest {path}:{line_no}")
                 if (
                     not isinstance(commit, str)
                     or not commit.strip()
@@ -402,8 +419,7 @@ def load_manifest(path: str, allowed_repos: set[str] | None) -> dict[str, list[d
                 raise ValueError(f"manifest {path}:{line_no}: expected JSON object")
             repo = row.get("repository") if "repository" in row else row.get("repo")
             commit = row.get("commit") if "commit" in row else row.get("c")
-            if not isinstance(repo, str) or not repo.strip():
-                raise ValueError(f"manifest {path}:{line_no}: missing non-empty 'repository'/'repo'")
+            repo = validate_repo_name(repo, f"manifest {path}:{line_no}")
             if not isinstance(commit, str) or not commit.strip() or any(ch.isspace() for ch in commit):
                 raise ValueError(f"manifest {path}:{line_no}: missing valid 'commit'/'c'")
             seed = row.get("seed")
@@ -929,9 +945,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    repo_names = [r.strip() for r in args.repos.split(",") if r.strip()]
-    if not repo_names:
+    raw_repos = [r.strip() for r in args.repos.split(",") if r.strip()]
+    if not raw_repos:
         raise ValueError("at least one repository must be specified via --repos")
+    repo_names: list[str] = []
+    seen_repos: set[str] = set()
+    for raw_repo in raw_repos:
+        repo = validate_repo_name(raw_repo, "--repos")
+        if repo in seen_repos:
+            raise ValueError(f"duplicate repository {repo!r} in --repos")
+        seen_repos.add(repo)
+        repo_names.append(repo)
     if args.cases_per_repo <= 0:
         raise ValueError(f"--cases-per-repo must be positive, got {args.cases_per_repo}")
 
@@ -970,6 +994,7 @@ def main(argv: list[str] | None = None) -> int:
     results: list[dict[str, Any]] = []
     manifest_rows: list[dict[str, Any]] = []
     excluded_total = 0
+    seen_repo_realpaths: dict[str, str] = {}
     out_fh = open(args.out_jsonl, "w", encoding="utf-8") if args.out_jsonl else None
 
     try:
@@ -977,6 +1002,13 @@ def main(argv: list[str] | None = None) -> int:
             src_repo = os.path.join(args.repos_dir, repo_name)
             if not os.path.isdir(src_repo):
                 raise FileNotFoundError(f"repository not found: {src_repo}")
+            real_src = os.path.realpath(src_repo)
+            if real_src in seen_repo_realpaths:
+                raise ValueError(
+                    f"duplicate repository target: {repo_name!r} and {seen_repo_realpaths[real_src]!r} "
+                    f"both resolve to {real_src}"
+                )
+            seen_repo_realpaths[real_src] = repo_name
             data_dir = os.path.join(scratch, "data", repo_name)
             os.makedirs(data_dir, mode=0o700, exist_ok=True)
             env = scrubbed_env(data_dir)
@@ -988,6 +1020,11 @@ def main(argv: list[str] | None = None) -> int:
                 excluded_raw.get(repo_name, []),
                 env,
             )
+            if args.exclude_manifest and not excluded_shas:
+                raise ValueError(
+                    f"exclude manifest(s) contain 0 commits for evaluated repository {repo_name!r}; "
+                    "cannot verify holdout disjointness with an ineffective exclusion set"
+                )
             excluded_total += len(excluded_shas)
             if pinned is not None:
                 validated = canonicalize_and_validate_cases(

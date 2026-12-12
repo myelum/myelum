@@ -155,7 +155,7 @@ pub fn handle_mcp_frame_with_state(
 }
 
 fn handle_notification(
-    router: &McpRouter,
+    router: &mut McpRouter,
     session: &mut McpSessionState,
     method: &str,
 ) -> Option<Value> {
@@ -164,6 +164,10 @@ fn handle_notification(
     {
         session.phase = McpSessionPhase::Ready;
         if session.client_supports_roots && router.is_dynamic() {
+            router.set_client_advertised_roots(AdvertisedRoots {
+                paths: Vec::new(),
+                unresolved: 1,
+            });
             return Some(session.next_roots_request());
         }
     } else if method == "notifications/roots/list_changed"
@@ -171,6 +175,10 @@ fn handle_notification(
         && session.client_supports_roots
         && router.is_dynamic()
     {
+        router.set_client_advertised_roots(AdvertisedRoots {
+            paths: Vec::new(),
+            unresolved: 1,
+        });
         return Some(session.next_roots_request());
     }
     None

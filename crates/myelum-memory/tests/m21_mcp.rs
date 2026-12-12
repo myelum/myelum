@@ -783,4 +783,43 @@ fn m21_invalid_advertised_root_uris_forbid_startup_cwd_fallback() {
         assert_eq!(explicit["result"]["isError"], false, "{explicit}");
         mcp.close();
     }
+
+    // 4) Strict-JSON-rejected `roots/list` response (e.g. floating-point `roots: 1.5`) must STILL
+    //    keep roots unresolved and forbid startup cwd fallback until a valid response arrives.
+    let mut cmd = engram_cmd(&data);
+    cmd.current_dir(&repo_a).arg("mcp");
+    let mut mcp = McpProc::spawn(cmd);
+    let _ = mcp.init(json!({"capabilities": {"roots": {"listChanged": true}}}));
+    let mut line = String::new();
+    mcp.write_raw(INITIALIZED);
+    mcp.stdout
+        .read_line(&mut line)
+        .expect("read roots/list req");
+    let roots_req: Value = serde_json::from_str(&line).expect("parse roots/list req");
+    let roots_id = roots_req["id"].as_str().expect("roots id").to_owned();
+    let float_reply =
+        format!("{{\"jsonrpc\":\"2.0\",\"id\":\"{roots_id}\",\"result\":{{\"roots\":1.5}}}}\n");
+    mcp.write_raw(float_reply.as_bytes());
+    let mut err_line = String::new();
+    mcp.stdout
+        .read_line(&mut err_line)
+        .expect("read strict json error");
+    let strict_err: Value = serde_json::from_str(&err_line).expect("parse strict err");
+    assert_eq!(strict_err["error"]["code"], -32600, "{strict_err}");
+
+    let boot_after_float = mcp.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 12,
+        "method": "tools/call",
+        "params": {"name": "engram_boot", "arguments": {}}
+    }));
+    assert_eq!(
+        boot_after_float["result"]["isError"], true,
+        "strict-JSON rejected roots/list must keep startup cwd fallback forbidden: {boot_after_float}"
+    );
+    assert_eq!(
+        parse_tool_envelope(&boot_after_float)["error"]["code"],
+        "unregistered_root"
+    );
+    mcp.close();
 }

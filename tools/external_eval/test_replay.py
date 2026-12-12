@@ -514,6 +514,50 @@ class ReplayHarnessTests(unittest.TestCase):
             self.assertEqual(len(selected), 1)
             self.assertEqual(selected[0]["commit"], parent)
 
+            # 4. Path-aliased repo names (`./repo_a`) and ineffective exclude sets MUST fail loudly!
+            aliased_exclude = os.path.join(tmp, "exclude_aliased.jsonl")
+            with open(aliased_exclude, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"repository": "./repo_a", "commit": tip}) + "\n")
+            with self.assertRaisesRegex(ValueError, "invalid repository identifier"):
+                replay.main(
+                    [
+                        "--myelum-bin", good_bin,
+                        "--repos-dir", repos_dir,
+                        "--repos", "repo_a",
+                        "--cases-per-repo", "1",
+                        "--manifest", manifest,
+                        "--exclude-manifest", aliased_exclude,
+                        "--enforce-holdout-gate",
+                    ]
+                )
+
+            with self.assertRaisesRegex(ValueError, "invalid repository identifier"):
+                replay.main(
+                    [
+                        "--myelum-bin", good_bin,
+                        "--repos-dir", repos_dir,
+                        "--repos", "./repo_a",
+                        "--cases-per-repo", "1",
+                        "--manifest", manifest,
+                    ]
+                )
+
+            unrelated_exclude = os.path.join(tmp, "exclude_unrelated.jsonl")
+            with open(unrelated_exclude, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"repository": "other_repo", "commit": tip}) + "\n")
+            with self.assertRaisesRegex(ValueError, "0 commits for evaluated repository 'repo_a'"):
+                replay.main(
+                    [
+                        "--myelum-bin", good_bin,
+                        "--repos-dir", repos_dir,
+                        "--repos", "repo_a",
+                        "--cases-per-repo", "1",
+                        "--manifest", manifest,
+                        "--exclude-manifest", unrelated_exclude,
+                        "--enforce-holdout-gate",
+                    ]
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
