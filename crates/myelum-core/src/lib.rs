@@ -46,10 +46,11 @@ pub use egress::{
 };
 pub use egress_policy::{
     ConsentSource, DEFAULT_CONSENT_PATH, EgressPermit, EgressPolicy, EgressResolveInput,
-    ReflexMode, ResolvedEgress, SavedReflexConsent, load_reflex_consent,
-    load_reflex_consent_from_path, load_reflex_consent_with_env, parse_reflex_consent_toml,
-    resolve_consent_path, resolve_consent_path_with_env, resolve_egress_policy,
-    revoke_reflex_consent, save_reflex_consent,
+    MYELUM_HOOK_CONTEXT_ENV, ReflexMode, ResolvedEgress, SavedReflexConsent, is_hook_context_env,
+    is_hook_context_env_with, load_reflex_consent, load_reflex_consent_from_path,
+    load_reflex_consent_with_env, parse_reflex_consent_toml, resolve_consent_path,
+    resolve_consent_path_with_env, resolve_egress_policy, revoke_reflex_consent,
+    save_reflex_consent,
 };
 pub use language::{
     LanguageCapabilities, PathLanguage, SUPPORTED_EXTENSIONS, SUPPORTED_LANGUAGE_IDS,

@@ -635,3 +635,323 @@ fn offline_build_denies_reflex_consent_even_when_saved_and_blocks_decide_and_ref
         assert_eq!(out.status.code(), Some(2));
     }
 }
+
+#[cfg(feature = "reflex")]
+fn write_sample_boot(repo: &Path) {
+    fs::write(
+        repo.join("boot.json"),
+        r#"{"v":1,"ok":true,"data":{"hot":[{"id":"DEC-1","kind":"decision","text":"Check hook stored consent"}]},"truncated":false}"#,
+    )
+    .expect("write boot");
+}
+
+#[cfg(feature = "reflex")]
+fn run_rerank(env: &TestEnv, top: &[&str], hook_flag: bool, extra_env: &[(&str, &str)]) -> Value {
+    let mut args = top.to_vec();
+    args.extend(["decide", "rerank-engram"]);
+    if hook_flag {
+        args.push("--require-stored-consent");
+    }
+    args.extend(["--boot-json", "boot.json", "--task", "check consent"]);
+    let out = env.run_in(&env.repo, &args, extra_env);
+    assert!(
+        out.status.success(),
+        "args={args:?} stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    parse_stdout(&out)
+}
+
+#[cfg(feature = "reflex")]
+#[test]
+fn hook_rerank_require_stored_consent_respects_absent_local_and_revoked_consent() {
+    let (port, hits, stop, handle) = spawn_mock_chat_server();
+    let env = TestEnv::new(port);
+    write_sample_boot(&env.repo);
+    let ambient = [("OPENAI_API_KEY", "sk-ambient-hook-test")];
+    let hook_env = [
+        ("OPENAI_API_KEY", "sk-ambient-hook-test"),
+        ("MYELUM_HOOK_CONTEXT", "1"),
+    ];
+
+    // 1. Absent consent: `--require-stored-consent` AND `MYELUM_HOOK_CONTEXT=1` MUST make 0 dials.
+    assert_eq!(
+        run_rerank(&env, &[], true, &ambient)["stats"]["offline"],
+        true
+    );
+    assert_eq!(
+        run_rerank(&env, &[], false, &hook_env)["stats"]["offline"],
+        true
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    // 2. Saved local consent allows literal 127.0.0.1, rejects localhost (no override!).
+    assert!(env.run(&["consent", "set", "local"]).status.success());
+    assert_eq!(
+        run_rerank(&env, &[], true, &ambient)["stats"]["offline"],
+        false
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    let localhost_cfg = env.root.join("hook-localhost.toml");
+    fs::write(
+        &localhost_cfg,
+        format!(
+            "offline = false\n[reflex]\nenabled = true\nprovider = \"openai-compatible\"\nbase_url = \"http://localhost:{port}/v1\"\ndecision_model = \"local-mock\"\ntimeout_ms = 2000\n"
+        ),
+    )
+    .expect("write localhost cfg");
+    let cfg_str = localhost_cfg.to_str().expect("utf8");
+    assert_eq!(
+        run_rerank(&env, &["--config", cfg_str], true, &ambient)["stats"]["offline"],
+        true
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // 3. Revoked consent returns to 0 dials; direct human `decide` still retains per-call consent.
+    assert!(env.run(&["consent", "revoke"]).status.success());
+    assert_eq!(
+        run_rerank(&env, &[], true, &ambient)["stats"]["offline"],
+        true
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    assert_eq!(
+        run_rerank(&env, &[], false, &ambient)["stats"]["offline"],
+        false
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}
+
+#[test]
+fn diagnostics_do_not_inspect_credentials_when_denied_offline_or_unauthorized() {
+    let env = TestEnv::new(19999);
+    let ambient = [("OPENAI_API_KEY", "sk-canary-never-inspect-under-denial")];
+
+    // 1. Default off consent: `config show` and `doctor` report uninspected (null) despite env + ai-keys.env.
+    let show = env.run_in(&env.repo, &["config", "show"], &ambient);
+    assert!(show.status.success());
+    let show_json = parse_stdout(&show);
+    assert_eq!(
+        show_json["effective"]["reflex"]["api_key_present"],
+        Value::Null
+    );
+    assert_eq!(
+        show_json["effective"]["reflex"]["api_key_status"],
+        "uninspected_egress_denied"
+    );
+
+    let doc = env.run_in(
+        &env.repo,
+        &["doctor", "--explain-egress", "--json"],
+        &ambient,
+    );
+    assert!(doc.status.success());
+    let doc_json = parse_stdout(&doc);
+    assert_eq!(doc_json["reflex"]["api_key_present"], Value::Null);
+    assert_eq!(
+        doc_json["reflex"]["api_key_status"],
+        "uninspected_egress_denied"
+    );
+
+    // 2. Even with saved remote consent, `--offline` and `.myelum/no-egress` suppress inspection.
+    assert!(env.run(&["consent", "set", "remote"]).status.success());
+    let doc_off = env.run_in(&env.repo, &["--offline", "doctor", "--json"], &ambient);
+    assert!(doc_off.status.success());
+    let off_json = parse_stdout(&doc_off);
+    assert_eq!(off_json["reflex"]["api_key_present"], Value::Null);
+    assert_eq!(
+        off_json["reflex"]["api_key_status"],
+        "uninspected_egress_denied"
+    );
+
+    let sentinel_repo = env.root.join("sentinel-diag-repo");
+    env.init_repo_at(&sentinel_repo);
+    fs::create_dir_all(sentinel_repo.join(".myelum")).expect("mkdir .myelum");
+    fs::write(sentinel_repo.join(".myelum/no-egress"), "").expect("write sentinel");
+    let doc_sent = env.run_in(&sentinel_repo, &["doctor", "--json"], &ambient);
+    assert!(doc_sent.status.success());
+    assert_eq!(
+        parse_stdout(&doc_sent)["reflex"]["api_key_present"],
+        Value::Null
+    );
+
+    // 3. When permitted (`local` for literal 127.0.0.1), standard build inspects cleanly.
+    assert!(env.run(&["consent", "set", "local"]).status.success());
+    let doc_ok = env.run_in(&env.repo, &["doctor", "--json"], &ambient);
+    assert!(doc_ok.status.success());
+    let ok_json = parse_stdout(&doc_ok);
+    if cfg!(feature = "reflex") {
+        assert_eq!(ok_json["reflex"]["api_key_present"], true);
+        assert_eq!(ok_json["reflex"]["api_key_status"], "present");
+    } else {
+        assert_eq!(ok_json["reflex"]["api_key_present"], Value::Null);
+    }
+}
+
+#[cfg(all(unix, feature = "reflex"))]
+#[test]
+fn hard_blocks_preserved_across_multicall_and_explicit_config() {
+    use std::os::unix::fs::symlink;
+
+    let (port, hits, stop, handle) = spawn_mock_chat_server();
+    let env = TestEnv::new(port);
+    write_sample_boot(&env.repo);
+
+    let bin_dir = env.root.join("compat-bin");
+    fs::create_dir_all(&bin_dir).expect("mkdir bin");
+    let decide_link = bin_dir.join("decide");
+    symlink(&env.bin, &decide_link).expect("symlink decide");
+
+    let explicit_enabling = env.root.join("explicit-enable.toml");
+    fs::write(
+        &explicit_enabling,
+        format!(
+            "offline = false\n[reflex]\nenabled = true\nprovider = \"openai-compatible\"\nbase_url = \"http://127.0.0.1:{port}/v1\"\ndecision_model = \"local-mock\"\ntimeout_ms = 2000\n"
+        ),
+    )
+    .expect("write explicit");
+
+    // 1. User `reflex.enabled = false` blocks unified, multicall `decide`, AND explicit `--config`.
+    fs::write(
+        &env.user_cfg,
+        "offline = false\n[reflex]\nenabled = false\n",
+    )
+    .expect("disable user");
+    for (bin, args) in [
+        (
+            env.bin.as_path(),
+            &[
+                "decide",
+                "rerank-engram",
+                "--boot-json",
+                "boot.json",
+                "--task",
+                "blocked",
+            ][..],
+        ),
+        (
+            decide_link.as_path(),
+            &[
+                "rerank-engram",
+                "--boot-json",
+                "boot.json",
+                "--task",
+                "blocked",
+            ][..],
+        ),
+        (
+            env.bin.as_path(),
+            &[
+                "--config",
+                explicit_enabling.to_str().expect("utf8"),
+                "decide",
+                "rerank-engram",
+                "--boot-json",
+                "boot.json",
+                "--task",
+                "blocked",
+            ][..],
+        ),
+    ] {
+        let out = env.exec((bin, &env.repo, &env.home), args, &[], None);
+        assert_eq!(out.status.code(), Some(2), "expected exit 2 for {args:?}");
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    // 2. User `offline = true` survives explicit `--config` with `--reflex=remote`.
+    fs::write(&env.user_cfg, "offline = true\n[reflex]\nenabled = true\n").expect("offline user");
+    let off_exp = env.run(&[
+        "--config",
+        explicit_enabling.to_str().expect("utf8"),
+        "--reflex=remote",
+        "preflight",
+        "--brief",
+        "user offline beats explicit config",
+    ]);
+    assert!(off_exp.status.success());
+    assert_eq!(parse_stdout(&off_exp)["sockets_dialed"], 0);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}
+
+#[cfg(all(unix, feature = "reflex"))]
+#[test]
+fn unset_home_denies_cwd_consent_and_root_rerank_works_with_myelum_only_path() {
+    use std::os::unix::fs::symlink;
+
+    let (port, hits, stop, handle) = spawn_mock_chat_server();
+    let env = TestEnv::new(port);
+    let explicit_enabling = env.root.join("explicit-enable.toml");
+    fs::write(
+        &explicit_enabling,
+        format!(
+            "offline = false\n[reflex]\nenabled = true\nprovider = \"openai-compatible\"\nbase_url = \"http://127.0.0.1:{port}/v1\"\ndecision_model = \"local-mock\"\ntimeout_ms = 2000\n"
+        ),
+    )
+    .expect("write explicit");
+
+    // 1. Unset HOME/USERPROFILE/XDG_CONFIG_HOME CANNOT read a CWD-relative `~/...` consent file.
+    let decoy_consent = env.repo.join("~/.config/myelum/reflex-consent.toml");
+    fs::create_dir_all(decoy_consent.parent().expect("parent")).expect("mkdir decoy");
+    fs::write(&decoy_consent, "mode = \"remote\"\n").expect("write decoy consent");
+
+    let mut cmd = Command::new(&env.bin);
+    cmd.current_dir(&env.repo)
+        .env_clear()
+        .env("ENGRAM_DATA_DIR", &env.data_dir)
+        .args([
+            "--config",
+            explicit_enabling.to_str().expect("utf8"),
+            "preflight",
+            "--brief",
+            "unset home",
+        ])
+        .stdin(Stdio::null());
+    if let Some(path) = std::env::var_os("PATH") {
+        cmd.env("PATH", path);
+    }
+    let unset_pf = cmd.output().expect("run unset home preflight");
+    assert!(unset_pf.status.success());
+    let unset_json = parse_stdout(&unset_pf);
+    assert_eq!(unset_json["sockets_dialed"], 0, "{unset_json}");
+    assert_eq!(unset_json["offline"], true, "{unset_json}");
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    // 2. P1 Bonus: root-based reranking works on an isolated PATH containing ONLY `myelum`.
+    let iso_bin = env.root.join("myelum-only-path");
+    fs::create_dir_all(&iso_bin).expect("mkdir iso_bin");
+    symlink(&env.bin, iso_bin.join("myelum")).expect("symlink myelum");
+    let rr = env.run_in(
+        &env.repo,
+        &[
+            "--offline",
+            "--config",
+            explicit_enabling.to_str().expect("utf8"),
+            "decide",
+            "rerank-engram",
+            "--root",
+            env.repo.to_str().expect("utf8"),
+            "--task",
+            "root based rerank with myelum only path",
+        ],
+        &[("PATH", iso_bin.to_str().expect("utf8"))],
+    );
+    assert!(
+        rr.status.success(),
+        "root-based rerank failed on myelum-only PATH: stderr={} stdout={}",
+        String::from_utf8_lossy(&rr.stderr),
+        String::from_utf8_lossy(&rr.stdout)
+    );
+    let rr_json = parse_stdout(&rr);
+    assert_eq!(rr_json["ok"], true, "{rr_json}");
+    assert_eq!(rr_json["packet"]["ok"], true, "{rr_json}");
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}

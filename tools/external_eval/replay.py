@@ -138,7 +138,10 @@ def git_cochange_baseline(
         env=env,
     )
     if log_res.returncode != 0:
-        return []
+        raise RuntimeError(
+            f"git log oracle failed for {seed!r} in {repo_dir} "
+            f"(exit {log_res.returncode}): {log_res.stderr.strip()}"
+        )
     scores: collections.Counter[str] = collections.Counter()
     for commit in log_res.stdout.split():
         dt = run_cmd(
@@ -147,7 +150,10 @@ def git_cochange_baseline(
             env=env,
         )
         if dt.returncode != 0:
-            continue
+            raise RuntimeError(
+                f"git diff-tree oracle failed for commit {commit} in {repo_dir} "
+                f"(exit {dt.returncode}): {dt.stderr.strip()}"
+            )
         files = [f for f in dt.stdout.splitlines() if f.endswith(SOURCE_EXTS)]
         if not (1 <= len(files) <= max_files):
             continue
@@ -195,7 +201,10 @@ def select_repo_cases(
             env=env,
         )
         if ns_res.returncode != 0:
-            continue
+            raise RuntimeError(
+                f"git diff-tree --name-status failed for {commit} in {repo_name} "
+                f"(exit {ns_res.returncode}): {ns_res.stderr.strip()}"
+            )
         changed = [
             parts[1]
             for line in ns_res.stdout.splitlines()
@@ -205,25 +214,36 @@ def select_repo_cases(
         seeds = [p for p in changed if not is_seed_test_path(p)]
         if not (2 <= len(changed) <= 12) or not seeds:
             continue
-        parent_res = run_cmd(
-            ["git", "rev-parse", "--verify", f"{commit}^"],
+        parents_res = run_cmd(
+            ["git", "rev-list", "--parents", "-n", "1", commit],
             cwd=repo_dir,
             env=env,
         )
-        if parent_res.returncode != 0:
+        if parents_res.returncode != 0:
+            raise RuntimeError(
+                f"git rev-list --parents failed for {commit} in {repo_name} "
+                f"(exit {parents_res.returncode}): {parents_res.stderr.strip()}"
+            )
+        parent_tokens = parents_res.stdout.strip().split()
+        if len(parent_tokens) < 2:
+            # Genuine root commit has no parent.
             continue
-        parent = parent_res.stdout.strip()
+        parent = parent_tokens[1]
         numstat_res = run_cmd(
             ["git", "--no-pager", "diff-tree", "--no-commit-id", "--numstat", "-r", commit],
             cwd=repo_dir,
             env=env,
         )
+        if numstat_res.returncode != 0:
+            raise RuntimeError(
+                f"git diff-tree --numstat failed for {commit} in {repo_name} "
+                f"(exit {numstat_res.returncode}): {numstat_res.stderr.strip()}"
+            )
         churn: dict[str, int] = {}
-        if numstat_res.returncode == 0:
-            for line in numstat_res.stdout.splitlines():
-                parts = line.split("\t")
-                if len(parts) == 3 and parts[0].isdigit() and "=>" not in parts[2]:
-                    churn[parts[2]] = int(parts[0])
+        for line in numstat_res.stdout.splitlines():
+            parts = line.split("\t")
+            if len(parts) == 3 and parts[0].isdigit() and "=>" not in parts[2]:
+                churn[parts[2]] = int(parts[0])
         seed = max(seeds, key=lambda p: (churn.get(p, 0), p))
         gold = sorted(set(changed) - {seed})
         selected.append(
@@ -239,29 +259,62 @@ def select_repo_cases(
 
 
 def load_manifest(path: str, allowed_repos: set[str] | None) -> dict[str, list[dict[str, Any]]]:
-    """Loads pinned cases from either myelum.replay.case.v2 JSONL or legacy replay JSONL."""
+    """Loads and strictly validates pinned cases from myelum.replay.case.v2 or legacy JSONL."""
     by_repo: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+    seen_keys: set[tuple[str, str]] = set()
+    total_valid = 0
     with open(path, encoding="utf-8") as fh:
-        for line in fh:
-            line = line.strip()
+        for line_no, raw_line in enumerate(fh, start=1):
+            line = raw_line.strip()
             if not line:
                 continue
-            row = json.loads(line)
-            repo = row.get("repository") or row.get("repo")
-            commit = row.get("commit") or row.get("c")
-            if not repo or not commit:
-                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"manifest {path}:{line_no}: invalid JSON: {exc}") from exc
+            if not isinstance(row, dict):
+                raise ValueError(f"manifest {path}:{line_no}: expected JSON object")
+            repo = row.get("repository") if "repository" in row else row.get("repo")
+            commit = row.get("commit") if "commit" in row else row.get("c")
+            if not isinstance(repo, str) or not repo.strip():
+                raise ValueError(f"manifest {path}:{line_no}: missing non-empty 'repository'/'repo'")
+            if not isinstance(commit, str) or not commit.strip() or any(ch.isspace() for ch in commit):
+                raise ValueError(f"manifest {path}:{line_no}: missing valid 'commit'/'c'")
+            seed = row.get("seed")
+            if not isinstance(seed, str) or not seed.strip():
+                raise ValueError(f"manifest {path}:{line_no}: missing non-empty 'seed'")
+            raw_gold = row.get("gold")
+            if (
+                not isinstance(raw_gold, list)
+                or not raw_gold
+                or not all(isinstance(g, str) and bool(g.strip()) for g in raw_gold)
+            ):
+                raise ValueError(f"manifest {path}:{line_no}: 'gold' must be a non-empty list of paths")
+            if seed in raw_gold:
+                raise ValueError(f"manifest {path}:{line_no}: 'gold' must not contain seed {seed!r}")
+            parent = row.get("parent")
+            if parent is not None and (
+                not isinstance(parent, str) or not parent.strip() or any(ch.isspace() for ch in parent)
+            ):
+                raise ValueError(f"manifest {path}:{line_no}: invalid 'parent' value {parent!r}")
+            key = (repo, commit)
+            if key in seen_keys:
+                raise ValueError(f"manifest {path}:{line_no}: duplicate case ({repo!r}, {commit!r})")
+            seen_keys.add(key)
+            total_valid += 1
             if allowed_repos is not None and repo not in allowed_repos:
                 continue
             by_repo[repo].append(
                 {
                     "repository": repo,
                     "commit": commit,
-                    "parent": row.get("parent"),
-                    "seed": row["seed"],
-                    "gold": sorted(row["gold"]),
+                    "parent": parent,
+                    "seed": seed,
+                    "gold": sorted(set(raw_gold)),
                 }
             )
+    if total_valid == 0:
+        raise ValueError(f"manifest {path} contains no cases")
     return by_repo
 
 
@@ -294,12 +347,27 @@ def evaluate_case(
     env: dict[str, str],
 ) -> dict[str, Any]:
     commit = case["commit"]
-    parent = case.get("parent")
-    if not parent:
-        p_res = run_cmd(["git", "rev-parse", "--verify", f"{commit}^"], cwd=repo_dir, env=env)
-        if p_res.returncode != 0:
-            raise RuntimeError(f"missing parent for {commit} in {case['repository']}")
-        parent = p_res.stdout.strip()
+    p_res = run_cmd(["git", "rev-parse", "--verify", f"{commit}^"], cwd=repo_dir, env=env)
+    if p_res.returncode != 0 or not p_res.stdout.strip():
+        raise RuntimeError(
+            f"missing parent for {commit} in {case['repository']}: {p_res.stderr.strip()}"
+        )
+    actual_parent = p_res.stdout.strip()
+    supplied_parent = case.get("parent")
+    if supplied_parent is not None:
+        if not isinstance(supplied_parent, str) or not supplied_parent.strip():
+            raise ValueError(f"invalid parent value for {commit} in {case['repository']}")
+        sup_res = run_cmd(
+            ["git", "rev-parse", "--verify", f"{supplied_parent}^{{commit}}"],
+            cwd=repo_dir,
+            env=env,
+        )
+        if sup_res.returncode != 0 or sup_res.stdout.strip() != actual_parent:
+            raise ValueError(
+                f"parent mismatch for {commit} in {case['repository']}: "
+                f"supplied {supplied_parent!r}, actual {commit}^ is {actual_parent!r}"
+            )
+    parent = actual_parent
 
     co_res = run_cmd(["git", "checkout", "-q", "-f", "--detach", parent], cwd=repo_dir, env=env)
     if co_res.returncode != 0:
@@ -315,60 +383,78 @@ def evaluate_case(
     idx_res = run_cmd([myelum_bin, "memory", "admin", "index", "--all"], cwd=repo_dir, env=env)
     idx_ok = idx_res.returncode == 0
     idx_skipped: dict[str, Any] = {}
+    idx_fail_reason: str | None = None
     if idx_ok:
         try:
             idx_json = json.loads(idx_res.stdout)
-            idx_skipped = idx_json.get("data", {}).get("skipped", {}) or {}
-        except Exception:
+            if not isinstance(idx_json, dict) or idx_json.get("ok") is not True:
+                idx_ok = False
+                idx_fail_reason = "index_not_ok"
+            else:
+                idx_skipped = idx_json.get("data", {}).get("skipped", {}) or {}
+        except Exception as exc:
             idx_ok = False
+            idx_fail_reason = f"index_parse_error:{exc}"
+    else:
+        idx_fail_reason = f"index_exit_{idx_res.returncode}"
 
     seed = case["seed"]
-    gold = sorted(case["gold"])
-    t0 = time.perf_counter()
-    imp_res = run_cmd(
-        [myelum_bin, "--offline", "impact", "--blast", seed],
-        cwd=repo_dir,
-        env=env,
-    )
-    elapsed_us = int((time.perf_counter() - t0) * 1_000_000)
-
-    failed = False
-    fail_reason: str | None = None
+    gold = sorted(set(case["gold"]))
+    failed = not idx_ok
+    fail_reason: str | None = idx_fail_reason
     cache_status: str | None = None
     target_freshness: str | None = None
     caller_coverage: str | None = None
     truncated = False
     cochanged_count = 0
     ranked: list[str] = []
+    elapsed_us = 0
 
-    if imp_res.returncode != 0:
-        failed = True
-        fail_reason = f"exit_{imp_res.returncode}"
-    else:
-        try:
-            payload = json.loads(imp_res.stdout)
-            truncated = bool(payload.get("truncated", False))
-            items = payload.get("data", {}).get("items", [])
-            if not items:
-                failed = True
-                fail_reason = "empty_items"
-            else:
-                item = items[0]
-                cache_status = item.get("cacheStatus")
-                target_freshness = item.get("targetFreshness")
-                caller_coverage = item.get("callerCoverage")
-                cochanged_count = len(item.get("coChanged", []))
-                raw_ranked = [
-                    x["path"]
-                    for x in item.get("rankedBlast", [])
-                    if isinstance(x, dict) and isinstance(x.get("path"), str)
-                ]
-                ranked = unique_non_seed([p for p in raw_ranked if p.endswith(SOURCE_EXTS)], seed)
-        except Exception as exc:
+    if idx_ok:
+        t0 = time.perf_counter()
+        imp_res = run_cmd(
+            [myelum_bin, "--offline", "impact", "--blast", seed],
+            cwd=repo_dir,
+            env=env,
+        )
+        elapsed_us = int((time.perf_counter() - t0) * 1_000_000)
+
+        if imp_res.returncode != 0:
             failed = True
-            fail_reason = f"parse_error:{exc}"
+            fail_reason = f"exit_{imp_res.returncode}"
+        else:
+            try:
+                payload = json.loads(imp_res.stdout)
+                if not isinstance(payload, dict) or payload.get("ok") is not True:
+                    failed = True
+                    fail_reason = "impact_not_ok"
+                else:
+                    truncated = bool(payload.get("truncated", False))
+                    items = payload.get("data", {}).get("items", [])
+                    if not items:
+                        failed = True
+                        fail_reason = "empty_items"
+                    else:
+                        item = items[0]
+                        cache_status = item.get("cacheStatus")
+                        target_freshness = item.get("targetFreshness")
+                        caller_coverage = item.get("callerCoverage")
+                        cochanged_count = len(item.get("coChanged", []))
+                        raw_ranked = [
+                            x["path"]
+                            for x in item.get("rankedBlast", [])
+                            if isinstance(x, dict) and isinstance(x.get("path"), str)
+                        ]
+                        ranked = unique_non_seed(
+                            [p for p in raw_ranked if p.endswith(SOURCE_EXTS)], seed
+                        )
+            except Exception as exc:
+                failed = True
+                fail_reason = f"parse_error:{exc}"
 
     git_rank = git_cochange_baseline(repo_dir, seed, env)
+    if failed:
+        ranked = []
     rec_myelum_5 = 0.0 if failed else (recall_at_k(gold, ranked, 5) or 0.0)
     rec_myelum_10 = 0.0 if failed else (recall_at_k(gold, ranked, 10) or 0.0)
     mrr_myelum = 0.0 if failed else reciprocal_rank(gold, ranked, 10)
@@ -487,6 +573,8 @@ def summarize_results(
     bootstrap_iters: int = 4000,
     seed: int = 7,
 ) -> dict[str, Any]:
+    if not results:
+        raise ValueError("cannot summarize empty evaluation results")
     by_repo: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
     for row in results:
         by_repo[row["repository"]].append(row)
@@ -606,6 +694,57 @@ def summarize_results(
     }
 
 
+def evaluate_promotion_gate(
+    summary: dict[str, Any],
+    *,
+    min_delta_pp: float | None = None,
+    min_ci_lo_pp: float | None = None,
+    max_fail_rate: float | None = None,
+) -> dict[str, Any]:
+    """Evaluate configured promotion thresholds against a replay summary."""
+    enforced = (
+        min_delta_pp is not None or min_ci_lo_pp is not None or max_fail_rate is not None
+    )
+    if max_fail_rate is not None and not (0.0 <= max_fail_rate <= 1.0):
+        raise ValueError(f"--gate-max-fail-rate must be in [0.0, 1.0], got {max_fail_rate}")
+    total_cases = int(summary["total_cases"])
+    failed_cases = int(summary["failed_cases"])
+    if total_cases <= 0:
+        raise ValueError("promotion gate requires total_cases > 0")
+    within_ci = summary["paired_bootstrap_within_repo_95ci"]
+    point_pp = float(within_ci["point_pp"])
+    lo95_pp = float(within_ci["lo95_pp"])
+    fail_rate = failed_cases / total_cases
+
+    failures: list[str] = []
+    if min_delta_pp is not None and point_pp < min_delta_pp:
+        failures.append(f"point delta {point_pp:+.2f}pp < required {min_delta_pp:+.2f}pp")
+    if min_ci_lo_pp is not None and lo95_pp < min_ci_lo_pp:
+        failures.append(
+            f"within-repo 95% CI lower bound {lo95_pp:+.2f}pp < required {min_ci_lo_pp:+.2f}pp"
+        )
+    if max_fail_rate is not None and fail_rate > max_fail_rate:
+        failures.append(
+            f"failed case rate {fail_rate:.4f} ({failed_cases}/{total_cases}) > max {max_fail_rate:.4f}"
+        )
+
+    return {
+        "enforced": enforced,
+        "passed": (not failures) if enforced else True,
+        "thresholds": {
+            "min_delta_pp": min_delta_pp,
+            "min_ci_lo_pp": min_ci_lo_pp,
+            "max_fail_rate": max_fail_rate,
+        },
+        "observed": {
+            "point_pp": point_pp,
+            "within_repo_ci_lo95_pp": lo95_pp,
+            "fail_rate": round(fail_rate, 6),
+        },
+        "failures": failures,
+    }
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Myelum external unseen-commit replay harness")
     p.add_argument("--myelum-bin", required=True, help="Path to compiled myelum binary")
@@ -630,14 +769,60 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--out-summary", default=None, help="Write aggregate JSON summary")
     p.add_argument("--bootstrap-iters", type=int, default=4000)
     p.add_argument("--seed", type=int, default=7)
+    p.add_argument(
+        "--gate-min-delta-pp",
+        type=float,
+        default=None,
+        help="Fail with exit code 2 if point macro recall@10 delta (pp) is below this threshold",
+    )
+    p.add_argument(
+        "--gate-ci-lo-pp",
+        type=float,
+        default=None,
+        help="Fail with exit code 2 if within-repo 95%% CI lower bound (pp) is below this threshold",
+    )
+    p.add_argument(
+        "--gate-max-fail-rate",
+        type=float,
+        default=None,
+        help="Fail with exit code 2 if failed case fraction exceeds this threshold (0.0..1.0)",
+    )
+    p.add_argument(
+        "--enforce-holdout-gate",
+        action="store_true",
+        help="Enforce v2.1.0 holdout promotion gate (--gate-ci-lo-pp -1.0, --gate-max-fail-rate 0.0)",
+    )
     return p.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     repo_names = [r.strip() for r in args.repos.split(",") if r.strip()]
+    if not repo_names:
+        raise ValueError("at least one repository must be specified via --repos")
+    if args.cases_per_repo <= 0:
+        raise ValueError(f"--cases-per-repo must be positive, got {args.cases_per_repo}")
+
+    min_ci_lo_pp = args.gate_ci_lo_pp
+    max_fail_rate = args.gate_max_fail_rate
+    if args.enforce_holdout_gate:
+        if min_ci_lo_pp is None:
+            min_ci_lo_pp = -1.0
+        if max_fail_rate is None:
+            max_fail_rate = 0.0
+
     allowed = set(repo_names)
     pinned = load_manifest(args.manifest, allowed) if args.manifest else None
+    if pinned is not None:
+        for repo_name in repo_names:
+            available = pinned.get(repo_name, [])
+            if not available:
+                raise ValueError(f"manifest has 0 cases for requested repository {repo_name!r}")
+            if len(available) < args.cases_per_repo:
+                raise ValueError(
+                    f"manifest has only {len(available)} cases for {repo_name!r}, "
+                    f"expected at least {args.cases_per_repo}"
+                )
 
     scratch = tempfile.mkdtemp(prefix="myelum-eval-")
     results: list[dict[str, Any]] = []
@@ -655,9 +840,14 @@ def main(argv: list[str] | None = None) -> int:
             t0 = time.perf_counter()
             local_repo, tip = prepare_local_clone(repo_name, src_repo, scratch, env)
             if pinned is not None:
-                cases = pinned.get(repo_name, [])[: args.cases_per_repo]
+                cases = pinned[repo_name][: args.cases_per_repo]
             else:
                 cases = select_repo_cases(repo_name, local_repo, tip, args.cases_per_repo, env)
+                if len(cases) < args.cases_per_repo:
+                    raise ValueError(
+                        f"selected only {len(cases)} eligible cases for {repo_name!r}, "
+                        f"expected {args.cases_per_repo}"
+                    )
             manifest_rows.extend(cases)
             repo_rows: list[dict[str, Any]] = []
             for idx, case in enumerate(cases):
@@ -668,8 +858,8 @@ def main(argv: list[str] | None = None) -> int:
                     out_fh.write(json.dumps(row) + "\n")
                     out_fh.flush()
             dt = time.perf_counter() - t0
-            mr10 = sum(r["recall_myelum_10"] for r in repo_rows) / max(1, len(repo_rows))
-            gr10 = sum(r["recall_git_10"] for r in repo_rows) / max(1, len(repo_rows))
+            mr10 = sum(r["recall_myelum_10"] for r in repo_rows) / len(repo_rows)
+            gr10 = sum(r["recall_git_10"] for r in repo_rows) / len(repo_rows)
             fresh = sum(1 for r in repo_rows if r["cache"]["status"] == "fresh")
             fails = sum(1 for r in repo_rows if r["failed"])
             print(
@@ -679,15 +869,35 @@ def main(argv: list[str] | None = None) -> int:
                 flush=True,
             )
 
+        expected_total = len(repo_names) * args.cases_per_repo
+        if len(results) != expected_total:
+            raise RuntimeError(
+                f"unexpected total evaluated cases: got {len(results)}, expected {expected_total}"
+            )
+
         if args.write_manifest:
             with open(args.write_manifest, "w", encoding="utf-8") as mf:
                 for row in manifest_rows:
                     mf.write(json.dumps(row) + "\n")
 
         summary = summarize_results(results, bootstrap_iters=args.bootstrap_iters, seed=args.seed)
+        gate = evaluate_promotion_gate(
+            summary,
+            min_delta_pp=args.gate_min_delta_pp,
+            min_ci_lo_pp=min_ci_lo_pp,
+            max_fail_rate=max_fail_rate,
+        )
+        summary["promotion_gate"] = gate
         if args.out_summary:
             Path(args.out_summary).write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
         print(json.dumps(summary, indent=2), flush=True)
+        if gate["enforced"] and not gate["passed"]:
+            print(
+                "PROMOTION GATE FAILED: " + "; ".join(gate["failures"]),
+                file=sys.stderr,
+                flush=True,
+            )
+            return 2
         return 0
     finally:
         if out_fh is not None:

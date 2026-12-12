@@ -65,12 +65,23 @@ pub fn consent_status_json(ctx: &RuntimeContext, extra_sentinel_blocked: bool) -
     })
 }
 
+/// Format `api_key_present` (`true`, `false`, or `null` when gated/uninspected) for human output.
+pub fn format_api_key_presence(val: &Value) -> &'static str {
+    match val.as_bool() {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "uninspected",
+    }
+}
+
 /// Build a secret-safe JSON summary of effective `[reflex]` settings for `doctor` / `config show`.
 ///
-/// Only reports `api_key_env` (variable name) and `api_key_present` (boolean); NEVER reads or
-/// emits any secret value.
+/// Resolves the `EgressPermit` FIRST: when consent is denied, offline, or does not authorize the
+/// resolved endpoint, NEVER inspects environment variables or `~/.config/secrets/ai-keys.env`,
+/// returning `api_key_present = null` and `api_key_status = "uninspected_egress_denied"`.
 #[cfg(feature = "reflex")]
-pub fn reflex_status_json(ctx: &RuntimeContext) -> Value {
+pub fn reflex_status_json(ctx: &RuntimeContext, extra_sentinel_blocked: bool) -> Value {
+    let resolved = ctx.resolve_egress(false, false, extra_sentinel_blocked);
     let loaded = engram_reflex::Config::load_with_os_env_and_overrides(
         None,
         Some(&ctx.loaded.config.reflex),
@@ -91,10 +102,21 @@ pub fn reflex_status_json(ctx: &RuntimeContext) -> Value {
                         engram_reflex::DEFAULT_RERANK_MODEL
                     },
                 );
-            let base_url =
-                sanitize_url_for_display(&engram_reflex::effective_base_url_for_config(&cfg));
+            let raw_base_url = engram_reflex::effective_base_url_for_config(&cfg);
+            let base_url = sanitize_url_for_display(&raw_base_url);
             let api_key_env = engram_reflex::effective_api_key_env_for_config(&cfg);
-            let api_key_present = engram_reflex::has_api_key_configured(&cfg);
+            let (api_key_present, api_key_status) = if !ctx.effective_offline()
+                && !extra_sentinel_blocked
+                && resolved.permit.is_allowed()
+            {
+                match engram_reflex::has_api_key_configured_for_permit(&cfg, resolved.permit) {
+                    Some(true) => (Value::Bool(true), "present"),
+                    Some(false) => (Value::Bool(false), "missing"),
+                    None => (Value::Null, "uninspected_egress_denied"),
+                }
+            } else {
+                (Value::Null, "uninspected_egress_denied")
+            };
             json!({
                 "provider": provider,
                 "decision_model": cfg.default_text_model,
@@ -104,12 +126,18 @@ pub fn reflex_status_json(ctx: &RuntimeContext) -> Value {
                 "timeout_ms": cfg.timeout_ms,
                 "api_key_env": api_key_env,
                 "api_key_present": api_key_present,
+                "api_key_status": api_key_status,
             })
         }
         Err(err) => {
             let r = &ctx.loaded.config.reflex;
             let safe_base_url = r.base_url.as_deref().map(sanitize_url_for_display);
             let safe_err = sanitize_urls_in_text(&scrub_home_paths(&err));
+            let api_key_status = if resolved.permit.is_allowed() {
+                "uninspected_config_error"
+            } else {
+                "uninspected_egress_denied"
+            };
             json!({
                 "provider": r.provider,
                 "decision_model": r.decision_model,
@@ -118,7 +146,8 @@ pub fn reflex_status_json(ctx: &RuntimeContext) -> Value {
                 "allow_custom_base_url": r.allow_custom_base_url,
                 "timeout_ms": r.timeout_ms,
                 "api_key_env": r.api_key_env,
-                "api_key_present": false,
+                "api_key_present": Value::Null,
+                "api_key_status": api_key_status,
                 "config_error": safe_err,
             })
         }
@@ -126,17 +155,15 @@ pub fn reflex_status_json(ctx: &RuntimeContext) -> Value {
 }
 
 /// Air-gapped (`--no-default-features`) fallback summary built purely from `myelum.toml`.
+/// Never reads credential environment variables or secret files.
 #[cfg(not(feature = "reflex"))]
-pub fn reflex_status_json(ctx: &RuntimeContext) -> Value {
+pub fn reflex_status_json(ctx: &RuntimeContext, _extra_sentinel_blocked: bool) -> Value {
     let r = &ctx.loaded.config.reflex;
     let api_key_env = r
         .api_key_env
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let api_key_present = api_key_env
-        .and_then(|name| std::env::var(name).ok())
-        .is_some_and(|val| !val.trim().is_empty());
     let safe_base_url = r.base_url.as_deref().map(sanitize_url_for_display);
     json!({
         "provider": r.provider.as_deref().unwrap_or("disabled"),
@@ -146,7 +173,8 @@ pub fn reflex_status_json(ctx: &RuntimeContext) -> Value {
         "allow_custom_base_url": r.allow_custom_base_url,
         "timeout_ms": r.timeout_ms,
         "api_key_env": api_key_env,
-        "api_key_present": api_key_present,
+        "api_key_present": Value::Null,
+        "api_key_status": "uninspected_egress_denied",
     })
 }
 
@@ -187,6 +215,7 @@ pub fn build_egress_explain_json(
         "allow_custom_base_url": reflex["allow_custom_base_url"],
         "api_key_env": reflex["api_key_env"],
         "api_key_present": reflex["api_key_present"],
+        "api_key_status": reflex["api_key_status"],
         "user_config_path": user_cfg,
         "project_config_path": project_cfg,
         "field_sources": field_sources,
@@ -239,9 +268,10 @@ pub fn print_egress_explain_human<W: Write>(out: &mut W, explain: &Value) {
     );
     let _ = writeln!(
         out,
-        "    api_key_env:  {} (present={}, source: {})",
+        "    api_key_env:  {} (present={}, status={}, source: {})",
         explain["api_key_env"].as_str().unwrap_or("none"),
-        explain["api_key_present"].as_bool().unwrap_or(false),
+        format_api_key_presence(&explain["api_key_present"]),
+        explain["api_key_status"].as_str().unwrap_or("uninspected"),
         explain["field_sources"]["reflex.api_key_env"]
             .as_str()
             .unwrap_or("default")

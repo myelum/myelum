@@ -53,7 +53,8 @@ pub use rerank::{
     WorkflowOptions, rerank_engram,
 };
 pub use secret::{
-    SecretString, expand_tilde, expand_tilde_with_env, has_named_api_key, load_api_key,
+    SecretString, expand_tilde, expand_tilde_with_env, has_api_key_configured_for_permit,
+    has_api_key_configured_with_env_and_permit, has_named_api_key, load_api_key,
     load_named_api_key, load_named_api_key_with_env, redact_secrets, scrub_home_paths,
     scrub_home_paths_with_env,
 };

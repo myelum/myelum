@@ -4,7 +4,7 @@
 //! before strict `RequestV1` decoding. Every other params field, `arguments` and `args` stay strict.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde_json::{Value, json};
 
@@ -16,7 +16,9 @@ use crate::contract::{
 use crate::transport::mcp::{
     MCP_PROTOCOL_VERSION, McpRouter, McpSessionPhase, McpSessionState, parse_file_uri, rpc_error,
 };
-use crate::transport::mcp_roots::{MAX_MCP_CLIENT_ROOTS, RouteError, relativize_confined_abs_path};
+use crate::transport::mcp_roots::{
+    AdvertisedRoots, MAX_MCP_CLIENT_ROOTS, RouteError, relativize_confined_abs_path,
+};
 use crate::transport::mcp_schemas::{
     bound_instructions, enabled_tool_specs, pinned_unbound_instructions, resolve_enabled_tool_op,
     unbound_instructions,
@@ -99,8 +101,8 @@ fn handle_initialize(
     }
     if router.is_dynamic() {
         let init_roots = extract_init_roots(&mut map);
-        if !init_roots.is_empty() {
-            router.set_init_roots(init_roots);
+        if !init_roots.is_absent() {
+            router.set_init_advertised_roots(init_roots);
         }
     }
     let instructions = if router.is_bound_for_instructions() {
@@ -128,25 +130,32 @@ fn handle_initialize(
     })
 }
 
-/// Extracts `file://` workspace roots from optional `initialize` `workspaceFolders` and `rootUri`.
-fn extract_init_roots(map: &mut BTreeMap<String, CanonicalValue>) -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    if let Some(CanonicalValue::Array(folders)) = map.remove("workspaceFolders") {
-        for folder in folders {
-            if roots.len() >= MAX_MCP_CLIENT_ROOTS {
-                break;
-            }
-            if let Some(uri) = folder_uri(folder) {
-                push_file_uri(&uri, &mut roots);
+/// Extracts `file://` workspace roots from optional `initialize` `workspaceFolders` and `rootUri`,
+/// preserving invalid/unresolvable declarations so startup-directory fallback stays forbidden.
+fn extract_init_roots(map: &mut BTreeMap<String, CanonicalValue>) -> AdvertisedRoots {
+    let mut advertised = AdvertisedRoots::default();
+    match map.remove("workspaceFolders") {
+        None | Some(CanonicalValue::Null) => {}
+        Some(CanonicalValue::Array(folders)) => {
+            for folder in folders.into_iter().take(MAX_MCP_CLIENT_ROOTS) {
+                push_workspace_folder(folder, &mut advertised);
             }
         }
+        Some(_) => advertised.unresolved = advertised.unresolved.saturating_add(1),
     }
-    if roots.len() < MAX_MCP_CLIENT_ROOTS
-        && let Some(CanonicalValue::String(uri)) = map.remove("rootUri")
-    {
-        push_file_uri(&uri, &mut roots);
+    match map.remove("rootUri") {
+        None | Some(CanonicalValue::Null) => {}
+        Some(CanonicalValue::String(uri)) => push_file_uri(&uri, &mut advertised),
+        Some(_) => advertised.unresolved = advertised.unresolved.saturating_add(1),
     }
-    roots
+    advertised
+}
+
+fn push_workspace_folder(folder: CanonicalValue, advertised: &mut AdvertisedRoots) {
+    match folder_uri(folder) {
+        Some(uri) => push_file_uri(&uri, advertised),
+        None => advertised.unresolved = advertised.unresolved.saturating_add(1),
+    }
 }
 
 fn folder_uri(folder: CanonicalValue) -> Option<String> {
@@ -160,12 +169,13 @@ fn folder_uri(folder: CanonicalValue) -> Option<String> {
     }
 }
 
-fn push_file_uri(uri: &str, roots: &mut Vec<PathBuf>) {
-    if roots.len() < MAX_MCP_CLIENT_ROOTS
-        && let Some(path) = parse_file_uri(uri)
-        && !roots.contains(&path)
-    {
-        roots.push(path);
+fn push_file_uri(uri: &str, advertised: &mut AdvertisedRoots) {
+    if let Some(path) = parse_file_uri(uri) {
+        if advertised.paths.len() < MAX_MCP_CLIENT_ROOTS && !advertised.paths.contains(&path) {
+            advertised.paths.push(path);
+        }
+    } else {
+        advertised.unresolved = advertised.unresolved.saturating_add(1);
     }
 }
 

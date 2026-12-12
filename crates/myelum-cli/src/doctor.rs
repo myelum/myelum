@@ -22,7 +22,8 @@ use serde_json::{Value, json};
 use crate::consent::CONSENT_MANAGE_HINT;
 use crate::dispatch::{RuntimeContext, emit_cli_error};
 use crate::reflex_bridge::{
-    build_egress_explain_json, consent_status_json, print_egress_explain_human, reflex_status_json,
+    build_egress_explain_json, consent_status_json, format_api_key_presence,
+    print_egress_explain_human, reflex_status_json,
 };
 
 #[derive(Debug, Parser)]
@@ -97,7 +98,7 @@ fn show_config(ctx: &RuntimeContext, human: bool) -> ExitCode {
         .as_ref()
         .map(|p| scrub_home_paths(&p.display().to_string()));
     let reasons = ctx.offline_reasons();
-    let reflex = reflex_status_json(ctx);
+    let reflex = reflex_status_json(ctx, false);
     let consent = consent_status_json(ctx, false);
 
     if human {
@@ -134,7 +135,7 @@ fn show_config(ctx: &RuntimeContext, human: bool) -> ExitCode {
             reflex["extract_model"].as_str().unwrap_or("none"),
             reflex["base_url"].as_str().unwrap_or("none"),
             reflex["api_key_env"].as_str().unwrap_or("none"),
-            reflex["api_key_present"].as_bool().unwrap_or(false),
+            format_api_key_presence(&reflex["api_key_present"]),
         );
         let _ = writeln!(
             out,
@@ -282,7 +283,7 @@ fn build_doctor_report(
         .source_path
         .as_ref()
         .map(|p| scrub_home_paths(&p.display().to_string()));
-    let reflex = reflex_status_json(ctx);
+    let reflex = reflex_status_json(ctx, sentinel_trace.check.is_blocked());
     let consent = consent_status_json(ctx, sentinel_trace.check.is_blocked());
     let explain = explain_egress.then(|| {
         build_egress_explain_json(ctx, &reflex, sentinel_json, sentinel_trace, env_offline)
@@ -362,9 +363,7 @@ fn print_doctor_human(
         report["reflex"]["extract_model"].as_str().unwrap_or("none"),
         report["reflex"]["base_url"].as_str().unwrap_or("none"),
         report["reflex"]["api_key_env"].as_str().unwrap_or("none"),
-        report["reflex"]["api_key_present"]
-            .as_bool()
-            .unwrap_or(false),
+        format_api_key_presence(&report["reflex"]["api_key_present"]),
     );
     let consent = &report["egress"]["consent"];
     let _ = writeln!(

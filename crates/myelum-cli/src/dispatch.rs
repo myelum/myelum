@@ -11,11 +11,11 @@ use myelum_core::{
 };
 use serde_json::json;
 
-#[cfg(feature = "reflex")]
-use crate::cli_args::has_offline_flag;
 use crate::cli_args::{
     extract_anchor_root, is_help_or_version_only, parse_top_flags, resolve_lens_subcommand,
 };
+#[cfg(feature = "reflex")]
+use crate::cli_args::{has_offline_flag, has_require_stored_consent_flag};
 use crate::{commands, consent, context, doctor, guard, hook, map, preflight, trust};
 
 /// Effective runtime options after merging `myelum.toml`, environment, sentinel, and CLI flags.
@@ -134,7 +134,10 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
             return emit_cli_error(&format!("failed to read current working directory: {err}"));
         }
     };
-    let allow_repo = matches!(subcmd, "decide" | "reflex" | "review-risk");
+    let allow_repo = matches!(
+        subcmd,
+        "decide" | "reflex" | "rerank" | "rerank-engram" | "review-risk"
+    );
     let anchor_root = extract_anchor_root(subargs, allow_repo);
 
     let loaded = if matches!(subcmd, "doctor" | "consent") {
@@ -311,7 +314,9 @@ fn run_reflex_subcommand(subargs: &[OsString], ctx: &RuntimeContext) -> ExitCode
     }
     #[cfg(feature = "reflex")]
     {
-        let resolved = ctx.resolve_egress(true, false, false);
+        let require_stored =
+            has_require_stored_consent_flag(subargs) || myelum_core::is_hook_context_env();
+        let resolved = ctx.resolve_egress(!require_stored, false, false);
         let mut argv = Vec::with_capacity(subargs.len() + 2);
         argv.push(OsString::from("decide"));
         if ctx.effective_offline() && !has_offline_flag(subargs) {

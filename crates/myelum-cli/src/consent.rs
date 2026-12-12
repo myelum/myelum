@@ -95,7 +95,10 @@ pub fn run(subargs: &[OsString], ctx: Option<&RuntimeContext>) -> ExitCode {
 }
 
 fn set_consent(mode: ReflexMode) -> ExitCode {
-    let path = resolve_consent_path();
+    let path = match resolve_consent_path() {
+        Ok(p) => p,
+        Err(err) => return emit_cli_error(&err),
+    };
     if let Err(err) = save_reflex_consent(&path, mode) {
         return emit_cli_error(&err);
     }
@@ -111,7 +114,10 @@ fn set_consent(mode: ReflexMode) -> ExitCode {
 }
 
 fn revoke_consent() -> ExitCode {
-    let path = resolve_consent_path();
+    let path = match resolve_consent_path() {
+        Ok(p) => p,
+        Err(err) => return emit_cli_error(&err),
+    };
     let revoked = match revoke_reflex_consent(&path) {
         Ok(r) => r,
         Err(err) => return emit_cli_error(&err),

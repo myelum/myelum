@@ -270,6 +270,12 @@ def _parse_validated_rerank(
     has_stats_error = (isinstance(stats_error, str) and bool(stats_error.strip())) or (
         stats_error is not None and not isinstance(stats_error, str)
     )
+    if (
+        stats.get("offline") is True
+        and isinstance(stats_error, str)
+        and stats_error.strip().startswith(("egress denied", "offline mode"))
+    ):
+        return None, None, None
     if stats.get("fallback_used") is True or has_stats_error:
         detail = _summarize_diagnostic(str(stats_error or "fallback_used=true"))
         return None, None, f"WARNING: decide rerank-engram used fallback ({detail}){FALLBACK_SUFFIX}"
@@ -334,14 +340,27 @@ def maybe_rerank_boot(
     default_k = TINY_DIFF_TOP_K if tiny_diff else DEFAULT_RERANK_TOP_K
     prefix = [decide_bin, "decide"] if _is_unified_myelum_bin(decide_bin) else [decide_bin]
     cmd = [
-        *prefix, "rerank-engram", "--boot-json", "-", "--task", task_hint,
+        *prefix, "rerank-engram", "--require-stored-consent", "--boot-json", "-", "--task", task_hint,
         "--top-k", str(_parse_env_int("ENGRAM_RERANK_TOP_K", default_k, minimum=1)),
         "--min-score", str(_parse_env_int("ENGRAM_RERANK_MIN_SCORE", 1, minimum=0)),
         "--timeout-ms", str(_parse_env_int("ENGRAM_RERANK_TIMEOUT_MS", RERANK_TIMEOUT_MS, minimum=100)),
         "--compact",
     ]
+    run_env = dict(os.environ)
+    run_env["MYELUM_HOOK_CONTEXT"] = "1"
+    run_kwargs: dict[str, Any] = {
+        "input": raw_boot,
+        "capture_output": True,
+        "text": True,
+        "timeout": 4.5,
+        "check": False,
+        "env": run_env,
+    }
+    if cwd is not None:
+        run_kwargs["cwd"] = cwd
+        run_env["PWD"] = cwd
     try:
-        proc = subprocess.run(cmd, input=raw_boot, capture_output=True, text=True, timeout=4.5, check=False)
+        proc = subprocess.run(cmd, **run_kwargs)
     except (OSError, subprocess.SubprocessError) as exc:
         detail = _summarize_diagnostic(str(exc))
         return _record_warning(raw_boot, meta, f"WARNING: decide rerank-engram failed ({detail}){FALLBACK_SUFFIX}")
@@ -355,8 +374,10 @@ def maybe_rerank_boot(
         _emit_rerank_warning(_summarize_diagnostic(proc.stderr))
 
     packet, parsed_stats, warning = _parse_validated_rerank(proc.stdout, hot_total)
-    if warning or packet is None or parsed_stats is None:
-        return _record_warning(raw_boot, meta, warning or f"WARNING: decide rerank-engram invalid{FALLBACK_SUFFIX}")
+    if warning:
+        return _record_warning(raw_boot, meta, warning)
+    if packet is None or parsed_stats is None:
+        return raw_boot, meta
 
     meta.update({"reranked": True, **parsed_stats})
     return json.dumps(packet, separators=(",", ":")), meta

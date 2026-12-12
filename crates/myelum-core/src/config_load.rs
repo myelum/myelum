@@ -49,29 +49,23 @@ where
     let mut offline_reasons = Vec::new();
     let (anchor_dir, raw_anchor) = resolve_anchor_dir(cwd, anchor_root, &str_env)?;
 
+    let mut state = DiscoveredState {
+        cfg: &mut cfg,
+        field_sources: &mut field_sources,
+        user_config_path: &mut user_config_path,
+        project_config_path: &mut project_config_path,
+        project_trust: &mut project_trust,
+        offline_reasons: &mut offline_reasons,
+    };
     let source_path = if let Some(path) = explicit_path {
-        load_explicit_config(
-            path,
-            &anchor_dir,
-            &str_env,
-            &mut cfg,
-            &mut field_sources,
-            &mut offline_reasons,
-        )?
+        load_explicit_config(path, &anchor_dir, &str_env, &mut state)?
     } else {
         load_discovered_configs(
             &anchor_dir,
             &env_lookup,
             &str_env,
             fail_on_untrusted,
-            &mut DiscoveredState {
-                cfg: &mut cfg,
-                field_sources: &mut field_sources,
-                user_config_path: &mut user_config_path,
-                project_config_path: &mut project_config_path,
-                project_trust: &mut project_trust,
-                offline_reasons: &mut offline_reasons,
-            },
+            &mut state,
         )?
     };
 
@@ -118,9 +112,7 @@ fn load_explicit_config<F>(
     path: &Path,
     anchor_dir: &Path,
     str_env: &F,
-    cfg: &mut MyelumConfig,
-    field_sources: &mut BTreeMap<String, String>,
-    offline_reasons: &mut Vec<String>,
+    state: &mut DiscoveredState<'_>,
 ) -> Result<Option<PathBuf>, String>
 where
     F: Fn(&str) -> Option<String>,
@@ -133,10 +125,34 @@ where
         )));
     }
     let parsed = parse_file_with_keys(&expanded)?;
-    let applied = overlay_config(cfg, &parsed.config, &parsed.present_keys, false);
-    record_sources(field_sources, &applied, "explicit", &expanded);
+    let applied = overlay_config(state.cfg, &parsed.config, &parsed.present_keys, false);
+    record_sources(state.field_sources, &applied, "explicit", &expanded);
+
+    // Preserve monotonic user-level hard blocks (`offline = true`, `reflex.enabled = false`)
+    // even when an explicit `--config` path is passed.
+    let user_path = expand_tilde_with_env(DEFAULT_USER_CONFIG_PATH, str_env);
+    if user_path.is_absolute()
+        && std::fs::symlink_metadata(&user_path).is_ok()
+        && !is_same_canonical_file(&user_path, Some(&expanded))
+    {
+        apply_one_explicit_lock(
+            &user_path,
+            "user",
+            state.cfg,
+            state.field_sources,
+            state.offline_reasons,
+        );
+        *state.user_config_path = Some(user_path);
+    }
+
     let candidates = discover_project_configs(anchor_dir);
-    apply_explicit_monotonic_locks(&candidates, &expanded, cfg, field_sources, offline_reasons);
+    apply_explicit_monotonic_locks(
+        &candidates,
+        &expanded,
+        state.cfg,
+        state.field_sources,
+        state.offline_reasons,
+    );
     Ok(Some(expanded))
 }
 
@@ -152,7 +168,7 @@ where
     S: Fn(&str) -> Option<String>,
 {
     let user_path = expand_tilde_with_env(DEFAULT_USER_CONFIG_PATH, str_env);
-    if user_path.is_file() {
+    if user_path.is_absolute() && user_path.is_file() {
         let parsed = parse_file_with_keys(&user_path)?;
         let applied = overlay_config(state.cfg, &parsed.config, &parsed.present_keys, false);
         record_sources(state.field_sources, &applied, "user", &user_path);
@@ -187,10 +203,15 @@ where
         .or_else(|| state.user_config_path.clone()))
 }
 
-fn record_project_source(field_sources: &mut BTreeMap<String, String>, key: &str, path: &Path) {
+fn record_tier_source(
+    field_sources: &mut BTreeMap<String, String>,
+    tier: &str,
+    key: &str,
+    path: &Path,
+) {
     field_sources.insert(
         key.to_owned(),
-        format!("project:{}", scrub_home_paths(&path.display().to_string())),
+        format!("{tier}:{}", scrub_home_paths(&path.display().to_string())),
     );
 }
 
@@ -207,12 +228,13 @@ fn apply_explicit_monotonic_locks(
         if is_same_canonical_file(candidate, Some(explicit_path)) {
             continue;
         }
-        apply_one_explicit_lock(candidate, cfg, field_sources, offline_reasons);
+        apply_one_explicit_lock(candidate, "project", cfg, field_sources, offline_reasons);
     }
 }
 
 fn apply_one_explicit_lock(
     candidate: &Path,
+    tier: &str,
     cfg: &mut MyelumConfig,
     field_sources: &mut BTreeMap<String, String>,
     offline_reasons: &mut Vec<String>,
@@ -220,20 +242,20 @@ fn apply_one_explicit_lock(
     let Ok(parsed) = parse_file_with_keys(candidate) else {
         cfg.offline = true;
         cfg.reflex_enabled = false;
-        record_project_source(field_sources, "offline", candidate);
+        record_tier_source(field_sources, tier, "offline", candidate);
         offline_reasons.push(scrub_home_paths(&format!(
-            "offline mode (fail-closed): unreadable project config {}",
+            "offline mode (fail-closed): unreadable {tier} config {}",
             candidate.display()
         )));
         return;
     };
     if parsed.config.offline {
         if !cfg.offline {
-            record_project_source(field_sources, "offline", candidate);
+            record_tier_source(field_sources, tier, "offline", candidate);
         }
         cfg.offline = true;
         offline_reasons.push(scrub_home_paths(&format!(
-            "offline mode enabled via project config {}",
+            "offline mode enabled via {tier} config {}",
             candidate.display()
         )));
     }
@@ -242,7 +264,7 @@ fn apply_one_explicit_lock(
         && cfg.reflex_enabled
     {
         cfg.reflex_enabled = false;
-        record_project_source(field_sources, "reflex.enabled", candidate);
+        record_tier_source(field_sources, tier, "reflex.enabled", candidate);
     }
 }
 
@@ -260,7 +282,7 @@ fn apply_ancestor_monotonic_locks(
         let parsed = parse_file_with_keys(ancestor_cfg)?;
         if parsed.config.offline {
             if !cfg.offline {
-                record_project_source(field_sources, "offline", ancestor_cfg);
+                record_tier_source(field_sources, "project", "offline", ancestor_cfg);
             }
             cfg.offline = true;
             offline_reasons.push(scrub_home_paths(&format!(
@@ -273,7 +295,7 @@ fn apply_ancestor_monotonic_locks(
             && cfg.reflex_enabled
         {
             cfg.reflex_enabled = false;
-            record_project_source(field_sources, "reflex.enabled", ancestor_cfg);
+            record_tier_source(field_sources, "project", "reflex.enabled", ancestor_cfg);
         }
     }
     Ok(())

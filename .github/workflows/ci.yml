@@ -69,6 +69,8 @@ jobs:
         run: python3 tools/ci/check_unsafe_boundary.py
       - name: CI verification script unit tests
         run: python3 -m unittest discover -s tools/ci -p 'test_*.py' -v
+      - name: External replay harness unit tests
+        run: python3 -m unittest discover -s tools/external_eval -p 'test_*.py' -v
       - name: build standard myelum-cli for adapter tests
         run: cargo build --locked -p myelum-cli
       - name: cargo deny

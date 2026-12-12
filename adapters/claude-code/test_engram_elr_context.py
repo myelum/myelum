@@ -793,10 +793,10 @@ class MyelumOnlyPathAdapterTest(unittest.TestCase):
                     "stats": {"latency_ms": 15, "kept": 3, "total_hot": 12, "fallback_used": False},
                 }
             )
-            calls: list[list[str]] = []
+            calls: list[tuple[list[str], dict[str, object]]] = []
 
-            def fake_run(cmd: list[str], **_kwargs: object) -> mock.Mock:
-                calls.append(cmd)
+            def fake_run(cmd: list[str], **kwargs: object) -> mock.Mock:
+                calls.append((cmd, kwargs))
                 if "boot" in cmd:
                     return mock.Mock(returncode=0, stdout=raw_boot, stderr="")
                 return mock.Mock(returncode=0, stdout=rr_stdout, stderr="")
@@ -810,8 +810,13 @@ class MyelumOnlyPathAdapterTest(unittest.TestCase):
                 out = self.mod.build_claude_hook_output({"cwd": tmpdir})
 
             self.assertIn("hookSpecificOutput", out)
-            self.assertEqual(calls[0][:2], [str(fake_myelum), "memory"])
-            self.assertEqual(calls[1][:3], [str(fake_myelum), "decide", "rerank-engram"])
+            self.assertEqual(calls[0][0][:2], [str(fake_myelum), "memory"])
+            self.assertEqual(
+                calls[1][0][:4],
+                [str(fake_myelum), "decide", "rerank-engram", "--require-stored-consent"],
+            )
+            self.assertEqual(calls[1][1].get("cwd"), tmpdir)
+            self.assertEqual(calls[1][1].get("env", {}).get("MYELUM_HOOK_CONTEXT"), "1")
 
             # .myelum/no-egress sentinel suppresses rerank cleanly just like .engram/no-egress
             sentinel_repo = root / "sentinel-repo"
@@ -963,6 +968,157 @@ class MyelumOnlyPathAdapterTest(unittest.TestCase):
                 env=iso_env, capture_output=True, text=True, check=True,
             )
             self.assertIn("m20-end", ho.stdout)
+
+    def test_hook_rerank_enforces_stored_consent_absent_local_and_revoked(self) -> None:
+        import http.server
+        import threading
+
+        real_myelum = _find_test_myelum()
+        if not real_myelum:
+            self.fail("real myelum binary not found (set MYELUM_BIN)")
+
+        hits = 0
+
+        class MockChatHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                nonlocal hits
+                hits += 1
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                inner = json.dumps({"answers": [{"id": f"m_{i}", "score": 2.5 if i < 2 else 0.2} for i in range(10)]})
+                body = json.dumps(
+                    {
+                        "id": "chatcmpl-hook-test",
+                        "object": "chat.completion",
+                        "model": "local-mock",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": {"role": "assistant", "content": inner},
+                                "finish_reason": "stop",
+                            }
+                        ],
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, _fmt: str, *_args: object) -> None:
+                return
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), MockChatHandler)
+        port = server.server_address[1]
+        srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        srv_thread.start()
+
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp = pathlib.Path(tmpdir).resolve()
+                iso_bin = tmp / "iso-bin"
+                iso_path = _build_myelum_only_path(iso_bin, real_myelum)
+                home = tmp / "home"
+                data_dir = tmp / "data"
+                repo = tmp / "repo"
+                outside = tmp / "outside"
+                for d in (home / ".config" / "myelum", home / ".config" / "secrets", data_dir, repo / "src", outside):
+                    d.mkdir(parents=True, exist_ok=True)
+                data_dir.chmod(0o700)
+
+                (home / ".config" / "secrets" / "ai-keys.env").write_text(
+                    "OPENAI_API_KEY=sk-ambient-disk-hook\n", encoding="utf-8",
+                )
+                user_cfg = home / ".config" / "myelum" / "config.toml"
+                user_cfg.write_text(
+                    f'offline = false\n[reflex]\nenabled = true\nprovider = "openai-compatible"\n'
+                    f'base_url = "http://127.0.0.1:{port}/v1"\ndecision_model = "local-mock"\n'
+                    f'api_key_env = "OPENAI_API_KEY"\ntimeout_ms = 2000\n',
+                    encoding="utf-8",
+                )
+                (repo / "src" / "lib.rs").write_text("pub fn v() -> i32 { 1 }\n", encoding="utf-8")
+                base_env = {
+                    "PATH": iso_path,
+                    "HOME": str(home),
+                    "ENGRAM_DATA_DIR": str(data_dir),
+                    "OPENAI_API_KEY": "sk-ambient-env-hook",
+                }
+                for git_args in (
+                    ["git", "-c", "init.defaultBranch=main", "init", "-q", str(repo)],
+                    ["git", "-C", str(repo), "config", "user.name", "admin"],
+                    ["git", "-C", str(repo), "config", "user.email", "admin@example.invalid"],
+                    ["git", "-C", str(repo), "add", "."],
+                    ["git", "-C", str(repo), "commit", "-q", "-m", "init"],
+                ):
+                    subprocess.run(git_args, env=base_env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+                subprocess.run(["myelum", "init", "--root", str(repo)], env=base_env, check=True, capture_output=True)
+                for idx in range(10):
+                    subprocess.run(
+                        [
+                            "myelum", "remember", "--root", str(repo),
+                            "--kind", "decision", "--title", f"Hook note {idx}",
+                            "--text", f"Decision body number {idx} for consent test",
+                        ],
+                        env=base_env, check=True, capture_output=True,
+                    )
+
+                hook_payload = json.dumps({"cwd": str(repo), "session_id": "hook-consent", "prompt": "Fix decision 0"})
+
+                def run_hook() -> dict[str, object]:
+                    proc = subprocess.run(
+                        [sys.executable, str(HOOK_PATH)],
+                        input=hook_payload,
+                        cwd=str(outside),
+                        env=base_env,
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                        check=False,
+                    )
+                    self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                    return json.loads(proc.stdout)
+
+                # 1. Absent consent: MUST make 0 dials even with ambient env + disk secrets!
+                out_absent = run_hook()
+                ctx_absent = out_absent["hookSpecificOutput"]["additionalContext"]
+                self.assertEqual(hits, 0)
+                self.assertNotIn("reranked via `decide rerank-engram`", ctx_absent)
+                self.assertNotIn("WARNING:", ctx_absent)
+
+                # 2. Saved local consent allows literal 127.0.0.1 -> 1 dial, reranked!
+                subprocess.run(["myelum", "consent", "set", "local"], env=base_env, check=True, capture_output=True)
+                out_local = run_hook()
+                ctx_local = out_local["hookSpecificOutput"]["additionalContext"]
+                self.assertEqual(hits, 1)
+                self.assertIn("reranked via `decide rerank-engram`", ctx_local)
+
+                # 3. Saved local consent MUST NOT be overridden for non-127.0.0.1 (`localhost`) endpoints.
+                user_cfg.write_text(
+                    f'offline = false\n[reflex]\nenabled = true\nprovider = "openai-compatible"\n'
+                    f'base_url = "http://localhost:{port}/v1"\ndecision_model = "local-mock"\n'
+                    f'api_key_env = "OPENAI_API_KEY"\ntimeout_ms = 2000\n',
+                    encoding="utf-8",
+                )
+                out_lh = run_hook()
+                self.assertEqual(hits, 1)
+                self.assertNotIn("reranked via `decide rerank-engram`", out_lh["hookSpecificOutput"]["additionalContext"])
+
+                # 4. Revoked consent with 127.0.0.1 back -> 0 new dials!
+                user_cfg.write_text(
+                    f'offline = false\n[reflex]\nenabled = true\nprovider = "openai-compatible"\n'
+                    f'base_url = "http://127.0.0.1:{port}/v1"\ndecision_model = "local-mock"\n'
+                    f'api_key_env = "OPENAI_API_KEY"\ntimeout_ms = 2000\n',
+                    encoding="utf-8",
+                )
+                subprocess.run(["myelum", "consent", "revoke"], env=base_env, check=True, capture_output=True)
+                out_revoked = run_hook()
+                self.assertEqual(hits, 1)
+                self.assertNotIn("reranked via `decide rerank-engram`", out_revoked["hookSpecificOutput"]["additionalContext"])
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":

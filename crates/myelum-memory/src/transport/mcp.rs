@@ -12,7 +12,9 @@ use serde_json::{Value, json};
 
 use crate::contract::{CanonicalValue, MAX_INPUT_BYTES, parse_strict_json};
 use crate::transport::mcp_protocol::dispatch_mcp_method;
-pub use crate::transport::mcp_roots::{MAX_MCP_CLIENT_ROOTS, McpRouter, parse_file_uri};
+pub use crate::transport::mcp_roots::{
+    AdvertisedRoots, MAX_MCP_CLIENT_ROOTS, McpRouter, parse_file_uri,
+};
 
 /// MCP protocol version negotiated with clients.
 pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
@@ -196,19 +198,23 @@ fn consume_client_roots_response(
         return;
     };
     let mut parsed = Vec::new();
-    for item in items {
-        if parsed.len() >= MAX_MCP_CLIENT_ROOTS {
-            break;
-        }
+    let mut unresolved = 0usize;
+    for item in items.into_iter().take(MAX_MCP_CLIENT_ROOTS) {
         if let CanonicalValue::Object(mut m) = item
             && let Some(CanonicalValue::String(uri)) = m.remove("uri")
             && let Some(path) = parse_file_uri(&uri)
-            && !parsed.contains(&path)
         {
-            parsed.push(path);
+            if !parsed.contains(&path) {
+                parsed.push(path);
+            }
+        } else {
+            unresolved = unresolved.saturating_add(1);
         }
     }
-    router.set_client_roots(parsed);
+    router.set_client_advertised_roots(AdvertisedRoots {
+        paths: parsed,
+        unresolved,
+    });
 }
 
 fn validate_rpc_id(id: Option<&CanonicalValue>) -> Result<Option<Value>, &'static str> {

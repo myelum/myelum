@@ -40,6 +40,10 @@ pub struct Cli {
     #[arg(long, global = true, value_enum)]
     pub reflex: Option<ReflexModeArg>,
 
+    /// Require explicit saved user consent (no implicit per-command remote consent; used by automated hooks)
+    #[arg(long, global = true, alias = "from-hook")]
+    pub require_stored_consent: bool,
+
     /// Explicitly opt into a custom DECIDE_BASE_URL gateway (uses DECIDE_CUSTOM_API_KEY)
     #[arg(long, global = true)]
     pub allow_custom_base_url: bool,
@@ -60,6 +64,16 @@ impl From<ReflexModeArg> for EgressPermit {
         match value {
             ReflexModeArg::Off => Self::Denied,
             ReflexModeArg::Local => Self::Loopback,
+            ReflexModeArg::Remote => Self::Remote,
+        }
+    }
+}
+
+impl From<ReflexModeArg> for myelum_core::ReflexMode {
+    fn from(value: ReflexModeArg) -> Self {
+        match value {
+            ReflexModeArg::Off => Self::Off,
+            ReflexModeArg::Local => Self::Local,
             ReflexModeArg::Remote => Self::Remote,
         }
     }
@@ -193,47 +207,25 @@ pub fn execute_cli_with_policy(
     if let Some(reason) = no_reflex_reason(cli) {
         return Err(reason);
     }
-    let cli_permit = cli.reflex.map_or(EgressPermit::Remote, EgressPermit::from);
-    let effective_permit = parent_permit.map_or(cli_permit, |p| p.intersect(cli_permit));
 
     let owned_client;
     let client = match injected_client {
         Some(c) => {
-            if let Some(reason) = resolve_offline_reason(cli, false) {
-                owned_client = c
+            let cli_permit = cli.reflex.map_or(EgressPermit::Remote, EgressPermit::from);
+            let effective_permit = parent_permit.map_or(cli_permit, |p| p.intersect(cli_permit));
+            owned_client = match resolve_offline_reason(cli, false) {
+                Some(reason) => c
                     .clone()
                     .with_egress_permit(EgressPermit::Denied)
-                    .with_offline_reason(reason);
-                &owned_client
-            } else {
-                owned_client = c
+                    .with_offline_reason(reason),
+                None => c
                     .clone()
-                    .with_egress_permit(c.egress_permit().intersect(effective_permit));
-                &owned_client
-            }
+                    .with_egress_permit(c.egress_permit().intersect(effective_permit)),
+            };
+            &owned_client
         }
         None => {
-            let allow_custom = cli.allow_custom_base_url;
-            let cfg = Config::load_with_os_env_and_overrides(
-                cli.config.as_deref(),
-                reflex_overrides,
-                |name| {
-                    if allow_custom && name == DECIDE_ALLOW_CUSTOM_BASE_URL_ENV {
-                        return Some(std::ffi::OsString::from("1"));
-                    }
-                    std::env::var_os(name)
-                },
-            )?;
-            let cfg_offline = cfg.offline;
-            let mut created = Client::new(cfg)?;
-            if let Some(reason) = resolve_offline_reason(cli, cfg_offline) {
-                created = created
-                    .with_egress_permit(EgressPermit::Denied)
-                    .with_offline_reason(reason);
-            } else {
-                created = created.with_egress_permit(effective_permit);
-            }
-            owned_client = created;
+            owned_client = build_cli_client(cli, reflex_overrides, parent_permit)?;
             &owned_client
         }
     };
@@ -241,6 +233,116 @@ pub fn execute_cli_with_policy(
     let value = dispatch(&cli.command, client)?;
     let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(true);
     Ok((value, if ok { 0 } else { 1 }))
+}
+
+struct StandalonePolicy {
+    reflex_cfg: myelum_core::ReflexConfig,
+    permit: EgressPermit,
+    offline_reason: Option<String>,
+}
+
+fn build_cli_client(
+    cli: &Cli,
+    reflex_overrides: Option<&myelum_core::ReflexConfig>,
+    parent_permit: Option<EgressPermit>,
+) -> Result<Client, String> {
+    let standalone = if parent_permit.is_none() {
+        Some(resolve_standalone_policy(cli)?)
+    } else {
+        None
+    };
+    let effective_overrides =
+        reflex_overrides.or_else(|| standalone.as_ref().map(|s| &s.reflex_cfg));
+    let allow_custom = cli.allow_custom_base_url;
+    let cfg = Config::load_with_os_env_and_overrides(
+        cli.config.as_deref(),
+        effective_overrides,
+        |name| {
+            if allow_custom && name == DECIDE_ALLOW_CUSTOM_BASE_URL_ENV {
+                return Some(std::ffi::OsString::from("1"));
+            }
+            std::env::var_os(name)
+        },
+    )?;
+    let cfg_offline = cfg.offline;
+    let mut created = Client::new(cfg)?;
+
+    let effective_permit = match (parent_permit, standalone.as_ref()) {
+        (Some(p), _) => {
+            let cli_permit = cli.reflex.map_or(EgressPermit::Remote, EgressPermit::from);
+            p.intersect(cli_permit)
+        }
+        (None, Some(s)) => s.permit,
+        (None, None) => EgressPermit::Denied,
+    };
+    let standalone_offline = standalone.and_then(|s| s.offline_reason);
+    if let Some(reason) = resolve_offline_reason(cli, cfg_offline).or(standalone_offline) {
+        created = created
+            .with_egress_permit(EgressPermit::Denied)
+            .with_offline_reason(reason);
+    } else {
+        created = created.with_egress_permit(effective_permit);
+    }
+    Ok(created)
+}
+
+fn resolve_standalone_policy(cli: &Cli) -> Result<StandalonePolicy, String> {
+    let cwd =
+        std::env::current_dir().map_err(|err| format!("failed to read current_dir: {err}"))?;
+    let anchor = resolve_command_anchor(&cli.command, &cwd);
+    let loaded = myelum_core::MyelumConfig::load_for_root(None, &cwd, anchor.as_deref())?;
+    if cli.no_reflex || !loaded.config.reflex_enabled {
+        return Err(
+            "reflex is disabled (--no-reflex, MYELUM_NO_REFLEX, or reflex.enabled = false in myelum.toml)"
+                .to_owned(),
+        );
+    }
+    let cmd_sentinel = check_command_no_egress(&cli.command);
+    let sentinel_blocked = loaded.sentinel_blocked || cmd_sentinel.is_blocked();
+    let offline = cli.offline || loaded.config.offline || sentinel_blocked;
+    let require_stored = cli.require_stored_consent || myelum_core::is_hook_context_env();
+    let resolved = myelum_core::resolve_egress_policy(&myelum_core::EgressResolveInput {
+        compiled: true,
+        enabled: loaded.config.reflex_enabled && !cli.no_reflex,
+        offline,
+        sentinel_blocked,
+        cli_mode: cli.reflex.map(myelum_core::ReflexMode::from),
+        explicit_command_consent: !require_stored,
+        saved: &loaded.saved_consent,
+    });
+    let offline_reason = if loaded.config.offline {
+        Some(
+            loaded
+                .offline_reasons
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "offline mode enabled via myelum.toml".to_owned()),
+        )
+    } else if !resolved.permit.is_allowed() {
+        resolved.denial_reason
+    } else {
+        None
+    };
+    Ok(StandalonePolicy {
+        reflex_cfg: loaded.config.reflex,
+        permit: resolved.permit,
+        offline_reason,
+    })
+}
+
+fn resolve_command_anchor(command: &Commands, cwd: &std::path::Path) -> Option<PathBuf> {
+    let Commands::RerankEngram {
+        root, boot_json, ..
+    } = command;
+    let raw = collect_rerank_paths(root.as_deref(), boot_json.as_deref())
+        .into_iter()
+        .next()?;
+    let abs = if raw.is_absolute() {
+        raw
+    } else {
+        cwd.join(raw)
+    };
+    abs.ancestors().find(|p| p.exists()).map(PathBuf::from)
 }
 
 fn no_reflex_reason(cli: &Cli) -> Option<String> {

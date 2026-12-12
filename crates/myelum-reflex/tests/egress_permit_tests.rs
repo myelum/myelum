@@ -491,3 +491,94 @@ fn decide_cli_dual_sentinels_and_linked_worktree_parent_unconditionally_block() 
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();
 }
+
+#[test]
+fn standalone_decide_enforces_myelum_hard_blocks_and_require_stored_consent() {
+    let (port, hits, stop, handle) = spawn_loopback_chat_server();
+    let (_tmp, home, repo, cfg_path, boot_path) = setup_decide_test_env(port);
+    fs::create_dir_all(home.join(".config/myelum")).expect("mkdir .config/myelum");
+
+    // 1. Project `reflex.enabled = false` blocks standalone `decide` even with explicit `--config`.
+    fs::write(repo.join("myelum.toml"), "reflex.enabled = false\n").expect("write proj disable");
+    let proj_disabled = run_decide_bin(&repo, &home, &cfg_path, &boot_path, &[], &[]);
+    assert!(!proj_disabled.status.success());
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    fs::remove_file(repo.join("myelum.toml")).expect("rm proj myelum.toml");
+
+    // 2. User `~/.config/myelum/config.toml` `reflex.enabled = false` blocks standalone `decide`.
+    let user_cfg = home.join(".config/myelum/config.toml");
+    fs::write(&user_cfg, "[reflex]\nenabled = false\n").expect("write user disable");
+    let user_disabled = run_decide_bin(&repo, &home, &cfg_path, &boot_path, &[], &[]);
+    assert!(!user_disabled.status.success());
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    // 3. User `offline = true` forces standalone `decide` offline (0 dials).
+    fs::write(&user_cfg, "offline = true\n").expect("write user offline");
+    let user_off = run_decide_bin(&repo, &home, &cfg_path, &boot_path, &[], &[]);
+    assert!(user_off.status.success());
+    let off_json: Value = serde_json::from_slice(&user_off.stdout).expect("json");
+    assert_eq!(off_json["stats"]["offline"], true);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    fs::remove_file(&user_cfg).expect("rm user cfg");
+
+    // 4. Standalone `decide --require-stored-consent` & `MYELUM_HOOK_CONTEXT=1`:
+    //    absent consent -> 0 dials; saved `local` consent -> allows 127.0.0.1; revoked -> 0 dials.
+    let hook_absent = run_decide_bin(
+        &repo,
+        &home,
+        &cfg_path,
+        &boot_path,
+        &["--require-stored-consent"],
+        &[],
+    );
+    assert!(hook_absent.status.success());
+    let absent_json: Value = serde_json::from_slice(&hook_absent.stdout).expect("json");
+    assert_eq!(absent_json["stats"]["offline"], true);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    let hook_env_absent = run_decide_bin(
+        &repo,
+        &home,
+        &cfg_path,
+        &boot_path,
+        &[],
+        &[("MYELUM_HOOK_CONTEXT", "1")],
+    );
+    assert!(hook_env_absent.status.success());
+    let env_absent_json: Value = serde_json::from_slice(&hook_env_absent.stdout).expect("json");
+    assert_eq!(env_absent_json["stats"]["offline"], true);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    let consent_path = home.join(".config/myelum/reflex-consent.toml");
+    myelum_core::save_reflex_consent(&consent_path, myelum_core::ReflexMode::Local)
+        .expect("save local consent");
+    let hook_local = run_decide_bin(
+        &repo,
+        &home,
+        &cfg_path,
+        &boot_path,
+        &["--require-stored-consent"],
+        &[],
+    );
+    assert!(hook_local.status.success());
+    let local_json: Value = serde_json::from_slice(&hook_local.stdout).expect("json");
+    assert_eq!(local_json["stats"]["offline"], false);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    myelum_core::revoke_reflex_consent(&consent_path).expect("revoke consent");
+    let hook_revoked = run_decide_bin(
+        &repo,
+        &home,
+        &cfg_path,
+        &boot_path,
+        &["--require-stored-consent"],
+        &[],
+    );
+    assert!(hook_revoked.status.success());
+    let revoked_json: Value = serde_json::from_slice(&hook_revoked.stdout).expect("json");
+    assert_eq!(revoked_json["stats"]["offline"], true);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}

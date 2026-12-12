@@ -7,13 +7,13 @@ use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read as _, Write as _};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::config_toml::{parse_section_header, parse_toml_string, strip_toml_comment};
 use crate::egress_policy::{ReflexMode, SavedReflexConsent};
-use crate::redact::{expand_tilde_with_env, scrub_home_paths};
+use crate::redact::scrub_home_paths;
 
 /// Default user-level consent file path (ignored by `myelum` v2.0.x).
 pub const DEFAULT_CONSENT_PATH: &str = "~/.config/myelum/reflex-consent.toml";
@@ -23,18 +23,85 @@ const MAX_CONSENT_BYTES: usize = 64 * 1024;
 
 static CONSENT_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Resolve `~/.config/myelum/reflex-consent.toml` using an injectable env lookup.
-pub fn resolve_consent_path_with_env<F>(env_lookup: F) -> PathBuf
+fn resolve_absolute_home_dir<F>(env_lookup: &F) -> Result<PathBuf, String>
 where
     F: Fn(&str) -> Option<OsString>,
 {
-    let str_env = |name: &str| env_lookup(name).and_then(|v| v.to_str().map(str::to_owned));
-    expand_tilde_with_env(DEFAULT_CONSENT_PATH, str_env)
+    for var in ["HOME", "USERPROFILE"] {
+        let Some(raw_os) = env_lookup(var) else {
+            continue;
+        };
+        let Some(raw) = raw_os.to_str() else {
+            return Err(format!(
+                "unsafe user home directory: {var} is not valid UTF-8"
+            ));
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let home = PathBuf::from(trimmed);
+        if trimmed == "~"
+            || trimmed.starts_with("~/")
+            || trimmed.starts_with("~\\")
+            || !home.is_absolute()
+            || home.components().any(|c| matches!(c, Component::ParentDir))
+        {
+            return Err(format!(
+                "unsafe user home directory: {var} must be an absolute path without '~' or '..'"
+            ));
+        }
+        return Ok(home);
+    }
+    Err(
+        "cannot resolve absolute user config directory for reflex consent: HOME and USERPROFILE are unset"
+            .to_owned(),
+    )
+}
+
+fn validate_absolute_consent_path(path: &Path) -> Result<(), String> {
+    if path
+        .to_str()
+        .is_some_and(|s| s == "~" || s.starts_with("~/") || s.starts_with("~\\"))
+    {
+        return Err(
+            "refusing unexpanded '~' reflex consent path (user home directory unresolved)"
+                .to_owned(),
+        );
+    }
+    if !path.is_absolute() {
+        return Err(
+            "refusing relative reflex consent path (must resolve to an absolute user config directory)"
+                .to_owned(),
+        );
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(scrub_home_paths(&format!(
+            "refusing reflex consent path with parent traversal: {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Resolve `~/.config/myelum/reflex-consent.toml` using an injectable env lookup.
+///
+/// Fails closed if `HOME`/`USERPROFILE` is unset, relative, unexpanded (`~`), or contains `..`.
+pub fn resolve_consent_path_with_env<F>(env_lookup: F) -> Result<PathBuf, String>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    let home = resolve_absolute_home_dir(&env_lookup)?;
+    let path = home
+        .join(".config")
+        .join("myelum")
+        .join("reflex-consent.toml");
+    validate_absolute_consent_path(&path)?;
+    Ok(path)
 }
 
 /// Resolve `~/.config/myelum/reflex-consent.toml` from process environment.
-#[must_use]
-pub fn resolve_consent_path() -> PathBuf {
+pub fn resolve_consent_path() -> Result<PathBuf, String> {
     resolve_consent_path_with_env(|name| std::env::var_os(name))
 }
 
@@ -43,8 +110,16 @@ pub fn load_reflex_consent_with_env<F>(env_lookup: F) -> SavedReflexConsent
 where
     F: Fn(&str) -> Option<OsString>,
 {
-    let path = resolve_consent_path_with_env(env_lookup);
-    load_reflex_consent_from_path(&path)
+    match resolve_consent_path_with_env(env_lookup) {
+        Ok(path) => load_reflex_consent_from_path(&path),
+        Err(reason) => SavedReflexConsent {
+            mode: ReflexMode::Off,
+            present: false,
+            trusted: false,
+            path: PathBuf::from(DEFAULT_CONSENT_PATH),
+            error: Some(scrub_home_paths(&reason)),
+        },
+    }
 }
 
 /// Load `~/.config/myelum/reflex-consent.toml` from process environment (fail closed).
@@ -53,10 +128,19 @@ pub fn load_reflex_consent() -> SavedReflexConsent {
     load_reflex_consent_with_env(|name| std::env::var_os(name))
 }
 
-/// Load and strictly validate a reflex consent file from `path` (failing closed on symlinks,
-/// oversized files, non-UTF-8 bytes, duplicate keys, unknown keys, or invalid modes).
+/// Load and strictly validate a reflex consent file from `path` (failing closed on relative paths,
+/// symlinks, oversized files, non-UTF-8 bytes, duplicate keys, unknown keys, or invalid modes).
 #[must_use]
 pub fn load_reflex_consent_from_path(path: &Path) -> SavedReflexConsent {
+    if let Err(reason) = validate_absolute_consent_path(path) {
+        return SavedReflexConsent {
+            mode: ReflexMode::Off,
+            present: false,
+            trusted: false,
+            path: path.to_path_buf(),
+            error: Some(scrub_home_paths(&reason)),
+        };
+    }
     let fail = |reason: String| SavedReflexConsent {
         mode: ReflexMode::Off,
         present: true,
@@ -88,36 +172,9 @@ pub fn load_reflex_consent_from_path(path: &Path) -> SavedReflexConsent {
             path.display()
         ));
     }
-    let file = match fs::File::open(path) {
-        Ok(f) => f,
-        Err(err) => {
-            return fail(format!(
-                "failed to open consent file {}: {err}",
-                path.display()
-            ));
-        }
-    };
-    let mut buf = Vec::new();
-    if let Err(err) = file
-        .take((MAX_CONSENT_BYTES as u64) + 1)
-        .read_to_end(&mut buf)
-    {
-        return fail(format!(
-            "failed to read consent file {}: {err}",
-            path.display()
-        ));
-    }
-    if buf.len() > MAX_CONSENT_BYTES {
-        return fail(format!(
-            "consent file {} exceeds {MAX_CONSENT_BYTES} bytes",
-            path.display()
-        ));
-    }
-    let Ok(text) = String::from_utf8(buf) else {
-        return fail(format!(
-            "consent file {} is not valid UTF-8",
-            path.display()
-        ));
+    let text = match read_bounded_consent_text(path) {
+        Ok(t) => t,
+        Err(reason) => return fail(reason),
     };
     match parse_reflex_consent_toml(&text) {
         Ok(mode) => SavedReflexConsent {
@@ -129,6 +186,23 @@ pub fn load_reflex_consent_from_path(path: &Path) -> SavedReflexConsent {
         },
         Err(err) => fail(format!("invalid consent file {}: {err}", path.display())),
     }
+}
+
+fn read_bounded_consent_text(path: &Path) -> Result<String, String> {
+    let file = fs::File::open(path)
+        .map_err(|err| format!("failed to open consent file {}: {err}", path.display()))?;
+    let mut buf = Vec::new();
+    file.take((MAX_CONSENT_BYTES as u64) + 1)
+        .read_to_end(&mut buf)
+        .map_err(|err| format!("failed to read consent file {}: {err}", path.display()))?;
+    if buf.len() > MAX_CONSENT_BYTES {
+        return Err(format!(
+            "consent file {} exceeds {MAX_CONSENT_BYTES} bytes",
+            path.display()
+        ));
+    }
+    String::from_utf8(buf)
+        .map_err(|_| format!("consent file {} is not valid UTF-8", path.display()))
 }
 
 /// Strictly parse `reflex-consent.toml`, accepting `mode = "off"|"local"|"remote"` at root or
@@ -185,8 +259,9 @@ pub fn parse_reflex_consent_toml(input: &str) -> Result<ReflexMode, String> {
 }
 
 /// Atomically persist explicit reflex consent into `path` (mode `0600` on Unix), refusing
-/// existing symlinks and never touching `config.toml` or project `myelum.toml`.
+/// relative paths and existing symlinks and never touching `config.toml` or project `myelum.toml`.
 pub fn save_reflex_consent(path: &Path, mode: ReflexMode) -> Result<(), String> {
+    validate_absolute_consent_path(path)?;
     if let Ok(meta) = fs::symlink_metadata(path)
         && (meta.file_type().is_symlink() || !meta.file_type().is_file())
     {
@@ -238,8 +313,9 @@ pub fn save_reflex_consent(path: &Path, mode: ReflexMode) -> Result<(), String> 
     Ok(())
 }
 
-/// Revoke saved reflex consent by removing `path` if it is a regular file (refuses symlinks).
+/// Revoke saved reflex consent by removing `path` if it is a regular file (refuses relative paths and symlinks).
 pub fn revoke_reflex_consent(path: &Path) -> Result<bool, String> {
+    validate_absolute_consent_path(path)?;
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),

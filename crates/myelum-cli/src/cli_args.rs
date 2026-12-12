@@ -24,9 +24,10 @@ pub(crate) fn is_help_or_version_only(subargs: &[OsString]) -> bool {
         )
 }
 
-/// Extract an explicit `--root <PATH>` (or `--repo <PATH>` when `allow_repo` is true)
+/// Extract an explicit `--root <PATH>` (or `--repo` / `--boot-json` file when `allow_repo` is true)
 /// before `--` so `myelum.toml` lookup anchors to the target repository.
 pub(crate) fn extract_anchor_root(subargs: &[OsString], allow_repo: bool) -> Option<PathBuf> {
+    let mut boot_json_fallback: Option<PathBuf> = None;
     let mut i = 0usize;
     while i < subargs.len() {
         if let Some(p) = strip_flag_eq_path(&subargs[i], b"--root=") {
@@ -34,6 +35,13 @@ pub(crate) fn extract_anchor_root(subargs: &[OsString], allow_repo: bool) -> Opt
         }
         if allow_repo && let Some(p) = strip_flag_eq_path(&subargs[i], b"--repo=") {
             return Some(p);
+        }
+        if allow_repo && let Some(p) = strip_flag_eq_path(&subargs[i], b"--boot-json=") {
+            if p.as_os_str() != "-" && boot_json_fallback.is_none() {
+                boot_json_fallback = existing_anchor_for(&p);
+            }
+            i += 1;
+            continue;
         }
         let Some(s) = subargs[i].to_str() else {
             i += 1;
@@ -45,13 +53,33 @@ pub(crate) fn extract_anchor_root(subargs: &[OsString], allow_repo: bool) -> Opt
         if s == "--root" || (allow_repo && s == "--repo") {
             return subargs.get(i + 1).map(PathBuf::from);
         }
+        if allow_repo && s == "--boot-json" {
+            if let Some(val) = subargs.get(i + 1)
+                && val != "-"
+                && boot_json_fallback.is_none()
+            {
+                boot_json_fallback = existing_anchor_for(std::path::Path::new(val));
+            }
+            i += 2;
+            continue;
+        }
         if flag_takes_separate_value(s) {
             i += 2;
             continue;
         }
         i += 1;
     }
-    None
+    boot_json_fallback
+}
+
+fn existing_anchor_for(raw: &std::path::Path) -> Option<PathBuf> {
+    let expanded = myelum_core::expand_tilde_path(raw);
+    let abs = if expanded.is_absolute() {
+        expanded
+    } else {
+        std::env::current_dir().ok()?.join(expanded)
+    };
+    abs.ancestors().find(|p| p.exists()).map(PathBuf::from)
 }
 
 pub(crate) fn resolve_lens_subcommand(subargs: &[OsString]) -> Option<(usize, &str)> {
@@ -87,6 +115,11 @@ pub(crate) fn resolve_lens_subcommand(subargs: &[OsString]) -> Option<(usize, &s
 #[cfg(any(feature = "reflex", test))]
 pub(crate) fn has_offline_flag(subargs: &[OsString]) -> bool {
     scan_bool_flag(subargs, "--offline")
+}
+
+#[cfg(any(feature = "reflex", test))]
+pub(crate) fn has_require_stored_consent_flag(subargs: &[OsString]) -> bool {
+    scan_bool_flag(subargs, "--require-stored-consent") || scan_bool_flag(subargs, "--from-hook")
 }
 
 #[cfg(any(feature = "reflex", test))]
@@ -291,6 +324,23 @@ mod tests {
             "rerank-engram",
             "--",
             "--offline"
+        ])));
+        assert!(has_require_stored_consent_flag(&os(&[
+            "rerank-engram",
+            "--require-stored-consent",
+            "--task",
+            "x"
+        ])));
+        assert!(has_require_stored_consent_flag(&os(&[
+            "--from-hook",
+            "rerank-engram"
+        ])));
+        assert!(!has_require_stored_consent_flag(&os(&[
+            "rerank-engram",
+            "--task",
+            "--require-stored-consent",
+            "--",
+            "--from-hook"
         ])));
 
         assert_eq!(

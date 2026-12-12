@@ -619,3 +619,114 @@ fn m21_impact_tool_parity_strict_readonly_schema_and_yagni_lean_tools_list() {
 
     mcp.close();
 }
+
+#[test]
+fn m21_invalid_advertised_root_uris_forbid_startup_cwd_fallback() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data = tmp.path().join("data");
+    let repo_a = tmp.path().join("repo-a");
+    init_rust_repo(
+        &repo_a,
+        &data,
+        "DEC-000000dd",
+        "startup cwd secret repo",
+        "cwd_fn",
+    );
+
+    // 1) Dynamic server launched in REGISTERED repo_a, client advertises invalid `rootUri`:
+    //    must report unbound instructions and fail closed (NEVER serve repo_a via startup cwd).
+    for bad_init in [
+        json!({"rootUri": "https://example.com/repo"}),
+        json!({"rootUri": "file://remote-host/share/repo"}),
+        json!({"rootUri": "file:///tmp/bad%00path"}),
+        json!({"workspaceFolders": [{"uri": "vscode-remote://ssh+host/workspace"}]}),
+        json!({"workspaceFolders": [
+            {"uri": format!("file://{}", repo_a.to_string_lossy())},
+            {"uri": "https://invalid.example/repo"}
+        ]}),
+    ] {
+        let mut cmd = engram_cmd(&data);
+        cmd.current_dir(&repo_a).arg("mcp");
+        let mut mcp = McpProc::spawn(cmd);
+        let init = mcp.init(bad_init.clone());
+        let instr = init["result"]["instructions"].as_str().unwrap_or_default();
+        assert!(
+            instr.contains("multi-root mode"),
+            "invalid advertised root must not appear bound to startup cwd ({bad_init}): {init}"
+        );
+        mcp.write_raw(INITIALIZED);
+
+        let boot = mcp.send(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "engram_boot", "arguments": {}}
+        }));
+        assert_eq!(
+            boot["result"]["isError"], true,
+            "must fail closed for {bad_init}: {boot}"
+        );
+        assert_eq!(
+            parse_tool_envelope(&boot)["error"]["code"],
+            "unregistered_root",
+            "must return unregistered_root for {bad_init}: {boot}"
+        );
+
+        // Explicit valid `arguments.root` routing still succeeds.
+        let explicit = mcp.send(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "engram_boot",
+                "arguments": {"root": repo_a.to_string_lossy()}
+            }
+        }));
+        assert_eq!(explicit["result"]["isError"], false, "{explicit}");
+        assert!(
+            parse_tool_envelope(&explicit)
+                .to_string()
+                .contains("DEC-000000dd")
+        );
+        mcp.close();
+    }
+
+    // 2) Dynamic server launched in REGISTERED repo_a, client advertises invalid URI via `roots/list`:
+    //    must fail closed and forbid startup cwd fallback.
+    let mut cmd = engram_cmd(&data);
+    cmd.current_dir(&repo_a).arg("mcp");
+    let mut mcp = McpProc::spawn(cmd);
+    let _ = mcp.init(json!({"capabilities": {"roots": {"listChanged": true}}}));
+    let mut line = String::new();
+    mcp.write_raw(INITIALIZED);
+    mcp.stdout
+        .read_line(&mut line)
+        .expect("read roots/list req");
+    let roots_req: Value = serde_json::from_str(&line).expect("parse roots/list req");
+    let roots_id = roots_req["id"].as_str().expect("roots id").to_owned();
+    let bad_reply = format!(
+        "{}\n",
+        json!({
+            "jsonrpc": "2.0",
+            "id": roots_id,
+            "result": {"roots": [{"uri": "vscode-remote://ssh+box/repo"}]}
+        })
+    );
+    mcp.write_raw(bad_reply.as_bytes());
+
+    let boot_after_bad_list = mcp.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {"name": "engram_boot", "arguments": {}}
+    }));
+    assert_eq!(
+        boot_after_bad_list["result"]["isError"], true,
+        "invalid roots/list must forbid startup cwd fallback: {boot_after_bad_list}"
+    );
+    assert_eq!(
+        parse_tool_envelope(&boot_after_bad_list)["error"]["code"],
+        "unregistered_root"
+    );
+    mcp.close();
+}

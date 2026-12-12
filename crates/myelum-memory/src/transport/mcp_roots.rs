@@ -17,6 +17,7 @@ use crate::app::{AppDispatcher, Capabilities, SystemClock};
 use crate::contract::{DomainError, ErrorCode};
 use crate::store::roots::has_git_entry;
 use crate::store::{ProjectPaths, resolve_data_dir, resolve_registered_root};
+pub use crate::transport::mcp_uri::parse_file_uri;
 
 /// Maximum concurrently open per-root dispatchers retained in the LRU cache.
 pub const MAX_CACHED_DISPATCHERS: usize = 4;
@@ -32,12 +33,26 @@ pub enum RouteError {
     Domain(DomainError),
 }
 
+/// Client-advertised workspace roots, preserving invalid/unresolvable URI counts fail-closed.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct AdvertisedRoots {
+    pub paths: Vec<PathBuf>,
+    pub unresolved: usize,
+}
+
+impl AdvertisedRoots {
+    #[must_use]
+    pub fn is_absent(&self) -> bool {
+        self.paths.is_empty() && self.unresolved == 0
+    }
+}
+
 /// Dynamic or pinned MCP workspace router with a bounded LRU dispatcher cache.
 pub struct McpRouter {
     pinned_root: Option<PathBuf>,
     startup_cwd: PathBuf,
-    init_roots: Vec<PathBuf>,
-    client_roots: Vec<PathBuf>,
+    init_roots: AdvertisedRoots,
+    client_roots: AdvertisedRoots,
     caps: Capabilities,
     dispatchers: Vec<(PathBuf, AppDispatcher)>,
 }
@@ -51,15 +66,14 @@ impl McpRouter {
         initial: Option<AppDispatcher>,
     ) -> Self {
         let canon = fs::canonicalize(&pinned_root).unwrap_or(pinned_root);
-        let mut dispatchers = Vec::new();
-        if let Some(d) = initial {
-            dispatchers.push((canon.clone(), d));
-        }
+        let dispatchers = initial
+            .map(|d| vec![(canon.clone(), d)])
+            .unwrap_or_default();
         Self {
             pinned_root: Some(canon.clone()),
             startup_cwd: canon,
-            init_roots: Vec::new(),
-            client_roots: Vec::new(),
+            init_roots: AdvertisedRoots::default(),
+            client_roots: AdvertisedRoots::default(),
             caps,
             dispatchers,
         }
@@ -72,75 +86,78 @@ impl McpRouter {
         caps: Capabilities,
         initial: Option<(PathBuf, AppDispatcher)>,
     ) -> Self {
-        let mut dispatchers = Vec::new();
-        if let Some(pair) = initial {
-            dispatchers.push(pair);
-        }
         Self {
             pinned_root: None,
             startup_cwd,
-            init_roots: Vec::new(),
-            client_roots: Vec::new(),
+            init_roots: AdvertisedRoots::default(),
+            client_roots: AdvertisedRoots::default(),
             caps,
-            dispatchers,
+            dispatchers: initial.into_iter().collect(),
         }
     }
 
-    /// Capabilities configured at MCP server launch.
     #[must_use]
     pub const fn capabilities(&self) -> Capabilities {
         self.caps
     }
 
-    /// True when the server was started without `--root` and can route across registered workspaces.
     #[must_use]
     pub const fn is_dynamic(&self) -> bool {
         self.pinned_root.is_none()
     }
 
-    /// True when at least one startup dispatcher is already bound.
     #[must_use]
     pub fn has_bound_startup(&self) -> bool {
         !self.dispatchers.is_empty()
     }
 
-    /// Records workspace roots received from MCP `initialize` (`workspaceFolders` / `rootUri`).
-    ///
-    /// Preserved as a fallback if a subsequent `roots/list` reply returns empty.
-    pub fn set_init_roots(&mut self, mut roots: Vec<PathBuf>) {
-        roots.truncate(MAX_MCP_CLIENT_ROOTS);
-        self.init_roots = roots;
+    /// Records parsed `initialize` roots (`workspaceFolders` / `rootUri`).
+    pub fn set_init_roots(&mut self, roots: Vec<PathBuf>) {
+        self.set_init_advertised_roots(AdvertisedRoots {
+            paths: roots,
+            unresolved: 0,
+        });
     }
 
-    /// Replaces the client-advertised workspace roots received from MCP `roots/list`.
-    pub fn set_client_roots(&mut self, mut roots: Vec<PathBuf>) {
-        roots.truncate(MAX_MCP_CLIENT_ROOTS);
-        self.client_roots = roots;
+    /// Records `initialize` roots including invalid/unresolvable URI counts.
+    pub fn set_init_advertised_roots(&mut self, mut advertised: AdvertisedRoots) {
+        advertised.paths.truncate(MAX_MCP_CLIENT_ROOTS);
+        self.init_roots = advertised;
     }
 
-    fn active_client_roots(&self) -> &[PathBuf] {
-        if !self.client_roots.is_empty() {
+    /// Replaces parsed `roots/list` roots.
+    pub fn set_client_roots(&mut self, roots: Vec<PathBuf>) {
+        self.set_client_advertised_roots(AdvertisedRoots {
+            paths: roots,
+            unresolved: 0,
+        });
+    }
+
+    /// Replaces `roots/list` roots including invalid/unresolvable URI counts.
+    pub fn set_client_advertised_roots(&mut self, mut advertised: AdvertisedRoots) {
+        advertised.paths.truncate(MAX_MCP_CLIENT_ROOTS);
+        self.client_roots = advertised;
+    }
+
+    fn active_advertised(&self) -> &AdvertisedRoots {
+        if !self.client_roots.is_absent() {
             &self.client_roots
         } else {
             &self.init_roots
         }
     }
 
-    /// True when the client advertised at least one workspace root via `initialize` or `roots/list`.
+    /// True when the client advertised at least one workspace root (valid or invalid).
     #[must_use]
     pub fn has_active_client_roots(&self) -> bool {
-        !self.active_client_roots().is_empty()
+        !self.active_advertised().is_absent()
     }
 
     /// True when `initialize` should return bound instructions rather than unbound guidance.
     #[must_use]
     pub(crate) fn is_bound_for_instructions(&self) -> bool {
-        if self.is_dynamic() {
-            if self.has_active_client_roots() {
-                self.has_resolved_client_root()
-            } else {
-                self.has_bound_startup()
-            }
+        if self.is_dynamic() && self.has_active_client_roots() {
+            self.has_resolved_client_root()
         } else {
             self.has_bound_startup()
         }
@@ -149,9 +166,6 @@ impl McpRouter {
     /// True when client-advertised roots resolve unambiguously to one registered workspace.
     #[must_use]
     pub fn has_resolved_client_root(&self) -> bool {
-        if self.active_client_roots().is_empty() {
-            return false;
-        }
         let Ok(data_dir) = resolve_data_dir() else {
             return false;
         };
@@ -252,13 +266,24 @@ impl McpRouter {
         &self,
         data_dir: &Path,
     ) -> Option<Result<ProjectPaths, RouteError>> {
-        let roots = self.active_client_roots();
-        if roots.is_empty() {
+        let advertised = self.active_advertised();
+        if advertised.is_absent() {
             return None;
+        }
+        if advertised.unresolved > 0 {
+            let msg = if advertised.paths.is_empty() {
+                "advertised workspace root URI is invalid or unresolvable; pass \"root\": \"/path/to/repo\" in tool arguments"
+            } else {
+                "advertised workspace roots include unresolvable URIs; pass \"root\": \"/path/to/repo\" in tool arguments"
+            };
+            return Some(Err(RouteError::Domain(DomainError::new(
+                ErrorCode::UnregisteredRoot,
+                msg,
+            ))));
         }
         let mut matches: Vec<ProjectPaths> = Vec::new();
         let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
-        for cand in roots {
+        for cand in &advertised.paths {
             if let Ok(paths) = resolve_registered_root(data_dir, cand)
                 && seen.insert(paths.root_path.clone())
             {
@@ -382,66 +407,6 @@ fn no_nested_git_boundary(dir: &Path, pinned: &Path) -> bool {
     false
 }
 
-/// Parses a `file://` URI from MCP `initialize` or `roots/list` into a local filesystem `PathBuf`.
-#[must_use]
-pub fn parse_file_uri(uri: &str) -> Option<PathBuf> {
-    let rest = uri.strip_prefix("file://")?;
-    let path_part = if let Some(local) = rest.strip_prefix("localhost/") {
-        format!("/{local}")
-    } else if rest.starts_with('/') {
-        rest.to_owned()
-    } else {
-        return None;
-    };
-    let decoded = percent_decode_utf8(&path_part)?;
-    if decoded.is_empty() || decoded.contains('\0') {
-        return None;
-    }
-    #[cfg(windows)]
-    let normalized = {
-        let bytes = decoded.as_bytes();
-        if bytes.len() >= 3
-            && bytes[0] == b'/'
-            && bytes[1].is_ascii_alphabetic()
-            && bytes[2] == b':'
-        {
-            &decoded[1..]
-        } else {
-            decoded.as_str()
-        }
-    };
-    #[cfg(not(windows))]
-    let normalized = decoded.as_str();
-    Some(PathBuf::from(normalized))
-}
-
-fn percent_decode_utf8(input: &str) -> Option<String> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            let hi = hex_nibble(*bytes.get(i + 1)?)?;
-            let lo = hex_nibble(*bytes.get(i + 2)?)?;
-            out.push((hi << 4) | lo);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).ok()
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "unit test for file URI parsing")]
 mod tests {
@@ -472,16 +437,31 @@ mod tests {
             .map(|i| PathBuf::from(format!("/repo/{i}")))
             .collect();
         router.set_init_roots(many.clone());
-        assert_eq!(router.active_client_roots().len(), MAX_MCP_CLIENT_ROOTS);
-        assert_eq!(router.active_client_roots()[0], PathBuf::from("/repo/0"));
+        assert_eq!(router.active_advertised().paths.len(), MAX_MCP_CLIENT_ROOTS);
+        assert_eq!(
+            router.active_advertised().paths[0],
+            PathBuf::from("/repo/0")
+        );
 
         // Empty roots/list reply preserves initialize roots as fallback.
         router.set_client_roots(Vec::new());
-        assert_eq!(router.active_client_roots().len(), MAX_MCP_CLIENT_ROOTS);
-        assert_eq!(router.active_client_roots()[0], PathBuf::from("/repo/0"));
+        assert_eq!(router.active_advertised().paths.len(), MAX_MCP_CLIENT_ROOTS);
+        assert_eq!(
+            router.active_advertised().paths[0],
+            PathBuf::from("/repo/0")
+        );
 
         // Non-empty roots/list overrides init roots and enforces the 64-root cap.
         router.set_client_roots(many);
-        assert_eq!(router.active_client_roots().len(), MAX_MCP_CLIENT_ROOTS);
+        assert_eq!(router.active_advertised().paths.len(), MAX_MCP_CLIENT_ROOTS);
+
+        // Invalid-only advertised roots override init roots and stay active (forbidding cwd fallback).
+        router.set_client_advertised_roots(AdvertisedRoots {
+            paths: Vec::new(),
+            unresolved: 1,
+        });
+        assert!(router.has_active_client_roots());
+        assert!(router.active_advertised().paths.is_empty());
+        assert_eq!(router.active_advertised().unresolved, 1);
     }
 }

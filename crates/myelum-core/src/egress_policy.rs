@@ -24,6 +24,30 @@ pub use crate::egress_consent::{
 };
 use crate::redact::sanitize_url_for_display;
 
+/// Environment variable indicating invocation from an automated hook (disables implicit command consent).
+pub const MYELUM_HOOK_CONTEXT_ENV: &str = "MYELUM_HOOK_CONTEXT";
+
+/// Return `true` when `MYELUM_HOOK_CONTEXT` is truthy (or non-UTF-8, failing closed).
+#[must_use]
+pub fn is_hook_context_env() -> bool {
+    is_hook_context_env_with(|name| std::env::var_os(name))
+}
+
+/// Injectable variant of `is_hook_context_env` for deterministic testing.
+#[must_use]
+pub fn is_hook_context_env_with<F>(env_lookup: F) -> bool
+where
+    F: Fn(&str) -> Option<std::ffi::OsString>,
+{
+    let Some(raw_os) = env_lookup(MYELUM_HOOK_CONTEXT_ENV) else {
+        return false;
+    };
+    let Some(raw) = raw_os.to_str() else {
+        return true;
+    };
+    crate::egress::is_truthy_flag(raw)
+}
+
 /// Explicit authorization level for System-1 reflex network calls.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -294,12 +318,10 @@ pub fn resolve_egress_policy(input: &EgressResolveInput<'_>) -> ResolvedEgress {
         (cli_mode, true, ConsentSource::CliFlag)
     } else if input.explicit_command_consent {
         (ReflexMode::Remote, true, ConsentSource::ExplicitCommand)
+    } else if !input.saved.trusted {
+        (ReflexMode::Off, false, ConsentSource::ConsentFileError)
     } else if input.saved.present {
-        if input.saved.trusted {
-            (input.saved.mode, true, ConsentSource::SavedConsentFile)
-        } else {
-            (ReflexMode::Off, false, ConsentSource::ConsentFileError)
-        }
+        (input.saved.mode, true, ConsentSource::SavedConsentFile)
     } else {
         (ReflexMode::Off, true, ConsentSource::DefaultOff)
     };
@@ -544,5 +566,60 @@ mod tests {
         });
         assert_eq!(decide_local.permit, EgressPermit::Loopback);
         assert_eq!(decide_local.source, ConsentSource::CliFlag);
+    }
+
+    #[test]
+    fn unresolved_or_relative_home_fails_closed_without_reading_relative_consent() {
+        use std::ffi::OsString;
+
+        // Unset HOME, USERPROFILE, and XDG_CONFIG_HOME must fail closed and never resolve relative.
+        assert!(resolve_consent_path_with_env(|_| None).is_err());
+        let unset_saved = load_reflex_consent_with_env(|_| None);
+        assert_eq!(unset_saved.mode, ReflexMode::Off);
+        assert!(!unset_saved.present);
+        assert!(!unset_saved.trusted);
+        assert!(unset_saved.error.is_some());
+
+        let resolved = resolve_egress_policy(&EgressResolveInput {
+            compiled: true,
+            enabled: true,
+            offline: false,
+            sentinel_blocked: false,
+            cli_mode: None,
+            explicit_command_consent: false,
+            saved: &unset_saved,
+        });
+        assert_eq!(resolved.permit, EgressPermit::Denied);
+        assert_eq!(resolved.source, ConsentSource::ConsentFileError);
+        assert!(resolved.denial_reason.is_some());
+
+        // Relative, tilde, or parent-traversal HOME values must also fail closed.
+        for bad_home in [".", "relative/home", "~", "~/nested", "/tmp/../escape"] {
+            let env = |name: &str| (name == "HOME").then(|| OsString::from(bad_home));
+            assert!(
+                resolve_consent_path_with_env(env).is_err(),
+                "bad HOME={bad_home:?} must fail closed"
+            );
+            let saved = load_reflex_consent_with_env(env);
+            assert_eq!(saved.mode, ReflexMode::Off);
+            assert!(!saved.trusted);
+            assert!(saved.error.is_some());
+        }
+
+        // Direct relative or unexpanded-tilde paths are refused for load/save/revoke.
+        for bad_path in [
+            std::path::Path::new("~/.config/myelum/reflex-consent.toml"),
+            std::path::Path::new(".config/myelum/reflex-consent.toml"),
+            std::path::Path::new("reflex-consent.toml"),
+            std::path::Path::new("/tmp/../reflex-consent.toml"),
+        ] {
+            let loaded = load_reflex_consent_from_path(bad_path);
+            assert_eq!(loaded.mode, ReflexMode::Off);
+            assert!(!loaded.trusted);
+            assert!(!loaded.present);
+            assert!(loaded.error.is_some());
+            assert!(save_reflex_consent(bad_path, ReflexMode::Remote).is_err());
+            assert!(revoke_reflex_consent(bad_path).is_err());
+        }
     }
 }
