@@ -5,10 +5,12 @@
 //! cross-layer filename/symbol stem coupling, recency/size-weighted git co-change, and
 //! module-tree adjacency into a compact CSR integer Q16 personalized heat diffusion walk.
 
+use std::collections::BTreeMap;
+
 use crate::contract::ImpactRankedPath;
 pub use crate::core::impact_cochange::{
     WeightedCoChange, fnv1a64, fnv1a64_lower, for_each_ident_token, for_each_path_stem_hash,
-    for_each_symbol_subtoken_hash, isqrt_u64, parse_weighted_co_changed,
+    for_each_symbol_subtoken_hash, isqrt_u64, parse_history_co_changed, parse_weighted_co_changed,
 };
 use crate::core::impact_graph::{
     CsrGraph, SymbolEdgeCfg, add_module_tree_edges, add_stem_clique_edges, add_symbol_clique_edges,
@@ -20,6 +22,8 @@ use crate::core::impact_graph::{
 pub const Q16_ONE: u64 = 65_536;
 /// Maximum ranked blast paths emitted per target item.
 pub const MAX_RANKED_BLAST: usize = 16;
+/// Maximum history-only co-change paths appended to the graph node set when absent from L2 cache.
+const MAX_HISTORY_ONLY_GRAPH_NODES: usize = 32;
 /// Maximum files sharing a stem token or import mention before hub suppression drops it.
 const MAX_STEM_FILES: usize = 16;
 const MAX_STEM_SYM_FILES: usize = 24;
@@ -77,17 +81,52 @@ pub fn compute_ranked_blast(
         return fallback_cochange_rank(seed_path, co_changes);
     };
 
+    let graph_len = graph.paths.len();
     let mut owned_paths: Vec<String>;
-    let (paths, seed_idx): (&[String], usize) =
-        match graph.paths.binary_search_by(|p| p.as_str().cmp(seed_path)) {
-            Ok(idx) => (&graph.paths, idx),
-            Err(_) => {
-                owned_paths = graph.paths.clone();
-                owned_paths.push(seed_path.to_owned());
-                let idx = owned_paths.len() - 1;
-                (&owned_paths, idx)
+    let mut extra_indices: BTreeMap<&str, usize> = BTreeMap::new();
+    let missing_co: Vec<&str> = co_changes
+        .iter()
+        .filter(|wc| {
+            wc.weight_q16 > 0
+                && wc.path != seed_path
+                && graph
+                    .paths
+                    .binary_search_by(|p| p.as_str().cmp(&wc.path))
+                    .is_err()
+        })
+        .map(|wc| wc.path.as_str())
+        .collect();
+    let seed_in_graph = graph.paths.binary_search_by(|p| p.as_str().cmp(seed_path));
+    let (paths, seed_idx): (&[String], usize) = match (seed_in_graph, missing_co.is_empty()) {
+        (Ok(idx), true) => (&graph.paths, idx),
+        (seed_res, _) => {
+            owned_paths = Vec::with_capacity(
+                graph_len
+                    + usize::from(seed_res.is_err())
+                    + missing_co.len().min(MAX_HISTORY_ONLY_GRAPH_NODES),
+            );
+            owned_paths.extend_from_slice(&graph.paths);
+            let idx = match seed_res {
+                Ok(i) => i,
+                Err(_) => {
+                    let i = owned_paths.len();
+                    owned_paths.push(seed_path.to_owned());
+                    i
+                }
+            };
+            for path in missing_co {
+                if extra_indices.len() >= MAX_HISTORY_ONLY_GRAPH_NODES {
+                    break;
+                }
+                if !extra_indices.contains_key(path) {
+                    let node_idx = owned_paths.len();
+                    owned_paths.push(path.to_owned());
+                    extra_indices.insert(path, node_idx);
+                }
             }
-        };
+            (&owned_paths, idx)
+        }
+    };
     let n = paths.len();
     let mut edges: Vec<(u32, u32, u64)> = Vec::with_capacity(n * 8);
 
@@ -101,7 +140,14 @@ pub fn compute_ranked_blast(
     if let Some(imp) = imports {
         add_import_edges(seed_idx, n, imp, &mut edges);
     }
-    let co_changed = add_cochange_edges(seed_idx, paths, co_changes, &mut edges);
+    let co_changed = add_cochange_edges(
+        seed_idx,
+        graph_len,
+        paths,
+        &extra_indices,
+        co_changes,
+        &mut edges,
+    );
 
     let csr = build_csr(n, &mut edges);
     let scores = diffuse_forward_q16(seed_idx, &csr);
@@ -112,19 +158,12 @@ fn fallback_cochange_rank(
     seed_path: &str,
     co_changes: &[WeightedCoChange],
 ) -> Vec<ImpactRankedPath> {
-    let seed_is_test = is_test_file_path(seed_path);
     let mut ranked: Vec<ImpactRankedPath> = co_changes
         .iter()
         .filter(|wc| wc.path != seed_path && wc.weight_q16 > 0)
-        .map(|wc| {
-            let mut s = wc.weight_q16;
-            if !seed_is_test && is_test_file_path(&wc.path) {
-                s = (s.saturating_mul(55)) / 100;
-            }
-            ImpactRankedPath {
-                path: wc.path.clone(),
-                score: u32::try_from(s.min(u64::from(u32::MAX))).unwrap_or(u32::MAX),
-            }
+        .map(|wc| ImpactRankedPath {
+            path: wc.path.clone(),
+            score: u32::try_from(wc.weight_q16.min(u64::from(u32::MAX))).unwrap_or(u32::MAX),
         })
         .collect();
     ranked.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.path.cmp(&b.path)));
@@ -229,19 +268,20 @@ fn add_import_edges(
 
 fn add_cochange_edges(
     seed_idx: usize,
+    sorted_len: usize,
     paths: &[String],
+    extra_indices: &BTreeMap<&str, usize>,
     co_changes: &[WeightedCoChange],
     edges: &mut Vec<(u32, u32, u64)>,
 ) -> Vec<bool> {
     let mut co_changed = vec![false; paths.len()];
     let seed_u32 = u32::try_from(seed_idx).unwrap_or(u32::MAX);
-    let sorted_len = if paths.len() > 1 && paths[paths.len() - 1] < paths[paths.len() - 2] {
-        paths.len() - 1
-    } else {
-        paths.len()
-    };
     for wc in co_changes {
-        if let Ok(target_idx) = paths[..sorted_len].binary_search_by(|p| p.as_str().cmp(&wc.path))
+        let target_idx = paths[..sorted_len]
+            .binary_search_by(|p| p.as_str().cmp(&wc.path))
+            .ok()
+            .or_else(|| extra_indices.get(wc.path.as_str()).copied());
+        if let Some(target_idx) = target_idx
             && target_idx != seed_idx
         {
             co_changed[target_idx] = true;
@@ -288,9 +328,7 @@ fn finalize_ranking(
     scores: &[u64],
     co_changed: &[bool],
 ) -> Vec<ImpactRankedPath> {
-    let seed_is_test = is_test_file_path(seed_path);
     let seed_is_hub = is_module_hub(seed_path);
-    let seed_dir = parent_dir(seed_path);
     let mut out = Vec::new();
 
     for (idx, &raw_score) in scores.iter().enumerate() {
@@ -298,14 +336,7 @@ fn finalize_ranking(
             continue;
         }
         let path = &paths[idx];
-        let calibrated = calibrate_rank_score(
-            raw_score,
-            path,
-            seed_dir,
-            seed_is_test,
-            seed_is_hub,
-            co_changed[idx],
-        );
+        let calibrated = calibrate_rank_score(raw_score, path, seed_is_hub, co_changed[idx]);
         if calibrated == 0 {
             continue;
         }
@@ -319,26 +350,9 @@ fn finalize_ranking(
     out
 }
 
-fn calibrate_rank_score(
-    raw_score: u64,
-    path: &str,
-    seed_dir: &str,
-    seed_is_test: bool,
-    seed_is_hub: bool,
-    is_cochanged: bool,
-) -> u64 {
+fn calibrate_rank_score(raw_score: u64, path: &str, seed_is_hub: bool, is_cochanged: bool) -> u64 {
     if !seed_is_hub && is_reexport_hub(path) {
         let num = if is_cochanged { 90 } else { 70 };
-        return (raw_score.saturating_mul(num)) / 100;
-    }
-    if !seed_is_test && is_test_file_path(path) {
-        let num = if is_integration_test_path(path) {
-            if is_cochanged { 55 } else { 35 }
-        } else if parent_dir(path) == seed_dir {
-            65
-        } else {
-            40
-        };
         return (raw_score.saturating_mul(num)) / 100;
     }
     raw_score
@@ -456,6 +470,60 @@ mod tests {
         };
         let ranked = compute_ranked_blast("src/transport/cli_ticket.rs", Some(&graph), &[], None);
         assert_eq!(ranked[0].path, "src/transport/cli.rs", "ranked={ranked:?}");
+    }
+
+    #[test]
+    fn test_files_rank_equally_with_production_files() {
+        let paths = vec![
+            "other/prod_user.rs".to_owned(),
+            "src/seed.rs".to_owned(),
+            "tests/test_user.rs".to_owned(),
+        ];
+        let graph = CompactFileGraph {
+            paths,
+            decls: vec![(1, fnv1a64(b"shared_api"))],
+            calls: vec![(0, fnv1a64(b"shared_api")), (2, fnv1a64(b"shared_api"))],
+            sig_refs: Vec::new(),
+            stem_sym_hits: Vec::new(),
+        };
+        let ranked = compute_ranked_blast("src/seed.rs", Some(&graph), &[], None);
+        let prod = ranked
+            .iter()
+            .find(|r| r.path == "other/prod_user.rs")
+            .unwrap();
+        let test = ranked
+            .iter()
+            .find(|r| r.path == "tests/test_user.rs")
+            .unwrap();
+        assert_eq!(
+            prod.score, test.score,
+            "test file must receive equal score to production file with identical coupling: {ranked:?}"
+        );
+    }
+
+    #[test]
+    fn history_only_cochange_paths_survive_graph_ranking() {
+        let graph = CompactFileGraph {
+            paths: vec!["src/other.rs".to_owned(), "src/seed.rs".to_owned()],
+            decls: vec![(1, fnv1a64(b"run_job"))],
+            calls: vec![(0, fnv1a64(b"run_job"))],
+            sig_refs: Vec::new(),
+            stem_sym_hits: Vec::new(),
+        };
+        let co = vec![
+            WeightedCoChange {
+                path: "pyproject.toml".to_owned(),
+                weight_q16: Q16_ONE * 4,
+            },
+            WeightedCoChange {
+                path: "pkg/unindexed.py".to_owned(),
+                weight_q16: Q16_ONE * 3,
+            },
+        ];
+        let ranked = compute_ranked_blast("src/seed.rs", Some(&graph), &co, None);
+        let paths: Vec<&str> = ranked.iter().map(|r| r.path.as_str()).collect();
+        assert!(paths.contains(&"pyproject.toml"), "ranked={ranked:?}");
+        assert!(paths.contains(&"pkg/unindexed.py"), "ranked={ranked:?}");
     }
 
     proptest! {

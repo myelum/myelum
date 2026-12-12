@@ -7,7 +7,9 @@ use myelum_core::HostTarget;
 
 use crate::app::match_op::Probes;
 use crate::app::{AppDispatcher, Capabilities, Clock};
-use crate::contract::{DomainError, EffectiveBudget, ImpactArgs, ImpactData, ImpactItem};
+use crate::contract::{
+    DomainError, EffectiveBudget, ImpactArgs, ImpactData, ImpactItem, ImpactRankedPath,
+};
 use crate::core::heat::floor_to_minute_secs;
 use crate::core::impact_blast::{
     GateContext, compute_gates, compute_line_budget, pack_impact_envelope, rank_blast_memories,
@@ -15,11 +17,14 @@ use crate::core::impact_blast::{
 use crate::core::impact_fault::{
     CandidateLiveText, ReverseFaultInput, compute_reverse_fault_candidates,
 };
-use crate::core::impact_heat::{compute_ranked_blast, fnv1a64};
+use crate::core::impact_fusion::build_blast_rankings;
+use crate::core::impact_heat::{WeightedCoChange, compute_ranked_blast, fnv1a64};
 use crate::core::impact_tests_cfg::{
     compute_impact_cfg_gates, parse_impact_target_spec, symbol_leaf_name, synthesize_targeted_tests,
 };
-use crate::source::impact_blast::{LiveFileBlastInfo, empty_co_changed, empty_weighted_co_changed};
+use crate::source::impact_blast::{
+    LiveFileBlastInfo, empty_co_changed, empty_history_co_changed, empty_weighted_co_changed,
+};
 use crate::source::{L2_SERVICE_DEADLINE, SourceEngine};
 use crate::store::ProjectPaths;
 use crate::store::ledger::LedgerStore;
@@ -218,17 +223,7 @@ impl AppDispatcher {
             deadline,
         );
 
-        let (mut co_changed_map, mut weighted_co_map, git_timed_out) = match git_handle {
-            Some(handle) => {
-                let out = handle.finish_with_weights(&confined_paths, deadline);
-                (out.co_changed, out.weighted, out.truncated)
-            }
-            None => (
-                empty_co_changed(&confined_paths),
-                empty_weighted_co_changed(&confined_paths),
-                false,
-            ),
-        };
+        let mut co_out = finish_blast_co_changes(git_handle, &confined_paths, deadline);
 
         for (((item, live), cache), imports) in items
             .iter_mut()
@@ -236,8 +231,15 @@ impl AppDispatcher {
             .zip(cache_results)
             .zip(import_couplings.iter())
         {
-            let weighted_co = weighted_co_map.remove(&item.path).unwrap_or_default();
-            let co_changed = co_changed_map.remove(&item.path).unwrap_or_default();
+            let weighted_co = self.source.filter_existing_weighted(
+                graph_input.as_ref(),
+                co_out.weighted.remove(&item.path).unwrap_or_default(),
+            );
+            let history_rank = self.source.filter_existing_history(
+                graph_input.as_ref(),
+                co_out.history.remove(&item.path).unwrap_or_default(),
+            );
+            let co_changed = co_out.co_changed.remove(&item.path).unwrap_or_default();
             let mem_candidates = probes.matches(&stored_live, &item.path, as_of_secs);
             populate_blast_item(
                 item,
@@ -249,12 +251,13 @@ impl AppDispatcher {
                     imports: imports.as_ref(),
                     co_changed,
                     weighted_co: &weighted_co,
+                    history_rank,
                     mem_candidates,
                 },
             );
         }
 
-        let truncated = cache_incomplete || git_timed_out || probes.skipped.get();
+        let truncated = cache_incomplete || co_out.truncated || probes.skipped.get();
         pack_impact_envelope(
             ImpactData {
                 items,
@@ -304,6 +307,22 @@ impl AppDispatcher {
     }
 }
 
+fn finish_blast_co_changes(
+    git_handle: Option<crate::source::impact_blast::GitCoChangeHandle>,
+    confined_paths: &[String],
+    deadline: Instant,
+) -> crate::source::impact_blast::CoChangeOutcome {
+    match git_handle {
+        Some(handle) => handle.finish_with_weights(confined_paths, deadline),
+        None => crate::source::impact_blast::CoChangeOutcome {
+            co_changed: empty_co_changed(confined_paths),
+            weighted: empty_weighted_co_changed(confined_paths),
+            history: empty_history_co_changed(confined_paths),
+            truncated: false,
+        },
+    }
+}
+
 fn collect_import_couplings(
     source: &SourceEngine,
     items: &[ImpactItem],
@@ -336,7 +355,8 @@ struct BlastItemInputs<'a> {
     graph_input: Option<&'a crate::core::impact_heat::CompactFileGraph>,
     imports: Option<&'a crate::core::impact_heat::SeedImportCoupling>,
     co_changed: Vec<crate::contract::ImpactCoChange>,
-    weighted_co: &'a [crate::core::impact_heat::WeightedCoChange],
+    weighted_co: &'a [WeightedCoChange],
+    history_rank: Vec<ImpactRankedPath>,
     mem_candidates: Vec<crate::core::matching::MatchCandidate>,
 }
 
@@ -362,13 +382,20 @@ fn populate_blast_item(item: &mut ImpactItem, inp: BlastItemInputs<'_>) {
     let cfg_gates = inp.live.map_or_else(Vec::new, |info| {
         compute_impact_cfg_gates(&item.path, &info.text, HostTarget::current())
     });
-    let ranked = compute_ranked_blast(&item.path, inp.graph_input, inp.weighted_co, inp.imports);
+    let graph_rank = if inp.graph_input.is_some() || inp.history_rank.is_empty() {
+        compute_ranked_blast(&item.path, inp.graph_input, inp.weighted_co, inp.imports)
+    } else {
+        Vec::new()
+    };
+    let rankings = build_blast_rankings(&item.path, inp.history_rank, graph_rank);
     item.line_budget = line_budget;
     item.cache_status = Some(inp.cache.cache_status);
+    item.target_freshness = Some(inp.cache.target_freshness);
+    item.caller_coverage = inp.cache.caller_coverage;
     item.symbols = Some(inp.cache.symbols);
     item.callers = Some(inp.cache.callers);
     item.co_changed = Some(inp.co_changed);
-    item.ranked_blast = (!ranked.is_empty()).then_some(ranked);
+    item.ranked_blast = (!rankings.fused.is_empty()).then_some(rankings.fused);
     item.memories = Some(rank_blast_memories(inp.mem_candidates));
     item.gates = Some(gates);
     item.targeted_tests = targeted_tests;

@@ -4,11 +4,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::contract::{detect_secret, validate_relative_path};
+use crate::contract::{ImpactRankedPath, detect_secret, validate_relative_path};
 use crate::core::impact_heat::Q16_ONE;
 
 /// Commits touching more than this many files are treated as bulk sweeps for weighted co-change.
 const MAX_WEIGHTED_COCHANGE_FILES: usize = 64;
+/// Maximum non-merge commits accumulated per target for history-first co-change ranking.
+const HISTORY_MAX_COMMITS: usize = 100;
+/// Maximum files per commit included in history-first co-change scoring (`1 / m`).
+const HISTORY_MAX_COMMIT_FILES: usize = 30;
+/// Fixed-point integer scale for `1 / files.len()` commit contributions.
+const HISTORY_WEIGHT_SCALE: u64 = 1_000_000;
 
 /// Recency- and commit-size-weighted co-change entry for one sibling path.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,21 +34,83 @@ pub fn parse_weighted_co_changed(
     let mut scores: BTreeMap<&str, BTreeMap<String, u64>> = BTreeMap::new();
     let mut target_commit_idx: BTreeMap<&str, u64> = BTreeMap::new();
 
+    for_each_git_commit(git_log_stdout, |commit_files| {
+        flush_weighted_commit(
+            commit_files,
+            &target_set,
+            &mut target_commit_idx,
+            &mut scores,
+        );
+    });
+
+    let mut out = BTreeMap::new();
+    for target in target_paths {
+        let mut items: Vec<WeightedCoChange> = scores
+            .remove(target.as_str())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(path, weight_q16)| WeightedCoChange { path, weight_q16 })
+            .collect();
+        items.sort_by(|a, b| {
+            b.weight_q16
+                .cmp(&a.weight_q16)
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        out.insert(target.clone(), items);
+    }
+    out
+}
+
+/// Parses `\x1e`-separated NUL-delimited `git log` stdout into clean `1 / commit_file_count`
+/// history-first co-change rankings per target path (up to 100 commits, skipping >30-file sweeps).
+///
+/// Preserves all valid co-changed relative paths (including files absent from the L2 symbol graph
+/// and non-code config files) and applies no test-file discount.
+#[must_use]
+pub fn parse_history_co_changed(
+    git_log_stdout: &[u8],
+    target_paths: &[String],
+) -> BTreeMap<String, Vec<ImpactRankedPath>> {
+    let target_set: BTreeSet<&str> = target_paths.iter().map(String::as_str).collect();
+    let mut scores: BTreeMap<&str, BTreeMap<String, u64>> = BTreeMap::new();
+    let mut seen_commits: BTreeMap<&str, usize> = BTreeMap::new();
+
+    for_each_git_commit(git_log_stdout, |commit_files| {
+        flush_history_commit(commit_files, &target_set, &mut seen_commits, &mut scores);
+    });
+
+    let mut out = BTreeMap::new();
+    for target in target_paths {
+        let mut items: Vec<ImpactRankedPath> = scores
+            .remove(target.as_str())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|&(_, score)| score > 0)
+            .map(|(path, score)| ImpactRankedPath {
+                path,
+                score: u32::try_from(score.min(u64::from(u32::MAX))).unwrap_or(u32::MAX),
+            })
+            .collect();
+        items.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.path.cmp(&b.path)));
+        out.insert(target.clone(), items);
+    }
+    out
+}
+
+fn for_each_git_commit<'a>(
+    git_log_stdout: &'a [u8],
+    mut on_commit: impl FnMut(&mut BTreeSet<&'a str>),
+) {
     let mut tokens = git_log_stdout.split(|&b| b == 0);
     let _ = tokens.next_back();
 
     let mut in_commit = false;
     let mut first_file = false;
-    let mut commit_files: BTreeSet<&str> = BTreeSet::new();
+    let mut commit_files: BTreeSet<&'a str> = BTreeSet::new();
 
     for token in tokens {
         if token == b"\x1e" {
-            flush_weighted_commit(
-                &mut commit_files,
-                &target_set,
-                &mut target_commit_idx,
-                &mut scores,
-            );
+            on_commit(&mut commit_files);
             in_commit = true;
             first_file = true;
             continue;
@@ -66,29 +134,31 @@ pub fn parse_weighted_co_changed(
             commit_files.insert(path);
         }
     }
-    flush_weighted_commit(
-        &mut commit_files,
-        &target_set,
-        &mut target_commit_idx,
-        &mut scores,
-    );
+    on_commit(&mut commit_files);
+}
 
-    let mut out = BTreeMap::new();
-    for target in target_paths {
-        let mut items: Vec<WeightedCoChange> = scores
-            .remove(target.as_str())
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(path, weight_q16)| WeightedCoChange { path, weight_q16 })
-            .collect();
-        items.sort_by(|a, b| {
-            b.weight_q16
-                .cmp(&a.weight_q16)
-                .then_with(|| a.path.cmp(&b.path))
-        });
-        out.insert(target.clone(), items);
+fn flush_history_commit<'a>(
+    files: &mut BTreeSet<&str>,
+    target_set: &BTreeSet<&'a str>,
+    seen_commits: &mut BTreeMap<&'a str, usize>,
+    scores: &mut BTreeMap<&'a str, BTreeMap<String, u64>>,
+) {
+    let m = files.len();
+    for &target in target_set {
+        if !files.contains(target) {
+            continue;
+        }
+        let count = seen_commits.entry(target).or_insert(0);
+        if *count >= HISTORY_MAX_COMMITS {
+            continue;
+        }
+        *count += 1;
+        if (2..=HISTORY_MAX_COMMIT_FILES).contains(&m) {
+            let delta = HISTORY_WEIGHT_SCALE / u64::try_from(m).unwrap_or(1);
+            record_weighted_siblings(scores.entry(target).or_default(), target, files, delta);
+        }
     }
-    out
+    files.clear();
 }
 
 fn flush_weighted_commit<'a>(

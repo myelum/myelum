@@ -8,6 +8,7 @@ pub mod requests;
 mod requests_ops;
 pub mod responses;
 pub mod responses_v16;
+pub mod responses_v21;
 pub mod types;
 pub mod types_v16;
 pub mod validate;
@@ -31,6 +32,7 @@ pub use json::{
 pub use requests::*;
 pub use responses::*;
 pub use responses_v16::*;
+pub use responses_v21::*;
 pub use types::*;
 pub use types_v16::*;
 pub use validate::{decode_and_validate_request, decode_mcp_tool_call, validate_request};
