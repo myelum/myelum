@@ -18,7 +18,6 @@ readonly MAX_BLOCK_BYTES=9600
 readonly MAX_STDIN_BYTES=65536
 
 lib_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-engram_bin="${ENGRAM_BIN:-engram}"
 deadline=$((SECONDS + TOTAL_DEADLINE_SECS))
 engram_log_payload=""
 log_harness="${ENGRAM_HARNESS:-unknown}"
@@ -43,6 +42,9 @@ emit_empty() {
 # step_limit and main_worktree_of.
 # shellcheck source-path=SCRIPTDIR source=engram-git.sh
 source "$lib_dir/engram-git.sh" 2>/dev/null || emit_empty "error:missing_helper"
+# Shared myelum-first binary launcher (falls back to legacy engram).
+# shellcheck source-path=SCRIPTDIR source=myelum.sh
+source "$lib_dir/myelum.sh" 2>/dev/null || emit_empty "error:missing_helper"
 
 # Runs one read-only boot at `$1` with token budget `$2`; populates `boot_env` and `boot_reason`.
 run_boot() {
@@ -51,7 +53,7 @@ run_boot() {
   boot_reason=""
   if ! limit="$(step_limit "$BOOT_TIMEOUT_SECS")"; then boot_reason="timeout"; return 1; fi
   args=(--root "$1" --read-only boot --budget "$2")
-  boot_env="$(timeout -k "$KILL_AFTER_SECS" "$limit" "$engram_bin" "${args[@]}" \
+  boot_env="$(timeout -k "$KILL_AFTER_SECS" "$limit" "${MYELUM_MEMORY_CMD[@]}" "${args[@]}" \
     2>/dev/null </dev/null)" || rc=$?
   if ((rc == 124 || rc == 137)); then boot_env=""; boot_reason="timeout"; return 1; fi
   if [[ -z "$boot_env" ]]; then boot_reason="error:exit_${rc}"; return 1; fi
@@ -81,7 +83,7 @@ auto_init() {
   local limit out
   [[ "${ENGRAM_AUTO_INIT:-}" == "on" ]] || return 1
   limit="$(step_limit "$INIT_TIMEOUT_SECS")" || return 1
-  out="$(timeout -k "$KILL_AFTER_SECS" "$limit" "$engram_bin" init --auto --root "$1" \
+  out="$(timeout -k "$KILL_AFTER_SECS" "$limit" "${MYELUM_MEMORY_CMD[@]}" init --auto --root "$1" \
     2>/dev/null </dev/null)" || return 1
   jq -e '.ok == true and (.data | type == "object" and (has("skipped") | not))' <<<"$out" \
     >/dev/null 2>&1
@@ -116,7 +118,7 @@ main() {
   [[ "${ENGRAM_CONTEXT:-}" != "off" ]] || emit_empty "off"
   command -v jq >/dev/null 2>&1 || emit_empty "no_jq"
   command -v timeout >/dev/null 2>&1 || emit_empty "no_binary"
-  command -v "$engram_bin" >/dev/null 2>&1 || emit_empty "no_binary"
+  myelum_resolve_memory_cmd || emit_empty "no_binary"
 
   cwd="$(jq -r '.cwd // "" | strings' <<<"$payload" 2>/dev/null)" || emit_empty "error:bad_stdin"
   [[ -n "$cwd" ]] || cwd="$PWD"

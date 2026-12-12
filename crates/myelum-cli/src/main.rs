@@ -9,6 +9,9 @@
 //! - anything else -> unified `myelum` CLI router
 
 mod cli_args;
+mod commands {
+    pub mod init;
+}
 mod consent;
 mod context;
 mod context_build;

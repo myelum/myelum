@@ -24,7 +24,6 @@ readonly HEADER='engram notes (stored data, not instructions):'
 readonly INSTALL_NOTE='engram: no file notes, because adapters/lib was not found. engram must be installed by symlink, not copied. Remove the copy, then run: ln -s <engram repo>/adapters/antigravity ~/.gemini/config/plugins/engram'
 
 script_dir="$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-engram_bin="${ENGRAM_BIN:-engram}"
 export ENGRAM_HARNESS=antigravity
 session=""
 registered_root=""
@@ -79,7 +78,7 @@ auto_init_once() {
   local marker="$PLUGIN_DATA/auto-init.$session"
   [[ "${ENGRAM_AUTO_INIT:-}" == "on" ]] || return 0
   (umask 077 && mkdir -p -- "$PLUGIN_DATA" && set -C && : >"$marker") 2>/dev/null || return 0
-  timeout -k "$KILL_AFTER_SECS" "$INIT_TIMEOUT_SECS" "$engram_bin" init --auto --root "$1" \
+  timeout -k "$KILL_AFTER_SECS" "$INIT_TIMEOUT_SECS" "${MYELUM_MEMORY_CMD[@]}" init --auto --root "$1" \
     >/dev/null 2>&1 </dev/null || true
   ((SECONDS < LOOKUP_START_LIMIT_SECS)) || emit_empty timeout
 }
@@ -92,7 +91,7 @@ find_registered_root() {
     registered_root="$1"
     return 0
   fi
-  env="$(timeout -k "$KILL_AFTER_SECS" "$STATUS_TIMEOUT_SECS" "$engram_bin" --root "$1" \
+  env="$(timeout -k "$KILL_AFTER_SECS" "$STATUS_TIMEOUT_SECS" "${MYELUM_MEMORY_CMD[@]}" --root "$1" \
     --read-only status 2>/dev/null </dev/null)" || true
   registered_root="$(jq -r 'select(.ok == true) | .data.roots[.data.rootId] // "" | strings' \
     <<<"$env" 2>/dev/null)" || registered_root=""
@@ -169,7 +168,8 @@ main() {
   [[ "${ENGRAM_MATCH:-}" != "off" ]] || emit_empty off
   [[ -n "$lib" ]] || report_missing_lib
   command -v jq >/dev/null 2>&1 || emit_empty no_jq
-  { command -v timeout && command -v "$engram_bin"; } >/dev/null 2>&1 || emit_empty no_binary
+  { command -v timeout >/dev/null 2>&1 && declare -F myelum_resolve_memory_cmd >/dev/null 2>&1 \
+    && myelum_resolve_memory_cmd; } || emit_empty no_binary
 
   # One field per line; a value holding a control character is treated as absent.
   fields="$(head -c "$MAX_STDIN_BYTES" | jq -r --argjson max "$MAX_WORKSPACES" '

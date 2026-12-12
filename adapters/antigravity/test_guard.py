@@ -1138,6 +1138,126 @@ EOF""",
         self.assertIn("malformed", out_bad_json["reason"])
         self.assertIn("malformed", stderr_bad_json)
 
+    def test_isolated_myelum_only_path_works_for_guard_and_antigravity_hooks(self) -> None:
+        iso_bin = self.tmp / "iso-myelum-bin"
+        iso_bin.mkdir()
+        (iso_bin / "myelum").symlink_to(REAL_MYELUM)
+        for tool in (
+            "bash", "sh", "jq", "timeout", "git", "head", "cat", "dirname", "basename",
+            "mkdir", "chmod", "mktemp", "mv", "rm", "grep", "tail", "sed", "awk",
+            "tr", "date", "stat", "flock", "sleep", "wc", "env",
+        ):
+            if resolved := shutil.which(tool):
+                dst = iso_bin / tool
+                if not dst.exists():
+                    dst.symlink_to(resolved)
+        iso_path = str(iso_bin)
+        self.assertIsNotNone(shutil.which("myelum", path=iso_path))
+        self.assertIsNone(shutil.which("engram", path=iso_path))
+        self.assertIsNone(shutil.which("decide", path=iso_path))
+
+        empty_home = self.tmp / "iso-home"
+        data_dir = self.tmp / "iso-data"
+        state_dir = self.tmp / "iso-state"
+        p_data = self.tmp / "iso-plugin-data"
+        repo = self.tmp / "iso-repo"
+        for d in (empty_home, data_dir, state_dir, p_data, repo / "src"):
+            d.mkdir(parents=True, exist_ok=True)
+        data_dir.chmod(0o700)
+        state_dir.chmod(0o700)
+
+        iso_env = {
+            "PATH": iso_path,
+            "HOME": str(empty_home),
+            "ENGRAM_DATA_DIR": str(data_dir),
+            "XDG_STATE_HOME": str(state_dir),
+            "PLUGIN_DATA": str(p_data),
+        }
+
+        # 1) guard.py PreToolUse denies secret and passes clean edit with ONLY `myelum` on PATH
+        guard_deny = subprocess.run(
+            [sys.executable, str(GUARD_PATH), "pre-tool"],
+            input=json.dumps(
+                self._tool_payload("write_file", {"Path": str(repo / "src" / "cfg.py"), "Content": f'TOKEN = "{SECRET_TOKEN}"\n'}, ws=repo)
+            ).encode("utf-8"),
+            capture_output=True,
+            cwd=str(PLUGIN_DIR),
+            env=iso_env,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(guard_deny.returncode, 0, msg=guard_deny.stderr.decode("utf-8", "replace"))
+        deny_out = json.loads(guard_deny.stdout.decode("utf-8"))
+        self.assertEqual(deny_out["decision"], "deny")
+        self.assertIn("hardcoded_secret", deny_out["reason"])
+
+        guard_clean = subprocess.run(
+            [sys.executable, str(GUARD_PATH), "pre-tool"],
+            input=json.dumps(
+                self._tool_payload("write_file", {"Path": str(repo / "src" / "ok.py"), "Content": "x = 1\n"}, ws=repo)
+            ).encode("utf-8"),
+            capture_output=True,
+            cwd=str(PLUGIN_DIR),
+            env=iso_env,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(guard_clean.returncode, 0)
+        self.assertEqual(guard_clean.stdout, b"")
+
+        # 2) Antigravity post_tool.sh -> pre_invocation.sh -> stop.sh work with ONLY `myelum` on PATH
+        _init_git_repo(repo)
+        (repo / "src" / "mod.rs").write_text("pub fn v() -> i32 { 1 }\n", encoding="utf-8")
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-m", "init")
+        subprocess.run(["myelum", "init", "--root", str(repo)], env=iso_env, check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(
+            [
+                "myelum", "remember", "--root", str(repo),
+                "--kind", "invariant", "--pin", "--id", "INV-agym20",
+                "--title", "Antigravity isolated PATH",
+                "--text", "Antigravity hooks work with myelum only on PATH",
+                "--scope", "src/mod.rs",
+            ],
+            env=iso_env,
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
+
+        post_proc = subprocess.run(
+            [str(PLUGIN_DIR / "hooks" / "post_tool.sh")],
+            input=json.dumps({
+                "conversationId": "agy-m20",
+                "toolCall": {"args": {"AbsolutePath": str(repo / "src" / "mod.rs")}},
+            }),
+            env=iso_env, capture_output=True, text=True, timeout=10, check=False,
+        )
+        self.assertEqual(post_proc.returncode, 0, msg=post_proc.stderr)
+
+        pre_proc = subprocess.run(
+            [str(PLUGIN_DIR / "hooks" / "pre_invocation.sh")],
+            input=json.dumps({"conversationId": "agy-m20", "workspacePaths": [str(repo)]}),
+            env=iso_env, capture_output=True, text=True, timeout=10, check=False,
+        )
+        self.assertEqual(pre_proc.returncode, 0, msg=pre_proc.stderr)
+        pre_out = json.loads(pre_proc.stdout)
+        msg = self._assert_system_message(pre_out)
+        self.assertIn("INV-agym20", msg)
+
+        (repo / "src" / "mod.rs").write_text("pub fn v() -> i32 { 2 }\n", encoding="utf-8")
+        stop_proc = subprocess.run(
+            [str(PLUGIN_DIR / "hooks" / "stop.sh")],
+            input=json.dumps({"conversationId": "agy-m20", "workspacePaths": [str(repo)], "fullyIdle": True}),
+            env=iso_env, capture_output=True, text=True, timeout=10, check=False,
+        )
+        self.assertEqual(stop_proc.returncode, 0, msg=stop_proc.stderr)
+        self.assertEqual(json.loads(stop_proc.stdout), {})
+        ho = subprocess.run(
+            ["myelum", "handoff", "--root", str(repo), "--include-resolved"],
+            env=iso_env, capture_output=True, text=True, check=True,
+        )
+        self.assertIn("agy-m20", ho.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

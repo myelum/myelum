@@ -23,6 +23,9 @@ engram_match_lib_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 # Optional hook logger (OP5), also used by callers; a missing logger never changes a result.
 # shellcheck source-path=SCRIPTDIR source=engram-log.sh
 source "$engram_match_lib_dir/engram-log.sh" 2>/dev/null || true
+# Shared myelum-first binary launcher (falls back to legacy engram).
+# shellcheck source-path=SCRIPTDIR source=myelum.sh
+source "$engram_match_lib_dir/myelum.sh" 2>/dev/null || true
 
 # Results of the last `engram_match`. The reason is empty exactly when there is text.
 engram_match_text=""
@@ -58,7 +61,7 @@ _engram_match_query() {
     [[ -z "$line" ]] || args+=(--exclude "${line##* }")
   done < <(grep -Ev "$ENGRAM_MATCH_QUIRK_LINE" <<<"$4" | tail -n "$ENGRAM_MATCH_SENT_REVS")
   ENGRAM_SESSION="$3" timeout -k "$ENGRAM_MATCH_KILL_AFTER_SECS" "$ENGRAM_MATCH_TIMEOUT_SECS" \
-    "${ENGRAM_BIN:-engram}" "${args[@]}" 2>/dev/null </dev/null
+    "${MYELUM_MEMORY_CMD[@]}" "${args[@]}" 2>/dev/null </dev/null
 }
 
 # Replaces seen file `$1` atomically with its old lines `$2` plus new lines `$3`, newest 512 kept.
@@ -163,7 +166,8 @@ engram_match() {
   engram_match_text="" engram_match_ids="" engram_match_empty_reason="" engram_match_truncation="none"
   [[ "${ENGRAM_MATCH:-}" != "off" ]] || { engram_match_empty_reason="off" && return 0; }
   command -v jq >/dev/null 2>&1 || { engram_match_empty_reason="no_jq" && return 0; }
-  { command -v timeout && command -v "${ENGRAM_BIN:-engram}"; } >/dev/null 2>&1 \
+  { command -v timeout >/dev/null 2>&1 && declare -F myelum_resolve_memory_cmd >/dev/null 2>&1 \
+    && myelum_resolve_memory_cmd; } \
     || { engram_match_empty_reason="no_binary" && return 0; }
   # The session id names the state files, so nothing outside this alphabet is accepted.
   [[ "$session" =~ ^[A-Za-z0-9_-]{1,128}$ ]] \

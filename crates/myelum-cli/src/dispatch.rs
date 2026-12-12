@@ -16,7 +16,7 @@ use crate::cli_args::has_offline_flag;
 use crate::cli_args::{
     extract_anchor_root, is_help_or_version_only, parse_top_flags, resolve_lens_subcommand,
 };
-use crate::{consent, context, doctor, guard, hook, map, preflight, trust};
+use crate::{commands, consent, context, doctor, guard, hook, map, preflight, trust};
 
 /// Effective runtime options after merging `myelum.toml`, environment, sentinel, and CLI flags.
 #[derive(Debug, Clone)]
@@ -115,6 +115,9 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
     }
     if subcmd == "map" {
         return map::run(subargs);
+    }
+    if subcmd == "init" && is_help_or_version_only(subargs) {
+        return commands::init::run(subargs);
     }
     if subcmd == "consent"
         && matches!(
@@ -218,6 +221,7 @@ fn load_compat_context(anchor_root: Option<&Path>) -> Result<RuntimeContext, Str
 
 fn dispatch_subcommand(subcmd: &str, subargs: &[OsString], ctx: &RuntimeContext) -> ExitCode {
     match subcmd {
+        "init" => commands::init::run(subargs),
         "context" => context::run(subargs, ctx),
         "hook" => hook::run(subargs, ctx),
         "preflight" => preflight::run(subargs, ctx),
@@ -353,6 +357,7 @@ TOP-LEVEL FLAGS:
   -h, --help          Print this help message
 
 UNIFIED COMMANDS:
+  init                Initialize project ledger and build the initial L2 code index
   context             Byte-stable prelude + blast callers + AST-packed target context
   hook <event>        Native in-process Claude Code / Antigravity hook handler
   preflight           Concurrent in-process boot + impact --blast + reflex rerank [--pack]
@@ -363,18 +368,15 @@ UNIFIED COMMANDS:
   trust               Pin, inspect (--status), or revoke (--revoke) project myelum.toml trust
   doctor              Verify features, config, consent, no-egress sentinels, and SQLite
 
-MEMORY COMMANDS (myelum-memory / engram):
+MEMORY COMMANDS (myelum memory <...>):
   boot, remember, outline, impact, handoff, handoff-save,
   admin, mcp, memory <...>
 
-LENS COMMANDS (myelum-lens / engram-lens):
+LENS COMMANDS (myelum lens <...>):
   pack, ci-slice, read, lens <read|log|pack|ci-slice>
 
-REFLEX COMMANDS (myelum-reflex / decide; optional 'reflex' feature):
+REFLEX COMMANDS (myelum decide <...>; optional 'reflex' feature):
   rerank, rerank-engram, decide <rerank-engram>
-
-MULTI-CALL COMPATIBILITY:
-  Symlinking `engram`, `engram-lens`, or `decide` to `myelum` enforces identical myelum.toml policy.
 ";
 
 #[cfg(test)]

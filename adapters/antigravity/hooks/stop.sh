@@ -13,7 +13,9 @@ script_dir="$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 # Optional hook logger (OP5); a missing logger must never change hook behaviour.
 # shellcheck source-path=SCRIPTDIR source=../../lib/engram-log.sh
 source "$script_dir/../../lib/engram-log.sh" 2>/dev/null || true
-engram_bin="${ENGRAM_BIN:-engram}"
+# Shared myelum-first binary launcher (falls back to legacy engram).
+# shellcheck source-path=SCRIPTDIR source=../../lib/myelum.sh
+source "$script_dir/../../lib/myelum.sh" 2>/dev/null || true
 session=""
 
 # Logs this run once (reason `$1` when no save succeeded), prints the hook result and exits 0.
@@ -30,7 +32,8 @@ main() {
   local fields conversation root idle out rc=0
   [[ "${ENGRAM_AUTO_CHECKPOINT:-}" != "off" ]] || finish off
   command -v jq >/dev/null 2>&1 || finish no_jq
-  { command -v timeout && command -v "$engram_bin"; } >/dev/null 2>&1 || finish no_binary
+  { command -v timeout >/dev/null 2>&1 && declare -F myelum_resolve_memory_cmd >/dev/null 2>&1 \
+    && myelum_resolve_memory_cmd; } || finish no_binary
 
   fields="$(head -c "$MAX_STDIN_BYTES" | jq -r '
     def plain: if type == "string" and (test("[\\x00-\\x1f]") | not) then . else "" end;
@@ -48,7 +51,7 @@ main() {
   [[ "$root" == /* ]] || finish no_data
 
   out="$(ENGRAM_SESSION="$session" ENGRAM_HARNESS=antigravity \
-    timeout -k "$KILL_AFTER_SECS" "$CHECKPOINT_TIMEOUT_SECS" "$engram_bin" --root "$root" \
+    timeout -k "$KILL_AFTER_SECS" "$CHECKPOINT_TIMEOUT_SECS" "${MYELUM_MEMORY_CMD[@]}" --root "$root" \
     handoff save --auto "--session=$session" 2>/dev/null </dev/null)" || rc=$?
   ((rc != 124 && rc != 137)) || finish timeout
   jq -e '.ok == true' <<<"$out" >/dev/null 2>&1 \
