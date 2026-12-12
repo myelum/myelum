@@ -955,3 +955,167 @@ fn unset_home_denies_cwd_consent_and_root_rerank_works_with_myelum_only_path() {
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();
 }
+
+#[cfg(feature = "reflex")]
+#[test]
+fn blocked_project_trust_suppresses_diagnostic_credential_inspection_even_with_saved_consent() {
+    let (port, hits, stop, handle) = spawn_mock_chat_server();
+    let env = TestEnv::new(port);
+
+    // Save remote consent AND put an untrusted sensitive project config in env.repo.
+    let set = env.run(&["consent", "set", "remote"]);
+    assert!(set.status.success());
+    fs::write(
+        env.repo.join("myelum.toml"),
+        format!(
+            "offline = true\n[reflex]\nenabled = false\nbase_url = \"http://127.0.0.1:{port}/v1\"\n"
+        ),
+    )
+    .expect("write untrusted project myelum.toml");
+
+    // Even with saved remote consent AND ambient API keys, doctor must treat blocked
+    // project trust as an unconditional uninspected diagnostic state (never reading credentials).
+    let doc = env.run_in(
+        &env.repo,
+        &["doctor", "--json", "--explain-egress"],
+        &[
+            ("OPENAI_API_KEY", "sk-must-never-be-inspected"),
+            ("OPENROUTER_API_KEY", "sk-or-v1-must-never-be-inspected"),
+        ],
+    );
+    assert!(!doc.status.success(), "blocked trust doctor must fail");
+    let doc_json = parse_stdout(&doc);
+    assert_eq!(doc_json["ok"], false, "{doc_json}");
+    assert_eq!(
+        doc_json["egress_explain"]["project_config_trust"]["blocked"], true,
+        "{doc_json}"
+    );
+    assert!(
+        doc_json["reflex"]["api_key_present"].is_null(),
+        "blocked trust must NOT inspect credentials: {doc_json}"
+    );
+    assert_eq!(
+        doc_json["reflex"]["api_key_status"], "uninspected_project_trust_blocked",
+        "{doc_json}"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}
+
+#[cfg(all(unix, feature = "reflex"))]
+fn invoking_project_entrypoints<'a>(
+    env: &'a TestEnv,
+    decide_link: &'a Path,
+    explicit_str: &'a str,
+    ext_boot_str: &'a str,
+    task: &'a str,
+) -> [(&'a Path, Vec<&'a str>); 3] {
+    [
+        (
+            env.bin.as_path(),
+            vec![
+                "decide",
+                "rerank-engram",
+                "--boot-json",
+                ext_boot_str,
+                "--task",
+                task,
+            ],
+        ),
+        (
+            decide_link,
+            vec!["rerank-engram", "--boot-json", ext_boot_str, "--task", task],
+        ),
+        (
+            env.bin.as_path(),
+            vec![
+                "--config",
+                explicit_str,
+                "decide",
+                "rerank-engram",
+                "--boot-json",
+                ext_boot_str,
+                "--task",
+                task,
+            ],
+        ),
+    ]
+}
+
+#[cfg(all(unix, feature = "reflex"))]
+#[test]
+fn external_boot_json_preserves_invoking_project_restrictions_across_all_entrypoints() {
+    use std::os::unix::fs::symlink;
+
+    let (port, hits, stop, handle) = spawn_mock_chat_server();
+    let env = TestEnv::new(port);
+    assert!(env.run(&["consent", "set", "remote"]).status.success());
+
+    let external_dir = env.root.join("external-payload");
+    fs::create_dir_all(&external_dir).expect("mkdir external");
+    let ext_boot = external_dir.join("boot.json");
+    fs::write(
+        &ext_boot,
+        r#"{"v":1,"ok":true,"data":{"hot":[{"id":"DEC-1","kind":"decision","heat":900,"title":"A","text":"alpha"},{"id":"DEC-2","kind":"decision","heat":800,"title":"B","text":"beta"}]}}"#,
+    )
+    .expect("write ext boot");
+
+    let decide_link = env.root.join("decide-invoking-check");
+    symlink(&env.bin, &decide_link).expect("symlink decide");
+    let explicit_enabling = env.root.join("explicit-allow-invoking.toml");
+    fs::write(
+        &explicit_enabling,
+        format!(
+            "offline = false\n[reflex]\nenabled = true\nprovider = \"openai-compatible\"\nbase_url = \"http://127.0.0.1:{port}/v1\"\ndecision_model = \"local-mock\"\ntimeout_ms = 2000\n"
+        ),
+    )
+    .expect("write explicit allow");
+    let explicit_str = explicit_enabling.to_str().expect("utf8");
+    let ext_boot_str = ext_boot.to_str().expect("utf8");
+
+    // 1. Invoking project `reflex.enabled = false` survives external --boot-json everywhere.
+    fs::write(
+        env.repo.join("myelum.toml"),
+        "offline = false\n[reflex]\nenabled = false\n",
+    )
+    .expect("write invoking reflex disabled");
+    for (bin, args) in invoking_project_entrypoints(
+        &env,
+        &decide_link,
+        explicit_str,
+        ext_boot_str,
+        "invoking disabled",
+    ) {
+        let out = env.exec((bin, &env.repo, &env.home), &args, &[], None);
+        assert_eq!(out.status.code(), Some(2), "expected exit 2 for {args:?}");
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    // 2. Invoking project `offline = true` survives external --boot-json everywhere (0 dials).
+    fs::write(
+        env.repo.join("myelum.toml"),
+        "offline = true\n[reflex]\nenabled = true\n",
+    )
+    .expect("write invoking offline");
+    for (bin, args) in invoking_project_entrypoints(
+        &env,
+        &decide_link,
+        explicit_str,
+        ext_boot_str,
+        "invoking offline",
+    ) {
+        let out = env.exec((bin, &env.repo, &env.home), &args, &[], None);
+        assert!(
+            out.status.success(),
+            "expected offline fallback for {args:?}: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(parse_stdout(&out)["stats"]["offline"], true);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}

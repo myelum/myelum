@@ -175,6 +175,127 @@ def resolve_tip_commit(src_repo: str, env: dict[str, str]) -> str:
     raise RuntimeError(f"failed to resolve tip commit in {src_repo}")
 
 
+def resolve_commit_sha(repo_dir: str, rev: str, env: dict[str, str]) -> str:
+    """Resolve any Git revision string to its canonical lowercase 40-char commit SHA."""
+    res = run_cmd(
+        ["git", "rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}"],
+        cwd=repo_dir,
+        env=env,
+    )
+    sha = res.stdout.strip().lower()
+    if res.returncode != 0 or len(sha) != 40 or any(ch not in "0123456789abcdef" for ch in sha):
+        raise ValueError(
+            f"failed to resolve commit revision {rev!r} in {repo_dir}: {res.stderr.strip()}"
+        )
+    return sha
+
+
+def load_excluded_revisions(
+    paths: list[str],
+    allowed_repos: set[str] | None,
+) -> dict[str, list[str]]:
+    """Strictly load excluded (repository, commit) revisions from one or more JSONL files."""
+    by_repo: dict[str, list[str]] = collections.defaultdict(list)
+    for path in paths:
+        count = 0
+        with open(path, encoding="utf-8") as fh:
+            for line_no, raw_line in enumerate(fh, start=1):
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(
+                        f"exclude manifest {path}:{line_no}: invalid JSON: {exc}"
+                    ) from exc
+                if not isinstance(row, dict):
+                    raise ValueError(
+                        f"exclude manifest {path}:{line_no}: expected JSON object"
+                    )
+                repo = row.get("repository") if "repository" in row else row.get("repo")
+                commit = row.get("commit") if "commit" in row else row.get("c")
+                if not isinstance(repo, str) or not repo.strip():
+                    raise ValueError(
+                        f"exclude manifest {path}:{line_no}: missing non-empty 'repository'/'repo'"
+                    )
+                if (
+                    not isinstance(commit, str)
+                    or not commit.strip()
+                    or any(ch.isspace() for ch in commit)
+                ):
+                    raise ValueError(
+                        f"exclude manifest {path}:{line_no}: missing valid 'commit'/'c'"
+                    )
+                count += 1
+                if allowed_repos is not None and repo not in allowed_repos:
+                    continue
+                by_repo[repo].append(commit)
+        if count == 0:
+            raise ValueError(f"exclude manifest {path} contains no cases")
+    return by_repo
+
+
+def resolve_excluded_commits(
+    repo_name: str,
+    repo_dir: str,
+    raw_revs: list[str],
+    env: dict[str, str],
+) -> set[str]:
+    """Canonicalize every excluded revision for a repository to its 40-char commit SHA."""
+    resolved: set[str] = set()
+    for rev in raw_revs:
+        try:
+            resolved.add(resolve_commit_sha(repo_dir, rev, env))
+        except ValueError as exc:
+            raise ValueError(
+                f"invalid excluded commit {rev!r} for repository {repo_name!r}: {exc}"
+            ) from exc
+    return resolved
+
+
+def canonicalize_and_validate_cases(
+    repo_name: str,
+    repo_dir: str,
+    cases: list[dict[str, Any]],
+    env: dict[str, str],
+    *,
+    exclude_commits: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Canonicalize commit SHAs, reject duplicate identities, enforce parent & holdout disjointness."""
+    canonical_cases: list[dict[str, Any]] = []
+    seen_shas: dict[str, str] = {}
+    excluded = exclude_commits or set()
+    for case in cases:
+        raw_commit = case["commit"]
+        canon_commit = resolve_commit_sha(repo_dir, raw_commit, env)
+        if canon_commit in seen_shas:
+            raise ValueError(
+                f"duplicate canonical commit {canon_commit} in {repo_name!r}: "
+                f"{raw_commit!r} aliases {seen_shas[canon_commit]!r}"
+            )
+        seen_shas[canon_commit] = raw_commit
+        if canon_commit in excluded:
+            raise ValueError(
+                f"holdout overlap in {repo_name!r}: commit {canon_commit} "
+                f"(from {raw_commit!r}) appears in an excluded manifest"
+            )
+        actual_parent = resolve_commit_sha(repo_dir, f"{canon_commit}^", env)
+        supplied_parent = case.get("parent")
+        if supplied_parent is not None:
+            canon_supplied = resolve_commit_sha(repo_dir, supplied_parent, env)
+            if canon_supplied != actual_parent:
+                raise ValueError(
+                    f"parent mismatch for {canon_commit} in {repo_name!r}: "
+                    f"supplied {supplied_parent!r} ({canon_supplied}), actual parent is {actual_parent!r}"
+                )
+        updated = dict(case)
+        updated["commit"] = canon_commit
+        updated["parent"] = actual_parent
+        canonical_cases.append(updated)
+    return canonical_cases
+
+
 def select_repo_cases(
     repo_name: str,
     repo_dir: str,
@@ -182,6 +303,7 @@ def select_repo_cases(
     cases_per_repo: int,
     env: dict[str, str],
     scan_limit: int = 4000,
+    exclude_commits: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Deterministically selects unseen commits BEFORE invoking Myelum."""
     log_res = run_cmd(
@@ -191,8 +313,12 @@ def select_repo_cases(
     )
     if log_res.returncode != 0:
         raise RuntimeError(f"git log failed for {repo_name}: {log_res.stderr}")
+    excluded = {c.lower() for c in (exclude_commits or set())}
     selected: list[dict[str, Any]] = []
-    for commit in log_res.stdout.split():
+    for raw_commit in log_res.stdout.split():
+        commit = raw_commit.lower()
+        if commit in excluded:
+            continue
         if len(selected) >= cases_per_repo:
             break
         ns_res = run_cmd(
@@ -764,6 +890,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Optional pinned cases JSONL (myelum.replay.case.v2 or legacy replay format)",
     )
+    p.add_argument(
+        "--exclude-manifest",
+        action="append",
+        default=[],
+        help="Prior evaluation manifest/results JSONL whose canonical commits must be disjoint (repeatable)",
+    )
     p.add_argument("--write-manifest", default=None, help="Write selected cases manifest JSONL")
     p.add_argument("--out-jsonl", default=None, help="Write per-case myelum.replay.case.v2 JSONL")
     p.add_argument("--out-summary", default=None, help="Write aggregate JSON summary")
@@ -806,6 +938,11 @@ def main(argv: list[str] | None = None) -> int:
     min_ci_lo_pp = args.gate_ci_lo_pp
     max_fail_rate = args.gate_max_fail_rate
     if args.enforce_holdout_gate:
+        if not args.exclude_manifest:
+            raise ValueError(
+                "--enforce-holdout-gate requires at least one --exclude-manifest "
+                "to prove canonical commit disjointness from prior tuning/evaluation sets"
+            )
         if min_ci_lo_pp is None:
             min_ci_lo_pp = -1.0
         if max_fail_rate is None:
@@ -813,6 +950,11 @@ def main(argv: list[str] | None = None) -> int:
 
     allowed = set(repo_names)
     pinned = load_manifest(args.manifest, allowed) if args.manifest else None
+    excluded_raw = (
+        load_excluded_revisions(args.exclude_manifest, allowed)
+        if args.exclude_manifest
+        else {}
+    )
     if pinned is not None:
         for repo_name in repo_names:
             available = pinned.get(repo_name, [])
@@ -827,6 +969,7 @@ def main(argv: list[str] | None = None) -> int:
     scratch = tempfile.mkdtemp(prefix="myelum-eval-")
     results: list[dict[str, Any]] = []
     manifest_rows: list[dict[str, Any]] = []
+    excluded_total = 0
     out_fh = open(args.out_jsonl, "w", encoding="utf-8") if args.out_jsonl else None
 
     try:
@@ -839,15 +982,43 @@ def main(argv: list[str] | None = None) -> int:
             env = scrubbed_env(data_dir)
             t0 = time.perf_counter()
             local_repo, tip = prepare_local_clone(repo_name, src_repo, scratch, env)
+            excluded_shas = resolve_excluded_commits(
+                repo_name,
+                local_repo,
+                excluded_raw.get(repo_name, []),
+                env,
+            )
+            excluded_total += len(excluded_shas)
             if pinned is not None:
-                cases = pinned[repo_name][: args.cases_per_repo]
+                validated = canonicalize_and_validate_cases(
+                    repo_name,
+                    local_repo,
+                    pinned[repo_name],
+                    env,
+                    exclude_commits=excluded_shas,
+                )
+                cases = validated[: args.cases_per_repo]
             else:
-                cases = select_repo_cases(repo_name, local_repo, tip, args.cases_per_repo, env)
+                cases = select_repo_cases(
+                    repo_name,
+                    local_repo,
+                    tip,
+                    args.cases_per_repo,
+                    env,
+                    exclude_commits=excluded_shas,
+                )
                 if len(cases) < args.cases_per_repo:
                     raise ValueError(
                         f"selected only {len(cases)} eligible cases for {repo_name!r}, "
                         f"expected {args.cases_per_repo}"
                     )
+                cases = canonicalize_and_validate_cases(
+                    repo_name,
+                    local_repo,
+                    cases,
+                    env,
+                    exclude_commits=excluded_shas,
+                )
             manifest_rows.extend(cases)
             repo_rows: list[dict[str, Any]] = []
             for idx, case in enumerate(cases):
@@ -881,6 +1052,12 @@ def main(argv: list[str] | None = None) -> int:
                     mf.write(json.dumps(row) + "\n")
 
         summary = summarize_results(results, bootstrap_iters=args.bootstrap_iters, seed=args.seed)
+        summary["disjoint_from"] = {
+            "manifests": list(args.exclude_manifest),
+            "excluded_commits_total": excluded_total,
+            "overlap_commits": 0,
+            "verified": bool(args.exclude_manifest),
+        }
         gate = evaluate_promotion_gate(
             summary,
             min_delta_pp=args.gate_min_delta_pp,

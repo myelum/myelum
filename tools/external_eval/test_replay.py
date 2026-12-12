@@ -372,9 +372,26 @@ class ReplayHarnessTests(unittest.TestCase):
                     + "\n"
                 )
 
-            # 1. Passing binary (Myelum matches Git -> delta 0.0pp >= -1.0pp, 0 failures) -> exit 0.
+            # 1. --enforce-holdout-gate WITHOUT --exclude-manifest MUST fail loudly.
             good_bin = os.path.join(tmp, "good_myelum")
             _write_fake_myelum(good_bin, ranked_paths=["src/partner.py"])
+            with self.assertRaisesRegex(ValueError, "requires at least one --exclude-manifest"):
+                replay.main(
+                    [
+                        "--myelum-bin", good_bin,
+                        "--repos-dir", repos_dir,
+                        "--repos", "repo_a",
+                        "--cases-per-repo", "1",
+                        "--manifest", manifest,
+                        "--bootstrap-iters", "100",
+                        "--enforce-holdout-gate",
+                    ]
+                )
+
+            # 2. Disjoint --exclude-manifest (parent commit, NOT tip) -> exit 0 + disjoint verified!
+            disjoint_exclude = os.path.join(tmp, "exclude_disjoint.jsonl")
+            with open(disjoint_exclude, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"repository": "repo_a", "commit": parent}) + "\n")
             summary_ok = os.path.join(tmp, "summary_ok.json")
             stdout_buf, stderr_buf = io.StringIO(), io.StringIO()
             with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
@@ -385,6 +402,7 @@ class ReplayHarnessTests(unittest.TestCase):
                         "--repos", "repo_a",
                         "--cases-per-repo", "1",
                         "--manifest", manifest,
+                        "--exclude-manifest", disjoint_exclude,
                         "--bootstrap-iters", "100",
                         "--out-summary", summary_ok,
                         "--enforce-holdout-gate",
@@ -394,8 +412,11 @@ class ReplayHarnessTests(unittest.TestCase):
             parsed_ok = json.loads(pathlib.Path(summary_ok).read_text(encoding="utf-8"))
             self.assertTrue(parsed_ok["promotion_gate"]["enforced"])
             self.assertTrue(parsed_ok["promotion_gate"]["passed"])
+            self.assertTrue(parsed_ok["disjoint_from"]["verified"])
+            self.assertEqual(parsed_ok["disjoint_from"]["overlap_commits"], 0)
+            self.assertEqual(parsed_ok["disjoint_from"]["excluded_commits_total"], 1)
 
-            # 2. Regressing binary (Myelum misses -> delta -100.0pp < -1.0pp) -> exit 2!
+            # 3. Regressing binary (Myelum misses -> delta -100.0pp < -1.0pp) -> exit 2!
             bad_bin = os.path.join(tmp, "bad_myelum")
             _write_fake_myelum(bad_bin, ranked_paths=["src/wrong.py"])
             summary_fail = os.path.join(tmp, "summary_fail.json")
@@ -420,6 +441,78 @@ class ReplayHarnessTests(unittest.TestCase):
             self.assertTrue(parsed_fail["promotion_gate"]["enforced"])
             self.assertFalse(parsed_fail["promotion_gate"]["passed"])
             self.assertEqual(len(parsed_fail["promotion_gate"]["failures"]), 2)
+
+    def test_canonical_commit_dedup_and_holdout_disjointness(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repos_dir = os.path.join(tmp, "repos")
+            repo_a = os.path.join(repos_dir, "repo_a")
+            parent, tip = _make_sample_repo(repo_a)
+            env = replay.scrubbed_env(os.path.join(tmp, "data"))
+            good_bin = os.path.join(tmp, "good_myelum")
+            _write_fake_myelum(good_bin, ranked_paths=["src/partner.py"])
+
+            # 1. Same commit represented by full SHA + short 8-char SHA MUST raise duplicate error!
+            dup_cases = [
+                {
+                    "repository": "repo_a",
+                    "commit": tip,
+                    "parent": parent,
+                    "seed": "src/seed.py",
+                    "gold": ["src/partner.py"],
+                },
+                {
+                    "repository": "repo_a",
+                    "commit": tip[:8],
+                    "parent": parent[:8],
+                    "seed": "src/seed.py",
+                    "gold": ["src/partner.py"],
+                },
+            ]
+            with self.assertRaisesRegex(ValueError, "duplicate canonical commit"):
+                replay.canonicalize_and_validate_cases("repo_a", repo_a, dup_cases, env)
+
+            # 2. Overlapping --exclude-manifest (even via HEAD alias!) MUST fail loudly!
+            manifest = os.path.join(tmp, "manifest.jsonl")
+            with open(manifest, "w", encoding="utf-8") as fh:
+                fh.write(
+                    json.dumps(
+                        {
+                            "repository": "repo_a",
+                            "commit": tip[:10],
+                            "parent": parent,
+                            "seed": "src/seed.py",
+                            "gold": ["src/partner.py"],
+                        }
+                    )
+                    + "\n"
+                )
+            overlap_exclude = os.path.join(tmp, "exclude_overlap.jsonl")
+            with open(overlap_exclude, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"repository": "repo_a", "commit": "HEAD"}) + "\n")
+            with self.assertRaisesRegex(ValueError, "holdout overlap"):
+                replay.main(
+                    [
+                        "--myelum-bin", good_bin,
+                        "--repos-dir", repos_dir,
+                        "--repos", "repo_a",
+                        "--cases-per-repo", "1",
+                        "--manifest", manifest,
+                        "--exclude-manifest", overlap_exclude,
+                        "--enforce-holdout-gate",
+                    ]
+                )
+
+            # 3. Auto-selection skips excluded canonical commits (tip excluded -> picks parent).
+            selected = replay.select_repo_cases(
+                "repo_a",
+                repo_a,
+                tip,
+                1,
+                env,
+                exclude_commits={tip},
+            )
+            self.assertEqual(len(selected), 1)
+            self.assertEqual(selected[0]["commit"], parent)
 
 
 if __name__ == "__main__":

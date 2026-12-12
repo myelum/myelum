@@ -192,9 +192,17 @@ fn consume_client_roots_response(
     }
     session.pending_roots_req_id = None;
     let Some(CanonicalValue::Object(mut result)) = obj.remove("result") else {
+        router.set_client_advertised_roots(AdvertisedRoots {
+            paths: Vec::new(),
+            unresolved: 1,
+        });
         return;
     };
     let Some(CanonicalValue::Array(items)) = result.remove("roots") else {
+        router.set_client_advertised_roots(AdvertisedRoots {
+            paths: Vec::new(),
+            unresolved: 1,
+        });
         return;
     };
     let mut parsed = Vec::new();

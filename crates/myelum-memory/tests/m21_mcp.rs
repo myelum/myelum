@@ -729,4 +729,58 @@ fn m21_invalid_advertised_root_uris_forbid_startup_cwd_fallback() {
         "unregistered_root"
     );
     mcp.close();
+
+    // 3) Malformed `roots/list` responses (missing/non-object `result`, missing/non-array `roots`,
+    //    or JSON-RPC error) must ALSO preserve unresolved state and forbid startup cwd fallback.
+    for bad_shape in [
+        json!({"result": {}}),
+        json!({"result": null}),
+        json!({"result": {"roots": "file:///not-an-array"}}),
+        json!({"error": {"code": -32603, "message": "roots unavailable"}}),
+    ] {
+        let mut cmd = engram_cmd(&data);
+        cmd.current_dir(&repo_a).arg("mcp");
+        let mut mcp = McpProc::spawn(cmd);
+        let _ = mcp.init(json!({"capabilities": {"roots": {"listChanged": true}}}));
+        let mut line = String::new();
+        mcp.write_raw(INITIALIZED);
+        mcp.stdout
+            .read_line(&mut line)
+            .expect("read roots/list req");
+        let roots_req: Value = serde_json::from_str(&line).expect("parse roots/list req");
+        let roots_id = roots_req["id"].as_str().expect("roots id").to_owned();
+        let mut msg = bad_shape.as_object().expect("object").clone();
+        msg.insert("jsonrpc".to_owned(), json!("2.0"));
+        msg.insert("id".to_owned(), json!(roots_id));
+        let raw_reply = format!("{}\n", Value::Object(msg));
+        mcp.write_raw(raw_reply.as_bytes());
+
+        let boot = mcp.send(&json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {"name": "engram_boot", "arguments": {}}
+        }));
+        assert_eq!(
+            boot["result"]["isError"], true,
+            "malformed roots/list ({bad_shape}) must forbid startup cwd fallback: {boot}"
+        );
+        assert_eq!(
+            parse_tool_envelope(&boot)["error"]["code"],
+            "unregistered_root",
+            "expected unregistered_root for {bad_shape}: {boot}"
+        );
+
+        let explicit = mcp.send(&json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "engram_boot",
+                "arguments": {"root": repo_a.to_string_lossy()}
+            }
+        }));
+        assert_eq!(explicit["result"]["isError"], false, "{explicit}");
+        mcp.close();
+    }
 }

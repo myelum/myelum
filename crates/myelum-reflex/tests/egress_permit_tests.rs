@@ -495,7 +495,7 @@ fn decide_cli_dual_sentinels_and_linked_worktree_parent_unconditionally_block() 
 #[test]
 fn standalone_decide_enforces_myelum_hard_blocks_and_require_stored_consent() {
     let (port, hits, stop, handle) = spawn_loopback_chat_server();
-    let (_tmp, home, repo, cfg_path, boot_path) = setup_decide_test_env(port);
+    let (tmp, home, repo, cfg_path, boot_path) = setup_decide_test_env(port);
     fs::create_dir_all(home.join(".config/myelum")).expect("mkdir .config/myelum");
 
     // 1. Project `reflex.enabled = false` blocks standalone `decide` even with explicit `--config`.
@@ -577,6 +577,29 @@ fn standalone_decide_enforces_myelum_hard_blocks_and_require_stored_consent() {
     assert!(hook_revoked.status.success());
     let revoked_json: Value = serde_json::from_slice(&hook_revoked.stdout).expect("json");
     assert_eq!(revoked_json["stats"]["offline"], true);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // 5. External --boot-json outside invoking `repo` MUST still enforce invoking `repo/myelum.toml`
+    //    `reflex.enabled = false` and `offline = true` locks!
+    let external_dir = tmp.path().join("external-boot-dir");
+    fs::create_dir_all(&external_dir).expect("mkdir external");
+    let ext_boot = external_dir.join("boot.json");
+    fs::write(&ext_boot, sample_boot_packet().to_string()).expect("write external boot");
+
+    fs::write(repo.join("myelum.toml"), "[reflex]\nenabled = false\n")
+        .expect("write invoking reflex disabled");
+    let ext_disabled = run_decide_bin(&repo, &home, &cfg_path, &ext_boot, &[], &[]);
+    assert!(
+        !ext_disabled.status.success(),
+        "external boot-json must honor invoking project reflex.enabled=false"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    fs::write(repo.join("myelum.toml"), "offline = true\n").expect("write invoking offline");
+    let ext_offline = run_decide_bin(&repo, &home, &cfg_path, &ext_boot, &[], &[]);
+    assert!(ext_offline.status.success());
+    let ext_off_json: Value = serde_json::from_slice(&ext_offline.stdout).expect("json");
+    assert_eq!(ext_off_json["stats"]["offline"], true, "{ext_off_json}");
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 
     stop.store(true, Ordering::Relaxed);

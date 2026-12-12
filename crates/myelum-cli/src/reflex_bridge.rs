@@ -76,11 +76,13 @@ pub fn format_api_key_presence(val: &Value) -> &'static str {
 
 /// Build a secret-safe JSON summary of effective `[reflex]` settings for `doctor` / `config show`.
 ///
-/// Resolves the `EgressPermit` FIRST: when consent is denied, offline, or does not authorize the
-/// resolved endpoint, NEVER inspects environment variables or `~/.config/secrets/ai-keys.env`,
-/// returning `api_key_present = null` and `api_key_status = "uninspected_egress_denied"`.
+/// Resolves project trust and `EgressPermit` FIRST: when project trust is blocked, consent is
+/// denied, offline, or does not authorize the resolved endpoint, NEVER inspects environment
+/// variables or `~/.config/secrets/ai-keys.env`, returning `api_key_present = null` and an
+/// explicit `uninspected_*` status.
 #[cfg(feature = "reflex")]
 pub fn reflex_status_json(ctx: &RuntimeContext, extra_sentinel_blocked: bool) -> Value {
+    let trust_blocked = ctx.loaded.project_trust.blocked;
     let resolved = ctx.resolve_egress(false, false, extra_sentinel_blocked);
     let loaded = engram_reflex::Config::load_with_os_env_and_overrides(
         None,
@@ -105,7 +107,9 @@ pub fn reflex_status_json(ctx: &RuntimeContext, extra_sentinel_blocked: bool) ->
             let raw_base_url = engram_reflex::effective_base_url_for_config(&cfg);
             let base_url = sanitize_url_for_display(&raw_base_url);
             let api_key_env = engram_reflex::effective_api_key_env_for_config(&cfg);
-            let (api_key_present, api_key_status) = if !ctx.effective_offline()
+            let (api_key_present, api_key_status) = if trust_blocked {
+                (Value::Null, "uninspected_project_trust_blocked")
+            } else if !ctx.effective_offline()
                 && !extra_sentinel_blocked
                 && resolved.permit.is_allowed()
             {
@@ -133,7 +137,9 @@ pub fn reflex_status_json(ctx: &RuntimeContext, extra_sentinel_blocked: bool) ->
             let r = &ctx.loaded.config.reflex;
             let safe_base_url = r.base_url.as_deref().map(sanitize_url_for_display);
             let safe_err = sanitize_urls_in_text(&scrub_home_paths(&err));
-            let api_key_status = if resolved.permit.is_allowed() {
+            let api_key_status = if trust_blocked {
+                "uninspected_project_trust_blocked"
+            } else if resolved.permit.is_allowed() {
                 "uninspected_config_error"
             } else {
                 "uninspected_egress_denied"
@@ -165,6 +171,11 @@ pub fn reflex_status_json(ctx: &RuntimeContext, _extra_sentinel_blocked: bool) -
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let safe_base_url = r.base_url.as_deref().map(sanitize_url_for_display);
+    let api_key_status = if ctx.loaded.project_trust.blocked {
+        "uninspected_project_trust_blocked"
+    } else {
+        "uninspected_egress_denied"
+    };
     json!({
         "provider": r.provider.as_deref().unwrap_or("disabled"),
         "decision_model": r.decision_model,
@@ -174,7 +185,7 @@ pub fn reflex_status_json(ctx: &RuntimeContext, _extra_sentinel_blocked: bool) -
         "timeout_ms": r.timeout_ms,
         "api_key_env": api_key_env,
         "api_key_present": Value::Null,
-        "api_key_status": "uninspected_egress_denied",
+        "api_key_status": api_key_status,
     })
 }
 

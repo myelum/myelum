@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 
 use crate::config::{DEFAULT_USER_CONFIG_PATH, LoadedConfig, MyelumConfig, ProjectTrustReport};
 use crate::config_discover::{
-    discover_project_configs, expand_explicit_path, is_same_canonical_file, parse_file_with_keys,
-    read_bounded_config_bytes, resolve_anchor_dir,
+    apply_invoking_cwd_locks, apply_one_monotonic_lock, discover_project_configs,
+    expand_explicit_path, is_same_canonical_file, parse_file_with_keys, read_bounded_config_bytes,
+    record_tier_source, resolve_anchor_dir,
 };
 use crate::config_toml::{overlay_config, parse_config_toml_with_keys};
 use crate::egress::{
@@ -68,6 +69,18 @@ where
             &mut state,
         )?
     };
+    if anchor_root.is_some() {
+        apply_invoking_cwd_locks(
+            cwd,
+            &anchor_dir,
+            source_path.as_deref().filter(|_| explicit_path.is_some()),
+            user_config_path.as_deref(),
+            project_config_path.as_deref(),
+            &mut cfg,
+            &mut field_sources,
+            &mut offline_reasons,
+        );
+    }
 
     let mut extra_sentinels: Vec<&Path> = Vec::new();
     if let Some(ref raw) = raw_anchor {
@@ -135,7 +148,7 @@ where
         && std::fs::symlink_metadata(&user_path).is_ok()
         && !is_same_canonical_file(&user_path, Some(&expanded))
     {
-        apply_one_explicit_lock(
+        apply_one_monotonic_lock(
             &user_path,
             "user",
             state.cfg,
@@ -203,18 +216,6 @@ where
         .or_else(|| state.user_config_path.clone()))
 }
 
-fn record_tier_source(
-    field_sources: &mut BTreeMap<String, String>,
-    tier: &str,
-    key: &str,
-    path: &Path,
-) {
-    field_sources.insert(
-        key.to_owned(),
-        format!("{tier}:{}", scrub_home_paths(&path.display().to_string())),
-    );
-}
-
 /// Apply monotonic project offline / `reflex.enabled = false` locks even when `--config`
 /// overrides config selection, failing closed into offline mode on unreadable project configs.
 fn apply_explicit_monotonic_locks(
@@ -228,43 +229,7 @@ fn apply_explicit_monotonic_locks(
         if is_same_canonical_file(candidate, Some(explicit_path)) {
             continue;
         }
-        apply_one_explicit_lock(candidate, "project", cfg, field_sources, offline_reasons);
-    }
-}
-
-fn apply_one_explicit_lock(
-    candidate: &Path,
-    tier: &str,
-    cfg: &mut MyelumConfig,
-    field_sources: &mut BTreeMap<String, String>,
-    offline_reasons: &mut Vec<String>,
-) {
-    let Ok(parsed) = parse_file_with_keys(candidate) else {
-        cfg.offline = true;
-        cfg.reflex_enabled = false;
-        record_tier_source(field_sources, tier, "offline", candidate);
-        offline_reasons.push(scrub_home_paths(&format!(
-            "offline mode (fail-closed): unreadable {tier} config {}",
-            candidate.display()
-        )));
-        return;
-    };
-    if parsed.config.offline {
-        if !cfg.offline {
-            record_tier_source(field_sources, tier, "offline", candidate);
-        }
-        cfg.offline = true;
-        offline_reasons.push(scrub_home_paths(&format!(
-            "offline mode enabled via {tier} config {}",
-            candidate.display()
-        )));
-    }
-    if parsed.present_keys.contains("reflex.enabled")
-        && !parsed.config.reflex_enabled
-        && cfg.reflex_enabled
-    {
-        cfg.reflex_enabled = false;
-        record_tier_source(field_sources, tier, "reflex.enabled", candidate);
+        apply_one_monotonic_lock(candidate, "project", cfg, field_sources, offline_reasons);
     }
 }
 
