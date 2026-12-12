@@ -15,7 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 
 use crate::config::MyelumConfig;
-use crate::config_load::read_bounded_config_bytes;
+use crate::config_discover::read_bounded_config_bytes;
 use crate::config_toml::parse_config_toml_with_keys;
 use crate::egress_fs::{normalize_lexical, resolve_fs_aware};
 use crate::redact::{expand_tilde_with_env, scrub_home_paths};

@@ -5,7 +5,10 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use myelum_core::{LoadedConfig, MyelumConfig, sanitize_urls_in_text, scrub_home_paths};
+use myelum_core::{
+    EgressResolveInput, LoadedConfig, MyelumConfig, ReflexMode, ResolvedEgress,
+    resolve_egress_policy, sanitize_urls_in_text, scrub_home_paths,
+};
 use serde_json::json;
 
 #[cfg(feature = "reflex")]
@@ -13,7 +16,7 @@ use crate::cli_args::has_offline_flag;
 use crate::cli_args::{
     extract_anchor_root, is_help_or_version_only, parse_top_flags, resolve_lens_subcommand,
 };
-use crate::{context, doctor, guard, hook, map, preflight, trust};
+use crate::{consent, context, doctor, guard, hook, map, preflight, trust};
 
 /// Effective runtime options after merging `myelum.toml`, environment, sentinel, and CLI flags.
 #[derive(Debug, Clone)]
@@ -22,6 +25,7 @@ pub struct RuntimeContext {
     pub explicit_config: Option<PathBuf>,
     pub cli_offline: bool,
     pub cli_no_reflex: bool,
+    pub cli_reflex_mode: Option<ReflexMode>,
 }
 
 impl RuntimeContext {
@@ -35,6 +39,25 @@ impl RuntimeContext {
     #[must_use]
     pub fn effective_reflex_enabled(&self) -> bool {
         cfg!(feature = "reflex") && self.loaded.config.reflex_enabled && !self.cli_no_reflex
+    }
+
+    /// Resolve the effective `EgressPermit` using the canonical precedence ladder.
+    #[must_use]
+    pub fn resolve_egress(
+        &self,
+        explicit_command_consent: bool,
+        extra_offline: bool,
+        extra_sentinel_blocked: bool,
+    ) -> ResolvedEgress {
+        resolve_egress_policy(&EgressResolveInput {
+            compiled: cfg!(feature = "reflex"),
+            enabled: self.loaded.config.reflex_enabled && !self.cli_no_reflex,
+            offline: self.effective_offline() || extra_offline,
+            sentinel_blocked: self.loaded.sentinel_blocked || extra_sentinel_blocked,
+            cli_mode: self.cli_reflex_mode,
+            explicit_command_consent,
+            saved: &self.loaded.saved_consent,
+        })
     }
 
     /// True when legacy `[visual] enabled = true` is configured in `myelum.toml`.
@@ -93,6 +116,14 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
     if subcmd == "map" {
         return map::run(subargs);
     }
+    if subcmd == "consent"
+        && matches!(
+            subargs.first().and_then(|s| s.to_str()),
+            Some("set" | "revoke" | "-h" | "--help")
+        )
+    {
+        return consent::run(subargs, None);
+    }
 
     let cwd = match std::env::current_dir() {
         Ok(dir) => dir,
@@ -100,10 +131,10 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
             return emit_cli_error(&format!("failed to read current working directory: {err}"));
         }
     };
-    let allow_repo = matches!(subcmd, "decide" | "review-risk");
+    let allow_repo = matches!(subcmd, "decide" | "reflex" | "review-risk");
     let anchor_root = extract_anchor_root(subargs, allow_repo);
 
-    let loaded = if subcmd == "doctor" {
+    let loaded = if matches!(subcmd, "doctor" | "consent") {
         MyelumConfig::load_diagnostic_for_root(
             flags.config.as_deref(),
             &cwd,
@@ -121,6 +152,7 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
         explicit_config: flags.config,
         cli_offline: flags.offline,
         cli_no_reflex: flags.no_reflex,
+        cli_reflex_mode: flags.reflex_mode,
     };
 
     dispatch_subcommand(subcmd, subargs, &ctx)
@@ -180,6 +212,7 @@ fn load_compat_context(anchor_root: Option<&Path>) -> Result<RuntimeContext, Str
         explicit_config: None,
         cli_offline: false,
         cli_no_reflex: false,
+        cli_reflex_mode: None,
     })
 }
 
@@ -189,6 +222,7 @@ fn dispatch_subcommand(subcmd: &str, subargs: &[OsString], ctx: &RuntimeContext)
         "hook" => hook::run(subargs, ctx),
         "preflight" => preflight::run(subargs, ctx),
         "config" => doctor::run_config(subargs, ctx),
+        "consent" => consent::run(subargs, Some(ctx)),
         "doctor" => doctor::run_doctor(subargs, ctx),
 
         "memory" => run_memory_subcommand(subargs),
@@ -198,7 +232,7 @@ fn dispatch_subcommand(subcmd: &str, subargs: &[OsString], ctx: &RuntimeContext)
         "lens" => run_lens_subcommand(subargs),
         "pack" | "ci-slice" | "read" => run_lens_direct(subcmd, subargs),
 
-        "decide" => run_reflex_subcommand(subargs, ctx),
+        "decide" | "reflex" => run_reflex_subcommand(subargs, ctx),
         "rerank" | "rerank-engram" => run_reflex_direct(subcmd, subargs, ctx),
 
         other => emit_cli_error(&format!(
@@ -273,13 +307,18 @@ fn run_reflex_subcommand(subargs: &[OsString], ctx: &RuntimeContext) -> ExitCode
     }
     #[cfg(feature = "reflex")]
     {
+        let resolved = ctx.resolve_egress(true, false, false);
         let mut argv = Vec::with_capacity(subargs.len() + 2);
         argv.push(OsString::from("decide"));
         if ctx.effective_offline() && !has_offline_flag(subargs) {
             argv.push(OsString::from("--offline"));
         }
         argv.extend(subargs.iter().cloned());
-        engram_reflex::run_cli_from_args_with_overrides(argv, Some(&ctx.loaded.config.reflex))
+        engram_reflex::run_cli_from_args_with_policy(
+            argv,
+            Some(&ctx.loaded.config.reflex),
+            Some(resolved.permit),
+        )
     }
 
     #[cfg(not(feature = "reflex"))]
@@ -309,6 +348,7 @@ TOP-LEVEL FLAGS:
   --config <PATH>     Load configuration from explicit myelum.toml path
   --offline           Enforce zero-egress offline mode (no outbound HTTP)
   --no-reflex         Disable System-1 reflex commands (fail closed)
+  --reflex=<MODE>     Per-invocation reflex consent: off, local (127.0.0.1), or remote
   -V, --version       Print version
   -h, --help          Print this help message
 
@@ -317,10 +357,11 @@ UNIFIED COMMANDS:
   hook <event>        Native in-process Claude Code / Antigravity hook handler
   preflight           Concurrent in-process boot + impact --blast + reflex rerank [--pack]
   config <show|init>  Inspect effective config or write starter myelum.toml
+  consent [set|revoke] Inspect or set explicit reflex consent (separate from config.toml)
   guard               Offline safety antibodies and edit doom-loop governor
   map                 Offline Poincare D^2 x altitude 3D repository map (--html)
   trust               Pin, inspect (--status), or revoke (--revoke) project myelum.toml trust
-  doctor              Verify features, config, .engram/no-egress (--explain-egress), and SQLite
+  doctor              Verify features, config, consent, no-egress sentinels, and SQLite
 
 MEMORY COMMANDS (myelum-memory / engram):
   boot, remember, outline, impact, handoff, handoff-save,

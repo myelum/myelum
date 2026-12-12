@@ -147,6 +147,7 @@ fn resolve_hook_preflight_context(
         explicit_config: None,
         cli_offline: ctx.cli_offline || ctx.loaded.config.offline,
         cli_no_reflex: ctx.cli_no_reflex || !ctx.loaded.config.reflex_enabled,
+        cli_reflex_mode: ctx.cli_reflex_mode,
     };
 
     let mut forced_offline = false;
@@ -286,13 +287,15 @@ fn maybe_run_hook_reflex(
     ctx: &RuntimeContext,
     effective_offline: bool,
 ) -> (Value, u64, bool) {
+    let resolved = ctx.resolve_egress(false, effective_offline, effective_offline);
     if effective_offline
         || !ctx.effective_reflex_enabled()
+        || !resolved.permit.is_allowed()
         || hook_input_has_secret(input, resolved_target)
     {
         return (boot.clone(), 0, true);
     }
-    let Ok(client) = build_reflex_client(&ctx.loaded.config.reflex, false) else {
+    let Ok(client) = build_reflex_client(&ctx.loaded.config.reflex, resolved.permit, false) else {
         return (boot.clone(), 0, true);
     };
     let timeout_ms = ctx

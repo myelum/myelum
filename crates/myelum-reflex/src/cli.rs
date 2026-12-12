@@ -9,8 +9,8 @@ use crate::cli_io::load_boot_packet;
 use crate::egress::check_cwd_and_pwd_sentinel;
 use crate::secret::expand_tilde;
 use crate::{
-    Client, Config, DECIDE_ALLOW_CUSTOM_BASE_URL_ENV, Provider, SentinelCheck, WorkflowOptions,
-    check_no_egress_sentinel, rerank_engram,
+    Client, Config, DECIDE_ALLOW_CUSTOM_BASE_URL_ENV, EgressPermit, Provider, SentinelCheck,
+    WorkflowOptions, check_no_egress_sentinel, is_truthy_flag, rerank_engram,
 };
 
 /// Lean System-1 calibrated Engram boot reranker CLI (OpenRouter, Gemini, OpenAI-compatible).
@@ -32,12 +32,37 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub offline: bool,
 
+    /// Disable reflex execution (fail closed, zero dials)
+    #[arg(long, global = true)]
+    pub no_reflex: bool,
+
+    /// Explicit per-invocation reflex egress mode (off, local, remote)
+    #[arg(long, global = true, value_enum)]
+    pub reflex: Option<ReflexModeArg>,
+
     /// Explicitly opt into a custom DECIDE_BASE_URL gateway (uses DECIDE_CUSTOM_API_KEY)
     #[arg(long, global = true)]
     pub allow_custom_base_url: bool,
 
     #[command(subcommand)]
     pub command: Commands,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ReflexModeArg {
+    Off,
+    Local,
+    Remote,
+}
+
+impl From<ReflexModeArg> for EgressPermit {
+    fn from(value: ReflexModeArg) -> Self {
+        match value {
+            ReflexModeArg::Off => Self::Denied,
+            ReflexModeArg::Local => Self::Loopback,
+            ReflexModeArg::Remote => Self::Remote,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -150,14 +175,41 @@ pub fn execute_cli_with_overrides(
     injected_client: Option<&Client>,
     reflex_overrides: Option<&myelum_core::ReflexConfig>,
 ) -> Result<(Value, i32), String> {
+    execute_cli_with_policy(cli, injected_client, reflex_overrides, None)
+}
+
+/// Run the parsed CLI with optional `myelum.toml` `[reflex]` overrides and parent `EgressPermit`.
+///
+/// Explicit `decide` invocation counts as per-invocation consent (`EgressPermit::Remote`) for
+/// that call only unless narrowed by `--reflex=local|off` or `parent_permit`, while all hard
+/// blocks (`--offline`, `--no-reflex`, `MYELUM_OFFLINE`, `DECIDE_OFFLINE`, `MYELUM_NO_REFLEX`,
+/// `.engram/no-egress`, `.myelum/no-egress`, and `offline = true`) unconditionally win.
+pub fn execute_cli_with_policy(
+    cli: &Cli,
+    injected_client: Option<&Client>,
+    reflex_overrides: Option<&myelum_core::ReflexConfig>,
+    parent_permit: Option<EgressPermit>,
+) -> Result<(Value, i32), String> {
+    if let Some(reason) = no_reflex_reason(cli) {
+        return Err(reason);
+    }
+    let cli_permit = cli.reflex.map_or(EgressPermit::Remote, EgressPermit::from);
+    let effective_permit = parent_permit.map_or(cli_permit, |p| p.intersect(cli_permit));
+
     let owned_client;
     let client = match injected_client {
         Some(c) => {
             if let Some(reason) = resolve_offline_reason(cli, false) {
-                owned_client = c.clone().with_offline_reason(reason);
+                owned_client = c
+                    .clone()
+                    .with_egress_permit(EgressPermit::Denied)
+                    .with_offline_reason(reason);
                 &owned_client
             } else {
-                c
+                owned_client = c
+                    .clone()
+                    .with_egress_permit(c.egress_permit().intersect(effective_permit));
+                &owned_client
             }
         }
         None => {
@@ -175,7 +227,11 @@ pub fn execute_cli_with_overrides(
             let cfg_offline = cfg.offline;
             let mut created = Client::new(cfg)?;
             if let Some(reason) = resolve_offline_reason(cli, cfg_offline) {
-                created = created.with_offline_reason(reason);
+                created = created
+                    .with_egress_permit(EgressPermit::Denied)
+                    .with_offline_reason(reason);
+            } else {
+                created = created.with_egress_permit(effective_permit);
             }
             owned_client = created;
             &owned_client
@@ -185,6 +241,23 @@ pub fn execute_cli_with_overrides(
     let value = dispatch(&cli.command, client)?;
     let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(true);
     Ok((value, if ok { 0 } else { 1 }))
+}
+
+fn no_reflex_reason(cli: &Cli) -> Option<String> {
+    if cli.no_reflex {
+        return Some("reflex is disabled via --no-reflex".to_owned());
+    }
+    if let Some(raw_os) = std::env::var_os("MYELUM_NO_REFLEX") {
+        let Some(raw) = raw_os.to_str() else {
+            return Some(
+                "reflex disabled (fail-closed): MYELUM_NO_REFLEX is not valid UTF-8".to_owned(),
+            );
+        };
+        if is_truthy_flag(raw) {
+            return Some("reflex is disabled via MYELUM_NO_REFLEX=1".to_owned());
+        }
+    }
+    None
 }
 
 fn resolve_offline_reason(cli: &Cli, config_offline: bool) -> Option<String> {

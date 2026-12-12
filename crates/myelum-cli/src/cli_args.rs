@@ -3,11 +3,14 @@
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
+use myelum_core::ReflexMode;
+
 #[derive(Debug, Default)]
 pub(crate) struct TopFlags {
     pub(crate) config: Option<PathBuf>,
     pub(crate) offline: bool,
     pub(crate) no_reflex: bool,
+    pub(crate) reflex_mode: Option<ReflexMode>,
     pub(crate) help: bool,
     pub(crate) version: bool,
 }
@@ -130,6 +133,7 @@ fn flag_takes_separate_value(flag: &str) -> bool {
             | "--budget"
             | "--budget-bytes"
             | "--warn-threshold"
+            | "--reflex"
     )
 }
 
@@ -207,6 +211,18 @@ pub(crate) fn parse_top_flags(raw: &[OsString]) -> Result<(TopFlags, Vec<OsStrin
             }
             "--no-reflex" => {
                 flags.no_reflex = true;
+                i += 1;
+            }
+            "--reflex" => {
+                let Some(val) = raw.get(i + 1).and_then(|v| v.to_str()) else {
+                    return Err("--reflex requires 'off', 'local', or 'remote'".to_owned());
+                };
+                flags.reflex_mode = Some(val.parse::<ReflexMode>()?);
+                i += 2;
+            }
+            other if other.starts_with("--reflex=") => {
+                let val = other.trim_start_matches("--reflex=");
+                flags.reflex_mode = Some(val.parse::<ReflexMode>()?);
                 i += 1;
             }
             "--config" => {
@@ -303,5 +319,24 @@ mod tests {
             Some(PathBuf::from(OsStr::from_bytes(b"/tmp/\xff.json")))
         );
         assert_eq!(rest, os(&["doctor"]));
+    }
+
+    #[test]
+    fn top_flags_parses_reflex_mode_eq_and_separate() {
+        let (f1, r1) =
+            parse_top_flags(&os(&["--reflex=local", "preflight"])).expect("reflex=local");
+        assert_eq!(f1.reflex_mode, Some(ReflexMode::Local));
+        assert_eq!(r1, os(&["preflight"]));
+
+        let (f2, r2) =
+            parse_top_flags(&os(&["--reflex", "remote", "hook", "preflight"])).expect("remote");
+        assert_eq!(f2.reflex_mode, Some(ReflexMode::Remote));
+        assert_eq!(r2, os(&["hook", "preflight"]));
+
+        let (f3, _) = parse_top_flags(&os(&["--reflex=off", "doctor"])).expect("off");
+        assert_eq!(f3.reflex_mode, Some(ReflexMode::Off));
+
+        assert!(parse_top_flags(&os(&["--reflex=invalid", "doctor"])).is_err());
+        assert!(parse_top_flags(&os(&["--reflex"])).is_err());
     }
 }

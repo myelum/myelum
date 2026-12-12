@@ -8,10 +8,12 @@ use serde::{Deserialize, Serialize};
 
 pub use crate::config_load::find_project_config_for_anchor;
 use crate::config_load::load_config_layered;
-pub use crate::config_toml::{
-    ParsedHttpUrl, is_loopback_http_url, parse_config_toml, parse_http_url,
+pub use crate::config_toml::parse_config_toml;
+pub use crate::config_url::{
+    ParsedHttpUrl, is_literal_ipv4_loopback_http_url, is_loopback_http_url, parse_http_url,
     validate_reflex_base_url,
 };
+use crate::egress_policy::SavedReflexConsent;
 use crate::trust::TrustState;
 
 /// Default response token budget (`cl100k_base`).
@@ -161,6 +163,8 @@ pub struct LoadedConfig {
     pub project_trust: ProjectTrustReport,
     pub field_sources: BTreeMap<String, String>,
     pub offline_reasons: Vec<String>,
+    pub sentinel_blocked: bool,
+    pub saved_consent: SavedReflexConsent,
 }
 
 /// Normalize a reflex provider string to its canonical wire name.

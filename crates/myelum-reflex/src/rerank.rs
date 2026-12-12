@@ -183,6 +183,13 @@ pub fn rerank_engram(
             .error
             .clone()
             .unwrap_or_else(|| "rerank decision failed".to_owned());
+        if out.response.offline && out.attempts == 0 {
+            return offline_rerank(
+                boot_json,
+                (&protected, &candidates),
+                (task, top_k, err, started),
+            );
+        }
         return Ok(build_rerank_fallback(
             boot_json,
             counts,

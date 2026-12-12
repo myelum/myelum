@@ -707,7 +707,12 @@ fn preflight_propagates_invalid_reflex_config_fail_closed() {
     let out = run_myelum(
         &repo,
         &data_dir,
-        &["preflight", "--brief", "verify fail-closed reflex config"],
+        &[
+            "--reflex=local",
+            "preflight",
+            "--brief",
+            "verify fail-closed reflex config",
+        ],
     );
     assert!(out.status.success());
     let payload = parse_stdout_json(&out);
@@ -1197,6 +1202,25 @@ timeout_ms = 4000
     assert!(
         run_cli(&["trust"]).status.success(),
         "myelum trust must succeed"
+    );
+
+    // 0. Without explicit consent, `myelum preflight` makes 0 dials even with ambient key present!
+    let unconsented = run_cli(&[
+        "preflight",
+        "--brief",
+        "update alpha function",
+        "--path",
+        "src/lib.rs",
+    ]);
+    assert!(unconsented.status.success());
+    let unconsented_json = parse_stdout_json(&unconsented);
+    assert_eq!(unconsented_json["sockets_dialed"], 0);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    // Explicitly save local loopback consent (stored separately from config.toml/myelum.toml).
+    assert!(
+        run_cli(&["consent", "set", "local"]).status.success(),
+        "myelum consent set local must succeed"
     );
 
     // 1. `myelum preflight` uses [reflex] from myelum.toml to rerank hot memories!

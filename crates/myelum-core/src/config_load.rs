@@ -1,22 +1,21 @@
 //! Layered `myelum.toml` discovery, Git-root config anchoring, trust boundary
-//! enforcement, and environment/sentinel runtime overrides.
+//! enforcement, user reflex consent loading, and environment/sentinel runtime overrides.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
-use std::fs;
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
-use crate::config::{
-    DEFAULT_USER_CONFIG_PATH, LoadedConfig, MAX_CONFIG_BYTES, MyelumConfig,
-    PROJECT_CONFIG_FILENAME, ProjectTrustReport,
+use crate::config::{DEFAULT_USER_CONFIG_PATH, LoadedConfig, MyelumConfig, ProjectTrustReport};
+use crate::config_discover::{
+    discover_project_configs, expand_explicit_path, is_same_canonical_file, parse_file_with_keys,
+    read_bounded_config_bytes, resolve_anchor_dir,
 };
-use crate::config_toml::{ParsedConfig, overlay_config, parse_config_toml_with_keys};
+use crate::config_toml::{overlay_config, parse_config_toml_with_keys};
 use crate::egress::{
     check_cwd_and_pwd_sentinel_with, check_no_egress_sentinel, is_truthy_flag,
-    offline_env_reason_with_env, resolve_git_pointer_roots, resolve_git_symlink_roots,
+    offline_env_reason_with_env,
 };
-use crate::egress_fs::{GitMarkerKind, classify_git_marker};
+use crate::egress_policy::load_reflex_consent_with_env;
 use crate::redact::{expand_tilde_with_env, scrub_home_paths};
 use crate::trust::{
     TrustState, collect_sensitive_fields, resolve_trust_store_path_with_env, verify_config_bytes,
@@ -51,51 +50,29 @@ where
     let (anchor_dir, raw_anchor) = resolve_anchor_dir(cwd, anchor_root, &str_env)?;
 
     let source_path = if let Some(path) = explicit_path {
-        let expanded = expand_explicit_path(path, &str_env);
-        if !expanded.is_file() {
-            return Err(scrub_home_paths(&format!(
-                "config file not found: {}",
-                expanded.display()
-            )));
-        }
-        let parsed = parse_file_with_keys(&expanded)?;
-        let applied = overlay_config(&mut cfg, &parsed.config, &parsed.present_keys, false);
-        record_sources(&mut field_sources, &applied, "explicit", &expanded);
-        Some(expanded)
-    } else {
-        let user_path = expand_tilde_with_env(DEFAULT_USER_CONFIG_PATH, str_env);
-        if user_path.is_file() {
-            let parsed = parse_file_with_keys(&user_path)?;
-            let applied = overlay_config(&mut cfg, &parsed.config, &parsed.present_keys, false);
-            record_sources(&mut field_sources, &applied, "user", &user_path);
-            user_config_path = Some(user_path);
-        }
-
-        let candidates = discover_project_configs(&anchor_dir);
-        let store_path = resolve_trust_store_path_with_env(&env_lookup);
-        if let Some(primary) = candidates.first()
-            && !is_same_canonical_file(primary, user_config_path.as_deref())
-        {
-            apply_project_config(
-                primary,
-                &store_path,
-                &mut cfg,
-                &mut field_sources,
-                &mut project_trust,
-                fail_on_untrusted,
-            )?;
-            project_config_path = Some(primary.clone());
-        }
-        apply_ancestor_monotonic_locks(
-            &candidates,
-            user_config_path.as_deref(),
+        load_explicit_config(
+            path,
+            &anchor_dir,
+            &str_env,
             &mut cfg,
             &mut field_sources,
             &mut offline_reasons,
-        )?;
-        project_config_path
-            .clone()
-            .or_else(|| user_config_path.clone())
+        )?
+    } else {
+        load_discovered_configs(
+            &anchor_dir,
+            &env_lookup,
+            &str_env,
+            fail_on_untrusted,
+            &mut DiscoveredState {
+                cfg: &mut cfg,
+                field_sources: &mut field_sources,
+                user_config_path: &mut user_config_path,
+                project_config_path: &mut project_config_path,
+                project_trust: &mut project_trust,
+                offline_reasons: &mut offline_reasons,
+            },
+        )?
     };
 
     let mut extra_sentinels: Vec<&Path> = Vec::new();
@@ -105,7 +82,7 @@ where
     if anchor_root.is_some() {
         extra_sentinels.push(anchor_dir.as_path());
     }
-    apply_runtime_overrides(
+    let sentinel_blocked = apply_runtime_overrides(
         &mut cfg,
         cwd,
         &extra_sentinels,
@@ -113,6 +90,7 @@ where
         &mut field_sources,
         &mut offline_reasons,
     )?;
+    let saved_consent = load_reflex_consent_with_env(&env_lookup);
     cfg.validate()?;
     Ok(LoadedConfig {
         config: cfg,
@@ -122,7 +100,91 @@ where
         project_trust,
         field_sources,
         offline_reasons,
+        sentinel_blocked,
+        saved_consent,
     })
+}
+
+struct DiscoveredState<'a> {
+    cfg: &'a mut MyelumConfig,
+    field_sources: &'a mut BTreeMap<String, String>,
+    user_config_path: &'a mut Option<PathBuf>,
+    project_config_path: &'a mut Option<PathBuf>,
+    project_trust: &'a mut ProjectTrustReport,
+    offline_reasons: &'a mut Vec<String>,
+}
+
+fn load_explicit_config<F>(
+    path: &Path,
+    anchor_dir: &Path,
+    str_env: &F,
+    cfg: &mut MyelumConfig,
+    field_sources: &mut BTreeMap<String, String>,
+    offline_reasons: &mut Vec<String>,
+) -> Result<Option<PathBuf>, String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let expanded = expand_explicit_path(path, str_env);
+    if !expanded.is_file() {
+        return Err(scrub_home_paths(&format!(
+            "config file not found: {}",
+            expanded.display()
+        )));
+    }
+    let parsed = parse_file_with_keys(&expanded)?;
+    let applied = overlay_config(cfg, &parsed.config, &parsed.present_keys, false);
+    record_sources(field_sources, &applied, "explicit", &expanded);
+    let candidates = discover_project_configs(anchor_dir);
+    apply_explicit_monotonic_locks(&candidates, &expanded, cfg, field_sources, offline_reasons);
+    Ok(Some(expanded))
+}
+
+fn load_discovered_configs<F, S>(
+    anchor_dir: &Path,
+    env_lookup: &F,
+    str_env: &S,
+    fail_on_untrusted: bool,
+    state: &mut DiscoveredState<'_>,
+) -> Result<Option<PathBuf>, String>
+where
+    F: Fn(&str) -> Option<OsString>,
+    S: Fn(&str) -> Option<String>,
+{
+    let user_path = expand_tilde_with_env(DEFAULT_USER_CONFIG_PATH, str_env);
+    if user_path.is_file() {
+        let parsed = parse_file_with_keys(&user_path)?;
+        let applied = overlay_config(state.cfg, &parsed.config, &parsed.present_keys, false);
+        record_sources(state.field_sources, &applied, "user", &user_path);
+        *state.user_config_path = Some(user_path);
+    }
+
+    let candidates = discover_project_configs(anchor_dir);
+    let store_path = resolve_trust_store_path_with_env(env_lookup);
+    if let Some(primary) = candidates.first()
+        && !is_same_canonical_file(primary, state.user_config_path.as_deref())
+    {
+        apply_project_config(
+            primary,
+            &store_path,
+            state.cfg,
+            state.field_sources,
+            state.project_trust,
+            fail_on_untrusted,
+        )?;
+        *state.project_config_path = Some(primary.clone());
+    }
+    apply_ancestor_monotonic_locks(
+        &candidates,
+        state.user_config_path.as_deref(),
+        state.cfg,
+        state.field_sources,
+        state.offline_reasons,
+    )?;
+    Ok(state
+        .project_config_path
+        .clone()
+        .or_else(|| state.user_config_path.clone()))
 }
 
 fn record_project_source(field_sources: &mut BTreeMap<String, String>, key: &str, path: &Path) {
@@ -130,6 +192,58 @@ fn record_project_source(field_sources: &mut BTreeMap<String, String>, key: &str
         key.to_owned(),
         format!("project:{}", scrub_home_paths(&path.display().to_string())),
     );
+}
+
+/// Apply monotonic project offline / `reflex.enabled = false` locks even when `--config`
+/// overrides config selection, failing closed into offline mode on unreadable project configs.
+fn apply_explicit_monotonic_locks(
+    candidates: &[PathBuf],
+    explicit_path: &Path,
+    cfg: &mut MyelumConfig,
+    field_sources: &mut BTreeMap<String, String>,
+    offline_reasons: &mut Vec<String>,
+) {
+    for candidate in candidates {
+        if is_same_canonical_file(candidate, Some(explicit_path)) {
+            continue;
+        }
+        apply_one_explicit_lock(candidate, cfg, field_sources, offline_reasons);
+    }
+}
+
+fn apply_one_explicit_lock(
+    candidate: &Path,
+    cfg: &mut MyelumConfig,
+    field_sources: &mut BTreeMap<String, String>,
+    offline_reasons: &mut Vec<String>,
+) {
+    let Ok(parsed) = parse_file_with_keys(candidate) else {
+        cfg.offline = true;
+        cfg.reflex_enabled = false;
+        record_project_source(field_sources, "offline", candidate);
+        offline_reasons.push(scrub_home_paths(&format!(
+            "offline mode (fail-closed): unreadable project config {}",
+            candidate.display()
+        )));
+        return;
+    };
+    if parsed.config.offline {
+        if !cfg.offline {
+            record_project_source(field_sources, "offline", candidate);
+        }
+        cfg.offline = true;
+        offline_reasons.push(scrub_home_paths(&format!(
+            "offline mode enabled via project config {}",
+            candidate.display()
+        )));
+    }
+    if parsed.present_keys.contains("reflex.enabled")
+        && !parsed.config.reflex_enabled
+        && cfg.reflex_enabled
+    {
+        cfg.reflex_enabled = false;
+        record_project_source(field_sources, "reflex.enabled", candidate);
+    }
 }
 
 fn apply_ancestor_monotonic_locks(
@@ -248,10 +362,11 @@ fn apply_runtime_overrides<F>(
     env_lookup: &F,
     field_sources: &mut BTreeMap<String, String>,
     offline_reasons: &mut Vec<String>,
-) -> Result<(), String>
+) -> Result<bool, String>
 where
     F: Fn(&str) -> Option<OsString>,
 {
+    let mut sentinel_blocked = false;
     if cfg.offline && offline_reasons.is_empty() {
         offline_reasons.push("offline mode enabled via config".to_owned());
     }
@@ -262,6 +377,7 @@ where
     }
     if let Some(reason) = check_cwd_and_pwd_sentinel_with(cwd, env_lookup).offline_reason() {
         cfg.offline = true;
+        sentinel_blocked = true;
         field_sources.insert("offline".to_owned(), "sentinel".to_owned());
         offline_reasons.push(scrub_home_paths(&reason));
     }
@@ -270,6 +386,7 @@ where
             && let Some(reason) = check_no_egress_sentinel(candidate).offline_reason()
         {
             cfg.offline = true;
+            sentinel_blocked = true;
             field_sources.insert("offline".to_owned(), "sentinel".to_owned());
             let scrubbed = scrub_home_paths(&reason);
             if !offline_reasons.iter().any(|r| r == &scrubbed) {
@@ -289,7 +406,7 @@ where
             );
         }
     }
-    Ok(())
+    Ok(sentinel_blocked)
 }
 
 fn record_sources(
@@ -302,148 +419,4 @@ fn record_sources(
     for &key in keys {
         sources.insert(key.to_owned(), label.clone());
     }
-}
-
-fn resolve_anchor_dir<F>(
-    cwd: &Path,
-    anchor_root: Option<&Path>,
-    env_lookup: &F,
-) -> Result<(PathBuf, Option<PathBuf>), String>
-where
-    F: Fn(&str) -> Option<String>,
-{
-    let (raw_abs, raw_opt) = match anchor_root {
-        Some(raw) => {
-            let expanded = expand_explicit_path(raw, env_lookup);
-            let joined = if expanded.is_absolute() {
-                expanded
-            } else {
-                cwd.join(expanded)
-            };
-            (joined.clone(), Some(joined))
-        }
-        None => (cwd.to_path_buf(), None),
-    };
-    let canonical = fs::canonicalize(&raw_abs).map_err(|err| {
-        scrub_home_paths(&format!(
-            "failed to resolve anchor path {}: {err}",
-            raw_abs.display()
-        ))
-    })?;
-    let anchor_dir = if canonical.is_file()
-        && let Some(parent) = canonical.parent()
-    {
-        parent.to_path_buf()
-    } else {
-        canonical
-    };
-    Ok((anchor_dir, raw_opt))
-}
-
-fn discover_project_configs(anchor: &Path) -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    let mut enclosing_git: Option<(PathBuf, Vec<PathBuf>)> = None;
-    for dir in anchor.ancestors() {
-        if dir.as_os_str().is_empty() {
-            continue;
-        }
-        let git_marker = dir.join(".git");
-        if let Ok(meta) = fs::symlink_metadata(&git_marker) {
-            match classify_git_marker(&git_marker, &meta) {
-                GitMarkerKind::Dir => {
-                    enclosing_git = Some((dir.to_path_buf(), Vec::new()));
-                    break;
-                }
-                GitMarkerKind::SymlinkDir => {
-                    let linked = resolve_git_symlink_roots(dir, &git_marker).unwrap_or_default();
-                    enclosing_git = Some((dir.to_path_buf(), linked));
-                    break;
-                }
-                GitMarkerKind::PointerFile => {
-                    let linked = resolve_git_pointer_roots(dir, &git_marker).unwrap_or_default();
-                    enclosing_git = Some((dir.to_path_buf(), linked));
-                    break;
-                }
-                GitMarkerKind::Error(_) => {}
-            }
-        }
-    }
-
-    let Some((git_root, linked_roots)) = enclosing_git else {
-        let local = anchor.join(PROJECT_CONFIG_FILENAME);
-        if local.is_file() {
-            found.push(local);
-        }
-        return found;
-    };
-
-    for dir in anchor.ancestors() {
-        let candidate = dir.join(PROJECT_CONFIG_FILENAME);
-        if candidate.is_file() {
-            found.push(candidate);
-        }
-        if dir == git_root {
-            break;
-        }
-    }
-    for parent_root in linked_roots {
-        let candidate = parent_root.join(PROJECT_CONFIG_FILENAME);
-        if candidate.is_file() && !found.iter().any(|p| p == &candidate) {
-            found.push(candidate);
-        }
-    }
-    found
-}
-
-fn is_same_canonical_file(a: &Path, b: Option<&Path>) -> bool {
-    let Some(other) = b else {
-        return false;
-    };
-    match (fs::canonicalize(a), fs::canonicalize(other)) {
-        (Ok(ca), Ok(cb)) => ca == cb,
-        _ => a == other,
-    }
-}
-
-fn expand_explicit_path<F>(path: &Path, env_lookup: &F) -> PathBuf
-where
-    F: Fn(&str) -> Option<String>,
-{
-    match path.to_str() {
-        Some(s) if s == "~" || s.starts_with("~/") || s.starts_with("~\\") => {
-            expand_tilde_with_env(s, env_lookup)
-        }
-        _ => path.to_path_buf(),
-    }
-}
-
-fn parse_file_with_keys(path: &Path) -> Result<ParsedConfig, String> {
-    let bytes = read_bounded_config_bytes(path)?;
-    let raw = String::from_utf8(bytes).map_err(|_| {
-        scrub_home_paths(&format!(
-            "failed to read config {}: invalid UTF-8",
-            path.display()
-        ))
-    })?;
-    parse_config_toml_with_keys(&raw)
-        .map_err(|err| scrub_home_paths(&format!("failed to parse {}: {err}", path.display())))
-}
-
-pub(crate) fn read_bounded_config_bytes(path: &Path) -> Result<Vec<u8>, String> {
-    let file = fs::File::open(path).map_err(|err| {
-        scrub_home_paths(&format!("failed to read config {}: {err}", path.display()))
-    })?;
-    let mut buf = Vec::new();
-    file.take((MAX_CONFIG_BYTES as u64) + 1)
-        .read_to_end(&mut buf)
-        .map_err(|err| {
-            scrub_home_paths(&format!("failed to read config {}: {err}", path.display()))
-        })?;
-    if buf.len() > MAX_CONFIG_BYTES {
-        return Err(scrub_home_paths(&format!(
-            "config {} exceeds max size of {MAX_CONFIG_BYTES} bytes",
-            path.display()
-        )));
-    }
-    Ok(buf)
 }

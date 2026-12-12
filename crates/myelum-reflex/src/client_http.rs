@@ -2,10 +2,11 @@
 //! assembly, and error/offline response builders shared by `Client`.
 
 use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::config::{Config, Provider, effective_api_key_env_for_url};
+use crate::config::{Config, EgressPermit, Provider, effective_api_key_env_for_url};
 use crate::egress::{
     DECIDE_CUSTOM_API_KEY_ENV, is_custom_gateway_url, validate_base_url_with_policy,
     validate_gemini_base_url, validate_openai_compat_base_url,
@@ -29,8 +30,20 @@ pub(crate) struct AttemptOutcome {
     pub(crate) dialed: bool,
 }
 
+/// Pluggable HTTP JSON transport override (used by counting mock transports in tests).
+pub trait DecisionTransport: Send + Sync + fmt::Debug {
+    fn post_json(
+        &self,
+        url: &str,
+        auth_header: Option<(&'static str, &str)>,
+        body: &[u8],
+        timeout: Duration,
+    ) -> Result<(u16, Vec<u8>), (bool, String)>;
+}
+
 /// Internal error classification distinguishing pre-dial errors from post-dial HTTP/transport errors.
 pub(crate) enum ExecuteErr {
+    PermitDenied(String),
     Http {
         status: u16,
         message: String,
@@ -71,14 +84,15 @@ pub(crate) fn error_attempt(
 ) -> AttemptOutcome {
     let elapsed_ms = elapsed_millis(started);
     let refs: Vec<&SecretString> = loaded_secrets.iter().collect();
-    let (http_status, transport_retryable, dialed, raw_msg) = match err {
-        ExecuteErr::Http { status, message } => (Some(status), false, true, message),
+    let (http_status, transport_retryable, dialed, offline, raw_msg) = match err {
+        ExecuteErr::PermitDenied(message) => (None, false, false, true, message),
+        ExecuteErr::Http { status, message } => (Some(status), false, true, false, message),
         ExecuteErr::Transport {
             retryable,
             dialed,
             message,
-        } => (None, retryable, dialed, message),
-        ExecuteErr::Other { dialed, message } => (None, false, dialed, message),
+        } => (None, retryable, dialed, false, message),
+        ExecuteErr::Other { dialed, message } => (None, false, dialed, false, message),
     };
     AttemptOutcome {
         response: build_failed_response(
@@ -86,7 +100,7 @@ pub(crate) fn error_attempt(
             model,
             elapsed_ms,
             redact_secrets(&raw_msg, &refs),
-            false,
+            offline,
         ),
         http_status,
         transport_retryable,
@@ -107,6 +121,8 @@ pub(crate) struct DecisionCallMeta<'a> {
     pub(crate) deadline: Option<Instant>,
     pub(crate) timeout_ms: u64,
     pub(crate) started: Instant,
+    pub(crate) permit: EgressPermit,
+    pub(crate) custom_transport: Option<&'a dyn DecisionTransport>,
     pub(crate) sockets_dialed: &'a AtomicU64,
 }
 
@@ -139,7 +155,13 @@ pub(crate) fn resolve_optional_api_key_for_url(
     config: &Config,
     provider: Provider,
     url: &str,
-) -> Result<Option<SecretString>, String> {
+    permit: EgressPermit,
+) -> Result<Option<SecretString>, ExecuteErr> {
+    permit.allows_url(url).map_err(ExecuteErr::PermitDenied)?;
+    let pre_err = |message: String| ExecuteErr::Other {
+        dialed: false,
+        message,
+    };
     if let Some(secret) = overrides.get(&provider)
         && !secret.is_empty()
     {
@@ -152,11 +174,13 @@ pub(crate) fn resolve_optional_api_key_for_url(
             if provider == Provider::OpenAiCompatible && is_loopback {
                 return Ok(None);
             }
-            return Err(format!(
+            return Err(pre_err(format!(
                 "missing API key for {provider} endpoint (api_key_env is empty)"
-            ));
+            )));
         }
-        return load_named_api_key(trimmed, &config.secrets_file).map(Some);
+        return load_named_api_key(trimmed, &config.secrets_file)
+            .map(Some)
+            .map_err(pre_err);
     }
     if provider == Provider::OpenAiCompatible {
         if is_loopback {
@@ -164,7 +188,9 @@ pub(crate) fn resolve_optional_api_key_for_url(
         }
         let env_var = effective_api_key_env_for_url(config, provider, url)
             .unwrap_or_else(|| DECIDE_CUSTOM_API_KEY_ENV.to_owned());
-        return load_named_api_key(&env_var, &config.secrets_file).map(Some);
+        return load_named_api_key(&env_var, &config.secrets_file)
+            .map(Some)
+            .map_err(pre_err);
     }
 
     if provider == Provider::OpenRouter && is_custom_gateway_url(url) {
@@ -174,12 +200,14 @@ pub(crate) fn resolve_optional_api_key_for_url(
                 return Ok(Some(SecretString::new(trimmed)));
             }
         }
-        return Err(format!(
+        return Err(pre_err(format!(
             "missing custom gateway API key ({DECIDE_CUSTOM_API_KEY_ENV}): \
              refusing to send OPENROUTER_API_KEY to non-OpenRouter base_url"
-        ));
+        )));
     }
-    load_api_key(provider, &config.secrets_file).map(Some)
+    load_api_key(provider, &config.secrets_file)
+        .map(Some)
+        .map_err(pre_err)
 }
 
 pub(crate) fn build_provider_call<'a>(
@@ -270,6 +298,10 @@ pub(crate) fn send_decision_call(
     call: &ProviderCall<'_>,
     meta: &DecisionCallMeta<'_>,
 ) -> Result<DecisionResponse, ExecuteErr> {
+    meta.permit
+        .allows_url(call.url)
+        .map_err(ExecuteErr::PermitDenied)?;
+    myelum_core::check_egress_allowed().map_err(ExecuteErr::PermitDenied)?;
     let timeout = remaining_before_deadline(meta.deadline, meta.timeout_ms).map_err(
         |(retryable, message)| ExecuteErr::Transport {
             retryable,
@@ -282,13 +314,15 @@ pub(crate) fn send_decision_call(
         .as_ref()
         .map(|(name, val)| (*name, val.as_str()));
     meta.sockets_dialed.fetch_add(1, Ordering::Relaxed);
-    let (status, raw_bytes) = post_json(agent, call.url, auth_ref, &call.body, timeout).map_err(
-        |(retryable, message)| ExecuteErr::Transport {
-            retryable,
-            dialed: true,
-            message,
-        },
-    )?;
+    let raw_res = match meta.custom_transport {
+        Some(transport) => transport.post_json(call.url, auth_ref, &call.body, timeout),
+        None => post_json(agent, call.url, auth_ref, &call.body, timeout),
+    };
+    let (status, raw_bytes) = raw_res.map_err(|(retryable, message)| ExecuteErr::Transport {
+        retryable,
+        dialed: true,
+        message,
+    })?;
     let elapsed_ms = elapsed_millis(meta.started);
     if !(200..300).contains(&status) {
         return Err(ExecuteErr::Http {
