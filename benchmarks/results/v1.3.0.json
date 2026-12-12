@@ -21,7 +21,7 @@
     "offline_preproc": true,
     "single_turn_no_tool": true,
     "token_delta_metric": "matched_pair_prompt_tokens_pct (computed strictly over tasks where both Arm A and Arm B completed ok=true)",
-    "t2_wall_time_caveat": "Arm B wall time was higher on T2 despite ~45% fewer prompt tokens because myelum lens pack emits block range headers (// path:L1-L2) without per-line numbers, causing models to spend ~2x thinking/completion tokens counting line numbers for line-exact audit findings. Optional --line-numbers in lens pack is tracked for v1.3.1/v1.4."
+    "t2_wall_time_caveat": "Arm B wall time was higher on T2 despite 26% to 33% fewer prompt tokens because myelum lens pack emits block range headers (// path:L1-L2) without per-line numbers, causing models to spend ~2x thinking/completion tokens counting line numbers for line-exact audit findings. Optional --line-numbers in lens pack is tracked for v1.3.1/v1.4."
   },
   "offline_preproc_t1_t4_ms": {
     "T1_ci_failure": 3.27,

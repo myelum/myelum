@@ -27,7 +27,7 @@ Machine-readable source of truth: [`benchmarks/results/v1.3.0.json`](../benchmar
 | `hook_preflight` | **3.60 ms** | 8.11 ms | 3.35 ms | Offline fail-closed preflight hook |
 | `ro_boot_4096` | **3.66 ms** | 6.59 ms | 3.44 ms | `cl100k_base` budget-packed boot |
 | `context_budget_1200` | **8.39 ms** | 9.08 ms | 7.76 ms | `has_code_skeletons_in_prelude=false` (zero duplicate target skeletons) |
-| `context_budget_4000` | **8.43 ms** | 8.83 ms | 8.01 ms | ~34% faster than 12.2-13.2 ms in v1.2.1; `has_code_skeletons_in_prelude=false` |
+| `context_budget_4000` | **8.43 ms** | 8.83 ms | 8.01 ms | `has_code_skeletons_in_prelude=false`; not like-for-like with the 12.2-13.2 ms published for v1.2.1, which predate `micro.py` |
 | `preflight_offline_pack` | **8.68 ms** | 9.12 ms | 8.07 ms | Concurrent boot + blast + offline pack |
 
 Total offline preprocessing across all 4 A/B tasks (T1-T4): **31.91 ms** (T1 3.27 ms, T2 4.74 ms, T3 7.40 ms, T4 16.50 ms; down from ~62 ms in v1.2.1).
@@ -58,6 +58,6 @@ Total offline preprocessing across all 4 A/B tasks (T1-T4): **31.91 ms** (T1 3.2
 
 #### Honest Caveats & Engineering Takeaways
 
-1. **Effective T4 ceiling is 9.15/10 in both arms**: Every model capped at 9.15/10 on T4 in both Arm A and Arm B because the live target repo refactored `SidecarKeeper` into `SidecarConnection`, while the frozen grader still checks the legacy 0.85-point identifier.
-2. **Timeouts on 2 OpenCode Go models**: `deepseek-v4.1-flash` hit the 300s timeout on T2 Arm B (while jumping from 0.00 to 9.15 on T4 Arm B); `subq-savant-1.4-free` hit the 300s timeout on T2 in both arms.
-3. **Why T2 wall time increased on Arm B despite ~45% fewer prompt tokens**: Arm A received per-line numbered source files, whereas `myelum lens pack` emits block range headers (`// path:L1-L2`) without per-line numbers. For T2's line-exact security audit, models spent roughly 2x more completion/thinking tokens counting line numbers inside packed blocks (Opus 2,543 -> 6,301; Sonnet 1,537 -> 3,210; Haiku 6,258 -> 12,301). Even with that overhead, total Claude API cost still dropped **-29.1% to -40.3%**. Adding an optional `--line-numbers` flag to `myelum lens pack` is tracked for a follow-up release so line-exact audits get both input token reduction and lower completion/wall time.
+1. **Effective T4 ceiling is 9.15/10 in both arms**: no run scored higher, because the live target repo refactored `SidecarKeeper` into `SidecarConnection`, while the frozen grader still checks the legacy 0.85-point identifier. 13 of the 16 runs reached the ceiling; the others were `beam-contributor` Arm A (8.35), `subq-savant-1.4-free` Arm B (8.40) and `deepseek-v4.1-flash` Arm A (0.00: its answer could not be parsed as JSON).
+2. **Timeouts on 2 OpenCode Go models**: `deepseek-v4.1-flash` hit the 300s timeout on T2 Arm B; `subq-savant-1.4-free` hit the 300s timeout on T2 in both arms.
+3. **Why T2 wall time increased on Arm B despite 26% to 33% fewer prompt tokens**: Arm A received per-line numbered source files, whereas `myelum lens pack` emits block range headers (`// path:L1-L2`) without per-line numbers. For T2's line-exact security audit, models spent roughly 2x more completion/thinking tokens counting line numbers inside packed blocks (Opus 2,543 -> 6,301; Sonnet 1,537 -> 3,210; Haiku 6,258 -> 12,301). Even with that overhead, total Claude API cost still dropped **-29.1% to -40.3%**. Adding an optional `--line-numbers` flag to `myelum lens pack` is tracked for a follow-up release so line-exact audits get both input token reduction and lower completion/wall time.
