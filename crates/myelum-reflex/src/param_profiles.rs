@@ -242,27 +242,24 @@ pub fn derive_chat_completions_url(decisions_or_base_url: &str) -> String {
     format!("{trimmed}/api/v1/chat/completions")
 }
 
-/// Return `true` when automatic failover to `(provider, model)` would invoke a paid endpoint.
+/// Return `true` when automatic failover to `(provider, model)` could invoke a billable endpoint.
 ///
-/// OpenRouter models without a `:free` suffix fail closed as paid; Gemini direct and loopback
-/// OpenAI-compatible endpoints are exempt.
+/// Strictly fail-closed: only OpenRouter `:free`-suffixed slugs and loopback OpenAI-compatible
+/// endpoints (`127.0.0.1`, `localhost`, `[::1]`) are non-billable; Gemini direct and all remote
+/// OpenAI-compatible URLs (even with `:free` model names) are treated as paid.
 pub(crate) fn is_paid_fallback_model(
     provider: Provider,
     model: &str,
     openai_compat_url: &str,
 ) -> bool {
-    let slug = model.trim();
-    let is_free_tag = slug.len() > 5
-        && slug
-            .as_bytes()
-            .last_chunk::<5>()
-            .is_some_and(|tail| tail.eq_ignore_ascii_case(b":free"));
+    let is_openrouter_free = model.len() > 5
+        && model.trim() == model
+        && model.ends_with(":free")
+        && !model[..model.len() - 5].trim().is_empty();
     match provider {
-        Provider::OpenRouter => !is_free_tag,
-        Provider::Gemini => false,
-        Provider::OpenAiCompatible => {
-            !is_free_tag && !myelum_core::is_loopback_http_url(openai_compat_url)
-        }
+        Provider::OpenRouter => !is_openrouter_free,
+        Provider::OpenAiCompatible => !myelum_core::is_loopback_http_url(openai_compat_url),
+        Provider::Gemini => true,
     }
 }
 
@@ -395,5 +392,68 @@ mod tests {
             derive_chat_completions_url("http://127.0.0.1:9999/api/v1/chat/completions"),
             "http://127.0.0.1:9999/api/v1/chat/completions"
         );
+    }
+
+    #[test]
+    fn paid_fallback_classification_fails_closed_for_gemini_and_remote_openai_compat() {
+        let remote = "https://api.example.com/v1/chat/completions";
+        assert!(!is_paid_fallback_model(
+            Provider::OpenRouter,
+            "perplexity/pplx-decider-v1.3:free",
+            remote
+        ));
+        assert!(is_paid_fallback_model(
+            Provider::OpenRouter,
+            "liquid/d1.3-ultra",
+            remote
+        ));
+        assert!(is_paid_fallback_model(
+            Provider::OpenRouter,
+            ":free",
+            remote
+        ));
+        assert!(is_paid_fallback_model(
+            Provider::OpenRouter,
+            "vendor/model:FREE",
+            remote
+        ));
+        assert!(is_paid_fallback_model(
+            Provider::OpenRouter,
+            " vendor/model:free ",
+            remote
+        ));
+        // Gemini direct is always billable / fail-closed.
+        assert!(is_paid_fallback_model(
+            Provider::Gemini,
+            "gemini-decision-1",
+            remote
+        ));
+        assert!(is_paid_fallback_model(
+            Provider::Gemini,
+            "gemini-decision-1:free",
+            remote
+        ));
+        // Remote OpenAI-compatible URLs fail closed even with a `:free` model name.
+        assert!(is_paid_fallback_model(
+            Provider::OpenAiCompatible,
+            "vendor/model:free",
+            remote
+        ));
+        assert!(is_paid_fallback_model(
+            Provider::OpenAiCompatible,
+            "gpt-4.1-nano",
+            "https://api.openai.com/v1/chat/completions"
+        ));
+        // Only strict loopback OpenAI-compatible URLs are exempt.
+        for loopback in [
+            "http://127.0.0.1:11434/v1/chat/completions",
+            "http://localhost:11434/v1/chat/completions",
+            "http://[::1]:11434/v1/chat/completions",
+        ] {
+            assert!(
+                !is_paid_fallback_model(Provider::OpenAiCompatible, "local-model", loopback),
+                "loopback {loopback} should be exempt"
+            );
+        }
     }
 }

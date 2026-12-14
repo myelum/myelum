@@ -3,11 +3,10 @@
 use std::time::Instant;
 
 use crate::source::paths::FileSkipReason;
-use crate::source::sql_dml::validate_expr_slice;
 use crate::source::sql_lexer::{DEADLINE_CHECK_STRIDE, Tok, TokKind, check_deadline, is_word_ci};
 use crate::source::sql_stmt::{
     find_matching_rparen, find_statement_end, is_non_closing_end, read_object_name,
-    validate_comma_items, validate_non_create_statement,
+    validate_comma_items, validate_expr_slice, validate_non_create_statement,
 };
 
 /// Finds the matching `END` token index for a procedural `BEGIN` at `begin_idx`.
@@ -188,6 +187,8 @@ fn validate_trigger_body(
     const SQL_BODY: &[&str] = &["SELECT", "WITH", "INSERT", "UPDATE", "DELETE"];
     if SQL_BODY.iter().any(|kw| bw.eq_ignore_ascii_case(kw)) {
         validate_non_create_statement(source, &stmt[b_idx..], deadline)
+    } else if bw.eq_ignore_ascii_case("SET") {
+        validate_set_assignments(source, &stmt[b_idx + 1..], deadline)
     } else {
         validate_expr_slice(source, &stmt[b_idx + 1..], deadline)
     }
@@ -274,4 +275,162 @@ fn is_trigger_body_start(w: &str, seen_event: bool) -> bool {
     const POST_EVENT: &[&str] = &["INSERT", "UPDATE", "DELETE"];
     ALWAYS.iter().any(|kw| w.eq_ignore_ascii_case(kw))
         || (seen_event && POST_EVENT.iter().any(|kw| w.eq_ignore_ascii_case(kw)))
+}
+
+/// Validates `DROP` and `ALTER` DDL statements fail-closed.
+pub(super) fn validate_ddl_admin_stmt(
+    source: &str,
+    stmt: &[Tok],
+    kind: &str,
+    deadline: Option<Instant>,
+) -> Result<(), FileSkipReason> {
+    let mut i = 1usize;
+    if stmt.get(i).map(|t| t.kind) != Some(TokKind::Word) {
+        return Err(FileSkipReason::ParseError);
+    }
+    i += 1;
+    if stmt.get(i).is_some_and(|t| {
+        is_word_ci(source, *t, "TABLE")
+            || is_word_ci(source, *t, "VIEW")
+            || is_word_ci(source, *t, "INDEX")
+            || is_word_ci(source, *t, "CONCURRENTLY")
+    }) {
+        i += 1;
+    }
+    if stmt.get(i).is_some_and(|t| is_word_ci(source, *t, "IF")) {
+        if !stmt
+            .get(i + 1)
+            .is_some_and(|t| is_word_ci(source, *t, "EXISTS"))
+        {
+            return Err(FileSkipReason::ParseError);
+        }
+        i += 2;
+    }
+    let (_, name_end) =
+        read_object_name(source, stmt, i, deadline)?.ok_or(FileSkipReason::ParseError)?;
+    let rest = stmt.get(name_end + 1..).unwrap_or(&[]);
+    if kind.eq_ignore_ascii_case("DROP") {
+        return if rest.is_empty() {
+            Ok(())
+        } else {
+            validate_expr_slice(source, rest, deadline)
+        };
+    }
+    validate_expr_slice(source, rest, deadline)?;
+    let last = rest.last().ok_or(FileSkipReason::ParseError)?;
+    const DANGLING_ALTER: &[&str] = &["ADD", "DROP", "ALTER", "RENAME", "SET", "OWNER", "TO"];
+    if last.kind == TokKind::Word
+        && DANGLING_ALTER
+            .iter()
+            .any(|kw| is_word_ci(source, *last, kw))
+    {
+        return Err(FileSkipReason::ParseError);
+    }
+    Ok(())
+}
+
+/// Validates comma-separated `SET` assignments: each item MUST be `<target> = <nonempty_expr>`
+/// where `<target>` is an identifier, dotted column path, or parenthesized column list `(c1, c2)`.
+pub(super) fn validate_set_assignments(
+    source: &str,
+    slice: &[Tok],
+    deadline: Option<Instant>,
+) -> Result<(), FileSkipReason> {
+    if slice.is_empty() {
+        return Err(FileSkipReason::ParseError);
+    }
+    let (mut depth, mut start) = (0usize, 0usize);
+    for (idx, tok) in slice.iter().enumerate() {
+        if idx > 0 && idx.is_multiple_of(DEADLINE_CHECK_STRIDE) {
+            check_deadline(deadline)?;
+        }
+        match tok.kind {
+            TokKind::LParen => depth += 1,
+            TokKind::RParen => depth = depth.saturating_sub(1),
+            TokKind::Comma if depth == 0 => {
+                validate_single_assignment(source, &slice[start..idx], deadline)?;
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    validate_single_assignment(source, &slice[start..], deadline)
+}
+
+fn validate_single_assignment(
+    source: &str,
+    item: &[Tok],
+    deadline: Option<Instant>,
+) -> Result<(), FileSkipReason> {
+    if item.is_empty() {
+        return Err(FileSkipReason::ParseError);
+    }
+    let (mut depth, mut eq_idx) = (0usize, None);
+    for (idx, tok) in item.iter().enumerate() {
+        if idx > 0 && idx.is_multiple_of(DEADLINE_CHECK_STRIDE) {
+            check_deadline(deadline)?;
+        }
+        match tok.kind {
+            TokKind::LParen => depth += 1,
+            TokKind::RParen => depth = depth.saturating_sub(1),
+            TokKind::Other if depth == 0 && &source[tok.start..tok.end] == "=" => {
+                eq_idx = Some(idx);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let eq = eq_idx.ok_or(FileSkipReason::ParseError)?;
+    validate_assign_target(source, &item[..eq], deadline)?;
+    validate_expr_slice(source, &item[eq + 1..], deadline)
+}
+
+fn validate_assign_target(
+    source: &str,
+    lhs: &[Tok],
+    deadline: Option<Instant>,
+) -> Result<(), FileSkipReason> {
+    let first = lhs.first().ok_or(FileSkipReason::ParseError)?;
+    if first.kind == TokKind::LParen {
+        let close = find_matching_rparen(lhs, 0, deadline)?;
+        if close + 1 != lhs.len() {
+            return Err(FileSkipReason::ParseError);
+        }
+        return validate_comma_items(&lhs[1..close], true, true, deadline);
+    }
+    if !matches!(first.kind, TokKind::Word | TokKind::QuotedIdent) {
+        return Err(FileSkipReason::ParseError);
+    }
+    const BAD_LHS: &[&str] = &[
+        "SELECT", "FROM", "WHERE", "AND", "OR", "SET", "VALUES", "INTO", "JOIN", "ON",
+    ];
+    if first.kind == TokKind::Word && BAD_LHS.iter().any(|kw| is_word_ci(source, *first, kw)) {
+        return Err(FileSkipReason::ParseError);
+    }
+    let (mut end_idx, mut steps) = (0usize, 0usize);
+    while end_idx + 2 < lhs.len()
+        && lhs[end_idx + 1].kind == TokKind::Dot
+        && matches!(lhs[end_idx + 2].kind, TokKind::Word | TokKind::QuotedIdent)
+    {
+        steps += 1;
+        if steps.is_multiple_of(DEADLINE_CHECK_STRIDE) {
+            check_deadline(deadline)?;
+        }
+        end_idx += 2;
+    }
+    if end_idx + 1 == lhs.len() {
+        return Ok(());
+    }
+    // Allow PostgreSQL array subscript target (`col[idx] = val`).
+    let rest = &lhs[end_idx + 1..];
+    let is_bracket = rest.len() >= 3
+        && rest[0].kind == TokKind::Other
+        && &source[rest[0].start..rest[0].end] == "["
+        && rest[rest.len() - 1].kind == TokKind::Other
+        && &source[rest[rest.len() - 1].start..rest[rest.len() - 1].end] == "]";
+    if is_bracket {
+        validate_expr_slice(source, &rest[1..rest.len() - 1], deadline)
+    } else {
+        Err(FileSkipReason::ParseError)
+    }
 }

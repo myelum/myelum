@@ -6,16 +6,15 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use crate::contract::{detect_secret, limits};
-use crate::source::parser::{ExtractedSymbol, clean_callee};
+use crate::source::parser::ExtractedSymbol;
 use crate::source::paths::{FileSkipReason, SourceLanguage};
 use crate::source::signature::sanitize_signature;
+use crate::source::sql_calls::{CallCtx, extract_sql_calls};
 use crate::source::sql_lexer::{
     DEADLINE_CHECK_STRIDE, Tok, TokKind, check_deadline, is_word_ci, lex_sql,
 };
 use crate::source::sql_stmt::{find_statement_end, validate_non_create_statement};
 use crate::source::sql_validate::{CreateParseOutcome, parse_and_validate_create};
-
-const MAX_CALL_SIG_BYTES: usize = 128;
 
 /// Extracts SQL declarations (`table`, `view`, `fn`, `index`, `trigger`, `type`) and syntactic
 /// function invocations (`call`) with deadline checks and syntax validation.
@@ -265,136 +264,7 @@ fn skip_header_default(
     Ok(i)
 }
 
-struct CallCtx<'a> {
-    source: &'a str,
-    enclosing: Option<&'a str>,
-    skip_calls: [Option<usize>; 2],
-    deadline: Option<Instant>,
-}
-
-fn extract_sql_calls(
-    ctx: &CallCtx<'_>,
-    stmt: &[Tok],
-    ordinals: &mut BTreeMap<(String, String, u32), u32>,
-    out: &mut Vec<ExtractedSymbol>,
-) -> Result<(), FileSkipReason> {
-    let source = ctx.source;
-    for i in 0..stmt.len().saturating_sub(1) {
-        if i > 0 && i.is_multiple_of(DEADLINE_CHECK_STRIDE) {
-            check_deadline(ctx.deadline)?;
-        }
-        if stmt[i + 1].kind != TokKind::LParen {
-            continue;
-        }
-        if ctx.skip_calls.contains(&Some(i)) || stmt[i].kind != TokKind::Word {
-            continue;
-        }
-        if is_non_call_prefix(source, stmt, i, ctx.deadline)? {
-            continue;
-        }
-        let word = &source[stmt[i].start..stmt[i].end];
-        if is_sql_non_call_keyword(word) {
-            continue;
-        }
-        let Some(callee) = clean_callee(word) else {
-            continue;
-        };
-        let call_start = if i >= 2
-            && stmt[i - 1].kind == TokKind::Dot
-            && matches!(stmt[i - 2].kind, TokKind::Word | TokKind::QuotedIdent)
-        {
-            stmt[i - 2].start
-        } else {
-            stmt[i].start
-        };
-        let raw_end = stmt[i]
-            .end
-            .min(call_start.saturating_add(MAX_CALL_SIG_BYTES));
-        let call_end = source.floor_char_boundary(raw_end);
-        let raw_call = source
-            .get(call_start..call_end)
-            .ok_or(FileSkipReason::ParseError)?;
-        let sig = sanitize_signature(raw_call, SourceLanguage::Sql, true)?.text;
-        validate_symbol_fields(callee, &sig, ctx.enclosing)?;
-        let ord = next_ordinal(ordinals, "call", callee, stmt[i].line);
-        out.push(ExtractedSymbol {
-            kind: "call".to_owned(),
-            is_call: true,
-            name: callee.to_owned(),
-            enclosing_symbol: ctx.enclosing.map(str::to_owned),
-            signature: sig,
-            first_line: stmt[i].line,
-            last_line: stmt[i].line,
-            ordinal: ord,
-        });
-    }
-    check_deadline(ctx.deadline)?;
-    Ok(())
-}
-
-fn is_non_call_prefix(
-    source: &str,
-    stmt: &[Tok],
-    i: usize,
-    deadline: Option<Instant>,
-) -> Result<bool, FileSkipReason> {
-    let mut qual_start = i;
-    let mut steps = 0usize;
-    while qual_start >= 2
-        && stmt[qual_start - 1].kind == TokKind::Dot
-        && matches!(
-            stmt[qual_start - 2].kind,
-            TokKind::Word | TokKind::QuotedIdent
-        )
-    {
-        steps += 1;
-        if steps.is_multiple_of(DEADLINE_CHECK_STRIDE) {
-            check_deadline(deadline)?;
-        }
-        qual_start -= 2;
-    }
-    let Some(prev_idx) = qual_start.checked_sub(1) else {
-        return Ok(false);
-    };
-    if stmt[prev_idx].kind != TokKind::Word {
-        return Ok(false);
-    }
-    if is_word_ci(source, stmt[prev_idx], "FUNCTION")
-        || is_word_ci(source, stmt[prev_idx], "PROCEDURE")
-    {
-        // PostgreSQL `EXECUTE FUNCTION audit_fn()` / `EXECUTE PROCEDURE audit_proc()` is a call;
-        // `CREATE`/`DROP`/`ALTER FUNCTION/PROCEDURE name(...)` is a declaration/admin header.
-        let is_exec_call = prev_idx
-            .checked_sub(1)
-            .is_some_and(|p2| is_word_ci(source, stmt[p2], "EXECUTE"));
-        return Ok(!is_exec_call);
-    }
-    const PREFIXES: &[&str] = &["INTO", "TABLE", "VIEW", "REFERENCES", "USING"];
-    Ok(PREFIXES
-        .iter()
-        .any(|kw| is_word_ci(source, stmt[prev_idx], kw)))
-}
-
-#[rustfmt::skip]
-const SQL_NON_CALLS: &[&str] = &[
-    "ALL", "AND", "ANY", "ARRAY", "AS", "BETWEEN", "BIGINT", "BINARY", "BIT", "BOOL", "BOOLEAN",
-    "CASE", "CAST", "CHAR", "CHARACTER", "CHECK", "CONFLICT", "CONSTRAINT", "CREATE", "DECIMAL",
-    "DEFAULT", "DELETE", "DISTINCT", "DOUBLE", "DROP", "ELSE", "ENUM", "EXCEPT", "EXISTS",
-    "FILTER", "FLOAT", "FOREIGN", "FROM", "GENERATED", "GROUP", "HAVING", "IF", "ILIKE", "IN",
-    "INDEX", "INNER", "INSERT", "INT", "INTEGER", "INTERSECT", "INTERVAL", "INTO", "IS", "JOIN",
-    "KEY", "LATERAL", "LEFT", "LIKE", "LIMIT", "NOT", "NULL", "NUMERIC", "OFFSET", "ON", "ONLY",
-    "OR", "ORDER", "OUTER", "OVER", "PARTITION", "PRIMARY", "REFERENCES", "RETURNING", "RIGHT",
-    "ROW", "SELECT", "SET", "SMALLINT", "SOME", "TABLE", "THEN", "TIME", "TIMESTAMP",
-    "TIMESTAMPTZ", "TINYINT", "TRIGGER", "TYPE", "UNION", "UNIQUE", "UPDATE", "USING", "VALUES",
-    "VARBINARY", "VARBIT", "VARCHAR", "NVARCHAR", "VIEW", "WHEN", "WHERE", "WINDOW", "WITH",
-    "WITHOUT",
-];
-
-fn is_sql_non_call_keyword(word: &str) -> bool {
-    SQL_NON_CALLS.iter().any(|k| word.eq_ignore_ascii_case(k))
-}
-
-fn validate_symbol_fields(
+pub(super) fn validate_symbol_fields(
     name: &str,
     sig: &str,
     enclosing: Option<&str>,
@@ -414,7 +284,7 @@ fn validate_symbol_fields(
     Ok(())
 }
 
-fn next_ordinal(
+pub(super) fn next_ordinal(
     ordinals: &mut BTreeMap<(String, String, u32), u32>,
     kind: &str,
     name: &str,
@@ -1180,6 +1050,7 @@ CREATE TRIGGER trg_proc AFTER DELETE ON public.users FOR EACH ROW EXECUTE PROCED
     fn cancels_mid_scan_on_long_dotted_identifier_chain() {
         use std::time::Duration;
 
+        use crate::source::sql_calls::is_non_call_prefix;
         use crate::source::sql_stmt::read_object_name;
 
         let expired = Some(
@@ -1203,6 +1074,126 @@ CREATE TRIGGER trg_proc AFTER DELETE ON public.users FOR EACH ROW EXECUTE PROCED
         assert_eq!(
             is_non_call_prefix(&call_sql, &call_toks, last_seg, expired),
             Err(FileSkipReason::Raced)
+        );
+    }
+
+    #[test]
+    fn validates_set_assignments_dml_distinct_from_and_data_modifying_ctes() {
+        let malformed = [
+            "UPDATE t SET a;",
+            "UPDATE t SET a =;",
+            "UPDATE t SET = 1;",
+            "UPDATE t SET a = 1, b;",
+            "UPDATE t SET a = 1,;",
+            "UPDATE t SET () = 1;",
+            "UPDATE t SET 123 = 1;",
+            "UPDATE OR 123 t SET a = 1;",
+            "INSERT INTO t;",
+            "INSERT INTO t (a);",
+            "INSERT INTO t SET a;",
+            "INSERT INTO t DEFAULT VALUES RETURNING;",
+            "INSERT INTO t DEFAULT VALUES GARBAGE;",
+            "INSERT INTO t (a) VALUES (1) ON CONFLICT (a) DO;",
+            "INSERT INTO t (a) VALUES (1) ON CONFLICT (a) DO UPDATE SET a;",
+            "INSERT INTO t (a) VALUES (1) ON CONFLICT (a) WHERE active = true DO UPDATE SET a;",
+            "INSERT INTO t (a) VALUES (1) ON DUPLICATE KEY UPDATE a;",
+            "DELETE FROM;",
+            "MERGE INTO t USING s;",
+            "MERGE INTO t USING s ON t.id = s.id;",
+            "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED;",
+            "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN;",
+            "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET a;",
+            "SELECT * FROM t WHERE a IS DISTINCT FROM;",
+            "SELECT DISTINCT FROM t;",
+            "WITH x AS (UPDATE t SET a) SELECT * FROM x;",
+            "WITH x AS (DELETE FROM) SELECT * FROM x;",
+            "WITH x AS (INSERT INTO t) SELECT * FROM x;",
+        ];
+        for sql in malformed {
+            assert_eq!(
+                extract_sql_symbols(sql, None),
+                Err(FileSkipReason::ParseError),
+                "malformed DML/CTE must fail closed: {sql}"
+            );
+        }
+
+        let valid = r#"
+SELECT * FROM t WHERE a IS DISTINCT FROM b;
+SELECT * FROM t WHERE a IS NOT DISTINCT FROM b;
+SELECT a IS DISTINCT FROM b FROM t;
+SELECT a IS NOT DISTINCT FROM b FROM t;
+SELECT * FROM t JOIN s ON t.a IS DISTINCT FROM s.a;
+SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY x) FROM t;
+UPDATE t SET a = 1, b = compute_val(a) WHERE id = 2;
+UPDATE t SET (a, b) = (1, 2) WHERE id = 3;
+INSERT INTO dest SELECT a.id FROM a JOIN b ON match_fn(a.id, b.id) ON CONFLICT (id) DO NOTHING;
+INSERT INTO dest (a, b) VALUES (1, 2) ON CONFLICT (a) WHERE active = true DO UPDATE SET b = EXCLUDED.b WHERE dest.b IS DISTINCT FROM EXCLUDED.b RETURNING *;
+INSERT INTO dest (a, b) VALUES (1, 2) ON DUPLICATE KEY UPDATE b = VALUES(b);
+WITH x AS (DELETE FROM t RETURNING *) SELECT * FROM x;
+WITH x AS (INSERT INTO t(a) VALUES (1) RETURNING a) SELECT * FROM x;
+WITH x AS (UPDATE t SET a = 1 RETURNING a) SELECT * FROM x;
+MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET a = s.a WHEN NOT MATCHED THEN INSERT (id, a) VALUES (s.id, s.a);
+"#;
+        let syms = extract_sql_symbols(valid, None).expect("valid PG DML/CTE/DISTINCT FROM");
+        let calls: Vec<&str> = syms
+            .iter()
+            .filter(|s| s.is_call)
+            .map(|s| s.name.as_str())
+            .collect();
+        assert!(calls.contains(&"percentile_cont"));
+        assert!(calls.contains(&"compute_val"));
+        assert!(calls.contains(&"match_fn"));
+    }
+
+    #[test]
+    fn extracts_quoted_identifier_calls_while_excluding_quoted_declarations() {
+        let sql = r#"
+CREATE TABLE "quoted_tbl" (id INT);
+CREATE INDEX "quoted_idx" ON "public"."quoted_tbl" (lower(id));
+CREATE FUNCTION "decl_only"(x INT) RETURNS INT RETURN x + 1;
+DROP FUNCTION "decl_only"(INT);
+ALTER FUNCTION "public"."decl_only"(INT) IMMUTABLE;
+WITH "cte_only"(a) AS (SELECT 1) SELECT * FROM "cte_only";
+CREATE TRIGGER trg_q1 AFTER INSERT ON "public"."quoted_tbl" FOR EACH ROW EXECUTE FUNCTION "audit_fn"();
+CREATE TRIGGER trg_q2 AFTER UPDATE ON "public"."quoted_tbl" FOR EACH ROW EXECUTE FUNCTION "public"."audit_qualified"();
+CREATE TRIGGER trg_q3 AFTER DELETE ON "public"."quoted_tbl" FOR EACH ROW EXECUTE FUNCTION "audit""escaped"();
+SELECT `backtick_fn`(1);
+"#;
+        let syms = extract_sql_symbols(sql, None).expect("extract quoted ident calls");
+        let calls: Vec<(&str, Option<&str>, &str)> = syms
+            .iter()
+            .filter(|s| s.is_call)
+            .map(|s| {
+                (
+                    s.name.as_str(),
+                    s.enclosing_symbol.as_deref(),
+                    s.signature.as_str(),
+                )
+            })
+            .collect();
+        assert!(
+            calls.contains(&("audit_fn", Some("trg_q1"), "audit_fn")),
+            "quoted EXECUTE FUNCTION missing: {calls:?}"
+        );
+        assert!(
+            calls.contains(&("audit_qualified", Some("trg_q2"), "public.audit_qualified")),
+            "qualified quoted EXECUTE FUNCTION missing: {calls:?}"
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|(n, enc, _)| *n == "audit\"escaped" && *enc == Some("trg_q3")),
+            "escaped-quote EXECUTE FUNCTION missing: {calls:?}"
+        );
+        assert!(
+            calls.contains(&("backtick_fn", None, "backtick_fn")),
+            "backtick quoted call missing: {calls:?}"
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|(n, _, _)| matches!(*n, "decl_only" | "quoted_tbl" | "cte_only")),
+            "quoted declarations/DDL targets/CTEs must not be emitted as calls: {calls:?}"
         );
     }
 }

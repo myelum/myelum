@@ -4,11 +4,11 @@ use std::time::Instant;
 
 use crate::source::paths::FileSkipReason;
 use crate::source::sql_clauses::validate_query_body;
-use crate::source::sql_dml::validate_expr_slice;
 use crate::source::sql_lexer::{DEADLINE_CHECK_STRIDE, Tok, TokKind, check_deadline, is_word_ci};
 use crate::source::sql_proc::{validate_fn_tail, validate_trigger_tail};
 use crate::source::sql_stmt::{
     find_matching_rparen, read_object_name, skip_optional_if_not_exists, validate_comma_items,
+    validate_expr_slice,
 };
 
 /// Validated `CREATE` declaration metadata plus optional DDL `ON <table>` target token index.

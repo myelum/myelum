@@ -4,10 +4,12 @@ use std::time::Instant;
 
 use crate::source::paths::FileSkipReason;
 use crate::source::sql_dml::{
-    find_dml_clause, validate_dml_stmt, validate_dml_tail, validate_expr_slice,
+    find_clause_boundary, find_dml_clause, validate_dml_stmt, validate_dml_tail,
 };
 use crate::source::sql_lexer::{DEADLINE_CHECK_STRIDE, Tok, TokKind, check_deadline, is_word_ci};
-use crate::source::sql_stmt::{find_matching_rparen, read_object_name, validate_comma_items};
+use crate::source::sql_stmt::{
+    find_matching_rparen, read_object_name, validate_comma_items, validate_expr_slice,
+};
 
 /// Validates a SQL query body (`SELECT`, `WITH`, `VALUES`, `TABLE`, or parenthesized query)
 /// including top-level set operations (`UNION` / `INTERSECT` / `EXCEPT`).
@@ -297,7 +299,7 @@ pub(super) fn validate_values_tuples(
     deadline: Option<Instant>,
 ) -> Result<(), FileSkipReason> {
     const TAIL_CL: &[&str] = &["ON", "RETURNING", "ORDER", "LIMIT", "OFFSET"];
-    let end = find_dml_clause(source, rest, 0, TAIL_CL, deadline)?;
+    let end = find_clause_boundary(source, rest, 0, TAIL_CL, true, deadline)?;
     let tuples = &rest[..end];
     if tuples.is_empty() || tuples[0].kind != TokKind::LParen {
         return Err(FileSkipReason::ParseError);
@@ -369,7 +371,7 @@ pub(super) fn validate_with_stmt(
             return Err(FileSkipReason::ParseError);
         }
         let close = find_matching_rparen(stmt, i, deadline)?;
-        validate_query_body(source, &stmt[i + 1..close], deadline)?;
+        validate_cte_body(source, &stmt[i + 1..close], deadline)?;
         i = close + 1;
         if stmt.get(i).map(|t| t.kind) == Some(TokKind::Comma) {
             i += 1;
@@ -395,6 +397,26 @@ pub(super) fn validate_with_stmt(
     } else {
         Err(FileSkipReason::ParseError)
     }
+}
+
+fn validate_cte_body(
+    source: &str,
+    body: &[Tok],
+    deadline: Option<Instant>,
+) -> Result<(), FileSkipReason> {
+    let first = body.first().ok_or(FileSkipReason::ParseError)?;
+    if first.kind == TokKind::Word {
+        let w = &source[first.start..first.end];
+        if w.eq_ignore_ascii_case("INSERT")
+            || w.eq_ignore_ascii_case("REPLACE")
+            || w.eq_ignore_ascii_case("UPDATE")
+            || w.eq_ignore_ascii_case("DELETE")
+            || w.eq_ignore_ascii_case("MERGE")
+        {
+            return validate_dml_stmt(source, body, w, deadline);
+        }
+    }
+    validate_query_body(source, body, deadline)
 }
 
 fn find_next_select_clause(

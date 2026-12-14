@@ -1,0 +1,222 @@
+//! SQL call-site extraction, quoted identifier unescaping, and DDL/keyword exclusion.
+
+use std::collections::BTreeMap;
+use std::time::Instant;
+
+use crate::contract::{detect_secret, limits};
+use crate::source::parser::{ExtractedSymbol, clean_callee};
+use crate::source::paths::{FileSkipReason, SourceLanguage};
+use crate::source::signature::sanitize_signature;
+use crate::source::sql_lexer::{DEADLINE_CHECK_STRIDE, Tok, TokKind, check_deadline, is_word_ci};
+use crate::source::sql_parser::{next_ordinal, validate_symbol_fields};
+
+const MAX_CALL_SIG_BYTES: usize = 128;
+
+pub(super) struct CallCtx<'a> {
+    pub(super) source: &'a str,
+    pub(super) enclosing: Option<&'a str>,
+    pub(super) skip_calls: [Option<usize>; 2],
+    pub(super) deadline: Option<Instant>,
+}
+
+/// Extracts syntactic SQL function/procedure calls from a single validated statement.
+pub(super) fn extract_sql_calls(
+    ctx: &CallCtx<'_>,
+    stmt: &[Tok],
+    ordinals: &mut BTreeMap<(String, String, u32), u32>,
+    out: &mut Vec<ExtractedSymbol>,
+) -> Result<(), FileSkipReason> {
+    let source = ctx.source;
+    for i in 0..stmt.len().saturating_sub(1) {
+        if i > 0 && i.is_multiple_of(DEADLINE_CHECK_STRIDE) {
+            check_deadline(ctx.deadline)?;
+        }
+        if stmt[i + 1].kind != TokKind::LParen {
+            continue;
+        }
+        if ctx.skip_calls.contains(&Some(i))
+            || !matches!(stmt[i].kind, TokKind::Word | TokKind::QuotedIdent)
+        {
+            continue;
+        }
+        if is_non_call_prefix(source, stmt, i, ctx.deadline)? {
+            continue;
+        }
+        let Some(callee) = extract_callee_name(source, stmt[i])? else {
+            continue;
+        };
+        let sig = build_call_signature(source, stmt, i, &callee)?;
+        validate_symbol_fields(&callee, &sig, ctx.enclosing)?;
+        let ord = next_ordinal(ordinals, "call", &callee, stmt[i].line);
+        out.push(ExtractedSymbol {
+            kind: "call".to_owned(),
+            is_call: true,
+            name: callee,
+            enclosing_symbol: ctx.enclosing.map(str::to_owned),
+            signature: sig,
+            first_line: stmt[i].line,
+            last_line: stmt[i].line,
+            ordinal: ord,
+        });
+    }
+    check_deadline(ctx.deadline)?;
+    Ok(())
+}
+
+fn extract_callee_name(source: &str, tok: Tok) -> Result<Option<String>, FileSkipReason> {
+    let raw = &source[tok.start..tok.end];
+    if tok.kind == TokKind::Word {
+        if is_sql_non_call_keyword(raw) {
+            return Ok(None);
+        }
+        return Ok(clean_callee(raw).map(str::to_owned));
+    }
+    let Some(unescaped) = unescape_quoted_ident(raw) else {
+        return Ok(None);
+    };
+    if detect_secret(&unescaped).is_some() {
+        return Err(FileSkipReason::Secret);
+    }
+    if unescaped.trim().is_empty()
+        || unescaped.len() > limits::SYMBOL_NAME
+        || unescaped.chars().any(char::is_control)
+    {
+        return Ok(None);
+    }
+    Ok(Some(unescaped))
+}
+
+fn unescape_quoted_ident(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    if bytes.len() < 2 {
+        return None;
+    }
+    let q = bytes[0];
+    if (q != b'"' && q != b'`') || bytes[bytes.len() - 1] != q {
+        return None;
+    }
+    let inner = &raw[1..raw.len() - 1];
+    let unescaped = if q == b'"' {
+        inner.replace("\"\"", "\"")
+    } else {
+        inner.replace("``", "`")
+    };
+    (!unescaped.is_empty()).then_some(unescaped)
+}
+
+fn build_call_signature(
+    source: &str,
+    stmt: &[Tok],
+    i: usize,
+    callee: &str,
+) -> Result<String, FileSkipReason> {
+    let has_qual = i >= 2
+        && stmt[i - 1].kind == TokKind::Dot
+        && matches!(stmt[i - 2].kind, TokKind::Word | TokKind::QuotedIdent);
+    if stmt[i].kind == TokKind::Word {
+        let call_start = if has_qual {
+            stmt[i - 2].start
+        } else {
+            stmt[i].start
+        };
+        let raw_end = stmt[i]
+            .end
+            .min(call_start.saturating_add(MAX_CALL_SIG_BYTES));
+        let call_end = source.floor_char_boundary(raw_end);
+        let raw_call = source
+            .get(call_start..call_end)
+            .ok_or(FileSkipReason::ParseError)?;
+        return Ok(sanitize_signature(raw_call, SourceLanguage::Sql, true)?.text);
+    }
+    if has_qual {
+        let qtok = stmt[i - 2];
+        let qraw = &source[qtok.start..qtok.end];
+        if detect_secret(qraw).is_some() {
+            return Err(FileSkipReason::Secret);
+        }
+        let qual = if qtok.kind == TokKind::QuotedIdent {
+            unescape_quoted_ident(qraw)
+                .filter(|u| !u.trim().is_empty() && !u.chars().any(char::is_control))
+                .unwrap_or_else(|| "...".to_owned())
+        } else {
+            qraw.to_owned()
+        };
+        let joined = format!("{qual}.{callee}");
+        let end = joined.floor_char_boundary(joined.len().min(MAX_CALL_SIG_BYTES));
+        return Ok(sanitize_signature(&joined[..end], SourceLanguage::Sql, true)?.text);
+    }
+    let end = callee.floor_char_boundary(callee.len().min(MAX_CALL_SIG_BYTES));
+    Ok(sanitize_signature(&callee[..end], SourceLanguage::Sql, true)?.text)
+}
+
+/// Returns `true` when the identifier at `i` (possibly schema-qualified) is preceded by a DDL or
+/// clause keyword indicating a target/declaration rather than a function call.
+pub(super) fn is_non_call_prefix(
+    source: &str,
+    stmt: &[Tok],
+    i: usize,
+    deadline: Option<Instant>,
+) -> Result<bool, FileSkipReason> {
+    let mut qual_start = i;
+    let mut steps = 0usize;
+    while qual_start >= 2
+        && stmt[qual_start - 1].kind == TokKind::Dot
+        && matches!(
+            stmt[qual_start - 2].kind,
+            TokKind::Word | TokKind::QuotedIdent
+        )
+    {
+        steps += 1;
+        if steps.is_multiple_of(DEADLINE_CHECK_STRIDE) {
+            check_deadline(deadline)?;
+        }
+        qual_start -= 2;
+    }
+    let Some(prev_idx) = qual_start.checked_sub(1) else {
+        return Ok(false);
+    };
+    if stmt[prev_idx].kind != TokKind::Word {
+        return Ok(false);
+    }
+    if is_word_ci(source, stmt[prev_idx], "FUNCTION")
+        || is_word_ci(source, stmt[prev_idx], "PROCEDURE")
+    {
+        // PostgreSQL `EXECUTE FUNCTION audit_fn()` / `EXECUTE PROCEDURE audit_proc()` is a call;
+        // `CREATE`/`DROP`/`ALTER FUNCTION/PROCEDURE name(...)` is a declaration/admin header.
+        let is_exec_call = prev_idx
+            .checked_sub(1)
+            .is_some_and(|p2| is_word_ci(source, stmt[p2], "EXECUTE"));
+        return Ok(!is_exec_call);
+    }
+    const PREFIXES: &[&str] = &[
+        "INTO",
+        "TABLE",
+        "VIEW",
+        "REFERENCES",
+        "USING",
+        "WITH",
+        "RECURSIVE",
+    ];
+    Ok(PREFIXES
+        .iter()
+        .any(|kw| is_word_ci(source, stmt[prev_idx], kw)))
+}
+
+#[rustfmt::skip]
+const SQL_NON_CALLS: &[&str] = &[
+    "ALL", "AND", "ANY", "ARRAY", "AS", "BETWEEN", "BIGINT", "BINARY", "BIT", "BOOL", "BOOLEAN",
+    "CASE", "CAST", "CHAR", "CHARACTER", "CHECK", "CONFLICT", "CONSTRAINT", "CREATE", "DECIMAL",
+    "DEFAULT", "DELETE", "DISTINCT", "DOUBLE", "DROP", "ELSE", "ENUM", "EXCEPT", "EXISTS",
+    "FILTER", "FLOAT", "FOREIGN", "FROM", "GENERATED", "GROUP", "HAVING", "IF", "ILIKE", "IN",
+    "INDEX", "INNER", "INSERT", "INT", "INTEGER", "INTERSECT", "INTERVAL", "INTO", "IS", "JOIN",
+    "KEY", "LATERAL", "LEFT", "LIKE", "LIMIT", "NOT", "NULL", "NUMERIC", "OFFSET", "ON", "ONLY",
+    "OR", "ORDER", "OUTER", "OVER", "PARTITION", "PRIMARY", "REFERENCES", "RETURNING", "RIGHT",
+    "ROW", "SELECT", "SET", "SMALLINT", "SOME", "TABLE", "THEN", "TIME", "TIMESTAMP",
+    "TIMESTAMPTZ", "TINYINT", "TRIGGER", "TYPE", "UNION", "UNIQUE", "UPDATE", "USING", "VALUES",
+    "VARBINARY", "VARBIT", "VARCHAR", "NVARCHAR", "VIEW", "WHEN", "WHERE", "WINDOW", "WITH",
+    "WITHOUT",
+];
+
+fn is_sql_non_call_keyword(word: &str) -> bool {
+    SQL_NON_CALLS.iter().any(|k| word.eq_ignore_ascii_case(k))
+}

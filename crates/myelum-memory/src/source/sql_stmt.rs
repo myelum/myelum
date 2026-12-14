@@ -1,12 +1,14 @@
-//! SQL statement boundary framing, shared token helpers, and non-CREATE statement dispatch.
+//! SQL statement framing, expression validation, shared token helpers, and non-CREATE dispatch.
 
 use std::time::Instant;
 
 use crate::source::paths::FileSkipReason;
 use crate::source::sql_clauses::{validate_query_body, validate_values_tuples, validate_with_stmt};
-use crate::source::sql_dml::{validate_ddl_admin_stmt, validate_dml_stmt, validate_expr_slice};
+use crate::source::sql_dml::validate_dml_stmt;
 use crate::source::sql_lexer::{DEADLINE_CHECK_STRIDE, Tok, TokKind, check_deadline, is_word_ci};
-use crate::source::sql_proc::{find_matching_block_end, validate_procedural_block};
+use crate::source::sql_proc::{
+    find_matching_block_end, validate_ddl_admin_stmt, validate_procedural_block,
+};
 
 /// Finds the end token index of the SQL statement beginning at `start`, distinguishing standalone
 /// transaction `BEGIN` statements from procedural `BEGIN .. END` blocks (and nested `CASE .. END`).
@@ -174,6 +176,136 @@ fn validate_begin_stmt(
         }
     }
     Ok(())
+}
+
+/// Validates a non-empty SQL expression/clause slice (and recursively validates parenthesized
+/// subqueries and sub-expressions).
+pub(super) fn validate_expr_slice(
+    source: &str,
+    slice: &[Tok],
+    deadline: Option<Instant>,
+) -> Result<(), FileSkipReason> {
+    if slice.is_empty() || matches!(slice[0].kind, TokKind::Comma | TokKind::Dot) {
+        return Err(FileSkipReason::ParseError);
+    }
+    const BAD_START: &[&str] = &["AND", "OR", "THEN", "ELSE", "END"];
+    if BAD_START.iter().any(|kw| is_word_ci(source, slice[0], kw)) {
+        return Err(FileSkipReason::ParseError);
+    }
+    let (mut i, mut case_depth, mut steps) = (0usize, 0usize, 0usize);
+    while i < slice.len() {
+        steps += 1;
+        if steps.is_multiple_of(DEADLINE_CHECK_STRIDE) {
+            check_deadline(deadline)?;
+        }
+        let tok = slice[i];
+        match tok.kind {
+            TokKind::LParen => {
+                let close = find_matching_rparen(slice, i, deadline)?;
+                validate_paren_subexpr(source, slice, i, close, deadline)?;
+                i = close + 1;
+                continue;
+            }
+            TokKind::Comma => {
+                let next = slice.get(i + 1).ok_or(FileSkipReason::ParseError)?;
+                if next.kind == TokKind::Comma {
+                    return Err(FileSkipReason::ParseError);
+                }
+            }
+            TokKind::Dot => {
+                let next = slice.get(i + 1).ok_or(FileSkipReason::ParseError)?;
+                let ok = matches!(next.kind, TokKind::Word | TokKind::QuotedIdent)
+                    || (next.kind == TokKind::Other && &source[next.start..next.end] == "*");
+                if !ok {
+                    return Err(FileSkipReason::ParseError);
+                }
+            }
+            TokKind::Other
+                if is_dangling_op(&source[tok.start..tok.end])
+                    && is_bad_after_op_or_kw(source, slice.get(i + 1)) =>
+            {
+                return Err(FileSkipReason::ParseError);
+            }
+            TokKind::Word if is_word_ci(source, tok, "CASE") => case_depth += 1,
+            TokKind::Word if is_word_ci(source, tok, "END") => {
+                case_depth = case_depth
+                    .checked_sub(1)
+                    .ok_or(FileSkipReason::ParseError)?;
+            }
+            TokKind::Word
+                if is_dangling_expr_kw(&source[tok.start..tok.end])
+                    && is_bad_after_op_or_kw(source, slice.get(i + 1)) =>
+            {
+                return Err(FileSkipReason::ParseError);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    (case_depth == 0)
+        .then_some(())
+        .ok_or(FileSkipReason::ParseError)
+}
+
+fn validate_paren_subexpr(
+    source: &str,
+    slice: &[Tok],
+    lparen: usize,
+    close: usize,
+    deadline: Option<Instant>,
+) -> Result<(), FileSkipReason> {
+    let inner = &slice[lparen + 1..close];
+    if inner.is_empty() {
+        let prev = lparen.checked_sub(1).map(|p| slice[p]);
+        let allow_empty = prev.is_some_and(|p| {
+            p.kind == TokKind::QuotedIdent
+                || (p.kind == TokKind::Word
+                    && (is_word_ci(source, p, "OVER")
+                        || !is_non_callable_before_empty_parens(&source[p.start..p.end])))
+        });
+        return allow_empty.then_some(()).ok_or(FileSkipReason::ParseError);
+    }
+    if is_word_ci(source, inner[0], "SELECT")
+        || is_word_ci(source, inner[0], "WITH")
+        || is_word_ci(source, inner[0], "VALUES")
+    {
+        validate_query_body(source, inner, deadline)
+    } else {
+        validate_expr_slice(source, inner, deadline)
+    }
+}
+
+fn is_bad_after_op_or_kw(source: &str, next: Option<&Tok>) -> bool {
+    const BAD_NEXT: &[&str] = &["AND", "OR", "THEN", "ELSE", "END"];
+    next.is_none_or(|n| {
+        n.kind == TokKind::Comma || BAD_NEXT.iter().any(|kw| is_word_ci(source, *n, kw))
+    })
+}
+
+fn is_dangling_op(op: &str) -> bool {
+    matches!(
+        op,
+        "+" | "-" | "/" | "%" | "=" | "<" | ">" | "!" | "|" | "&" | "^"
+    )
+}
+
+fn is_dangling_expr_kw(w: &str) -> bool {
+    #[rustfmt::skip]
+    const KWS: &[&str] = &[
+        "AND", "OR", "NOT", "IS", "IN", "BETWEEN", "LIKE", "ILIKE", "AS", "WHEN", "THEN", "ELSE",
+        "CASE", "OVER", "FILTER", "PARTITION", "COLLATE", "FROM",
+    ];
+    KWS.iter().any(|kw| w.eq_ignore_ascii_case(kw))
+}
+
+fn is_non_callable_before_empty_parens(w: &str) -> bool {
+    #[rustfmt::skip]
+    const NON_CALL: &[&str] = &[
+        "AND", "AS", "BETWEEN", "CHECK", "DEFAULT", "DISTINCT", "ELSE", "EXISTS", "FROM", "HAVING",
+        "IN", "IS", "JOIN", "LIKE", "NOT", "ON", "OR", "SELECT", "THEN", "USING", "VALUES", "WHEN",
+        "WHERE", "WITH",
+    ];
+    NON_CALL.iter().any(|kw| w.eq_ignore_ascii_case(kw))
 }
 
 pub(super) fn find_matching_rparen(

@@ -1960,9 +1960,25 @@ fn programmatic_default_client_honors_decide_no_paid_fallback_env() {
     }
 }
 
-fn run_failover_no_paid_child() {
-    let mut questions = BTreeMap::new();
-    questions.insert("q".to_owned(), Question::noul("ok?"));
+#[derive(Debug)]
+struct CountingRetryableTransport {
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl engram_reflex::DecisionTransport for CountingRetryableTransport {
+    fn post_json(
+        &self,
+        _url: &str,
+        _auth: Option<(&'static str, &str)>,
+        _body: &[u8],
+        _timeout: std::time::Duration,
+    ) -> Result<(u16, Vec<u8>), (bool, String)> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok((429, br#"{"error":{"message":"rate limited"}}"#.to_vec()))
+    }
+}
+
+fn assert_blocked_failovers(questions: &BTreeMap<String, Question>, dl: std::time::Instant) {
     let or_req = DecisionRequest {
         text: "check failover".to_owned(),
         questions: questions.clone(),
@@ -1970,9 +1986,6 @@ fn run_failover_no_paid_child() {
         model: None,
         timeout_ms: Some(2000),
     };
-    let dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    let ok_ans = json!({"answers": {"q": {"type": "noul", "noul": 0.9}}});
-
     // 1. OpenRouter paid fallback (no `:free`) MUST be refused under DECIDE_NO_PAID_FALLBACK=1.
     for (status, via_deadline) in [(429u16, true), (503u16, false)] {
         let srv = MockServer::start(1, move |_req| {
@@ -2005,12 +2018,74 @@ fn run_failover_no_paid_child() {
         assert_eq!(srv.captured().len(), 1);
     }
 
-    // 2. OpenRouter `:free` fallback IS still allowed under DECIDE_NO_PAID_FALLBACK=1.
-    let ok_free = ok_ans.clone();
+    // 2. Gemini fallback MUST also be refused under DECIDE_NO_PAID_FALLBACK=1 (billable).
+    let gem_srv = MockServer::start(1, |_req| {
+        MockReply::status_json(503, json!({"error": {"message": "busy"}}))
+    });
+    let gem_client = Client::new(Config::default())
+        .expect("gem client")
+        .with_egress_permit(EgressPermit::Loopback)
+        .with_endpoints(gem_srv.url("/or"), gem_srv.url("/v1beta/decisions"))
+        .with_api_key(Provider::Gemini, SecretString::new("gem-test-key-abcdef"));
+    let gem_req = DecisionRequest {
+        text: "check gemini failover".to_owned(),
+        questions: questions.clone(),
+        provider: Some(Provider::Gemini),
+        model: None,
+        timeout_ms: Some(2000),
+    };
+    let gem_out = gem_client.decide_with_failover_deadline(
+        &gem_req,
+        "gemini-decision-1",
+        "gemini-decision-2",
+        dl,
+    );
+    assert!(!gem_out.response.ok && !gem_out.failover_used && gem_out.attempts == 1);
+    assert_eq!(gem_srv.captured().len(), 1);
+
+    // 3. Remote OpenAI-compatible fallback MUST be refused even with `:free` suffix.
+    let remote_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let remote_cfg = Config {
+        default_text_provider: Provider::OpenAiCompatible,
+        base_url: Some("https://api.example.com/v1".to_owned()),
+        allow_custom_base_url: true,
+        ..Config::default()
+    };
+    let remote_client = Client::new(remote_cfg)
+        .expect("remote client")
+        .with_egress_permit(EgressPermit::Remote)
+        .with_api_key(
+            Provider::OpenAiCompatible,
+            SecretString::new("oa-remote-key-1234"),
+        )
+        .with_transport(Arc::new(CountingRetryableTransport {
+            calls: Arc::clone(&remote_calls),
+        }));
+    let oa_req = DecisionRequest {
+        text: "check remote oa failover".to_owned(),
+        questions: questions.clone(),
+        provider: Some(Provider::OpenAiCompatible),
+        model: None,
+        timeout_ms: Some(2000),
+    };
+    let remote_out = remote_client.decide_with_failover_deadline(
+        &oa_req,
+        "primary-model",
+        "remote-vendor/backup:free",
+        dl,
+    );
+    assert!(!remote_out.response.ok && !remote_out.failover_used && remote_out.attempts == 1);
+    assert_eq!(remote_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+fn assert_allowed_free_failovers(questions: &BTreeMap<String, Question>, dl: std::time::Instant) {
+    let ok_ans = json!({"answers": {"q": {"type": "noul", "noul": 0.9}}});
+
+    // 4. OpenRouter `:free` fallback IS allowed under DECIDE_NO_PAID_FALLBACK=1.
     let free_srv = MockServer::start(2, move |req| {
         let body: Value = serde_json::from_str(&req.body).expect("json body");
         if body["model"] == "backup/decider:free" {
-            MockReply::ok_json(ok_free.clone())
+            MockReply::ok_json(ok_ans.clone())
         } else {
             MockReply::status_json(429, json!({"error": {"message": "rate limited"}}))
         }
@@ -2023,6 +2098,13 @@ fn run_failover_no_paid_child() {
             Provider::OpenRouter,
             SecretString::new("or-test-key-abcdef"),
         );
+    let or_req = DecisionRequest {
+        text: "check free or failover".to_owned(),
+        questions: questions.clone(),
+        provider: Some(Provider::OpenRouter),
+        model: None,
+        timeout_ms: Some(2000),
+    };
     let free_out = free_client.decide_with_failover_deadline(
         &or_req,
         "perplexity/pplx-decider-v1.3:free",
@@ -2032,42 +2114,52 @@ fn run_failover_no_paid_child() {
     assert!(free_out.response.ok && free_out.failover_used && free_out.attempts == 2);
     assert_eq!(free_srv.captured().len(), 2);
 
-    // 3. Gemini direct fallback IS still allowed under DECIDE_NO_PAID_FALLBACK=1.
-    let gem_srv = MockServer::start(2, move |req| {
+    // 5. Loopback OpenAI-compatible fallback IS allowed under DECIDE_NO_PAID_FALLBACK=1.
+    let local_srv = MockServer::start(2, |req| {
         let body: Value = serde_json::from_str(&req.body).expect("json body");
-        if body["model"] == "gemini-decision-2" {
-            MockReply::ok_json(ok_ans.clone())
+        if body["model"] == "local-backup" {
+            MockReply::ok_json(json!({
+                "model": "local-backup",
+                "choices": [{
+                    "message": {
+                        "content": "{\"answers\":[{\"id\":\"q\",\"yes\":true,\"prob\":0.9}]}"
+                    }
+                }]
+            }))
         } else {
-            MockReply::status_json(503, json!({"error": {"message": "busy"}}))
+            MockReply::status_json(503, json!({"error": {"message": "loading"}}))
         }
     });
-    let gem_client = Client::new(Config::default())
-        .expect("gem client")
-        .with_egress_permit(EgressPermit::Loopback)
-        .with_endpoints(gem_srv.url("/or"), gem_srv.url("/v1beta/decisions"))
-        .with_api_key(Provider::Gemini, SecretString::new("gem-test-key-abcdef"));
-    let gem_req = DecisionRequest {
-        text: "check gemini failover".to_owned(),
-        questions,
-        provider: Some(Provider::Gemini),
+    let local_cfg = Config {
+        default_text_provider: Provider::OpenAiCompatible,
+        base_url: Some(local_srv.url("/v1")),
+        ..Config::default()
+    };
+    let local_client = Client::new(local_cfg)
+        .expect("local client")
+        .with_egress_permit(EgressPermit::Loopback);
+    let local_req = DecisionRequest {
+        text: "check local failover".to_owned(),
+        questions: questions.clone(),
+        provider: Some(Provider::OpenAiCompatible),
         model: None,
         timeout_ms: Some(2000),
     };
-    let gem_out = gem_client.decide_with_failover_deadline(
-        &gem_req,
-        "gemini-decision-1",
-        "gemini-decision-2",
-        dl,
-    );
-    assert!(gem_out.response.ok && gem_out.failover_used && gem_out.attempts == 2);
-    assert_eq!(gem_srv.captured().len(), 2);
+    let local_out =
+        local_client.decide_with_failover_deadline(&local_req, "local-primary", "local-backup", dl);
+    assert!(local_out.response.ok && local_out.failover_used && local_out.attempts == 2);
+    assert_eq!(local_srv.captured().len(), 2);
 }
 
 #[test]
-fn decide_with_failover_enforces_decide_no_paid_fallback_and_allows_free_or_gemini() {
+fn decide_with_failover_enforces_decide_no_paid_fallback_strict_fail_closed() {
     const CHILD_FLAG: &str = "MYELUM_TEST_FAILOVER_NO_PAID_CHILD";
     if std::env::var_os(CHILD_FLAG).is_some() {
-        run_failover_no_paid_child();
+        let mut questions = BTreeMap::new();
+        questions.insert("q".to_owned(), Question::noul("ok?"));
+        let dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        assert_blocked_failovers(&questions, dl);
+        assert_allowed_free_failovers(&questions, dl);
         return;
     }
     let exe = std::env::current_exe().expect("current test exe");
@@ -2079,7 +2171,7 @@ fn decide_with_failover_enforces_decide_no_paid_fallback_and_allows_free_or_gemi
         .env_remove(myelum_core::MYELUM_OFFLINE_ENV)
         .args([
             "--exact",
-            "decide_with_failover_enforces_decide_no_paid_fallback_and_allows_free_or_gemini",
+            "decide_with_failover_enforces_decide_no_paid_fallback_strict_fail_closed",
             "--nocapture",
         ])
         .output()
