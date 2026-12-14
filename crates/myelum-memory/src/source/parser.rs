@@ -17,7 +17,7 @@ use crate::source::signature::{extract_signature_slice, sanitize_signature};
 use crate::source::sql_parser::extract_sql_symbols;
 
 /// Extractor grammar/query version stored alongside cached outlines.
-pub const PARSER_VERSION: i64 = 5;
+pub const PARSER_VERSION: i64 = 6;
 
 /// Hard AST nesting limit for iterative traversal so adversarial inputs cannot stack-overflow.
 const MAX_AST_DEPTH: usize = 256;

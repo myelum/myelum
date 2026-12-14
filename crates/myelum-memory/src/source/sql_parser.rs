@@ -1849,4 +1849,33 @@ END;
             Err(FileSkipReason::Secret)
         );
     }
+
+    #[test]
+    fn emits_prefix_over_calls_after_sql_operators() {
+        let op_over_cases = [
+            ("SELECT 1 WHERE 'a' LIKE 'a' ESCAPE over();", 1usize),
+            (
+                "SELECT 1 WHERE a REGEXP over() AND a RLIKE over() AND a GLOB over() AND a MATCH over() AND a DIV over() AND a MOD over();",
+                6,
+            ),
+            (
+                "SELECT ts AT TIME ZONE over(), 5 BETWEEN SYMMETRIC over() AND 10, SUBSTRING(s FROM over() FOR over());",
+                4,
+            ),
+        ];
+        for (sql, expected_count) in op_over_cases {
+            let syms = extract_sql_symbols(sql, None)
+                .unwrap_or_else(|e| panic!("valid operator-preceded over() failed ({e:?}): {sql}"));
+            let over_calls: Vec<&str> = syms
+                .iter()
+                .filter(|s| s.is_call && s.name == "over")
+                .map(|s| s.name.as_str())
+                .collect();
+            assert_eq!(
+                over_calls.len(),
+                expected_count,
+                "expected {expected_count} `over` calls in `{sql}`, got {over_calls:?}"
+            );
+        }
+    }
 }

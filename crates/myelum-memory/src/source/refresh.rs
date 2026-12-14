@@ -283,3 +283,47 @@ pub(crate) fn build_cached_rows(
     };
     (file_row, symbols)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parser_version_bump_invalidates_v5_cached_rows() {
+        assert_eq!(PARSER_VERSION, 6);
+        let read = VerifiedFileRead {
+            path_key: "sql/q.sql".to_owned(),
+            handle_identity: "dev:1".to_owned(),
+            size: 32,
+            mtime_ns: 1234,
+            bytes: b"SELECT filter(), over();".to_vec(),
+        };
+        let mut row = CachedFileRow {
+            path_key: read.path_key.clone(),
+            display_path: read.path_key.clone(),
+            handle_identity: read.handle_identity.clone(),
+            size: 32,
+            mtime_ns: 1234,
+            index_oid: Some("oid1".to_owned()),
+            blob_id: "blob1".to_owned(),
+            parser_version: 5,
+            state: "ok".to_owned(),
+            file_gen: 1,
+            indexed_at: 100,
+            payload_bytes: 0,
+        };
+        assert!(!is_cached_row_unchanged(
+            Some(&row),
+            &read,
+            "blob1",
+            Some("oid1")
+        ));
+        row.parser_version = PARSER_VERSION;
+        assert!(is_cached_row_unchanged(
+            Some(&row),
+            &read,
+            "blob1",
+            Some("oid1")
+        ));
+    }
+}

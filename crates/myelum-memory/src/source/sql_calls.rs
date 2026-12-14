@@ -7,6 +7,7 @@ use crate::contract::{detect_secret, limits};
 use crate::source::parser::ExtractedSymbol;
 use crate::source::paths::{FileSkipReason, SourceLanguage};
 use crate::source::signature::sanitize_signature;
+use crate::source::sql_expr_kw::{classify_infix_kw, is_strict_prefix_kw};
 use crate::source::sql_lexer::{DEADLINE_CHECK_STRIDE, Tok, TokKind, check_deadline, is_word_ci};
 use crate::source::sql_lexer_num::{is_sql_ident_cont, is_sql_ident_start};
 use crate::source::sql_parser::{next_ordinal, validate_symbol_fields};
@@ -236,15 +237,18 @@ fn is_postfix_clause_call(source: &str, stmt: &[Tok], i: usize) -> bool {
 }
 
 fn is_expr_intro_kw(w: &str) -> bool {
+    if classify_infix_kw(w).is_some() || is_strict_prefix_kw(w) {
+        return true;
+    }
     #[rustfmt::skip]
-    const INTRO: &[&str] = &[
-        "ALL", "AND", "AS", "BEGIN", "BETWEEN", "BY", "CALL", "CASE", "CHECK", "DEFAULT",
-        "DISTINCT", "DO", "ELSE", "ELSEIF", "ELSIF", "EXECUTE", "FILTER", "FROM", "HAVING", "IF",
-        "ILIKE", "IN", "INTO", "IS", "LIKE", "LIMIT", "LOOP", "NEXT", "NOT", "OFFSET", "ON", "OR",
-        "OVER", "PERFORM", "RAISE", "RETURN", "RETURNING", "SELECT", "SET", "SIMILAR", "THEN",
-        "TO", "UNTIL", "USING", "VALUES", "WHEN", "WHERE", "WHILE", "XOR",
+    const CLAUSE_INTRO: &[&str] = &[
+        "AS", "ASYMMETRIC", "BEGIN", "BOTH", "BY", "CALL", "CASE", "CHECK", "DEFAULT", "DISTINCT",
+        "DO", "ELSE", "ELSEIF", "ELSIF", "EXECUTE", "FIRST", "FOR", "FROM", "HAVING", "IF", "INTO",
+        "KEY", "LEADING", "LIMIT", "LOOP", "NEXT", "OF", "OFFSET", "ON", "PERFORM", "PLACING",
+        "RAISE", "RETURN", "RETURNING", "SELECT", "SEPARATOR", "SET", "SYMMETRIC", "THEN", "TO",
+        "TRAILING", "UNTIL", "USING", "VALUE", "VALUES", "WHEN", "WHERE", "WHILE", "ZONE",
     ];
-    INTRO.iter().any(|kw| w.eq_ignore_ascii_case(kw))
+    CLAUSE_INTRO.iter().any(|kw| w.eq_ignore_ascii_case(kw))
 }
 
 #[rustfmt::skip]
