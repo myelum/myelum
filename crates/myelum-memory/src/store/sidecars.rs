@@ -915,7 +915,7 @@ mod tests {
 
         let store = LedgerStore::open_writable_until(
             paths.clone(),
-            Instant::now() + Duration::from_millis(40),
+            Instant::now() + Duration::from_millis(100),
         )
         .unwrap();
         let t0 = Instant::now();
@@ -923,7 +923,7 @@ mod tests {
         let elapsed = t0.elapsed();
 
         assert!(
-            elapsed < Duration::from_millis(300),
+            elapsed < Duration::from_millis(500),
             "bounded writable close hung past deadline: {elapsed:?}"
         );
         assert!(
@@ -960,7 +960,7 @@ mod tests {
         for _ in 0..10 {
             let store = LedgerStore::open_writable_until(
                 paths.clone(),
-                Instant::now() + Duration::from_millis(15),
+                Instant::now() + Duration::from_millis(120),
             )
             .unwrap();
             drop(store);

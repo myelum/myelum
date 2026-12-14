@@ -395,3 +395,54 @@ pub(super) fn find_top_level_kw(
     }
     Ok(None)
 }
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(super) enum ItemMode {
+    Scalar,
+    OrderKey,
+    CallArg,
+}
+
+fn is_qualified_star(source: &str, item: &[Tok]) -> bool {
+    matches!(item.len(), 3 | 5 | 7)
+        && is_other(source, item[item.len() - 1], "*")
+        && item[item.len() - 2].kind == TokKind::Dot
+        && item[..item.len() - 2].iter().enumerate().all(|(idx, t)| {
+            if idx % 2 == 0 {
+                matches!(t.kind, TokKind::Word | TokKind::QuotedIdent)
+            } else {
+                t.kind == TokKind::Dot
+            }
+        })
+}
+
+pub(super) fn validate_item(
+    source: &str,
+    mut item: &[Tok],
+    nested_depth: usize,
+    mode: ItemMode,
+    deadline: Option<Instant>,
+) -> Result<(), FileSkipReason> {
+    if mode == ItemMode::OrderKey {
+        if item.len() >= 2
+            && is_word_ci(source, item[item.len() - 2], "NULLS")
+            && (is_word_ci(source, item[item.len() - 1], "FIRST")
+                || is_word_ci(source, item[item.len() - 1], "LAST"))
+        {
+            item = &item[..item.len() - 2];
+        }
+        if item
+            .last()
+            .is_some_and(|t| is_word_ci(source, *t, "ASC") || is_word_ci(source, *t, "DESC"))
+        {
+            item = &item[..item.len() - 1];
+        }
+    }
+    if item.is_empty() {
+        return Err(FileSkipReason::ParseError);
+    }
+    if mode == ItemMode::CallArg && is_qualified_star(source, item) {
+        return Ok(());
+    }
+    validate_rhs_scalar_tokens(source, item, nested_depth, deadline)
+}

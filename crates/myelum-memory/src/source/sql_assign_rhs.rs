@@ -4,7 +4,9 @@
 use std::time::Instant;
 
 use crate::source::paths::FileSkipReason;
-use crate::source::sql_assign::{find_matching_rbracket, find_top_level_kw, is_other};
+use crate::source::sql_assign::{
+    ItemMode, find_matching_rbracket, find_top_level_kw, is_other, validate_item,
+};
 use crate::source::sql_assign_kw::{
     can_precede_clause, find_last_top_level_kw, is_cast_type_continuation, is_interval_unit_kw,
     is_rhs_infix_kw, is_rhs_prefix_kw, is_rhs_soft_prefix_kw, is_subquery_head,
@@ -114,11 +116,7 @@ pub(super) fn validate_rhs_scalar_tokens(
         }
         i += 1;
     }
-    let ends_with_star = slice.last().is_some_and(|t| is_other(source, *t, "*"))
-        && (slice.len() == 1 || slice[slice.len() - 2].kind == TokKind::Dot);
-    (st.case_depth == 0
-        && !st.need_interval_unit
-        && (slice.is_empty() || st.after_value || ends_with_star))
+    (st.case_depth == 0 && !st.need_interval_unit && (slice.is_empty() || st.after_value))
         .then_some(())
         .ok_or(FileSkipReason::ParseError)
 }
@@ -134,6 +132,7 @@ fn step_rhs_lparen(
     if st.after_value && !st.prev_callable && !st.prev_interval {
         return Err(FileSkipReason::ParseError);
     }
+    let is_call = st.after_value && st.prev_callable;
     let was_interval = st.prev_interval;
     let close = find_matching_rparen(slice, i, deadline)?;
     let inner = &slice[i + 1..close];
@@ -149,9 +148,17 @@ fn step_rhs_lparen(
         _ => false,
     };
     if !handled && !inner.is_empty() && !is_subquery_head(source, inner) {
-        let allow_sep =
-            prev.is_some_and(|p| p.kind == TokKind::Word && is_word_ci(source, p, "GROUP_CONCAT"));
-        validate_call_arg_list(source, inner, nested_depth + 1, allow_sep, deadline)?;
+        let allow_sep = is_call
+            && prev
+                .is_some_and(|p| p.kind == TokKind::Word && is_word_ci(source, p, "GROUP_CONCAT"));
+        validate_call_arg_list(
+            source,
+            inner,
+            nested_depth + 1,
+            is_call,
+            allow_sep,
+            deadline,
+        )?;
     }
     st.reset_value(false);
     st.interval_unit = was_interval;
@@ -235,10 +242,15 @@ fn validate_call_arg_list(
     source: &str,
     mut inner: &[Tok],
     nested_depth: usize,
+    is_call: bool,
     allow_sep: bool,
     deadline: Option<Instant>,
 ) -> Result<(), FileSkipReason> {
-    if inner.len() > 1
+    if is_call && inner.len() == 1 && is_other(source, inner[0], "*") {
+        return Ok(());
+    }
+    if is_call
+        && inner.len() > 1
         && inner[1].kind != TokKind::Comma
         && (is_word_ci(source, inner[0], "DISTINCT") || is_word_ci(source, inner[0], "ALL"))
     {
@@ -257,43 +269,22 @@ fn validate_call_arg_list(
     if let Some(sep) = sep_expr {
         validate_rhs_scalar_tokens(source, sep, nested_depth, deadline)?;
     }
-    if let Some(ord_idx) = find_top_level_kw(source, before_sep, "ORDER", Some("BY"), deadline)? {
+    if is_call
+        && let Some(ord_idx) = find_top_level_kw(source, before_sep, "ORDER", Some("BY"), deadline)?
+    {
         let (args, ord_tail) = (&before_sep[..ord_idx], &before_sep[ord_idx + 2..]);
         if args.is_empty() || ord_tail.is_empty() {
             return Err(FileSkipReason::ParseError);
         }
-        validate_comma_list(source, args, nested_depth, false, deadline)?;
-        return validate_comma_list(source, ord_tail, nested_depth, true, deadline);
+        validate_comma_items(source, args, nested_depth, ItemMode::CallArg, deadline)?;
+        return validate_comma_items(source, ord_tail, nested_depth, ItemMode::OrderKey, deadline);
     }
-    validate_comma_list(source, before_sep, nested_depth, false, deadline)
-}
-
-fn validate_item(
-    source: &str,
-    mut item: &[Tok],
-    nested_depth: usize,
-    strip_order_dir: bool,
-    deadline: Option<Instant>,
-) -> Result<(), FileSkipReason> {
-    if strip_order_dir {
-        if item.len() >= 2
-            && is_word_ci(source, item[item.len() - 2], "NULLS")
-            && (is_word_ci(source, item[item.len() - 1], "FIRST")
-                || is_word_ci(source, item[item.len() - 1], "LAST"))
-        {
-            item = &item[..item.len() - 2];
-        }
-        if item
-            .last()
-            .is_some_and(|t| is_word_ci(source, *t, "ASC") || is_word_ci(source, *t, "DESC"))
-        {
-            item = &item[..item.len() - 1];
-        }
-    }
-    if item.is_empty() {
-        return Err(FileSkipReason::ParseError);
-    }
-    validate_rhs_scalar_tokens(source, item, nested_depth, deadline)
+    let mode = if is_call {
+        ItemMode::CallArg
+    } else {
+        ItemMode::Scalar
+    };
+    validate_comma_items(source, before_sep, nested_depth, mode, deadline)
 }
 
 fn step_rhs_word(w: &str, has_next: bool, st: &mut RhsState) -> Result<(), FileSkipReason> {
@@ -391,7 +382,7 @@ pub(super) fn validate_comma_scalar_items(
     nested_depth: usize,
     deadline: Option<Instant>,
 ) -> Result<(), FileSkipReason> {
-    validate_comma_list(source, inner, nested_depth, false, deadline)
+    validate_comma_items(source, inner, nested_depth, ItemMode::Scalar, deadline)
 }
 
 pub(super) fn validate_comma_list(
@@ -399,6 +390,21 @@ pub(super) fn validate_comma_list(
     inner: &[Tok],
     nested_depth: usize,
     strip_order_dir: bool,
+    deadline: Option<Instant>,
+) -> Result<(), FileSkipReason> {
+    let mode = if strip_order_dir {
+        ItemMode::OrderKey
+    } else {
+        ItemMode::Scalar
+    };
+    validate_comma_items(source, inner, nested_depth, mode, deadline)
+}
+
+fn validate_comma_items(
+    source: &str,
+    inner: &[Tok],
+    nested_depth: usize,
+    mode: ItemMode,
     deadline: Option<Instant>,
 ) -> Result<(), FileSkipReason> {
     if inner.is_empty() {
@@ -417,23 +423,11 @@ pub(super) fn validate_comma_list(
                 bdepth = bdepth.checked_sub(1).ok_or(FileSkipReason::ParseError)?;
             }
             TokKind::Comma if depth == 0 && bdepth == 0 => {
-                validate_item(
-                    source,
-                    &inner[start..idx],
-                    nested_depth,
-                    strip_order_dir,
-                    deadline,
-                )?;
+                validate_item(source, &inner[start..idx], nested_depth, mode, deadline)?;
                 start = idx + 1;
             }
             _ => {}
         }
     }
-    validate_item(
-        source,
-        &inner[start..],
-        nested_depth,
-        strip_order_dir,
-        deadline,
-    )
+    validate_item(source, &inner[start..], nested_depth, mode, deadline)
 }
