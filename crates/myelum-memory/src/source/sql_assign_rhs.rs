@@ -97,7 +97,7 @@ pub(super) fn validate_rhs_scalar_tokens(
                 st.reset_open();
                 st.prev_interval = keep;
             }
-            TokKind::Other => step_rhs_other(source, tok, &mut st),
+            TokKind::Other => step_rhs_other(source, tok, &mut st)?,
             TokKind::Number | TokKind::StringLit | TokKind::QuotedIdent => {
                 step_rhs_literal(source, slice, i, &mut st)?;
             }
@@ -166,7 +166,10 @@ fn step_rhs_lparen(
     Ok(close + 1)
 }
 
-fn step_rhs_other(source: &str, tok: Tok, st: &mut RhsState) {
+fn step_rhs_other(source: &str, tok: Tok, st: &mut RhsState) -> Result<(), FileSkipReason> {
+    if is_other(source, tok, "*") && !st.after_value {
+        return Err(FileSkipReason::ParseError);
+    }
     let keep_interval =
         st.prev_interval && (is_other(source, tok, "+") || is_other(source, tok, "-"));
     let is_colon = is_other(source, tok, ":");
@@ -175,6 +178,7 @@ fn step_rhs_other(source: &str, tok: Tok, st: &mut RhsState) {
     st.prev_colon = is_colon && !entering_cast;
     st.in_cast_type = entering_cast;
     st.prev_interval = keep_interval;
+    Ok(())
 }
 
 fn step_rhs_literal(
