@@ -1870,3 +1870,92 @@ fn paid_fallback_can_be_disabled_via_config_or_env_and_never_fires_on_gemini() {
         "Provider::Gemini must never fail over to OpenRouter liquid/d1.3-ultra"
     );
 }
+
+fn run_programmatic_no_paid_child(mode: &str) {
+    if mode == "injectable" {
+        let default_client = Client::new(Config::default()).expect("default client");
+        assert!(default_client.config().allow_paid_fallback);
+        assert!(default_client.effective_allow_paid_fallback_with(|_| None));
+        assert!(default_client.effective_allow_paid_fallback_with(|k| {
+            (k == engram_reflex::DECIDE_NO_PAID_FALLBACK_ENV).then(|| "0".to_owned())
+        }));
+        assert!(!default_client.effective_allow_paid_fallback_with(|k| {
+            (k == engram_reflex::DECIDE_NO_PAID_FALLBACK_ENV).then(|| "1".to_owned())
+        }));
+        assert!(!default_client.effective_allow_paid_fallback_with(|k| {
+            (k == engram_reflex::DECIDE_NO_PAID_FALLBACK_ENV).then(|| "true".to_owned())
+        }));
+        return;
+    }
+    let server = MockServer::start(1, |_req| {
+        MockReply::status_json(429, json!({"error": {"message": "rate limited"}}))
+    });
+    let client = Client::new(Config::default())
+        .expect("client")
+        .with_egress_permit(EgressPermit::Loopback)
+        .with_endpoints(server.url("/api/alpha/decisions"), server.url("/gem"))
+        .with_api_key(
+            Provider::OpenRouter,
+            SecretString::new("or-test-key-abcdef"),
+        );
+    assert!(
+        !client.config().allow_paid_fallback,
+        "Client::new(Config::default()) must enforce DECIDE_NO_PAID_FALLBACK"
+    );
+    assert!(!client.effective_allow_paid_fallback());
+    let boot = json!({"v":1,"ok":true,"data":{"hot":[{"id":"DEC-1","kind":"decision","text":"WAL","heat":500}]}});
+    let res =
+        rerank_engram(&client, &boot, "WAL", 5, 1.0, &WorkflowOptions::default()).expect("rerank");
+    let RerankResult::Filtered { ok, stats, .. } = res else {
+        panic!("expected filtered result");
+    };
+    assert!(ok);
+    assert!(stats.fallback_used);
+    assert_eq!(
+        server.captured().len(),
+        1,
+        "programmatic Config::default() client with DECIDE_NO_PAID_FALLBACK must never dial paid fallback"
+    );
+}
+
+#[test]
+fn programmatic_default_client_honors_decide_no_paid_fallback_env() {
+    const CHILD_FLAG: &str = "MYELUM_TEST_PROGRAMMATIC_NO_PAID_CHILD";
+    if let Ok(mode) = std::env::var(CHILD_FLAG) {
+        run_programmatic_no_paid_child(&mode);
+        return;
+    }
+    let exe = std::env::current_exe().expect("current test exe");
+    let spawn = |mode: &str, val: Option<&std::ffi::OsStr>| {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.env(CHILD_FLAG, mode)
+            .env_remove(DECIDE_OFFLINE_ENV)
+            .env_remove(ENGRAM_RERANK_OFFLINE_ENV)
+            .env_remove(myelum_core::MYELUM_OFFLINE_ENV);
+        match val {
+            Some(v) => cmd.env(engram_reflex::DECIDE_NO_PAID_FALLBACK_ENV, v),
+            None => cmd.env_remove(engram_reflex::DECIDE_NO_PAID_FALLBACK_ENV),
+        };
+        let out = cmd
+            .args([
+                "--exact",
+                "programmatic_default_client_honors_decide_no_paid_fallback_env",
+                "--nocapture",
+            ])
+            .output()
+            .expect("spawn child test");
+        assert!(
+            out.status.success(),
+            "child ({mode}) failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    spawn("injectable", None);
+    spawn("block", Some(std::ffi::OsStr::new("1")));
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        spawn("block", Some(std::ffi::OsStr::from_bytes(b"\xff")));
+    }
+}

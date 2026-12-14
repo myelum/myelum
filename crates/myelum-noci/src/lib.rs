@@ -20,7 +20,9 @@ pub mod tables;
 pub mod v05;
 pub mod weights;
 
-pub use batch::{default_thread_count, score_batch, score_batch_raw, triage_batch};
+pub use batch::{
+    DEFAULT_BATCH_THREADS, default_thread_count, score_batch, score_batch_raw, triage_batch,
+};
 
 pub use compat::{
     Full184Extraction, VALENCE_FULL_DIM, extract_full184_diff,

@@ -171,8 +171,8 @@ pub fn rerank_engram(
 
     let budget_ms = opts.timeout_ms.unwrap_or(client.config().timeout_ms);
     let deadline = started + Duration::from_millis(budget_ms);
-    let (eff_provider, _) = client.resolve_route(&req);
-    let fb_model = if eff_provider == Provider::OpenRouter && client.config().allow_paid_fallback {
+    let (prov, _) = client.resolve_route(&req);
+    let fb_model = if prov == Provider::OpenRouter && client.effective_allow_paid_fallback() {
         DEFAULT_RERANK_FALLBACK_MODEL
     } else {
         ""

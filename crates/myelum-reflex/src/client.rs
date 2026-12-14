@@ -10,7 +10,9 @@ use crate::client_http::{
     error_attempt, is_retryable_status, offline_attempt, resolve_optional_api_key_for_url,
     resolve_validated_target_url, send_decision_call,
 };
-use crate::config::{Config, EgressPermit, OPENAI_COMPAT_DEFAULT_BASE_URL, Provider};
+use crate::config::{
+    Config, EgressPermit, OPENAI_COMPAT_DEFAULT_BASE_URL, Provider, is_no_paid_fallback_os_env,
+};
 use crate::egress::check_cwd_and_pwd_sentinel_with;
 use crate::openai_compat::derive_openai_compat_chat_url;
 use crate::param_profiles::derive_chat_completions_url;
@@ -57,8 +59,11 @@ pub struct Client {
 
 impl Client {
     /// Create a validated client from configuration (redirects and env proxies disabled).
-    pub fn new(config: Config) -> Result<Self, String> {
+    pub fn new(mut config: Config) -> Result<Self, String> {
         config.validate()?;
+        if is_no_paid_fallback_os_env(|name| std::env::var_os(name)) {
+            config.allow_paid_fallback = false;
+        }
         let openrouter_url = config
             .base_url
             .as_deref()
@@ -210,6 +215,28 @@ impl Client {
 
     pub fn is_offline(&self) -> bool {
         self.effective_offline_reason().is_some()
+    }
+
+    /// Return whether OpenRouter paid failover is permitted after applying `DECIDE_NO_PAID_FALLBACK`.
+    pub fn effective_allow_paid_fallback(&self) -> bool {
+        self.effective_allow_paid_fallback_with_os(|name| std::env::var_os(name))
+    }
+
+    /// Injectable variant of `effective_allow_paid_fallback` for deterministic library testing.
+    pub fn effective_allow_paid_fallback_with<F>(&self, env_lookup: F) -> bool
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        self.effective_allow_paid_fallback_with_os(|name| {
+            env_lookup(name).map(std::ffi::OsString::from)
+        })
+    }
+
+    fn effective_allow_paid_fallback_with_os<F>(&self, env_lookup: F) -> bool
+    where
+        F: Fn(&str) -> Option<std::ffi::OsString>,
+    {
+        self.config.allow_paid_fallback && !is_no_paid_fallback_os_env(env_lookup)
     }
 
     pub fn offline_reason(&self) -> Option<&str> {

@@ -81,6 +81,9 @@ pub fn extract_symbols_with_deadline(
         &mut ordinals,
         &mut raw,
     )?;
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        return Err(FileSkipReason::Raced);
+    }
 
     Ok(raw)
 }

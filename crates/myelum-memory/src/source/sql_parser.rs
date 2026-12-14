@@ -10,8 +10,11 @@ use crate::source::parser::{ExtractedSymbol, clean_callee};
 use crate::source::paths::{FileSkipReason, SourceLanguage};
 use crate::source::signature::sanitize_signature;
 use crate::source::sql_lexer::{
-    Tok, TokKind, find_statement_end, is_sql_non_call_keyword, is_word_ci, lex_sql,
+    DEADLINE_CHECK_STRIDE, Tok, TokKind, check_deadline, is_sql_non_call_keyword, is_word_ci,
+    lex_sql,
 };
+use crate::source::sql_stmt::{find_statement_end, validate_non_create_statement};
+use crate::source::sql_validate::{CreateParseOutcome, parse_and_validate_create};
 
 const MAX_CALL_SIG_BYTES: usize = 128;
 
@@ -35,27 +38,27 @@ fn parse_sql_tokens(
     let mut idx = 0usize;
 
     while idx < tokens.len() {
-        if deadline.is_some_and(|d| Instant::now() >= d) {
-            return Err(FileSkipReason::Raced);
-        }
+        check_deadline(deadline)?;
         if tokens[idx].kind == TokKind::Semi {
             idx += 1;
             continue;
         }
-        let stmt_end = find_statement_end(source, tokens, idx);
+        let stmt_end = find_statement_end(source, tokens, idx, deadline)?;
         let stmt = &tokens[idx..stmt_end];
-        extract_statement(source, stmt, &mut ordinals, &mut out)?;
+        extract_statement(source, stmt, deadline, &mut ordinals, &mut out)?;
         idx = stmt_end;
         if idx < tokens.len() && tokens[idx].kind == TokKind::Semi {
             idx += 1;
         }
     }
+    check_deadline(deadline)?;
     Ok(out)
 }
 
 fn extract_statement(
     source: &str,
     stmt: &[Tok],
+    deadline: Option<Instant>,
     ordinals: &mut BTreeMap<(String, String, u32), u32>,
     out: &mut Vec<ExtractedSymbol>,
 ) -> Result<(), FileSkipReason> {
@@ -63,41 +66,52 @@ fn extract_statement(
         return Ok(());
     };
     let mut enclosing: Option<String> = None;
-    let mut skip_call_at: Option<usize> = None;
+    let mut skip_calls: [Option<usize>; 2] = [None, None];
 
-    if first.kind == TokKind::Word
-        && source[first.start..first.end].eq_ignore_ascii_case("CREATE")
-        && let Some((kind_label, name, name_end_idx)) = parse_create_header(source, stmt)?
-    {
-        let last = stmt.last().unwrap_or(first);
-        let header_end = find_create_header_end(source, stmt, kind_label, name_end_idx);
-        let rendered = render_create_header(source, &stmt[..header_end])?;
-        let sig = sanitize_signature(&rendered, SourceLanguage::Sql, true)?.text;
-        validate_symbol_fields(&name, &sig, None)?;
+    if is_word_ci(source, *first, "CREATE") {
+        match parse_and_validate_create(source, stmt, deadline)? {
+            CreateParseOutcome::Declared {
+                kind_label,
+                name,
+                name_end_idx,
+                ddl_target_end_idx,
+            } => {
+                let last = stmt.last().unwrap_or(first);
+                let header_end =
+                    find_create_header_end(source, stmt, kind_label, name_end_idx, deadline)?;
+                let rendered = render_create_header(source, &stmt[..header_end], deadline)?;
+                let sig = sanitize_signature(&rendered, SourceLanguage::Sql, true)?.text;
+                validate_symbol_fields(&name, &sig, None)?;
 
-        let ord = next_ordinal(ordinals, kind_label, &name, first.line);
-        out.push(ExtractedSymbol {
-            kind: kind_label.to_owned(),
-            is_call: false,
-            name: name.clone(),
-            enclosing_symbol: None,
-            signature: sig,
-            first_line: first.line,
-            last_line: last.line,
-            ordinal: ord,
-        });
-        enclosing = Some(name);
-        skip_call_at = Some(name_end_idx);
+                let ord = next_ordinal(ordinals, kind_label, &name, first.line);
+                out.push(ExtractedSymbol {
+                    kind: kind_label.to_owned(),
+                    is_call: false,
+                    name: name.clone(),
+                    enclosing_symbol: None,
+                    signature: sig,
+                    first_line: first.line,
+                    last_line: last.line,
+                    ordinal: ord,
+                });
+                enclosing = Some(name);
+                skip_calls = [Some(name_end_idx), ddl_target_end_idx];
+            }
+            CreateParseOutcome::Anonymous { ddl_target_end_idx } => {
+                skip_calls = [None, ddl_target_end_idx];
+            }
+        }
+    } else {
+        validate_non_create_statement(source, stmt, deadline)?;
     }
 
-    extract_sql_calls(
+    let call_ctx = CallCtx {
         source,
-        stmt,
-        enclosing.as_deref(),
-        skip_call_at,
-        ordinals,
-        out,
-    )
+        enclosing: enclosing.as_deref(),
+        skip_calls,
+        deadline,
+    };
+    extract_sql_calls(&call_ctx, stmt, ordinals, out)
 }
 
 fn find_create_header_end(
@@ -105,19 +119,25 @@ fn find_create_header_end(
     stmt: &[Tok],
     kind_label: &str,
     name_end_idx: usize,
-) -> usize {
+    deadline: Option<Instant>,
+) -> Result<usize, FileSkipReason> {
     let after_name = (name_end_idx + 1).min(stmt.len());
     if matches!(kind_label, "table" | "type") {
-        return after_name;
+        return Ok(after_name);
     }
     let mut depth = 0usize;
     let mut seen_on = false;
     let mut i = after_name;
+    let mut steps = 0usize;
     while i < stmt.len() {
+        steps += 1;
+        if steps.is_multiple_of(DEADLINE_CHECK_STRIDE) {
+            check_deadline(deadline)?;
+        }
         match stmt[i].kind {
             TokKind::LParen => {
                 if kind_label == "index" && depth == 0 {
-                    return i;
+                    return Ok(i);
                 }
                 depth += 1;
             }
@@ -134,17 +154,17 @@ fn find_create_header_end(
                     && i > after_name
                     && is_word_ci(source, stmt[i - 1], "EACH")
                 {
-                    return i + 1;
+                    return Ok(i + 1);
                 }
                 if is_header_stop_word(kind_label, w, seen_on) {
-                    return i;
+                    return Ok(i);
                 }
             }
             _ => {}
         }
         i += 1;
     }
-    stmt.len()
+    Ok(stmt.len())
 }
 
 fn is_header_stop_word(kind_label: &str, w: &str, seen_on: bool) -> bool {
@@ -171,11 +191,20 @@ fn is_header_stop_word(kind_label: &str, w: &str, seen_on: bool) -> bool {
     }
 }
 
-fn render_create_header(source: &str, header: &[Tok]) -> Result<String, FileSkipReason> {
+fn render_create_header(
+    source: &str,
+    header: &[Tok],
+    deadline: Option<Instant>,
+) -> Result<String, FileSkipReason> {
     let mut out = String::with_capacity(128);
     let mut prev_kind: Option<TokKind> = None;
     let mut i = 0usize;
+    let mut steps = 0usize;
     while i < header.len() {
+        steps += 1;
+        if steps.is_multiple_of(DEADLINE_CHECK_STRIDE) {
+            check_deadline(deadline)?;
+        }
         let tok = header[i];
         let text = source
             .get(tok.start..tok.end)
@@ -183,7 +212,7 @@ fn render_create_header(source: &str, header: &[Tok]) -> Result<String, FileSkip
         if (tok.kind == TokKind::Word && text.eq_ignore_ascii_case("DEFAULT"))
             || (tok.kind == TokKind::Other && text == "=")
         {
-            i = skip_header_default(header, i + 1);
+            i = skip_header_default(header, i + 1, deadline)?;
             continue;
         }
         let needs_space = prev_kind.is_some_and(|pk| {
@@ -209,9 +238,18 @@ fn render_create_header(source: &str, header: &[Tok]) -> Result<String, FileSkip
     Ok(out)
 }
 
-fn skip_header_default(header: &[Tok], mut i: usize) -> usize {
+fn skip_header_default(
+    header: &[Tok],
+    mut i: usize,
+    deadline: Option<Instant>,
+) -> Result<usize, FileSkipReason> {
     let mut depth = 0usize;
+    let mut steps = 0usize;
     while i < header.len() {
+        steps += 1;
+        if steps.is_multiple_of(DEADLINE_CHECK_STRIDE) {
+            check_deadline(deadline)?;
+        }
         match header[i].kind {
             TokKind::LParen => depth += 1,
             TokKind::RParen => {
@@ -225,123 +263,31 @@ fn skip_header_default(header: &[Tok], mut i: usize) -> usize {
         }
         i += 1;
     }
-    i
+    Ok(i)
 }
 
-fn parse_create_header(
-    source: &str,
-    stmt: &[Tok],
-) -> Result<Option<(&'static str, String, usize)>, FileSkipReason> {
-    let mut i = 1usize;
-    let mut kind_label: Option<&'static str> = None;
-    while i < stmt.len() {
-        if stmt[i].kind != TokKind::Word {
-            break;
-        }
-        let w = &source[stmt[i].start..stmt[i].end];
-        if let Some(lbl) = match_create_object_kind(w) {
-            kind_label = Some(lbl);
-            i += 1;
-            break;
-        }
-        if is_create_modifier(w) {
-            i += 1;
-            continue;
-        }
-        break;
-    }
-    let Some(label) = kind_label else {
-        return Ok(None);
-    };
-
-    if i < stmt.len()
-        && stmt[i].kind == TokKind::Word
-        && source[stmt[i].start..stmt[i].end].eq_ignore_ascii_case("CONCURRENTLY")
-    {
-        i += 1;
-    }
-    if i + 2 < stmt.len()
-        && is_word_ci(source, stmt[i], "IF")
-        && is_word_ci(source, stmt[i + 1], "NOT")
-        && is_word_ci(source, stmt[i + 2], "EXISTS")
-    {
-        i += 3;
-    }
-
-    let Some((name, end_idx)) = read_object_name(source, stmt, i) else {
-        return Err(FileSkipReason::ParseError);
-    };
-    Ok(Some((label, name, end_idx)))
-}
-
-fn match_create_object_kind(word: &str) -> Option<&'static str> {
-    if word.eq_ignore_ascii_case("TABLE") {
-        Some("table")
-    } else if word.eq_ignore_ascii_case("VIEW") {
-        Some("view")
-    } else if word.eq_ignore_ascii_case("FUNCTION") {
-        Some("fn")
-    } else if word.eq_ignore_ascii_case("INDEX") {
-        Some("index")
-    } else if word.eq_ignore_ascii_case("TRIGGER") {
-        Some("trigger")
-    } else if word.eq_ignore_ascii_case("TYPE") {
-        Some("type")
-    } else {
-        None
-    }
-}
-
-fn is_create_modifier(word: &str) -> bool {
-    const MODS: &[&str] = &[
-        "OR",
-        "REPLACE",
-        "TEMP",
-        "TEMPORARY",
-        "UNLOGGED",
-        "UNIQUE",
-        "VIRTUAL",
-        "MATERIALIZED",
-        "CONSTRAINT",
-        "GLOBAL",
-        "LOCAL",
-    ];
-    MODS.iter().any(|m| word.eq_ignore_ascii_case(m))
-}
-
-fn read_object_name(source: &str, stmt: &[Tok], start: usize) -> Option<(String, usize)> {
-    let tok = *stmt.get(start)?;
-    if !matches!(tok.kind, TokKind::Word | TokKind::QuotedIdent) {
-        return None;
-    }
-    let mut end_idx = start;
-    while end_idx + 2 < stmt.len()
-        && stmt[end_idx + 1].kind == TokKind::Dot
-        && matches!(stmt[end_idx + 2].kind, TokKind::Word | TokKind::QuotedIdent)
-    {
-        end_idx += 2;
-    }
-    let raw = source[stmt[start].start..stmt[end_idx].end].trim();
-    if raw.is_empty() {
-        None
-    } else {
-        Some((raw.to_owned(), end_idx))
-    }
+struct CallCtx<'a> {
+    source: &'a str,
+    enclosing: Option<&'a str>,
+    skip_calls: [Option<usize>; 2],
+    deadline: Option<Instant>,
 }
 
 fn extract_sql_calls(
-    source: &str,
+    ctx: &CallCtx<'_>,
     stmt: &[Tok],
-    enclosing: Option<&str>,
-    skip_call_at: Option<usize>,
     ordinals: &mut BTreeMap<(String, String, u32), u32>,
     out: &mut Vec<ExtractedSymbol>,
 ) -> Result<(), FileSkipReason> {
+    let source = ctx.source;
     for i in 0..stmt.len().saturating_sub(1) {
+        if i > 0 && i.is_multiple_of(DEADLINE_CHECK_STRIDE) {
+            check_deadline(ctx.deadline)?;
+        }
         if stmt[i + 1].kind != TokKind::LParen {
             continue;
         }
-        if skip_call_at == Some(i) || stmt[i].kind != TokKind::Word {
+        if ctx.skip_calls.contains(&Some(i)) || stmt[i].kind != TokKind::Word {
             continue;
         }
         if is_non_call_prefix(source, stmt, i) {
@@ -370,19 +316,20 @@ fn extract_sql_calls(
             .get(call_start..call_end)
             .ok_or(FileSkipReason::ParseError)?;
         let sig = sanitize_signature(raw_call, SourceLanguage::Sql, true)?.text;
-        validate_symbol_fields(callee, &sig, enclosing)?;
+        validate_symbol_fields(callee, &sig, ctx.enclosing)?;
         let ord = next_ordinal(ordinals, "call", callee, stmt[i].line);
         out.push(ExtractedSymbol {
             kind: "call".to_owned(),
             is_call: true,
             name: callee.to_owned(),
-            enclosing_symbol: enclosing.map(str::to_owned),
+            enclosing_symbol: ctx.enclosing.map(str::to_owned),
             signature: sig,
             first_line: stmt[i].line,
             last_line: stmt[i].line,
             ordinal: ord,
         });
     }
+    check_deadline(ctx.deadline)?;
     Ok(())
 }
 
@@ -395,7 +342,7 @@ fn is_non_call_prefix(source: &str, stmt: &[Tok], i: usize) -> bool {
         return false;
     };
     #[rustfmt::skip]
-    const PREFIXES: &[&str] = &["ON", "INTO", "TABLE", "VIEW", "REFERENCES", "FUNCTION", "PROCEDURE", "USING"];
+    const PREFIXES: &[&str] = &["INTO", "TABLE", "VIEW", "REFERENCES", "FUNCTION", "PROCEDURE", "USING"];
     stmt[prev_idx].kind == TokKind::Word
         && PREFIXES
             .iter()
@@ -772,5 +719,309 @@ COMMIT;
         let sql = format!("SELECT {schema}.compute_metric(1);");
         let syms = extract_sql_symbols(&sql, None).expect("multibyte schema");
         assert!(syms.iter().any(|s| s.is_call && s.name == "compute_metric"));
+    }
+
+    #[test]
+    fn rejects_malformed_create_and_unvalidatable_sql_statements() {
+        let malformed = [
+            "CREATE TABLE broken;",
+            "CREATE TABLE broken ();",
+            "CREATE TABLE broken (,);",
+            "CREATE TABLE broken (id INT,);",
+            "CREATE TABLE broken (123);",
+            "CREATE TABLE broken foo;",
+            "CREATE TABLE broken AS;",
+            "CREATE TABLE broken AS SELECT;",
+            "CREATE TABLE broken (id INT) GARBAGE;",
+            "CREATE OR TABLE broken (id INT);",
+            "CREATE VIEW broken;",
+            "CREATE VIEW broken AS;",
+            "CREATE VIEW broken AS SELECT;",
+            "CREATE VIEW broken foo bar;",
+            "CREATE VIEW broken ??? AS SELECT 1;",
+            "CREATE INDEX idx_broken;",
+            "CREATE INDEX idx_broken ON;",
+            "CREATE INDEX idx_broken ON users;",
+            "CREATE INDEX idx_broken ON users ();",
+            "CREATE INDEX idx_broken ON users (id,);",
+            "CREATE INDEX idx_broken ON users (id) WHERE;",
+            "CREATE INDEX ON;",
+            "CREATE INDEX ON users;",
+            "CREATE TRIGGER trg_broken;",
+            "CREATE TRIGGER trg_broken AFTER INSERT;",
+            "CREATE TRIGGER trg_broken ON users;",
+            "CREATE TRIGGER trg_broken AFTER INSERT ON users;",
+            "CREATE TRIGGER trg_broken AFTER INSERT ON users FOR EACH ROW;",
+            "CREATE TRIGGER trg_broken AFTER INSERT ON users BEGIN SELECT now();",
+            "CREATE TRIGGER trg_broken AFTER INSERT ON users EXECUTE FUNCTION broken;",
+            "CREATE FUNCTION fn_broken;",
+            "CREATE FUNCTION fn_broken();",
+            "CREATE FUNCTION fn_broken() RETURNS INT;",
+            "CREATE FUNCTION fn_broken() RETURNS INT AS;",
+            "CREATE FUNCTION fn_broken(a INT,) RETURNS INT RETURN a;",
+            "CREATE TYPE ty_broken;",
+            "CREATE TYPE ty_broken AS;",
+            "CREATE TYPE ty_broken AS ENUM;",
+            "CREATE TYPE ty_broken AS ENUM ();",
+            "CREATE;",
+            "CREATE WIDGET bogus;",
+            "NOT VALID SQL AT ALL;",
+            "SELECT;",
+            "SELECT FROM users;",
+            "INSERT INTO users;",
+            "UPDATE users;",
+            "DELETE;",
+            "BEGIN TRY SELECT 1;",
+        ];
+        for sql in malformed {
+            assert_eq!(
+                extract_sql_symbols(sql, None),
+                Err(FileSkipReason::ParseError),
+                "malformed SQL must fail closed: {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_valid_extended_create_ddl_forms() {
+        let valid = r#"
+CREATE TABLE ctas_tbl AS SELECT 1 AS x;
+CREATE TABLE opt_tbl (id INT) WITHOUT ROWID;
+CREATE VIEW v_cols (x) AS SELECT 1;
+CREATE INDEX ON ctas_tbl (lower(x));
+CREATE TRIGGER trg_exec AFTER INSERT ON ctas_tbl FOR EACH ROW EXECUTE FUNCTION audit_fn();
+CREATE TYPE comp_ty AS (a INT, b TEXT);
+"#;
+        let syms = extract_sql_symbols(valid, None).expect("valid DDL");
+        let decls: Vec<(&str, &str)> = syms
+            .iter()
+            .filter(|s| !s.is_call)
+            .map(|s| (s.kind.as_str(), s.name.as_str()))
+            .collect();
+        assert_eq!(
+            decls,
+            vec![
+                ("table", "ctas_tbl"),
+                ("table", "opt_tbl"),
+                ("view", "v_cols"),
+                ("trigger", "trg_exec"),
+                ("type", "comp_ty"),
+            ]
+        );
+        assert!(syms.iter().any(|s| s.is_call && s.name == "lower"));
+        assert!(!syms.iter().any(|s| s.is_call && s.name == "ctas_tbl"));
+    }
+
+    #[test]
+    fn extracts_join_on_predicate_calls_while_excluding_ddl_on_target_tables() {
+        let sql = r#"
+SELECT o.id
+FROM orders o
+JOIN accounts a ON is_allowed(a.id)
+LEFT JOIN tenants t ON auth.check_tenant(t.id);
+
+CREATE VIEW v_allowed AS
+SELECT o.id FROM orders o JOIN accounts a ON is_allowed(a.id);
+
+CREATE UNIQUE INDEX idx_users_email ON public.users (lower(email))
+WHERE EXISTS (SELECT 1 FROM accounts a JOIN roles r ON role_ok(a.id));
+
+CREATE INDEX idx_only_users ON ONLY public.users (upper(email));
+
+CREATE TRIGGER trg_audit AFTER INSERT ON public.users BEGIN
+    SELECT * FROM orders o JOIN accounts a ON trg_allowed(a.id);
+END;
+"#;
+        let syms = extract_sql_symbols(sql, None).expect("extract join ON calls");
+        let calls: Vec<(&str, Option<&str>, &str)> = syms
+            .iter()
+            .filter(|s| s.is_call)
+            .map(|s| {
+                (
+                    s.name.as_str(),
+                    s.enclosing_symbol.as_deref(),
+                    s.signature.as_str(),
+                )
+            })
+            .collect();
+        assert!(
+            calls.contains(&("is_allowed", None, "is_allowed")),
+            "bare JOIN ON call missing: {calls:?}"
+        );
+        assert!(
+            calls.contains(&("check_tenant", None, "auth.check_tenant")),
+            "qualified JOIN ON call missing: {calls:?}"
+        );
+        assert!(
+            calls.contains(&("is_allowed", Some("v_allowed"), "is_allowed")),
+            "view JOIN ON call missing: {calls:?}"
+        );
+        assert!(
+            calls.contains(&("lower", Some("idx_users_email"), "lower")),
+            "index expr call missing: {calls:?}"
+        );
+        assert!(
+            calls.contains(&("role_ok", Some("idx_users_email"), "role_ok")),
+            "index WHERE JOIN ON call missing: {calls:?}"
+        );
+        assert!(
+            calls.contains(&("upper", Some("idx_only_users"), "upper")),
+            "ON ONLY index call missing: {calls:?}"
+        );
+        assert!(
+            calls.contains(&("trg_allowed", Some("trg_audit"), "trg_allowed")),
+            "trigger JOIN ON call missing: {calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|(name, _, _)| *name == "users"),
+            "DDL ON target table must not be emitted as a call: {calls:?}"
+        );
+    }
+
+    #[test]
+    fn cancels_mid_scan_on_long_comments_literals_statements_and_blocks_publish() {
+        use std::time::Duration;
+
+        use crate::contract::SkippedCounts;
+        use crate::source::discovery::{PublishFileInput, RefreshOutcome};
+        use crate::source::paths::VerifiedFileRead;
+        use crate::source::refresh::publish_verified_read_with_deadline;
+        use crate::source::sql_lexer::{
+            skip_block_comment, skip_dollar_quoted, skip_escape_quoted, skip_line_comment,
+            skip_quoted,
+        };
+        use crate::store::cache::WorktreeCache;
+        use tempfile::TempDir;
+
+        let expired = Some(
+            Instant::now()
+                .checked_sub(Duration::from_millis(1))
+                .expect("past instant"),
+        );
+
+        // Unclosed >512-byte comments/literals prove cancellation occurs INSIDE the inner loop
+        // (returning `Raced`, rather than scanning to EOF and returning `ParseError`).
+        let long_body = "x".repeat(1024);
+        let mut line = 1u32;
+        assert_eq!(
+            skip_line_comment(format!("--{long_body}").as_bytes(), 2, expired),
+            Err(FileSkipReason::Raced)
+        );
+        assert_eq!(
+            skip_block_comment(format!("/*{long_body}").as_bytes(), 2, &mut line, expired),
+            Err(FileSkipReason::Raced)
+        );
+        assert_eq!(
+            skip_quoted(
+                format!("'{long_body}").as_bytes(),
+                1,
+                b'\'',
+                &mut line,
+                expired
+            ),
+            Err(FileSkipReason::Raced)
+        );
+        assert_eq!(
+            skip_quoted(
+                format!("\"{long_body}").as_bytes(),
+                1,
+                b'"',
+                &mut line,
+                expired
+            ),
+            Err(FileSkipReason::Raced)
+        );
+        assert_eq!(
+            skip_escape_quoted(format!("E'{long_body}").as_bytes(), 2, &mut line, expired),
+            Err(FileSkipReason::Raced)
+        );
+        assert_eq!(
+            skip_dollar_quoted(
+                format!("$${long_body}").as_bytes(),
+                2,
+                b"$$",
+                &mut line,
+                expired
+            ),
+            Err(FileSkipReason::Raced)
+        );
+
+        // Long single statement (>512 tokens): `find_statement_end` & `extract_sql_calls` cancel mid-loop.
+        let mut long_stmt = String::from("SELECT ");
+        for idx in 0..400usize {
+            if idx > 0 {
+                long_stmt.push_str(" + ");
+            }
+            long_stmt.push_str("f(1)");
+        }
+        long_stmt.push(';');
+        let toks = lex_sql(&long_stmt, None).expect("lex without deadline");
+        assert_eq!(
+            find_statement_end(&long_stmt, &toks, 0, expired),
+            Err(FileSkipReason::Raced)
+        );
+        let mut ordinals = BTreeMap::new();
+        let mut out = Vec::new();
+        let call_ctx = CallCtx {
+            source: &long_stmt,
+            enclosing: None,
+            skip_calls: [None, None],
+            deadline: expired,
+        };
+        assert_eq!(
+            extract_sql_calls(&call_ctx, &toks, &mut ordinals, &mut out),
+            Err(FileSkipReason::Raced)
+        );
+        assert_eq!(
+            extract_sql_symbols(&long_stmt, expired),
+            Err(FileSkipReason::Raced)
+        );
+
+        // Outer publish path must NOT publish into `cache.db` when deadline is exceeded.
+        let dir = TempDir::new().expect("tempdir");
+        let cache_dir = dir.path().join("cache");
+        std::fs::create_dir_all(&cache_dir).expect("mkdir cache");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&cache_dir, std::fs::Permissions::from_mode(0o700))
+                .expect("chmod 0700");
+        }
+        let cache_db = cache_dir.join("cache.db");
+        let crate::store::cache::CacheOpenResult::Ready(mut cache) =
+            WorktreeCache::open_or_rebuild_quiesced(&cache_db, "proj-1", "root-1")
+                .expect("open cache")
+        else {
+            panic!("expected ready cache");
+        };
+        let bytes = b"CREATE TABLE should_not_publish (id INT);\n".to_vec();
+        let read = VerifiedFileRead {
+            path_key: "db/schema.sql".to_owned(),
+            handle_identity: "unix:1:1".to_owned(),
+            size: bytes.len() as u64,
+            mtime_ns: 1_700_000_000_000_000_000,
+            bytes,
+        };
+        let mut skipped = SkippedCounts::default();
+        let outcome = publish_verified_read_with_deadline(
+            PublishFileInput {
+                read: &read,
+                blob_id: "blob-expired",
+                lang: SourceLanguage::Sql,
+                index_oid: None,
+                expected_file_gen: None,
+                now_secs: 1_700_000_001,
+            },
+            &mut cache,
+            expired,
+            &mut skipped,
+        )
+        .expect("publish check");
+        assert_eq!(outcome, RefreshOutcome::Skipped);
+        assert_eq!(skipped.busy, 1);
+        assert!(
+            cache.get_file("db/schema.sql").expect("get file").is_none(),
+            "expired outline refresh must not publish into cache.db"
+        );
     }
 }

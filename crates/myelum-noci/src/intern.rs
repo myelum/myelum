@@ -61,7 +61,7 @@ const fn build_byte_cls() -> [u8; 256] {
     let (mut t, mut i) = ([4u8; 256], 0usize);
     while i < 256 {
         t[i] = match i as u8 {
-            b' ' | b'\t' | b'\r' | b'\n' => 0,
+            0x00..=b' ' => 0,
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => 1,
             b'0'..=b'9' => 2,
             b'"' | b'\'' | b'`' => 3,

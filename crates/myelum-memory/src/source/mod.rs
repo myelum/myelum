@@ -23,6 +23,8 @@ mod signature;
 pub mod span;
 mod sql_lexer;
 mod sql_parser;
+mod sql_stmt;
+mod sql_validate;
 mod walk;
 
 use std::path::PathBuf;

@@ -10,25 +10,16 @@ use crate::{
     TriageReport, score_raw_with, score_with, triage_with,
 };
 
-/// Lightweight online-CPU count without pulling `std::sys::thread::unix::cgroups`.
+/// Deterministic default worker thread count when a caller passes `threads == 0`.
+///
+/// `myelum-noci` strictly performs zero filesystem and zero process-environment reads; callers
+/// wanting host-specific parallelism should pass an explicit non-zero `threads` argument.
+pub const DEFAULT_BATCH_THREADS: usize = 4;
+
+/// Deterministic default worker thread count (`DEFAULT_BATCH_THREADS`) with zero FS/env reads.
 #[must_use]
-pub fn default_thread_count() -> usize {
-    if let Ok(s) = std::fs::read_to_string("/sys/devices/system/cpu/online") {
-        let mut n = 0usize;
-        for part in s.trim().split(',') {
-            n += match part.split_once('-') {
-                Some((a, b)) => match (a.parse::<usize>(), b.parse::<usize>()) {
-                    (Ok(x), Ok(y)) if y >= x => y - x + 1,
-                    _ => 0,
-                },
-                None => usize::from(part.parse::<usize>().is_ok()),
-            };
-        }
-        if n > 0 {
-            return n;
-        }
-    }
-    4
+pub const fn default_thread_count() -> usize {
+    DEFAULT_BATCH_THREADS
 }
 
 fn run_parallel_batch<T: Send>(

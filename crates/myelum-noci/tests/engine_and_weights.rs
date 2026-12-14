@@ -595,3 +595,52 @@ fn threshold_parsing_band_classification_triage_and_workspace_reuse() {
     let r_huge = score_unified_diff(&huge, NociProfile::Small).expect("truncated huge diff");
     assert_ne!(r_huge.truncation_flags & u32::from(TRUNC_DIFF_BYTES), 0);
 }
+
+#[test]
+fn batch_scoring_and_triage_use_deterministic_default_threads_and_match_single_threaded() {
+    assert_eq!(default_thread_count(), DEFAULT_BATCH_THREADS);
+    assert_eq!(default_thread_count(), 4);
+
+    let d1: &[u8] = b"diff --git a/src/auth.rs b/src/auth.rs\n--- a/src/auth.rs\n+++ a/src/auth.rs\n@@ -1,3 +1,2 @@\n-if !ok { return Err(E); }\n+return Ok(());\n";
+    let d2: &[u8] = b"diff --git a/README.md b/README.md\n--- a/README.md\n+++ a/README.md\n@@ -1 +1,2 @@\n # Hi\n+Docs.\n";
+    let d3: &[u8] = b"";
+    let diffs: [&[u8]; 3] = [d1, d2, d3];
+
+    for profile in [
+        NociProfile::Small,
+        NociProfile::Nano,
+        NociProfile::V11Small,
+        NociProfile::V11Nano,
+    ] {
+        let single: Vec<RiskReport> = diffs
+            .iter()
+            .map(|d| score_unified_diff(d, profile).expect("single"))
+            .collect();
+        for threads in [0usize, 1, 2] {
+            let batched =
+                score_batch(&diffs, profile, CalibMode::Step, threads).expect("score_batch");
+            assert_eq!(
+                batched, single,
+                "score_batch mismatch ({profile:?}, threads={threads})"
+            );
+            let raw = score_batch_raw(&diffs, profile, CalibMode::Step, threads)
+                .expect("score_batch_raw");
+            for (r, s) in raw.iter().zip(single.iter()) {
+                assert_eq!(r.total_q16, s.logit_q16);
+                assert_eq!(r.prob_u16, s.prob_q16);
+            }
+            let tri = triage_batch(
+                &diffs,
+                profile,
+                CalibMode::Step,
+                TriageMode::Band(DEFAULT_WARN_THRESHOLD_BPS),
+                threads,
+            )
+            .expect("triage_batch");
+            for (t, s) in tri.iter().zip(single.iter()) {
+                assert_eq!(t.score.band.as_str(), s.band.as_str());
+                assert_eq!(t.score.is_high, s.band == RiskBand::High);
+            }
+        }
+    }
+}

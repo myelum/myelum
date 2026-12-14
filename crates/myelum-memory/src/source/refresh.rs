@@ -156,6 +156,10 @@ pub(crate) fn publish_verified_read_with_deadline(
     deadline: Option<Instant>,
     skipped: &mut SkippedCounts,
 ) -> Result<RefreshOutcome, DomainError> {
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        skipped.busy += 1;
+        return Ok(RefreshOutcome::Skipped);
+    }
     let Ok(text) = std::str::from_utf8(&input.read.bytes) else {
         skipped.non_utf8 += 1;
         return Ok(RefreshOutcome::Skipped);
@@ -164,12 +168,18 @@ pub(crate) fn publish_verified_read_with_deadline(
         Ok(s) => s,
         Err(reason) => {
             reason.record(skipped);
-            if let Some(fg) = input.expected_file_gen {
+            if reason != FileSkipReason::Raced
+                && let Some(fg) = input.expected_file_gen
+            {
                 let _ = cache.remove_file_fenced(&input.read.path_key, fg)?;
             }
             return Ok(RefreshOutcome::Skipped);
         }
     };
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        skipped.busy += 1;
+        return Ok(RefreshOutcome::Skipped);
+    }
     let (file_row, symbols) = build_cached_rows(
         input.read,
         input.blob_id,
@@ -178,6 +188,10 @@ pub(crate) fn publish_verified_read_with_deadline(
         input.now_secs,
         extracted,
     );
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        skipped.busy += 1;
+        return Ok(RefreshOutcome::Skipped);
+    }
     match cache.publish_file_symbols(input.expected_file_gen, &file_row, &symbols)? {
         Some(_) => Ok(RefreshOutcome::Published(input.read.size)),
         None => {

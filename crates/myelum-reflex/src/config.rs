@@ -282,9 +282,7 @@ impl Config {
         {
             cfg.allow_custom_base_url = true;
         }
-        if let Some(raw_no_paid) = str_env(DECIDE_NO_PAID_FALLBACK_ENV)
-            && is_truthy_flag(&raw_no_paid)
-        {
+        if is_no_paid_fallback_os_env(&env_lookup) {
             cfg.allow_paid_fallback = false;
         }
         if myelum_core::offline_env_reason_with_env(&env_lookup).is_some() {
@@ -410,11 +408,14 @@ pub fn is_truthy_flag(raw: &str) -> bool {
     myelum_core::is_truthy_flag(raw)
 }
 
+/// Return `true` when `DECIDE_NO_PAID_FALLBACK` is enabled (or non-UTF-8, failing closed).
+pub(crate) fn is_no_paid_fallback_os_env<F: Fn(&str) -> Option<OsString>>(env_lookup: F) -> bool {
+    env_lookup(DECIDE_NO_PAID_FALLBACK_ENV)
+        .is_some_and(|raw| raw.to_str().is_none_or(is_truthy_flag))
+}
+
 /// Return a human-readable reason if an offline environment variable is enabled.
-pub fn offline_env_reason_with_env<F>(env_lookup: F) -> Option<String>
-where
-    F: Fn(&str) -> Option<String>,
-{
+pub fn offline_env_reason_with_env<F: Fn(&str) -> Option<String>>(env_lookup: F) -> Option<String> {
     myelum_core::offline_env_reason_with_env(|name| env_lookup(name).map(OsString::from))
 }
 
@@ -424,10 +425,10 @@ pub fn is_offline_env() -> bool {
     myelum_core::is_offline_env()
 }
 
-fn resolve_config_path_with_env<F>(explicit: Option<&Path>, env_lookup: F) -> PathBuf
-where
-    F: Fn(&str) -> Option<String>,
-{
+fn resolve_config_path_with_env<F: Fn(&str) -> Option<String>>(
+    explicit: Option<&Path>,
+    env_lookup: F,
+) -> PathBuf {
     if let Some(path) = explicit {
         return match path.to_str() {
             Some(s) if s == "~" || s.starts_with("~/") || s.starts_with("~\\") => {
@@ -472,5 +473,14 @@ mod tests {
                 "expected non-UTF-8 {var} to fail closed into offline mode"
             );
         }
+
+        let no_paid = Config::load_with_os_env(Some(&missing_cfg), |name| {
+            (name == DECIDE_NO_PAID_FALLBACK_ENV).then(|| bad_val.clone())
+        })
+        .expect("load config with non-utf8 DECIDE_NO_PAID_FALLBACK");
+        assert!(
+            !no_paid.allow_paid_fallback,
+            "expected non-UTF-8 DECIDE_NO_PAID_FALLBACK to fail closed"
+        );
     }
 }
