@@ -7,6 +7,7 @@ use crate::source::sql_assign::validate_set_stmt;
 use crate::source::sql_assign_special::validate_special_paren;
 use crate::source::sql_clauses::{validate_query_body, validate_values_tuples, validate_with_stmt};
 use crate::source::sql_dml::validate_dml_stmt;
+use crate::source::sql_expr_kw::PendingKw;
 use crate::source::sql_expr_rules::{
     is_non_callable_before_empty_parens, is_reserved_decl_name, mark_case_head,
 };
@@ -196,17 +197,27 @@ pub(super) fn validate_expr_slice(
     slice: &[Tok],
     deadline: Option<Instant>,
 ) -> Result<(), FileSkipReason> {
-    validate_expr_slice_opts(source, slice, false, false, deadline)
+    validate_expr_slice_opts(source, slice, false, false, true, deadline)
 }
 
-/// Validates a strict scalar SQL expression/condition slice, rejecting wildcards and adjacent
-/// value operands (e.g. `1 2`, `a b`, `CASE WHEN 1 2 THEN 3 END`).
+/// Validates a strict single scalar SQL expression/condition slice, rejecting wildcards, adjacent
+/// value operands, and top-level comma lists (`WHERE 1, 2`).
 pub(super) fn validate_strict_expr_slice(
     source: &str,
     slice: &[Tok],
     deadline: Option<Instant>,
 ) -> Result<(), FileSkipReason> {
-    validate_expr_slice_opts(source, slice, false, true, deadline)
+    validate_expr_slice_opts(source, slice, false, true, false, deadline)
+}
+
+/// Validates a strict comma-separated list of scalar SQL expressions (`VALUES (...)`, cursor args,
+/// `FOR EXECUTE ... USING`), rejecting wildcards and adjacent value operands within each item.
+pub(super) fn validate_strict_expr_list(
+    source: &str,
+    slice: &[Tok],
+    deadline: Option<Instant>,
+) -> Result<(), FileSkipReason> {
+    validate_expr_slice_opts(source, slice, false, true, true, deadline)
 }
 
 /// Validates a non-empty SQL projection/call-argument slice where standalone `*` / `t.*` wildcards
@@ -216,7 +227,7 @@ pub(super) fn validate_proj_expr_slice(
     slice: &[Tok],
     deadline: Option<Instant>,
 ) -> Result<(), FileSkipReason> {
-    validate_expr_slice_opts(source, slice, true, false, deadline)
+    validate_expr_slice_opts(source, slice, true, false, true, deadline)
 }
 
 fn validate_expr_slice_opts(
@@ -224,6 +235,7 @@ fn validate_expr_slice_opts(
     slice: &[Tok],
     allow_wildcard: bool,
     strict: bool,
+    allow_list: bool,
     deadline: Option<Instant>,
 ) -> Result<(), FileSkipReason> {
     if slice.is_empty() || matches!(slice[0].kind, TokKind::Comma | TokKind::Dot) {
@@ -243,18 +255,22 @@ fn validate_expr_slice_opts(
         match slice[i].kind {
             TokKind::LParen => {
                 if st.need_interval_unit
+                    || !st.pending_kw.allows_lparen()
                     || (!st.expect_operand && !st.prev_callable && !st.prev_interval)
                 {
                     return Err(FileSkipReason::ParseError);
                 }
                 mark_case_head(&mut st.case_stack);
                 let close = find_matching_rparen(slice, i, deadline)?;
+                if st.pending_kw == PendingKw::ExpectLParen && close == i + 1 {
+                    return Err(FileSkipReason::ParseError);
+                }
                 validate_paren_subexpr(source, slice, i, close, st.is_strict(strict), deadline)?;
                 st.finish_lparen();
                 i = close + 1;
                 continue;
             }
-            TokKind::Comma => st.step_comma(slice.get(i + 1))?,
+            TokKind::Comma => st.step_comma(slice.get(i + 1), allow_list)?,
             TokKind::Dot => {
                 validate_dot_step(source, slice, i, st.expect_operand)?;
                 st.step_dot()?;
@@ -320,7 +336,15 @@ fn validate_paren_subexpr(
     {
         return Ok(());
     }
-    validate_expr_slice_opts(source, inner, is_callable, strict || !is_callable, deadline)
+    let allow_list = !prev.is_some_and(|p| is_word_ci(source, p, "CHECK"));
+    validate_expr_slice_opts(
+        source,
+        inner,
+        is_callable,
+        strict || !is_callable,
+        allow_list,
+        deadline,
+    )
 }
 
 pub(super) fn find_matching_rparen(
@@ -412,22 +436,4 @@ pub(super) fn read_object_name(
     }
     let raw = source[stmt[start].start..stmt[end_idx].end].trim();
     Ok((!raw.is_empty()).then(|| (raw.to_owned(), end_idx)))
-}
-
-pub(super) fn skip_optional_if_not_exists(
-    source: &str,
-    stmt: &[Tok],
-    i: usize,
-) -> Result<usize, FileSkipReason> {
-    if !stmt.get(i).is_some_and(|t| is_word_ci(source, *t, "IF")) {
-        return Ok(i);
-    }
-    if i + 2 < stmt.len()
-        && is_word_ci(source, stmt[i + 1], "NOT")
-        && is_word_ci(source, stmt[i + 2], "EXISTS")
-    {
-        Ok(i + 3)
-    } else {
-        Err(FileSkipReason::ParseError)
-    }
 }

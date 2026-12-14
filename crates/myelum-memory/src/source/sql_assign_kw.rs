@@ -4,38 +4,10 @@
 use std::time::Instant;
 
 use crate::source::paths::FileSkipReason;
-use crate::source::sql_assign::{find_matching_rbracket, is_other};
+use crate::source::sql_assign::{ItemMode, find_matching_rbracket, is_other, validate_item};
+use crate::source::sql_expr_kw::{classify_infix_kw, is_strict_prefix_kw};
 use crate::source::sql_lexer::{DEADLINE_CHECK_STRIDE, Tok, TokKind, check_deadline, is_word_ci};
 use crate::source::sql_stmt::find_matching_rparen;
-
-pub(super) fn is_rhs_infix_kw(w: &str) -> bool {
-    #[rustfmt::skip]
-    const INFIX: &[&str] = &[
-        "AND", "OR", "XOR", "IS", "NOT", "IN", "BETWEEN", "LIKE", "ILIKE", "SIMILAR", "REGEXP",
-        "RLIKE", "GLOB", "MATCH", "ESCAPE", "COLLATE", "AT", "DIV", "MOD", "SOUNDS", "OVER",
-        "FILTER", "WITHIN", "MEMBER", "SUBMULTISET",
-    ];
-    INFIX.iter().any(|kw| w.eq_ignore_ascii_case(kw))
-}
-
-pub(super) fn is_rhs_prefix_kw(w: &str) -> bool {
-    #[rustfmt::skip]
-    const PREFIX: &[&str] = &[
-        "NOT", "EXISTS", "ANY", "ALL", "SOME", "UNIQUE", "DISTINCT", "SIMILAR", "LIKE", "ILIKE",
-        "IN", "BETWEEN", "IS", "ESCAPE", "COLLATE", "AT", "SOUNDS", "REGEXP", "RLIKE", "GLOB",
-        "MATCH", "OPERATOR", "LATERAL",
-    ];
-    PREFIX.iter().any(|kw| w.eq_ignore_ascii_case(kw))
-}
-
-pub(super) fn is_rhs_soft_prefix_kw(w: &str) -> bool {
-    #[rustfmt::skip]
-    const SOFT: &[&str] = &[
-        "FROM", "TO", "GROUP", "ONLY", "ARRAY", "ROW", "STRUCT", "MAP", "BINARY", "NATIONAL",
-        "NCHAR",
-    ];
-    SOFT.iter().any(|kw| w.eq_ignore_ascii_case(kw))
-}
 
 pub(super) fn is_type_lit_prefix(w: &str) -> bool {
     #[rustfmt::skip]
@@ -97,8 +69,8 @@ pub(super) fn can_precede_clause(source: &str, tok: Tok) -> bool {
         TokKind::Other => is_other(source, tok, "]"),
         TokKind::Word => {
             let w = &source[tok.start..tok.end];
-            !is_rhs_prefix_kw(w)
-                && !is_rhs_infix_kw(w)
+            !is_strict_prefix_kw(w)
+                && classify_infix_kw(w).is_none()
                 && !NON_ENDERS.iter().any(|kw| w.eq_ignore_ascii_case(kw))
         }
         _ => false,
@@ -417,4 +389,60 @@ pub(super) fn validate_bracket_items(
         }
     }
     Ok(())
+}
+
+pub(super) fn validate_comma_scalar_items(
+    source: &str,
+    inner: &[Tok],
+    nested_depth: usize,
+    deadline: Option<Instant>,
+) -> Result<(), FileSkipReason> {
+    validate_comma_items(source, inner, nested_depth, ItemMode::Scalar, deadline)
+}
+
+pub(super) fn validate_comma_list(
+    source: &str,
+    inner: &[Tok],
+    nested_depth: usize,
+    strip_order_dir: bool,
+    deadline: Option<Instant>,
+) -> Result<(), FileSkipReason> {
+    let mode = if strip_order_dir {
+        ItemMode::OrderKey
+    } else {
+        ItemMode::Scalar
+    };
+    validate_comma_items(source, inner, nested_depth, mode, deadline)
+}
+
+pub(super) fn validate_comma_items(
+    source: &str,
+    inner: &[Tok],
+    nested_depth: usize,
+    mode: ItemMode,
+    deadline: Option<Instant>,
+) -> Result<(), FileSkipReason> {
+    if inner.is_empty() {
+        return Ok(());
+    }
+    let (mut depth, mut bdepth, mut start) = (0usize, 0usize, 0usize);
+    for (idx, tok) in inner.iter().enumerate() {
+        if idx > 0 && idx.is_multiple_of(DEADLINE_CHECK_STRIDE) {
+            check_deadline(deadline)?;
+        }
+        match tok.kind {
+            TokKind::LParen => depth += 1,
+            TokKind::RParen => depth = depth.saturating_sub(1),
+            TokKind::Other if is_other(source, *tok, "[") => bdepth += 1,
+            TokKind::Other if is_other(source, *tok, "]") => {
+                bdepth = bdepth.checked_sub(1).ok_or(FileSkipReason::ParseError)?;
+            }
+            TokKind::Comma if depth == 0 && bdepth == 0 => {
+                validate_item(source, &inner[start..idx], nested_depth, mode, deadline)?;
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    validate_item(source, &inner[start..], nested_depth, mode, deadline)
 }

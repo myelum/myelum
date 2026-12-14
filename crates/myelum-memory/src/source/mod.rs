@@ -29,6 +29,7 @@ mod sql_assign_special;
 mod sql_calls;
 mod sql_clauses;
 mod sql_dml;
+mod sql_expr_kw;
 mod sql_expr_rules;
 mod sql_expr_state;
 mod sql_lexer;

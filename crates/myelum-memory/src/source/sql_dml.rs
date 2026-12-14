@@ -7,6 +7,9 @@ use crate::source::sql_assign::validate_set_assignments;
 use crate::source::sql_clauses::{
     validate_from_clause, validate_query_body, validate_values_tuples,
 };
+use crate::source::sql_expr_kw::{
+    is_non_boundary_expr_kw, is_upsert_on, validate_limit_clause, validate_offset_clause,
+};
 use crate::source::sql_lexer::{DEADLINE_CHECK_STRIDE, Tok, TokKind, check_deadline, is_word_ci};
 use crate::source::sql_stmt::{
     find_matching_rparen, read_object_name, validate_comma_items, validate_expr_slice,
@@ -222,8 +225,9 @@ fn validate_merge_action(
             .ok_or(FileSkipReason::ParseError);
     }
     if is_word_ci(source, *first, "DO") {
-        let ok = action.len() == 2 && is_word_ci(source, action[1], "NOTHING");
-        return ok.then_some(()).ok_or(FileSkipReason::ParseError);
+        return (action.len() == 2 && is_word_ci(source, action[1], "NOTHING"))
+            .then_some(())
+            .ok_or(FileSkipReason::ParseError);
     }
     if is_word_ci(source, *first, "INSERT") {
         let mut i = 1usize;
@@ -302,11 +306,12 @@ pub(super) fn validate_dml_tail(
             validate_upsert_body(source, body, deadline)?;
         } else if is_word_ci(source, tok, "RETURNING") {
             validate_proj_expr_slice(source, body, deadline)?;
-        } else if is_word_ci(source, tok, "WHERE")
-            || is_word_ci(source, tok, "LIMIT")
-            || is_word_ci(source, tok, "OFFSET")
-        {
+        } else if is_word_ci(source, tok, "WHERE") {
             validate_strict_expr_slice(source, body, deadline)?;
+        } else if is_word_ci(source, tok, "LIMIT") {
+            validate_limit_clause(source, body, deadline)?;
+        } else if is_word_ci(source, tok, "OFFSET") {
+            validate_offset_clause(source, body, deadline)?;
         } else {
             validate_expr_slice(source, body, deadline)?;
         }
@@ -415,36 +420,4 @@ pub(super) fn find_clause_boundary(
         i += 1;
     }
     Ok(tokens.len())
-}
-
-fn is_non_boundary_expr_kw(
-    source: &str,
-    tokens: &[Tok],
-    start: usize,
-    i: usize,
-    upsert_only_on: bool,
-) -> bool {
-    if is_word_ci(source, tokens[i], "FROM")
-        && i >= start + 2
-        && is_word_ci(source, tokens[i - 1], "DISTINCT")
-        && (is_word_ci(source, tokens[i - 2], "IS")
-            || (i >= start + 3
-                && is_word_ci(source, tokens[i - 2], "NOT")
-                && is_word_ci(source, tokens[i - 3], "IS")))
-    {
-        return true;
-    }
-    if is_word_ci(source, tokens[i], "GROUP")
-        && i > start
-        && is_word_ci(source, tokens[i - 1], "WITHIN")
-    {
-        return true;
-    }
-    upsert_only_on && is_word_ci(source, tokens[i], "ON") && !is_upsert_on(source, tokens, i)
-}
-
-fn is_upsert_on(source: &str, tokens: &[Tok], i: usize) -> bool {
-    tokens.get(i + 1).is_some_and(|next| {
-        is_word_ci(source, *next, "CONFLICT") || is_word_ci(source, *next, "DUPLICATE")
-    })
 }

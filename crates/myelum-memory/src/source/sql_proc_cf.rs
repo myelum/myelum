@@ -8,7 +8,7 @@ use crate::source::sql_expr_rules::is_reserved_decl_name;
 use crate::source::sql_lexer::{DEADLINE_CHECK_STRIDE, Tok, TokKind, check_deadline, is_word_ci};
 use crate::source::sql_stmt::{
     find_matching_rparen, read_object_name, validate_non_create_statement,
-    validate_strict_expr_slice,
+    validate_strict_expr_list, validate_strict_expr_slice,
 };
 
 const MAX_CF_DEPTH: usize = 64;
@@ -286,7 +286,7 @@ fn validate_for_header(
             return Err(FileSkipReason::ParseError);
         }
         if close > name_end + 2 {
-            validate_strict_expr_slice(source, &body[name_end + 2..close], deadline)?;
+            validate_strict_expr_list(source, &body[name_end + 2..close], deadline)?;
         }
         return Ok(());
     }
@@ -318,7 +318,7 @@ fn parse_for_targets(
     }
 }
 
-fn validate_for_execute(
+pub(super) fn validate_for_execute(
     source: &str,
     rest: &[Tok],
     deadline: Option<Instant>,
@@ -326,7 +326,7 @@ fn validate_for_execute(
     require_non_empty(rest)?;
     if let Some(u_idx) = find_top_level_kw(source, rest, "USING", deadline)? {
         validate_strict_expr_slice(source, &rest[..u_idx], deadline)?;
-        return validate_strict_expr_slice(source, &rest[u_idx + 1..], deadline);
+        return validate_strict_expr_list(source, &rest[u_idx + 1..], deadline);
     }
     validate_strict_expr_slice(source, rest, deadline)
 }
@@ -336,7 +336,7 @@ fn is_valid_ident(source: &str, tok: Tok) -> bool {
         || (tok.kind == TokKind::Word && !is_reserved_decl_name(&source[tok.start..tok.end]))
 }
 
-fn is_query_start(source: &str, tok: Tok) -> bool {
+pub(super) fn is_query_start(source: &str, tok: Tok) -> bool {
     is_word_ci(source, tok, "SELECT")
         || is_word_ci(source, tok, "WITH")
         || is_word_ci(source, tok, "VALUES")

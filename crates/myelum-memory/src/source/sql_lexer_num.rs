@@ -1,30 +1,55 @@
-//! Strict SQL numeric literal lexing and Unicode UAX #31 identifier character classification.
+//! Strict SQL numeric literal lexing and Unicode/SQLite identifier character classification.
 
 use std::time::Instant;
 
 use crate::source::paths::FileSkipReason;
 use crate::source::sql_lexer::{DEADLINE_CHECK_STRIDE, Tok, TokKind, check_deadline};
 
-/// Returns `true` for a valid SQL unquoted identifier start character (ASCII letter/`_` or
-/// Unicode `XID_Start`).
+/// Returns `true` for a valid SQL unquoted identifier start character (ASCII letter/`_`, Unicode
+/// `XID_Start`, or SQLite/PostgreSQL non-ASCII symbol/emoji characters excluding whitespace,
+/// controls, typographic punctuation, and joiners).
 #[inline]
 pub(super) fn is_sql_ident_start(ch: char) -> bool {
     if ch.is_ascii() {
         ch.is_ascii_alphabetic() || ch == '_'
     } else {
         unicode_ident::is_xid_start(ch)
+            || (!is_rejected_non_ascii_ident(ch)
+                && !matches!(ch, '\u{200C}' | '\u{200D}' | '\u{FE0E}' | '\u{FE0F}'))
     }
 }
 
 /// Returns `true` for a valid SQL unquoted identifier continuation character (ASCII
-/// alphanumeric/`_`/`$`, Unicode `XID_Continue` including combining marks `Mn`/`Mc`, or ZWNJ/ZWJ).
+/// alphanumeric/`_`/`$`, Unicode `XID_Continue` including combining marks `Mn`/`Mc`, or non-ASCII
+/// symbol/emoji/joiner characters excluding whitespace, controls, and typographic punctuation).
 #[inline]
 pub(super) fn is_sql_ident_cont(ch: char) -> bool {
     if ch.is_ascii() {
         ch.is_ascii_alphanumeric() || matches!(ch, '_' | '$')
     } else {
-        unicode_ident::is_xid_continue(ch) || matches!(ch, '\u{200C}' | '\u{200D}')
+        unicode_ident::is_xid_continue(ch) || !is_rejected_non_ascii_ident(ch)
     }
+}
+
+#[inline]
+fn is_rejected_non_ascii_ident(ch: char) -> bool {
+    ch.is_whitespace()
+        || ch.is_control()
+        || matches!(
+            ch,
+            '\u{00AB}'
+                | '\u{00BB}'
+                | '\u{FEFF}'
+                | '\u{2000}'..='\u{200B}'
+                | '\u{2010}'..='\u{202F}'
+                | '\u{2030}'..='\u{206F}'
+                | '\u{3000}'..='\u{3003}'
+                | '\u{3008}'..='\u{301F}'
+                | '\u{FF01}'..='\u{FF0F}'
+                | '\u{FF1A}'..='\u{FF20}'
+                | '\u{FF3B}'..='\u{FF40}'
+                | '\u{FF5B}'..='\u{FF65}'
+        )
 }
 
 /// Scans a SQL unquoted identifier starting at `i` (after verifying `first_len` bytes of the
@@ -60,7 +85,7 @@ pub(super) fn scan_sql_ident(
 }
 
 /// Returns `true` when `.` at `i` followed by an ASCII digit starts a leading-dot float literal
-/// (e.g. `.5`, `(.5)`, `1 + .5`) rather than an invalid member access touching an operand (`a.5`).
+/// (e.g. `.5`, `(.5)`, `1 + .5`, `SELECT.5`, `WHERE.5`) rather than member access (`a.5`).
 pub(super) fn is_leading_dot_number(source: &str, tokens: &[Tok], i: usize) -> bool {
     let bytes = source.as_bytes();
     if bytes.get(i + 1).is_none_or(|b| !b.is_ascii_digit()) {
@@ -72,14 +97,24 @@ pub(super) fn is_leading_dot_number(source: &str, tokens: &[Tok], i: usize) -> b
     if prev.end != i {
         return true;
     }
+    if prev.kind == TokKind::Word {
+        return is_expr_intro_kw(&source[prev.start..prev.end]);
+    }
     !matches!(
         prev.kind,
-        TokKind::Word
-            | TokKind::QuotedIdent
-            | TokKind::StringLit
-            | TokKind::RParen
-            | TokKind::Number
+        TokKind::QuotedIdent | TokKind::StringLit | TokKind::RParen | TokKind::Number
     ) && !(prev.kind == TokKind::Other && &source[prev.start..prev.end] == "]")
+}
+
+fn is_expr_intro_kw(w: &str) -> bool {
+    #[rustfmt::skip]
+    const INTRO: &[&str] = &[
+        "SELECT", "WHERE", "HAVING", "ON", "AND", "OR", "XOR", "NOT", "IS", "IN", "BETWEEN",
+        "LIKE", "ILIKE", "CASE", "WHEN", "THEN", "ELSE", "RETURN", "LIMIT", "OFFSET", "BY",
+        "DISTINCT", "ALL", "IF", "ELSIF", "ELSEIF", "WHILE", "UNTIL", "DIV", "MOD", "ESCAPE",
+        "REGEXP", "RLIKE", "GLOB", "MATCH", "VALUES", "SET", "RETURNING",
+    ];
+    INTRO.iter().any(|kw| w.eq_ignore_ascii_case(kw))
 }
 
 /// Lexes a strict SQL numeric literal starting at `i` (either a digit or leading `.` when

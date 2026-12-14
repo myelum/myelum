@@ -1559,4 +1559,134 @@ END;
             .collect();
         assert_eq!(decls, vec!["cafe\u{0301}", "नाम"]);
     }
+
+    #[test]
+    fn rejects_pass14_proc_return_scalar_commas_infix_kw_and_limit_offset_bugs() {
+        for bad in [
+            // P2-1: procedural RETURN validation inside BEGIN..END
+            "BEGIN RETURN 1 2; END;",
+            "BEGIN RETURN 1, 2; END;",
+            "BEGIN RETURN a b; END;",
+            "BEGIN RETURN NEXT 1 2; END;",
+            "BEGIN RETURN NEXT 1, 2; END;",
+            "BEGIN RETURN QUERY 1 2; END;",
+            "BEGIN RETURN QUERY SELECT 1 WHERE 1 2; END;",
+            "BEGIN RETURN QUERY EXECUTE 'SELECT $1' USING 1 2; END;",
+            // P2-2: top-level comma lists forbidden in strict scalar conditions
+            "SELECT 1 WHERE 1, 2;",
+            "SELECT 1 HAVING 1, 2;",
+            "SELECT 1 FROM a JOIN b ON a.id = b.id, 1;",
+            "CREATE INDEX idx_bad ON t (a) WHERE a > 0, b > 0;",
+            "CREATE TABLE t_bad_chk (a INT CHECK (a > 0, b > 0));",
+            "BEGIN IF 1, 2 THEN SELECT 1; END IF; END;",
+            "BEGIN WHILE 1, 2 DO SELECT 1; END WHILE; END;",
+            "BEGIN REPEAT SELECT 1; UNTIL 1, 2 END REPEAT; END;",
+            "BEGIN FOR i IN 1, 2..10 LOOP SELECT 1; END LOOP; END;",
+            "MERGE INTO dst USING src ON dst.id = src.id, 1 WHEN MATCHED THEN DELETE;",
+            // P2-3: multi-word keyword operator grammar + forbidden AS/PARTITION/FROM in strict
+            "SELECT 1 WHERE 1 NOT 2;",
+            "SELECT 1 WHERE 1 NOT a;",
+            "SELECT 1 WHERE 1 NOT TRUE;",
+            "SELECT 1 WHERE 1 NOT (2);",
+            "SELECT 1 WHERE 1 IS DISTINCT 2;",
+            "SELECT 1 WHERE 1 IS NOT DISTINCT 2;",
+            "SELECT 1 WHERE 1 SIMILAR 'a%';",
+            "SELECT 1 WHERE 1 NOT SIMILAR 'a%';",
+            "SELECT 1 WHERE 1 SOUNDS 2;",
+            "SELECT 1 WHERE ts AT 1;",
+            "SELECT 1 WHERE ts AT TIME 1;",
+            "SELECT 1 WHERE 1 WITHIN 2;",
+            "SELECT 1 WHERE 1 WITHIN GROUP 2;",
+            "SELECT 1 WHERE 1 FILTER 2;",
+            "SELECT 1 WHERE 1 FILTER ();",
+            "SELECT 1 WHERE 1 OVER 2;",
+            "SELECT 1 WHERE 1 AS 2;",
+            "SELECT 1 WHERE 1 PARTITION 2;",
+            "SELECT 1 WHERE 1 FROM 2;",
+            "SELECT 1 WHERE IN (1, 2);",
+            "SELECT 1 WHERE LIKE 'a';",
+            "UPDATE t SET a = 1 NOT 2;",
+            "UPDATE t SET a = 1 IS DISTINCT 2;",
+            "UPDATE t SET a = 1 SIMILAR 'a%';",
+            "UPDATE t SET a = 1 SOUNDS 2;",
+            "UPDATE t SET a = ts AT 1;",
+            "UPDATE t SET a = 1 FILTER 2;",
+            "UPDATE t SET a = ARRAY 1;",
+            // P2-4 & P2-5: bad leading-dot & non-ASCII punctuation/whitespace/trailing junk
+            "SELECT to.5;",
+            "SELECT 123\u{1F600};",
+            "SELECT 1 WHERE 1\u{00A0}= 1;",
+            // P2-6: postfix ISNULL/NOTNULL still rejects adjacent value after it
+            "SELECT 1 WHERE 1 ISNULL 2;",
+            "SELECT 1 WHERE 1 NOTNULL 2;",
+            // P2-7: OFFSET / LIMIT strict validation
+            "SELECT 1 OFFSET ROW;",
+            "SELECT 1 OFFSET ROWS;",
+            "SELECT 1 OFFSET 5 ROWS ROWS;",
+            "SELECT 1 OFFSET 5, 6;",
+            "SELECT 1 OFFSET 5 6 ROWS;",
+            "SELECT 1 LIMIT 1, 2, 3;",
+            "SELECT 1 LIMIT 1,;",
+            "SELECT 1 LIMIT , 1;",
+            "SELECT 1 LIMIT 1 2;",
+            "SELECT 1 LIMIT 1, 2 3;",
+            "DELETE FROM t LIMIT 1, 2, 3;",
+            "UPDATE t SET a = 1 OFFSET ROWS;",
+        ] {
+            assert_eq!(
+                extract_sql_symbols(bad, None).expect_err(bad),
+                FileSkipReason::ParseError,
+                "malformed Pass 14 SQL must fail closed: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_pass14_valid_sqlite_pg_mysql_and_procedural_return_forms() {
+        let stmts = [
+            "CREATE TABLE \u{1F600} (id INT NOT NULL, a\u{1F600}b TEXT);",
+            "CREATE TABLE \u{2764}\u{FE0F} (id INT);",
+            "SELECT.5;",
+            "SELECT 1 WHERE.5;",
+            "SELECT 1 WHERE 1 AND.5;",
+            "SELECT 1 WHERE NOT.5;",
+            "SELECT CASE WHEN.5 THEN.5 ELSE.5 END;",
+            "SELECT 1 ORDER BY.5 LIMIT.5 OFFSET.5;",
+            "SELECT 1 WHERE 1 IS 2;",
+            "SELECT 1 WHERE 1 IS NOT 2;",
+            "SELECT 1 WHERE 1 IS NOT NOT 2;",
+            "SELECT 1 WHERE 1 IS DISTINCT FROM 2;",
+            "SELECT 1 WHERE 1 IS NOT DISTINCT FROM 2;",
+            "SELECT 1 WHERE 1 ISNULL;",
+            "SELECT 1 WHERE 1 NOTNULL;",
+            "SELECT 1 WHERE 1 NOT NULL;",
+            "SELECT 1 WHERE 1 ISNULL AND (a + b) NOTNULL;",
+            "SELECT 1 WHERE a NOT IN (1, 2) AND b NOT LIKE 'x%' AND c NOT SIMILAR TO 'y%';",
+            "SELECT 1 WHERE a SOUNDS LIKE b AND ts AT TIME ZONE 'UTC' = ts2 AT LOCAL;",
+            "SELECT 1 WHERE MOD(10, 3) = 1 AND x NOT BETWEEN SYMMETRIC 1 AND 5;",
+            "SELECT 1 WHERE ARRAY[1, 2] = ARRAY[1, 2] AND (a, b) = (1, 2);",
+            "SELECT sum(x) OVER w1, avg(x) OVER w2 FROM \u{1F600} WINDOW w1 AS (ORDER BY id), w2 AS (PARTITION BY id);",
+            "SELECT 1 OFFSET 5 ROW;",
+            "SELECT 1 OFFSET 5 ROWS;",
+            "SELECT 1 OFFSET 5 ROWS FETCH NEXT 10 ROWS ONLY;",
+            "SELECT 1 LIMIT 5, 10;",
+            "SELECT 1 LIMIT ALL;",
+            "UPDATE \u{1F600} SET id = id ISNULL WHERE id NOTNULL LIMIT 5, 10;",
+            "UPDATE \u{1F600} SET id = ts AT LOCAL WHERE id IS NOT NULL;",
+            "INSERT INTO \u{1F600} VALUES (1, 'a'), (2, 'b');",
+            "BEGIN RETURN; RETURN 1 + 2; RETURN NEXT; RETURN NEXT x + 1; RETURN next * 2; RETURN query + 1; RETURN QUERY SELECT id FROM \u{1F600} OFFSET 5 ROWS; RETURN QUERY EXECUTE 'SELECT $1, $2' USING 1, 2; END;",
+        ];
+        for sql in stmts {
+            extract_sql_symbols(sql, None)
+                .unwrap_or_else(|e| panic!("valid Pass 14 SQL failed ({e:?}): {sql}"));
+        }
+        let combined = stmts.join("\n");
+        let syms = extract_sql_symbols(&combined, None).expect("combined valid Pass 14 SQL");
+        let decls: Vec<&str> = syms
+            .iter()
+            .filter(|s| !s.is_call)
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(decls, vec!["\u{1F600}", "\u{2764}\u{FE0F}"]);
+    }
 }

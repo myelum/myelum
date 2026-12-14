@@ -4,7 +4,8 @@
 use std::time::Instant;
 
 use crate::source::paths::FileSkipReason;
-use crate::source::sql_assign_rhs::{validate_comma_scalar_items, validate_rhs_scalar_tokens};
+use crate::source::sql_assign_kw::validate_comma_scalar_items;
+use crate::source::sql_assign_rhs::validate_rhs_scalar_tokens;
 use crate::source::sql_lexer::{DEADLINE_CHECK_STRIDE, Tok, TokKind, check_deadline, is_word_ci};
 use crate::source::sql_stmt::{find_matching_rparen, validate_comma_items, validate_expr_slice};
 

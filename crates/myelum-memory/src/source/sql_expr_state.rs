@@ -1,16 +1,19 @@
 //! Shared operand-adjacency state machine for `validate_expr_slice` / `validate_strict_expr_slice`.
 
 use crate::source::paths::FileSkipReason;
-use crate::source::sql_assign::is_other;
 use crate::source::sql_assign_kw::{
-    is_cast_type_continuation, is_interval_unit_kw, is_rhs_infix_kw, is_rhs_prefix_kw,
-    is_type_lit_continuation, is_type_lit_prefix,
+    is_cast_type_continuation, is_interval_unit_kw, is_type_lit_continuation, is_type_lit_prefix,
+};
+use crate::source::sql_expr_kw::{
+    PendingKw, PendingWordAction, can_start_operand, classify_infix_kw, is_infix_only_reserved_kw,
+    is_non_strict_dangling_kw, is_postfix_null_kw, is_strict_prefix_kw, next_continues_interval,
+    next_is_interval_unit, step_pending_word,
 };
 use crate::source::sql_expr_rules::{
     CaseFrame, is_bad_after_op_or_kw, is_dangling_expr_kw, mark_case_head, step_case_kw,
     step_expr_other,
 };
-use crate::source::sql_lexer::{Tok, TokKind, is_word_ci};
+use crate::source::sql_lexer::{Tok, TokKind};
 
 #[derive(Default)]
 pub(super) struct ExprState {
@@ -23,7 +26,7 @@ pub(super) struct ExprState {
     pub(super) interval_unit: bool,
     pub(super) need_interval_unit: bool,
     pub(super) in_cast_type: bool,
-    pub(super) prev_at_time: bool,
+    pub(super) pending_kw: PendingKw,
     pub(super) prev_clause_num: bool,
     pub(super) prev_clause_str: bool,
     pub(super) prev_str_line: Option<u32>,
@@ -64,12 +67,21 @@ impl ExprState {
         };
     }
 
-    pub(super) fn step_comma(&mut self, next: Option<&Tok>) -> Result<(), FileSkipReason> {
+    pub(super) fn step_comma(
+        &mut self,
+        next: Option<&Tok>,
+        allow_list: bool,
+    ) -> Result<(), FileSkipReason> {
         let in_case = self
             .case_stack
             .last()
             .is_some_and(|f| self.bdepth == f.bdepth);
-        if in_case || self.expect_operand || self.need_interval_unit {
+        if in_case
+            || (!allow_list && self.bdepth == 0)
+            || self.expect_operand
+            || self.need_interval_unit
+            || self.pending_kw != PendingKw::None
+        {
             return Err(FileSkipReason::ParseError);
         }
         if next.is_none_or(|n| n.kind == TokKind::Comma) {
@@ -80,7 +92,7 @@ impl ExprState {
     }
 
     pub(super) fn step_dot(&mut self) -> Result<(), FileSkipReason> {
-        if self.need_interval_unit {
+        if self.need_interval_unit || self.pending_kw != PendingKw::None {
             return Err(FileSkipReason::ParseError);
         }
         mark_case_head(&mut self.case_stack);
@@ -104,6 +116,7 @@ impl ExprState {
             && self.bdepth == 0
             && !self.expect_operand
             && !self.need_interval_unit
+            && self.pending_kw == PendingKw::None
     }
 }
 
@@ -115,7 +128,7 @@ pub(super) fn step_state_other(
     allow_wildcard: bool,
     st: &mut ExprState,
 ) -> Result<usize, FileSkipReason> {
-    if st.need_interval_unit {
+    if st.need_interval_unit || !st.pending_kw.allows_expr_start() {
         return Err(FileSkipReason::ParseError);
     }
     let (next_i, next_exp, mark_head) = step_expr_other(
@@ -152,10 +165,15 @@ pub(super) fn step_state_atom(
     strict: bool,
     st: &mut ExprState,
 ) -> Result<(), FileSkipReason> {
-    if st.need_interval_unit {
+    if st.need_interval_unit || !st.pending_kw.allows_atom(slice[i].kind) {
         return Err(FileSkipReason::ParseError);
     }
     let tok = slice[i];
+    if st.pending_kw == PendingKw::Over {
+        mark_case_head(&mut st.case_stack);
+        st.reset_value(false);
+        return Ok(());
+    }
     let strict_here = st.is_strict(strict);
     let was_iv = st.prev_interval;
     mark_case_head(&mut st.case_stack);
@@ -222,7 +240,7 @@ pub(super) fn step_state_word(
         st.bdepth,
         strict_here,
     )? {
-        if st.need_interval_unit {
+        if st.need_interval_unit || !st.pending_kw.allows_expr_start() {
             return Err(FileSkipReason::ParseError);
         }
         if is_end {
@@ -241,6 +259,25 @@ pub(super) fn step_state_word(
         }
         return Err(FileSkipReason::ParseError);
     }
+    if st.pending_kw != PendingKw::None {
+        match step_pending_word(st.pending_kw, w, strict_here)? {
+            PendingWordAction::Open(next_pending) => {
+                if is_bad_after_op_or_kw(source, next) {
+                    return Err(FileSkipReason::ParseError);
+                }
+                st.reset_open();
+                st.pending_kw = next_pending;
+                return Ok(());
+            }
+            PendingWordAction::CompleteValue => {
+                st.reset_value(false);
+                return Ok(());
+            }
+            PendingWordAction::FallthroughOperand => {
+                st.pending_kw = PendingKw::None;
+            }
+        }
+    }
     if st.prev_interval {
         if next_continues_interval(source, slice, i) {
             st.reset_value(true);
@@ -257,7 +294,7 @@ pub(super) fn step_state_word(
     if !st.expect_operand {
         return step_word_after_value(source, w, next, strict_here, st);
     }
-    step_word_expecting_operand(source, w, next, st)
+    step_word_expecting_operand(source, w, next, strict_here, st)
 }
 
 fn step_word_after_value(
@@ -267,13 +304,23 @@ fn step_word_after_value(
     strict_here: bool,
     st: &mut ExprState,
 ) -> Result<(), FileSkipReason> {
-    if is_dangling_expr_kw(w) || is_rhs_infix_kw(w) {
+    if is_postfix_null_kw(w) {
+        st.reset_value(false);
+        return Ok(());
+    }
+    if let Some(pending) = classify_infix_kw(w) {
         if is_bad_after_op_or_kw(source, next) {
             return Err(FileSkipReason::ParseError);
         }
-        let is_at = w.eq_ignore_ascii_case("AT");
         st.reset_open();
-        st.prev_at_time = is_at;
+        st.pending_kw = pending;
+        return Ok(());
+    }
+    if !strict_here && is_non_strict_dangling_kw(w) {
+        if is_bad_after_op_or_kw(source, next) {
+            return Err(FileSkipReason::ParseError);
+        }
+        st.reset_open();
         return Ok(());
     }
     if st.interval_unit && w.eq_ignore_ascii_case("TO") {
@@ -315,27 +362,32 @@ fn step_word_expecting_operand(
     source: &str,
     w: &str,
     next: Option<&Tok>,
+    strict_here: bool,
     st: &mut ExprState,
 ) -> Result<(), FileSkipReason> {
     if w.eq_ignore_ascii_case("AND") || w.eq_ignore_ascii_case("OR") {
         return Err(FileSkipReason::ParseError);
     }
+    if strict_here && is_infix_only_reserved_kw(w) {
+        return Err(FileSkipReason::ParseError);
+    }
     let was_cast = st.in_cast_type;
-    let was_at_time = st.prev_at_time;
     st.reset_open();
-    if was_at_time && w.eq_ignore_ascii_case("TIME") {
-        st.expect_operand = false;
-        st.prev_type_lit = true;
+    if w.eq_ignore_ascii_case("NOT") {
+        if is_bad_after_op_or_kw(source, next) {
+            return Err(FileSkipReason::ParseError);
+        }
         return Ok(());
     }
-    if is_dangling_expr_kw(w) {
+    if !strict_here && is_dangling_expr_kw(w) {
         if is_bad_after_op_or_kw(source, next) {
             return Err(FileSkipReason::ParseError);
         }
         return Ok(());
     }
     if next.is_some_and(|n| can_start_operand(source, *n))
-        && (is_rhs_prefix_kw(w) || is_context_prefix_kw(w))
+        && !is_bad_after_op_or_kw(source, next)
+        && (is_strict_prefix_kw(w) || (!strict_here && is_non_strict_prefix_kw(w)))
     {
         return Ok(());
     }
@@ -353,26 +405,8 @@ fn set_word_hints(w: &str, st: &mut ExprState) {
     st.prev_clause_str = is_clause_str_prefix(w);
 }
 
-fn can_start_operand(source: &str, tok: Tok) -> bool {
-    matches!(
-        tok.kind,
-        TokKind::Word
-            | TokKind::QuotedIdent
-            | TokKind::StringLit
-            | TokKind::Number
-            | TokKind::LParen
-    ) || (tok.kind == TokKind::Other
-        && matches!(
-            &source[tok.start..tok.end],
-            "+" | "-" | "~" | "!" | "[" | "$" | ":" | "@" | "#" | "?"
-        ))
-}
-
-fn is_context_prefix_kw(w: &str) -> bool {
-    #[rustfmt::skip]
-    const KWS: &[&str] = &[
-        "TO", "GROUP", "ONLY", "BINARY", "NATIONAL", "NCHAR", "SYMMETRIC", "ASYMMETRIC", "OF",
-    ];
+fn is_non_strict_prefix_kw(w: &str) -> bool {
+    const KWS: &[&str] = &["DISTINCT", "ONLY", "LATERAL", "OPERATOR"];
     KWS.iter().any(|kw| w.eq_ignore_ascii_case(kw))
 }
 
@@ -397,22 +431,4 @@ fn is_clause_str_prefix(w: &str) -> bool {
         "ZONE",
     ];
     KWS.iter().any(|kw| w.eq_ignore_ascii_case(kw))
-}
-
-fn next_continues_interval(source: &str, slice: &[Tok], i: usize) -> bool {
-    let tok = slice[i];
-    if tok.kind == TokKind::Word
-        && (is_word_ci(source, tok, "CASE") || is_word_ci(source, tok, "END"))
-    {
-        return false;
-    }
-    slice.get(i + 1).is_some_and(|n| {
-        matches!(n.kind, TokKind::LParen | TokKind::Dot) || is_other(source, *n, "[")
-    })
-}
-
-fn next_is_interval_unit(source: &str, slice: &[Tok], i: usize) -> bool {
-    slice
-        .get(i + 1)
-        .is_some_and(|n| n.kind == TokKind::Word && is_interval_unit_kw(&source[n.start..n.end]))
 }

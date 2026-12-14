@@ -4,8 +4,11 @@ use std::time::Instant;
 
 use crate::source::paths::FileSkipReason;
 use crate::source::sql_assign::validate_set_stmt;
+use crate::source::sql_clauses::validate_query_body;
 use crate::source::sql_lexer::{DEADLINE_CHECK_STRIDE, Tok, TokKind, check_deadline, is_word_ci};
-use crate::source::sql_proc_cf::{strip_control_flow_prefix, try_consume_cf_terminator};
+use crate::source::sql_proc_cf::{
+    is_query_start, strip_control_flow_prefix, try_consume_cf_terminator, validate_for_execute,
+};
 use crate::source::sql_stmt::{
     find_matching_rparen, find_statement_end, is_non_closing_end, is_transaction_begin,
     read_object_name, validate_comma_items, validate_expr_slice, validate_non_create_statement,
@@ -128,10 +131,47 @@ fn validate_proc_stmt(
     if w.eq_ignore_ascii_case("BEGIN") {
         return validate_nested_begin(source, stmt, block_depth + 1, deadline);
     }
+    if w.eq_ignore_ascii_case("RETURN") {
+        return validate_proc_return(source, stmt, deadline);
+    }
     if SQL_STMTS.iter().any(|kw| w.eq_ignore_ascii_case(kw)) {
         return validate_non_create_statement(source, stmt, deadline);
     }
     Ok(())
+}
+
+fn validate_proc_return(
+    source: &str,
+    stmt: &[Tok],
+    deadline: Option<Instant>,
+) -> Result<(), FileSkipReason> {
+    let rest = &stmt[1..];
+    if rest.is_empty() {
+        return Ok(());
+    }
+    if is_word_ci(source, rest[0], "NEXT") {
+        if rest.len() == 1 {
+            return Ok(());
+        }
+        return match validate_strict_expr_slice(source, &rest[1..], deadline) {
+            Ok(()) => Ok(()),
+            Err(FileSkipReason::Raced) => Err(FileSkipReason::Raced),
+            Err(_) => validate_strict_expr_slice(source, rest, deadline),
+        };
+    }
+    if is_word_ci(source, rest[0], "QUERY") && rest.len() >= 2 {
+        if is_word_ci(source, rest[1], "EXECUTE") {
+            return validate_for_execute(source, &rest[2..], deadline);
+        }
+        if is_query_start(source, rest[1])
+            || is_word_ci(source, rest[1], "TABLE")
+            || (rest[1].kind == TokKind::LParen
+                && rest.get(2).is_some_and(|t| is_query_start(source, *t)))
+        {
+            return validate_query_body(source, &rest[1..], deadline);
+        }
+    }
+    validate_strict_expr_slice(source, rest, deadline)
 }
 
 fn validate_nested_begin(
@@ -266,6 +306,8 @@ fn validate_trigger_body(
         validate_non_create_statement(source, &stmt[b_idx..], deadline)
     } else if bw.eq_ignore_ascii_case("SET") {
         validate_set_stmt(source, &stmt[b_idx + 1..], deadline)
+    } else if bw.eq_ignore_ascii_case("RETURN") {
+        validate_proc_return(source, &stmt[b_idx..], deadline)
     } else {
         validate_expr_slice(source, &stmt[b_idx + 1..], deadline)
     }

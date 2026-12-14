@@ -6,10 +6,13 @@ use crate::source::paths::FileSkipReason;
 use crate::source::sql_dml::{
     find_clause_boundary, find_dml_clause, validate_dml_stmt, validate_dml_tail,
 };
+use crate::source::sql_expr_kw::{
+    validate_limit_clause, validate_offset_clause, validate_window_clause,
+};
 use crate::source::sql_lexer::{DEADLINE_CHECK_STRIDE, Tok, TokKind, check_deadline, is_word_ci};
 use crate::source::sql_stmt::{
     find_matching_rparen, read_object_name, validate_comma_items, validate_expr_slice,
-    validate_proj_expr_slice, validate_strict_expr_slice,
+    validate_proj_expr_slice, validate_strict_expr_list, validate_strict_expr_slice,
 };
 
 /// Validates a SQL query body (`SELECT`, `WITH`, `VALUES`, `TABLE`, or parenthesized query)
@@ -132,7 +135,11 @@ fn validate_select_tail_clauses(
             if body.is_empty() {
                 return Err(FileSkipReason::ParseError);
             }
-        } else if (bit & (2 | 8 | 64 | 128)) != 0 {
+        } else if bit == 64 {
+            validate_limit_clause(source, body, deadline)?;
+        } else if bit == 128 {
+            validate_offset_clause(source, body, deadline)?;
+        } else if (bit & (2 | 8)) != 0 {
             validate_strict_expr_slice(source, body, deadline)?;
         } else {
             validate_expr_slice(source, body, deadline)?;
@@ -195,22 +202,6 @@ fn validate_trailing_query_clauses(
         return Err(FileSkipReason::ParseError);
     }
     validate_select_tail_clauses(source, tail, deadline)
-}
-
-fn validate_window_clause(
-    source: &str,
-    body: &[Tok],
-    deadline: Option<Instant>,
-) -> Result<(), FileSkipReason> {
-    let (_, name_end) =
-        read_object_name(source, body, 0, deadline)?.ok_or(FileSkipReason::ParseError)?;
-    if !body
-        .get(name_end + 1)
-        .is_some_and(|t| is_word_ci(source, *t, "AS"))
-    {
-        return Err(FileSkipReason::ParseError);
-    }
-    validate_expr_slice(source, &body[name_end + 2..], deadline)
 }
 
 /// Validates a `FROM ...` clause including `JOIN`, `ON`, and `USING` segments.
@@ -317,7 +308,7 @@ pub(super) fn validate_values_tuples(
             return Err(FileSkipReason::ParseError);
         }
         let close = find_matching_rparen(tuples, i, deadline)?;
-        validate_strict_expr_slice(source, &tuples[i + 1..close], deadline)?;
+        validate_strict_expr_list(source, &tuples[i + 1..close], deadline)?;
         i = close + 1;
         if i == tuples.len() {
             break;
@@ -388,14 +379,10 @@ pub(super) fn validate_with_stmt(
         return Err(FileSkipReason::ParseError);
     }
     let w = &source[first.start..first.end];
+    const DML_KWS: &[&str] = &["INSERT", "REPLACE", "UPDATE", "DELETE", "MERGE"];
     if w.eq_ignore_ascii_case("SELECT") || w.eq_ignore_ascii_case("VALUES") {
         validate_query_body(source, main, deadline)
-    } else if w.eq_ignore_ascii_case("INSERT")
-        || w.eq_ignore_ascii_case("REPLACE")
-        || w.eq_ignore_ascii_case("UPDATE")
-        || w.eq_ignore_ascii_case("DELETE")
-        || w.eq_ignore_ascii_case("MERGE")
-    {
+    } else if DML_KWS.iter().any(|kw| w.eq_ignore_ascii_case(kw)) {
         validate_dml_stmt(source, main, w, deadline)
     } else {
         Err(FileSkipReason::ParseError)
@@ -407,15 +394,11 @@ fn validate_cte_body(
     body: &[Tok],
     deadline: Option<Instant>,
 ) -> Result<(), FileSkipReason> {
+    const DML_KWS: &[&str] = &["INSERT", "REPLACE", "UPDATE", "DELETE", "MERGE"];
     let first = body.first().ok_or(FileSkipReason::ParseError)?;
     if first.kind == TokKind::Word {
         let w = &source[first.start..first.end];
-        if w.eq_ignore_ascii_case("INSERT")
-            || w.eq_ignore_ascii_case("REPLACE")
-            || w.eq_ignore_ascii_case("UPDATE")
-            || w.eq_ignore_ascii_case("DELETE")
-            || w.eq_ignore_ascii_case("MERGE")
-        {
+        if DML_KWS.iter().any(|kw| w.eq_ignore_ascii_case(kw)) {
             return validate_dml_stmt(source, body, w, deadline);
         }
     }
@@ -435,14 +418,12 @@ fn find_next_select_clause(
 }
 
 fn is_set_op(source: &str, tok: Tok) -> bool {
-    is_word_ci(source, tok, "UNION")
-        || is_word_ci(source, tok, "INTERSECT")
-        || is_word_ci(source, tok, "EXCEPT")
+    const OPS: &[&str] = &["UNION", "INTERSECT", "EXCEPT"];
+    OPS.iter().any(|kw| is_word_ci(source, tok, kw))
 }
 
 fn is_join_modifier(source: &str, tok: Tok) -> bool {
-    const MODS: &[&str] = &[
-        "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "NATURAL", "OUTER",
-    ];
+    #[rustfmt::skip]
+    const MODS: &[&str] = &["INNER", "LEFT", "RIGHT", "FULL", "CROSS", "NATURAL", "OUTER"];
     MODS.iter().any(|kw| is_word_ci(source, tok, kw))
 }

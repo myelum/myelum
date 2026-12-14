@@ -7,8 +7,8 @@ use crate::source::sql_clauses::validate_query_body;
 use crate::source::sql_lexer::{DEADLINE_CHECK_STRIDE, Tok, TokKind, check_deadline, is_word_ci};
 use crate::source::sql_proc::{validate_fn_tail, validate_trigger_tail};
 use crate::source::sql_stmt::{
-    find_matching_rparen, read_object_name, skip_optional_if_not_exists, validate_comma_items,
-    validate_expr_slice, validate_strict_expr_slice,
+    find_matching_rparen, read_object_name, validate_comma_items, validate_expr_slice,
+    validate_strict_expr_slice,
 };
 
 /// Validated `CREATE` declaration metadata plus optional DDL `ON <table>` target token index.
@@ -407,4 +407,22 @@ fn is_create_modifier(word: &str) -> bool {
         "GLOBAL", "LOCAL",
     ];
     MODS.iter().any(|m| word.eq_ignore_ascii_case(m))
+}
+
+fn skip_optional_if_not_exists(
+    source: &str,
+    stmt: &[Tok],
+    i: usize,
+) -> Result<usize, FileSkipReason> {
+    if !stmt.get(i).is_some_and(|t| is_word_ci(source, *t, "IF")) {
+        return Ok(i);
+    }
+    if i + 2 < stmt.len()
+        && is_word_ci(source, stmt[i + 1], "NOT")
+        && is_word_ci(source, stmt[i + 2], "EXISTS")
+    {
+        Ok(i + 3)
+    } else {
+        Err(FileSkipReason::ParseError)
+    }
 }
