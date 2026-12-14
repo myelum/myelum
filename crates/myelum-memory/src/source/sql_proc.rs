@@ -100,47 +100,65 @@ pub(super) fn validate_procedural_block(
 
 fn strip_control_flow_prefix<'a>(
     source: &str,
-    stmt: &'a [Tok],
+    mut stmt: &'a [Tok],
     deadline: Option<Instant>,
 ) -> Result<&'a [Tok], FileSkipReason> {
-    let Some(first) = stmt.first() else {
-        return Ok(stmt);
-    };
-    if first.kind != TokKind::Word {
-        return Ok(stmt);
-    }
-    let w = &source[first.start..first.end];
-    if w.eq_ignore_ascii_case("ELSE")
-        || w.eq_ignore_ascii_case("REPEAT")
-        || w.eq_ignore_ascii_case("LOOP")
-    {
-        return Ok(&stmt[1..]);
-    }
-    let delim = if w.eq_ignore_ascii_case("IF")
-        || w.eq_ignore_ascii_case("ELSIF")
-        || w.eq_ignore_ascii_case("ELSEIF")
-    {
-        "THEN"
-    } else if w.eq_ignore_ascii_case("WHILE") {
-        "DO"
-    } else {
-        return Ok(stmt);
-    };
-    let mut depth = 0usize;
-    for (i, tok) in stmt.iter().enumerate().skip(1) {
-        if i.is_multiple_of(DEADLINE_CHECK_STRIDE) {
+    let mut outer_steps = 0usize;
+    loop {
+        outer_steps += 1;
+        if outer_steps.is_multiple_of(DEADLINE_CHECK_STRIDE) {
             check_deadline(deadline)?;
         }
-        match tok.kind {
-            TokKind::LParen => depth += 1,
-            TokKind::RParen => depth = depth.saturating_sub(1),
-            TokKind::Word if depth == 0 && is_word_ci(source, *tok, delim) => {
-                return Ok(&stmt[i + 1..]);
+        let Some(first) = stmt.first() else {
+            return Ok(stmt);
+        };
+        if first.kind != TokKind::Word {
+            return Ok(stmt);
+        }
+        let w = &source[first.start..first.end];
+        if w.eq_ignore_ascii_case("ELSE")
+            || w.eq_ignore_ascii_case("REPEAT")
+            || w.eq_ignore_ascii_case("LOOP")
+        {
+            stmt = &stmt[1..];
+            continue;
+        }
+        let delim = if w.eq_ignore_ascii_case("IF")
+            || w.eq_ignore_ascii_case("ELSIF")
+            || w.eq_ignore_ascii_case("ELSEIF")
+        {
+            "THEN"
+        } else if w.eq_ignore_ascii_case("WHILE") {
+            "DO"
+        } else if w.eq_ignore_ascii_case("FOR") {
+            "LOOP"
+        } else {
+            return Ok(stmt);
+        };
+        let (mut depth, mut cdepth, mut next_stmt) = (0usize, 0usize, None);
+        for (i, tok) in stmt.iter().enumerate().skip(1) {
+            if i.is_multiple_of(DEADLINE_CHECK_STRIDE) {
+                check_deadline(deadline)?;
             }
-            _ => {}
+            match tok.kind {
+                TokKind::LParen => depth += 1,
+                TokKind::RParen => depth = depth.saturating_sub(1),
+                TokKind::Word if depth == 0 && is_word_ci(source, *tok, "CASE") => cdepth += 1,
+                TokKind::Word if depth == 0 && cdepth > 0 && is_word_ci(source, *tok, "END") => {
+                    cdepth -= 1;
+                }
+                TokKind::Word if depth == 0 && cdepth == 0 && is_word_ci(source, *tok, delim) => {
+                    next_stmt = Some(&stmt[i + 1..]);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        match next_stmt {
+            Some(rest) => stmt = rest,
+            None => return Ok(stmt),
         }
     }
-    Ok(stmt)
 }
 
 /// Validates the tail of `CREATE TRIGGER <name> ...`, returning the `ON <table>` target token idx.

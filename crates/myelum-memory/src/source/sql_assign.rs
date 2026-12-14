@@ -4,7 +4,7 @@
 use std::time::Instant;
 
 use crate::source::paths::FileSkipReason;
-use crate::source::sql_assign_rhs::{find_matching_rbracket, is_other, validate_rhs_scalar_tokens};
+use crate::source::sql_assign_rhs::{validate_comma_scalar_items, validate_rhs_scalar_tokens};
 use crate::source::sql_lexer::{DEADLINE_CHECK_STRIDE, Tok, TokKind, check_deadline, is_word_ci};
 use crate::source::sql_stmt::{find_matching_rparen, validate_comma_items, validate_expr_slice};
 
@@ -32,9 +32,64 @@ pub(super) fn validate_set_stmt(
     }
     if let Some(to_idx) = find_top_level_to_before_eq(source, body, deadline)? {
         validate_assign_target(source, &body[..to_idx], true, deadline)?;
-        return validate_expr_slice(source, &body[to_idx + 1..], deadline);
+        let rhs = &body[to_idx + 1..];
+        validate_expr_slice(source, rhs, deadline)?;
+        return validate_comma_scalar_items(source, rhs, 0, deadline);
+    }
+    if let Some(eq_idx) = pg_set_list_eq_idx(source, body, deadline)? {
+        validate_assign_target(source, &body[..eq_idx], false, deadline)?;
+        let rhs = &body[eq_idx + 1..];
+        validate_expr_slice(source, rhs, deadline)?;
+        return validate_comma_scalar_items(source, rhs, 0, deadline);
     }
     validate_set_assignments_inner(source, body, true, deadline)
+}
+
+/// Detects PostgreSQL `SET param = v1, v2, ...` lists where only the first comma segment has `=`
+/// and the target is a plain/qualified GUC parameter (not `@var`, `NEW.*`/`OLD.*`, or subscripted).
+fn pg_set_list_eq_idx(
+    source: &str,
+    body: &[Tok],
+    deadline: Option<Instant>,
+) -> Result<Option<usize>, FileSkipReason> {
+    let (mut depth, mut bdepth, mut first_comma, mut first_eq) = (0usize, 0usize, None, None);
+    for (idx, tok) in body.iter().enumerate() {
+        if idx > 0 && idx.is_multiple_of(DEADLINE_CHECK_STRIDE) {
+            check_deadline(deadline)?;
+        }
+        match tok.kind {
+            TokKind::LParen => depth += 1,
+            TokKind::RParen => depth = depth.saturating_sub(1),
+            TokKind::Other if is_other(source, *tok, "[") => bdepth += 1,
+            TokKind::Other if is_other(source, *tok, "]") => {
+                bdepth = bdepth.checked_sub(1).ok_or(FileSkipReason::ParseError)?;
+            }
+            TokKind::Comma if depth == 0 && bdepth == 0 && first_comma.is_none() => {
+                first_comma = Some(idx);
+            }
+            TokKind::Other if depth == 0 && bdepth == 0 && is_other(source, *tok, "=") => {
+                if first_comma.is_some() {
+                    return Ok(None);
+                }
+                if first_eq.is_none() {
+                    first_eq = Some(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    let (Some(eq), Some(_)) = (first_eq, first_comma) else {
+        return Ok(None);
+    };
+    let lhs = &body[..eq];
+    let is_guc = !lhs.is_empty()
+        && matches!(lhs[0].kind, TokKind::Word | TokKind::QuotedIdent)
+        && !is_word_ci(source, lhs[0], "NEW")
+        && !is_word_ci(source, lhs[0], "OLD")
+        && lhs
+            .iter()
+            .all(|t| matches!(t.kind, TokKind::Word | TokKind::QuotedIdent | TokKind::Dot));
+    Ok(is_guc.then_some(eq))
 }
 
 /// Validates comma-separated DML `SET` assignments (`UPDATE`, `MERGE`, `ON CONFLICT`, `ON DUPLICATE`).
@@ -233,4 +288,36 @@ fn validate_assign_target(
         pos = close + 1;
     }
     Ok(())
+}
+
+pub(super) fn find_matching_rbracket(
+    source: &str,
+    tokens: &[Tok],
+    lbracket_idx: usize,
+    deadline: Option<Instant>,
+) -> Result<usize, FileSkipReason> {
+    let (mut pdepth, mut bdepth) = (0usize, 0usize);
+    for (offset, tok) in tokens[lbracket_idx..].iter().enumerate() {
+        if offset > 0 && offset.is_multiple_of(DEADLINE_CHECK_STRIDE) {
+            check_deadline(deadline)?;
+        }
+        match tok.kind {
+            TokKind::LParen => pdepth += 1,
+            TokKind::RParen => pdepth = pdepth.saturating_sub(1),
+            TokKind::Other if pdepth == 0 && is_other(source, *tok, "[") => bdepth += 1,
+            TokKind::Other if pdepth == 0 && is_other(source, *tok, "]") => {
+                bdepth = bdepth.checked_sub(1).ok_or(FileSkipReason::ParseError)?;
+                if bdepth == 0 {
+                    return Ok(lbracket_idx + offset);
+                }
+            }
+            _ => {}
+        }
+    }
+    Err(FileSkipReason::ParseError)
+}
+
+#[inline]
+pub(super) fn is_other(source: &str, tok: Tok, sym: &str) -> bool {
+    tok.kind == TokKind::Other && &source[tok.start..tok.end] == sym
 }

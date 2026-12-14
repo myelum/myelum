@@ -1209,12 +1209,18 @@ SELECT `backtick_fn`(1);
             "UPDATE t SET a = CASE WHEN c THEN 1 END b = 2;",
             "UPDATE t SET a = 1 (2);",
             "UPDATE t SET a = (1 b = 2);",
+            "UPDATE t SET a = f(1 b = 2);",
+            "UPDATE t SET a = COALESCE(x, g(1 b = 2));",
+            "UPDATE t SET a = INTERVAL 1 b = 2;",
             "INSERT INTO t (id, a) VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET a = 1 b = 2;",
             "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET a = 1 b = 2;",
             "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW BEGIN SET NEW.a; END;",
             "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW BEGIN IF NEW.x > 0 THEN SET NEW.a; END IF; END;",
+            "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW BEGIN IF NEW.x > 0 THEN IF NEW.y > 0 THEN SET NEW.a; END IF; END IF; END;",
             "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW BEGIN SET NEW.a = 1 NEW.b = 2; END;",
             "SET NEW.a;",
+            "SET x TO 1 y = 2;",
+            "SET search_path = public pg_temp;",
         ] {
             assert_eq!(
                 extract_sql_symbols(bad, None).expect_err(bad),
@@ -1226,14 +1232,20 @@ SELECT `backtick_fn`(1);
         let valid = r#"
 CREATE TABLE arr_tbl (id INT);
 UPDATE arr_tbl SET a = ARRAY[1, 2], b = ARRAY[ARRAY[3, 4]], c = x::double precision, d = NOW() AT TIME ZONE 'UTC', e = INTERVAL '5' DAY, f = arr[1:3], g = ARRAY[]::int[];
+UPDATE arr_tbl SET ts = CURRENT_TIMESTAMP + INTERVAL 1 DAY, ts2 = CURRENT_TIMESTAMP + INTERVAL -2 HOUR, ts3 = CURRENT_TIMESTAMP + INTERVAL n MINUTE, s = CAST(x AS DOUBLE PRECISION), agg = string_agg(DISTINCT name, ',' ORDER BY name DESC);
 UPDATE arr_tbl SET arr[1][2] = 9, flag = a = b;
 SET search_path TO public, pg_temp;
+SET search_path = public, pg_temp;
 SET LOCAL work_mem = '64MB';
 SET TIME ZONE 'UTC';
 SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;
 SET NOCOUNT ON;
 CREATE TRIGGER tr_ok BEFORE INSERT ON arr_tbl FOR EACH ROW BEGIN
-    SET NEW.a = 1, @cnt := @cnt + 1;
+    IF NEW.id > 0 THEN
+        IF NEW.id < 10 THEN
+            SET NEW.a = 1, @cnt := @cnt + 1;
+        END IF;
+    END IF;
     SET NEW.b = ARRAY[1, 2];
 END;
 MERGE INTO arr_tbl USING src ON arr_tbl.id = src.id

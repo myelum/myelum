@@ -4,6 +4,8 @@
 use std::time::Instant;
 
 use crate::source::paths::FileSkipReason;
+use crate::source::sql_assign::find_matching_rbracket;
+use crate::source::sql_assign::is_other;
 use crate::source::sql_lexer::{DEADLINE_CHECK_STRIDE, Tok, TokKind, check_deadline, is_word_ci};
 use crate::source::sql_stmt::find_matching_rparen;
 
@@ -17,6 +19,7 @@ struct RhsState {
     prev_type_lit: bool,
     prev_interval: bool,
     interval_unit: bool,
+    need_interval_unit: bool,
     in_cast_type: bool,
     prev_colon: bool,
     prev_at_time: bool,
@@ -24,25 +27,19 @@ struct RhsState {
 
 impl RhsState {
     fn reset_value(&mut self, callable: bool) {
-        self.after_value = true;
-        self.prev_callable = callable;
-        self.prev_type_lit = false;
-        self.prev_interval = false;
-        self.interval_unit = false;
-        self.in_cast_type = false;
-        self.prev_colon = false;
-        self.prev_at_time = false;
+        *self = Self {
+            case_depth: self.case_depth,
+            after_value: true,
+            prev_callable: callable,
+            ..Self::default()
+        };
     }
 
     fn reset_open(&mut self) {
-        self.after_value = false;
-        self.prev_callable = false;
-        self.prev_type_lit = false;
-        self.prev_interval = false;
-        self.interval_unit = false;
-        self.in_cast_type = false;
-        self.prev_colon = false;
-        self.prev_at_time = false;
+        *self = Self {
+            case_depth: self.case_depth,
+            ..Self::default()
+        };
     }
 }
 
@@ -64,18 +61,12 @@ pub(super) fn validate_rhs_scalar_tokens(
             check_deadline(deadline)?;
         }
         let tok = slice[i];
+        if st.need_interval_unit && tok.kind != TokKind::Word {
+            return Err(FileSkipReason::ParseError);
+        }
         match tok.kind {
             TokKind::LParen => {
-                if st.after_value && !st.prev_callable {
-                    return Err(FileSkipReason::ParseError);
-                }
-                let close = find_matching_rparen(slice, i, deadline)?;
-                let inner = &slice[i + 1..close];
-                if !st.prev_callable && should_validate_paren_scalar(source, slice, i, inner) {
-                    validate_comma_scalar_items(source, inner, nested_depth + 1, deadline)?;
-                }
-                i = close + 1;
-                st.reset_value(false);
+                i = step_rhs_lparen(source, slice, i, nested_depth, &mut st, deadline)?;
                 continue;
             }
             TokKind::Other if is_other(source, tok, "[") => {
@@ -93,67 +84,171 @@ pub(super) fn validate_rhs_scalar_tokens(
             TokKind::Other if is_other(source, tok, "]") => {
                 return Err(FileSkipReason::ParseError);
             }
-            TokKind::Comma => return Err(FileSkipReason::ParseError),
+            TokKind::Comma | TokKind::RParen | TokKind::Semi => {
+                return Err(FileSkipReason::ParseError);
+            }
             TokKind::Dot => st.reset_open(),
-            TokKind::Other => {
-                let is_colon = is_other(source, tok, ":");
-                let entering_cast = st.prev_colon && is_colon;
-                st.reset_open();
-                st.prev_colon = is_colon && !entering_cast;
-                st.in_cast_type = entering_cast;
+            TokKind::Other => step_rhs_other(source, tok, &mut st),
+            TokKind::Number | TokKind::StringLit | TokKind::QuotedIdent => {
+                step_rhs_literal(source, slice, i, &mut st)?;
             }
-            TokKind::Number => {
-                if st.after_value {
-                    return Err(FileSkipReason::ParseError);
-                }
+            TokKind::Word if st.prev_interval && next_is_interval_unit(source, slice, i, true) => {
                 st.reset_value(false);
-            }
-            TokKind::StringLit => {
-                if st.after_value && !st.prev_type_lit {
-                    return Err(FileSkipReason::ParseError);
-                }
-                let was_interval = st.prev_interval;
-                st.reset_value(false);
-                st.interval_unit = was_interval;
-            }
-            TokKind::QuotedIdent => {
-                if st.after_value {
-                    return Err(FileSkipReason::ParseError);
-                }
-                st.reset_value(true);
+                st.interval_unit = true;
+                st.need_interval_unit = true;
             }
             TokKind::Word => step_rhs_word(&source[tok.start..tok.end], &mut st)?,
-            TokKind::RParen | TokKind::Semi => return Err(FileSkipReason::ParseError),
         }
         i += 1;
     }
-    (st.case_depth == 0)
+    (st.case_depth == 0 && !st.need_interval_unit)
         .then_some(())
         .ok_or(FileSkipReason::ParseError)
+}
+
+fn step_rhs_lparen(
+    source: &str,
+    slice: &[Tok],
+    i: usize,
+    nested_depth: usize,
+    st: &mut RhsState,
+    deadline: Option<Instant>,
+) -> Result<usize, FileSkipReason> {
+    if st.after_value && !st.prev_callable && !st.prev_interval {
+        return Err(FileSkipReason::ParseError);
+    }
+    let was_interval = st.prev_interval;
+    let close = find_matching_rparen(slice, i, deadline)?;
+    let inner = &slice[i + 1..close];
+    if should_validate_paren_scalar(source, slice, i, inner) {
+        let args = trim_call_arg_modifiers(source, inner, deadline)?;
+        validate_comma_scalar_items(source, args, nested_depth + 1, deadline)?;
+    }
+    st.reset_value(false);
+    st.interval_unit = was_interval;
+    st.need_interval_unit = was_interval;
+    Ok(close + 1)
+}
+
+fn step_rhs_other(source: &str, tok: Tok, st: &mut RhsState) {
+    let keep_interval =
+        st.prev_interval && (is_other(source, tok, "+") || is_other(source, tok, "-"));
+    let is_colon = is_other(source, tok, ":");
+    let entering_cast = st.prev_colon && is_colon;
+    st.reset_open();
+    st.prev_colon = is_colon && !entering_cast;
+    st.in_cast_type = entering_cast;
+    st.prev_interval = keep_interval;
+}
+
+fn step_rhs_literal(
+    source: &str,
+    slice: &[Tok],
+    i: usize,
+    st: &mut RhsState,
+) -> Result<(), FileSkipReason> {
+    let tok = slice[i];
+    let was_interval = st.prev_interval;
+    match tok.kind {
+        TokKind::Number => {
+            if st.after_value && !was_interval {
+                return Err(FileSkipReason::ParseError);
+            }
+            st.reset_value(false);
+            st.interval_unit = was_interval;
+            st.need_interval_unit = was_interval;
+        }
+        TokKind::StringLit => {
+            if st.after_value && !st.prev_type_lit {
+                return Err(FileSkipReason::ParseError);
+            }
+            st.reset_value(false);
+            st.interval_unit = was_interval;
+        }
+        TokKind::QuotedIdent => {
+            if st.after_value && !next_is_interval_unit(source, slice, i, was_interval) {
+                return Err(FileSkipReason::ParseError);
+            }
+            st.reset_value(true);
+            st.interval_unit = was_interval;
+            st.need_interval_unit = was_interval;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn next_is_interval_unit(source: &str, slice: &[Tok], i: usize, prev_interval: bool) -> bool {
+    prev_interval
+        && slice.get(i + 1).is_some_and(|n| {
+            n.kind == TokKind::Word && is_interval_unit_kw(&source[n.start..n.end])
+        })
 }
 
 fn should_validate_paren_scalar(source: &str, slice: &[Tok], lparen: usize, inner: &[Tok]) -> bool {
     let Some(first) = inner.first() else {
         return false;
     };
-    const NON_SCALAR_HEAD: &[&str] = &[
-        "SELECT",
-        "WITH",
-        "VALUES",
-        "WHERE",
-        "PARTITION",
-        "ORDER",
-        "DISTINCT",
-    ];
+    const NON_SCALAR_HEAD: &[&str] = &["SELECT", "WITH", "VALUES", "WHERE", "PARTITION", "ORDER"];
     if NON_SCALAR_HEAD
         .iter()
         .any(|kw| is_word_ci(source, *first, kw))
     {
         return false;
     }
-    let prev = lparen.checked_sub(1).map(|p| slice[p]);
-    const SPECIAL_PREV: &[&str] = &["OVER", "FILTER", "GROUP", "USING", "EXISTS"];
-    !prev.is_some_and(|p| SPECIAL_PREV.iter().any(|kw| is_word_ci(source, p, kw)))
+    let Some(prev) = lparen.checked_sub(1).map(|p| slice[p]) else {
+        return true;
+    };
+    if prev.kind != TokKind::Word {
+        return true;
+    }
+    #[rustfmt::skip]
+    const SPECIAL_PARENS: &[&str] = &[
+        "OVER", "FILTER", "GROUP", "USING", "EXISTS", "CAST", "TRY_CAST", "CONVERT",
+        "TRY_CONVERT", "EXTRACT", "SUBSTRING", "TRIM", "OVERLAY", "POSITION", "TREAT",
+        "XMLELEMENT", "XMLFOREST", "XMLAGG", "JSON_OBJECT", "JSON_ARRAY", "JSON_VALUE",
+        "JSON_QUERY", "JSON_TABLE",
+    ];
+    !SPECIAL_PARENS.iter().any(|kw| is_word_ci(source, prev, kw))
+}
+
+fn trim_call_arg_modifiers<'a>(
+    source: &str,
+    mut inner: &'a [Tok],
+    deadline: Option<Instant>,
+) -> Result<&'a [Tok], FileSkipReason> {
+    if inner
+        .first()
+        .is_some_and(|t| is_word_ci(source, *t, "DISTINCT") || is_word_ci(source, *t, "ALL"))
+    {
+        inner = &inner[1..];
+    }
+    let (mut depth, mut bdepth) = (0usize, 0usize);
+    for (idx, tok) in inner.iter().enumerate() {
+        if idx > 0 && idx.is_multiple_of(DEADLINE_CHECK_STRIDE) {
+            check_deadline(deadline)?;
+        }
+        match tok.kind {
+            TokKind::LParen => depth += 1,
+            TokKind::RParen => depth = depth.saturating_sub(1),
+            TokKind::Other if is_other(source, *tok, "[") => bdepth += 1,
+            TokKind::Other if is_other(source, *tok, "]") => {
+                bdepth = bdepth.saturating_sub(1);
+            }
+            TokKind::Word
+                if depth == 0
+                    && bdepth == 0
+                    && is_word_ci(source, *tok, "ORDER")
+                    && inner
+                        .get(idx + 1)
+                        .is_some_and(|n| is_word_ci(source, *n, "BY")) =>
+            {
+                return Ok(&inner[..idx]);
+            }
+            _ => {}
+        }
+    }
+    Ok(inner)
 }
 
 fn step_rhs_word(w: &str, st: &mut RhsState) -> Result<(), FileSkipReason> {
@@ -204,6 +299,14 @@ fn step_rhs_word(w: &str, st: &mut RhsState) -> Result<(), FileSkipReason> {
 }
 
 fn step_word_after_value(w: &str, st: &mut RhsState) -> Result<(), FileSkipReason> {
+    if st.need_interval_unit {
+        if is_interval_unit_kw(w) {
+            st.reset_value(false);
+            st.interval_unit = true;
+            return Ok(());
+        }
+        return Err(FileSkipReason::ParseError);
+    }
     if is_rhs_infix_kw(w) {
         let is_at = w.eq_ignore_ascii_case("AT");
         st.reset_open();
@@ -237,7 +340,7 @@ fn step_word_after_value(w: &str, st: &mut RhsState) -> Result<(), FileSkipReaso
     Err(FileSkipReason::ParseError)
 }
 
-fn validate_comma_scalar_items(
+pub(super) fn validate_comma_scalar_items(
     source: &str,
     inner: &[Tok],
     nested_depth: usize,
@@ -266,38 +369,6 @@ fn validate_comma_scalar_items(
         }
     }
     validate_rhs_scalar_tokens(source, &inner[start..], nested_depth, deadline)
-}
-
-pub(super) fn find_matching_rbracket(
-    source: &str,
-    tokens: &[Tok],
-    lbracket_idx: usize,
-    deadline: Option<Instant>,
-) -> Result<usize, FileSkipReason> {
-    let (mut pdepth, mut bdepth) = (0usize, 0usize);
-    for (offset, tok) in tokens[lbracket_idx..].iter().enumerate() {
-        if offset > 0 && offset.is_multiple_of(DEADLINE_CHECK_STRIDE) {
-            check_deadline(deadline)?;
-        }
-        match tok.kind {
-            TokKind::LParen => pdepth += 1,
-            TokKind::RParen => pdepth = pdepth.saturating_sub(1),
-            TokKind::Other if pdepth == 0 && is_other(source, *tok, "[") => bdepth += 1,
-            TokKind::Other if pdepth == 0 && is_other(source, *tok, "]") => {
-                bdepth = bdepth.checked_sub(1).ok_or(FileSkipReason::ParseError)?;
-                if bdepth == 0 {
-                    return Ok(lbracket_idx + offset);
-                }
-            }
-            _ => {}
-        }
-    }
-    Err(FileSkipReason::ParseError)
-}
-
-#[inline]
-pub(super) fn is_other(source: &str, tok: Tok, sym: &str) -> bool {
-    tok.kind == TokKind::Other && &source[tok.start..tok.end] == sym
 }
 
 fn is_rhs_infix_kw(w: &str) -> bool {
