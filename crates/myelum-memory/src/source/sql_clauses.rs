@@ -9,6 +9,7 @@ use crate::source::sql_dml::{
 use crate::source::sql_lexer::{DEADLINE_CHECK_STRIDE, Tok, TokKind, check_deadline, is_word_ci};
 use crate::source::sql_stmt::{
     find_matching_rparen, read_object_name, validate_comma_items, validate_expr_slice,
+    validate_proj_expr_slice,
 };
 
 /// Validates a SQL query body (`SELECT`, `WITH`, `VALUES`, `TABLE`, or parenthesized query)
@@ -99,7 +100,7 @@ fn validate_select_clauses(
         }
     }
     let clause_pos = find_next_select_clause(source, rest, pos, deadline)?;
-    validate_expr_slice(source, &rest[pos..clause_pos], deadline)?;
+    validate_proj_expr_slice(source, &rest[pos..clause_pos], deadline)?;
     validate_select_tail_clauses(source, &rest[clause_pos..], deadline)
 }
 

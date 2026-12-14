@@ -1332,4 +1332,53 @@ UPDATE sp_tbl SET g1 = GROUP_CONCAT(x ORDER BY separator DESC), g2 = GROUP_CONCA
             .collect();
         assert_eq!(decls, vec!["sp_tbl"]);
     }
+
+    #[test]
+    fn rejects_subquery_wildcard_malformed_case_and_empty_control_flow() {
+        for bad in [
+            "UPDATE t SET a = (SELECT * + 1);",
+            "UPDATE t SET a = (SELECT t.* + 1);",
+            "SELECT * + 1 FROM t;",
+            "SELECT 1 + * 2 FROM t;",
+            "SELECT a * FROM t;",
+            "SELECT a * * b FROM t;",
+            "SELECT (*) FROM t;",
+            "SELECT 1 FROM t WHERE *;",
+            "SELECT a * / 2 FROM t;",
+            "UPDATE t SET a = CASE WHEN 1 THEN 1 ELSE 2 ELSE 3 END;",
+            "SELECT CASE WHEN 1 THEN 1 ELSE 2 ELSE 3 END;",
+            "SELECT CASE WHEN 1 THEN 2, 3 END;",
+            "UPDATE t SET a = CASE END;",
+            "UPDATE t SET a = CASE WHEN 1 END;",
+            "UPDATE t SET a = CASE THEN 1 END;",
+            "UPDATE t SET a = CASE ELSE 1 END;",
+            "UPDATE t SET a = CASE WHEN THEN 1 END;",
+            "UPDATE t SET a = CASE WHEN 1 THEN 1 ELSE 2 WHEN 3 THEN 4 END;",
+            "BEGIN IF THEN UPDATE t SET a = 1; END IF; END;",
+            "BEGIN IF 1 = 1 THEN UPDATE t SET a = 1; END;",
+            "BEGIN END IF; END;",
+            "BEGIN IF 1 = 1 THEN END IF; END IF; END;",
+            "BEGIN IF 1 = 1 THEN UPDATE t SET a = 1; ELSE UPDATE t SET a = 2; ELSE UPDATE t SET a = 3; END IF; END;",
+            "BEGIN WHILE DO UPDATE t SET a = 1; END WHILE; END;",
+            "BEGIN FOR LOOP UPDATE t SET a = 1; END LOOP; END;",
+            "BEGIN REPEAT UPDATE t SET a = 1; UNTIL END REPEAT; END;",
+        ] {
+            assert_eq!(
+                extract_sql_symbols(bad, None).expect_err(bad),
+                FileSkipReason::ParseError,
+                "malformed subquery wildcard, CASE, or control flow must fail closed: {bad}"
+            );
+        }
+
+        let valid = r#"
+CREATE TABLE cf_tbl (id INT);
+UPDATE cf_tbl SET id = CASE id WHEN 1 THEN 10 WHEN 2 THEN 20 ELSE 30 END;
+SELECT *, cf_tbl.*, id * 2, (id + 1) * -2 FROM cf_tbl WHERE id * 2 > 0;
+INSERT INTO cf_tbl VALUES (1) RETURNING *;
+BEGIN IF 1 = 1 THEN UPDATE cf_tbl SET id = 1; ELSIF 2 = 2 THEN UPDATE cf_tbl SET id = 2; ELSE UPDATE cf_tbl SET id = 3; END IF; END;
+"#;
+        let syms =
+            extract_sql_symbols(valid, None).expect("valid CASE, wildcard, and control flow");
+        assert!(syms.iter().any(|s| !s.is_call && s.name == "cf_tbl"));
+    }
 }

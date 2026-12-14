@@ -13,6 +13,7 @@ use crate::source::sql_assign_kw::{
     is_type_lit_continuation, is_type_lit_prefix, validate_bracket_items,
 };
 use crate::source::sql_assign_special::validate_special_paren;
+use crate::source::sql_expr_rules::{CaseStage, mark_case_head, step_case_kw};
 use crate::source::sql_lexer::{DEADLINE_CHECK_STRIDE, Tok, TokKind, check_deadline, is_word_ci};
 use crate::source::sql_stmt::find_matching_rparen;
 
@@ -20,7 +21,7 @@ const MAX_NESTING_DEPTH: usize = 64;
 
 #[derive(Default)]
 struct RhsState {
-    case_depth: usize,
+    case_stack: Vec<CaseStage>,
     after_value: bool,
     prev_callable: bool,
     prev_type_lit: bool,
@@ -34,8 +35,9 @@ struct RhsState {
 
 impl RhsState {
     fn reset_value(&mut self, callable: bool) {
+        let case_stack = std::mem::take(&mut self.case_stack);
         *self = Self {
-            case_depth: self.case_depth,
+            case_stack,
             after_value: true,
             prev_callable: callable,
             ..Self::default()
@@ -43,8 +45,9 @@ impl RhsState {
     }
 
     fn reset_open(&mut self) {
+        let case_stack = std::mem::take(&mut self.case_stack);
         *self = Self {
-            case_depth: self.case_depth,
+            case_stack,
             ..Self::default()
         };
     }
@@ -73,10 +76,12 @@ pub(super) fn validate_rhs_scalar_tokens(
         }
         match tok.kind {
             TokKind::LParen => {
+                mark_case_head(&mut st.case_stack);
                 i = step_rhs_lparen(source, slice, i, nested_depth, &mut st, deadline)?;
                 continue;
             }
             TokKind::Other if is_other(source, tok, "[") => {
+                mark_case_head(&mut st.case_stack);
                 let was_interval = st.prev_interval;
                 let close = find_matching_rbracket(source, slice, i, deadline)?;
                 validate_bracket_items(source, &slice[i + 1..close], nested_depth + 1, deadline)?;
@@ -93,19 +98,26 @@ pub(super) fn validate_rhs_scalar_tokens(
                 return Err(FileSkipReason::ParseError);
             }
             TokKind::Dot => {
+                mark_case_head(&mut st.case_stack);
                 let keep = st.prev_interval;
                 st.reset_open();
                 st.prev_interval = keep;
             }
-            TokKind::Other => step_rhs_other(source, tok, &mut st)?,
+            TokKind::Other => {
+                mark_case_head(&mut st.case_stack);
+                step_rhs_other(source, tok, &mut st)?;
+            }
             TokKind::Number | TokKind::StringLit | TokKind::QuotedIdent => {
+                mark_case_head(&mut st.case_stack);
                 step_rhs_literal(source, slice, i, &mut st)?;
             }
             TokKind::Word if st.prev_interval && next_continues_interval_expr(source, slice, i) => {
+                mark_case_head(&mut st.case_stack);
                 st.reset_value(true);
                 st.prev_interval = true;
             }
             TokKind::Word if st.prev_interval && next_is_interval_unit(source, slice, i, true) => {
+                mark_case_head(&mut st.case_stack);
                 st.reset_value(false);
                 st.interval_unit = true;
                 st.need_interval_unit = true;
@@ -116,7 +128,7 @@ pub(super) fn validate_rhs_scalar_tokens(
         }
         i += 1;
     }
-    (st.case_depth == 0 && !st.need_interval_unit && (slice.is_empty() || st.after_value))
+    (st.case_stack.is_empty() && !st.need_interval_unit && (slice.is_empty() || st.after_value))
         .then_some(())
         .ok_or(FileSkipReason::ParseError)
 }
@@ -292,30 +304,15 @@ fn validate_call_arg_list(
 }
 
 fn step_rhs_word(w: &str, has_next: bool, st: &mut RhsState) -> Result<(), FileSkipReason> {
-    if w.eq_ignore_ascii_case("CASE") {
-        if st.after_value {
-            return Err(FileSkipReason::ParseError);
+    if let Some(is_end) = step_case_kw(w, &mut st.case_stack, st.after_value, true)? {
+        if is_end {
+            st.reset_value(false);
+        } else {
+            st.reset_open();
         }
-        st.case_depth += 1;
-        st.reset_open();
         return Ok(());
     }
-    if w.eq_ignore_ascii_case("END") {
-        st.case_depth = st
-            .case_depth
-            .checked_sub(1)
-            .ok_or(FileSkipReason::ParseError)?;
-        st.reset_value(false);
-        return Ok(());
-    }
-    if st.case_depth > 0
-        && (w.eq_ignore_ascii_case("WHEN")
-            || w.eq_ignore_ascii_case("THEN")
-            || w.eq_ignore_ascii_case("ELSE"))
-    {
-        st.reset_open();
-        return Ok(());
-    }
+    mark_case_head(&mut st.case_stack);
     if st.after_value {
         return step_word_after_value(w, st);
     }

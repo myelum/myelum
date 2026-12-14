@@ -4,6 +4,7 @@ use std::time::Instant;
 
 use crate::source::paths::FileSkipReason;
 use crate::source::sql_assign::validate_set_stmt;
+use crate::source::sql_expr_rules::{strip_control_flow_prefix, try_consume_cf_terminator};
 use crate::source::sql_lexer::{DEADLINE_CHECK_STRIDE, Tok, TokKind, check_deadline, is_word_ci};
 use crate::source::sql_stmt::{
     find_matching_rparen, find_statement_end, is_non_closing_end, is_transaction_begin,
@@ -76,7 +77,7 @@ fn validate_procedural_block_at(
     if body.is_empty() || block_depth > MAX_PROC_BLOCK_DEPTH {
         return Err(FileSkipReason::ParseError);
     }
-    let (mut idx, mut steps) = (0usize, 0usize);
+    let (mut idx, mut steps, mut cf_stack) = (0usize, 0usize, Vec::new());
     while idx < body.len() {
         steps += 1;
         if steps.is_multiple_of(DEADLINE_CHECK_STRIDE) {
@@ -87,26 +88,47 @@ fn validate_procedural_block_at(
             continue;
         }
         let end = find_statement_end(source, body, idx, deadline)?;
-        let stmt = strip_control_flow_prefix(source, &body[idx..end], deadline)?;
-        if let Some(first) = stmt.first()
-            && first.kind == TokKind::Word
-        {
-            let w = &source[first.start..first.end];
-            const SQL_STMTS: &[&str] = &[
-                "SELECT", "WITH", "INSERT", "REPLACE", "UPDATE", "DELETE", "MERGE", "DROP",
-                "ALTER", "SET",
-            ];
-            if w.eq_ignore_ascii_case("BEGIN") {
-                validate_nested_begin(source, stmt, block_depth + 1, deadline)?;
-            } else if SQL_STMTS.iter().any(|kw| w.eq_ignore_ascii_case(kw)) {
-                validate_non_create_statement(source, stmt, deadline)?;
-            }
+        let raw_stmt = &body[idx..end];
+        if !try_consume_cf_terminator(source, raw_stmt, &mut cf_stack, deadline)? {
+            let stmt = strip_control_flow_prefix(source, raw_stmt, &mut cf_stack, deadline)?;
+            validate_proc_stmt(source, stmt, block_depth, deadline)?;
         }
         idx = if end < body.len() && body[end].kind == TokKind::Semi {
             end + 1
         } else {
             end
         };
+    }
+    cf_stack
+        .is_empty()
+        .then_some(())
+        .ok_or(FileSkipReason::ParseError)
+}
+
+fn validate_proc_stmt(
+    source: &str,
+    stmt: &[Tok],
+    block_depth: usize,
+    deadline: Option<Instant>,
+) -> Result<(), FileSkipReason> {
+    let Some(first) = stmt.first() else {
+        return Ok(());
+    };
+    if first.kind != TokKind::Word {
+        return Ok(());
+    }
+    let w = &source[first.start..first.end];
+    const SQL_STMTS: &[&str] = &[
+        "SELECT", "WITH", "INSERT", "REPLACE", "UPDATE", "DELETE", "MERGE", "DROP", "ALTER", "SET",
+    ];
+    if w.eq_ignore_ascii_case("END") || w.eq_ignore_ascii_case("UNTIL") {
+        return Err(FileSkipReason::ParseError);
+    }
+    if w.eq_ignore_ascii_case("BEGIN") {
+        return validate_nested_begin(source, stmt, block_depth + 1, deadline);
+    }
+    if SQL_STMTS.iter().any(|kw| w.eq_ignore_ascii_case(kw)) {
+        return validate_non_create_statement(source, stmt, deadline);
     }
     Ok(())
 }
@@ -148,69 +170,6 @@ fn validate_nested_begin(
         }
     }
     Ok(())
-}
-
-fn strip_control_flow_prefix<'a>(
-    source: &str,
-    mut stmt: &'a [Tok],
-    deadline: Option<Instant>,
-) -> Result<&'a [Tok], FileSkipReason> {
-    let mut outer_steps = 0usize;
-    loop {
-        outer_steps += 1;
-        if outer_steps.is_multiple_of(DEADLINE_CHECK_STRIDE) {
-            check_deadline(deadline)?;
-        }
-        let Some(first) = stmt.first() else {
-            return Ok(stmt);
-        };
-        if first.kind != TokKind::Word {
-            return Ok(stmt);
-        }
-        let w = &source[first.start..first.end];
-        if w.eq_ignore_ascii_case("ELSE")
-            || w.eq_ignore_ascii_case("REPEAT")
-            || w.eq_ignore_ascii_case("LOOP")
-        {
-            stmt = &stmt[1..];
-            continue;
-        }
-        let delim = if w.eq_ignore_ascii_case("IF")
-            || w.eq_ignore_ascii_case("ELSIF")
-            || w.eq_ignore_ascii_case("ELSEIF")
-        {
-            "THEN"
-        } else if w.eq_ignore_ascii_case("WHILE") {
-            "DO"
-        } else if w.eq_ignore_ascii_case("FOR") {
-            "LOOP"
-        } else {
-            return Ok(stmt);
-        };
-        let (mut depth, mut cdepth, mut next_stmt) = (0usize, 0usize, None);
-        for (i, tok) in stmt.iter().enumerate().skip(1) {
-            if i.is_multiple_of(DEADLINE_CHECK_STRIDE) {
-                check_deadline(deadline)?;
-            }
-            match tok.kind {
-                TokKind::LParen => depth += 1,
-                TokKind::RParen => depth = depth.saturating_sub(1),
-                TokKind::Word if depth == 0 && is_word_ci(source, *tok, "CASE") => cdepth += 1,
-                TokKind::Word if depth == 0 && cdepth > 0 && is_word_ci(source, *tok, "END") => {
-                    cdepth -= 1;
-                }
-                TokKind::Word if depth == 0 && cdepth == 0 && is_word_ci(source, *tok, delim) => {
-                    next_stmt = Some(&stmt[i + 1..]);
-                    break;
-                }
-                _ => {}
-            }
-        }
-        match next_stmt {
-            Some(rest) => stmt = rest,
-            None => return Ok(stmt),
-        }
-    }
 }
 
 /// Validates the tail of `CREATE TRIGGER <name> ...`, returning the `ON <table>` target token idx.

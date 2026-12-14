@@ -10,6 +10,7 @@ use crate::source::sql_clauses::{
 use crate::source::sql_lexer::{DEADLINE_CHECK_STRIDE, Tok, TokKind, check_deadline, is_word_ci};
 use crate::source::sql_stmt::{
     find_matching_rparen, read_object_name, validate_comma_items, validate_expr_slice,
+    validate_proj_expr_slice,
 };
 
 /// Validates `INSERT` / `REPLACE`, `UPDATE`, `DELETE`, and `MERGE` statements fail-closed.
@@ -299,6 +300,8 @@ pub(super) fn validate_dml_tail(
             validate_from_clause(source, body, deadline)?;
         } else if is_word_ci(source, tok, "ON") {
             validate_upsert_body(source, body, deadline)?;
+        } else if is_word_ci(source, tok, "RETURNING") {
+            validate_proj_expr_slice(source, body, deadline)?;
         } else {
             validate_expr_slice(source, body, deadline)?;
         }
