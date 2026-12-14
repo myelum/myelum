@@ -7,7 +7,7 @@ use crate::source::sql_assign::validate_set_stmt;
 use crate::source::sql_assign_special::validate_special_paren;
 use crate::source::sql_clauses::{validate_query_body, validate_values_tuples, validate_with_stmt};
 use crate::source::sql_dml::validate_dml_stmt;
-use crate::source::sql_expr_kw::PendingKw;
+use crate::source::sql_expr_kw::{PendingKw, is_prefix_non_clause_call};
 use crate::source::sql_expr_rules::{
     is_non_callable_before_empty_parens, is_reserved_decl_name, mark_case_head, validate_dot_step,
 };
@@ -271,7 +271,7 @@ fn validate_expr_slice_opts(
                     &slice[i + 1..close],
                     prev,
                     st.is_strict(strict),
-                    st.pending_kw == PendingKw::In,
+                    st.pending_kw,
                     deadline,
                 )?;
                 st.finish_lparen();
@@ -302,28 +302,33 @@ fn validate_paren_subexpr(
     inner: &[Tok],
     prev: Option<Tok>,
     strict: bool,
-    allow_empty_in: bool,
+    pending_kw: PendingKw,
     deadline: Option<Instant>,
 ) -> Result<(), FileSkipReason> {
-    if let Some(p) = prev
-        && p.kind == TokKind::Word
-        && validate_special_paren(source, &source[p.start..p.end], inner, 1, deadline)?
-    {
-        return Ok(());
-    }
     let is_callable = prev.is_some_and(|p| {
         p.kind == TokKind::QuotedIdent
             || (p.kind == TokKind::Word
                 && !is_non_callable_before_empty_parens(&source[p.start..p.end]))
     });
     if inner.is_empty() {
-        return (is_callable || allow_empty_in)
-            .then_some(())
-            .ok_or(FileSkipReason::ParseError);
+        let allow_empty = match pending_kw {
+            PendingKw::ExpectLParen => false,
+            PendingKw::Over | PendingKw::In => true,
+            _ => is_callable,
+        };
+        return allow_empty.then_some(()).ok_or(FileSkipReason::ParseError);
+    }
+    if let Some(p) = prev
+        && p.kind == TokKind::Word
+        && !is_prefix_non_clause_call(pending_kw, &source[p.start..p.end])
+        && validate_special_paren(source, &source[p.start..p.end], inner, 1, deadline)?
+    {
+        return Ok(());
     }
     if is_word_ci(source, inner[0], "SELECT")
         || is_word_ci(source, inner[0], "WITH")
         || is_word_ci(source, inner[0], "VALUES")
+        || is_word_ci(source, inner[0], "TABLE")
     {
         return validate_query_body(source, inner, deadline);
     }

@@ -134,6 +134,13 @@ fn is_simple_infix_kw(w: &str) -> bool {
     SIMPLE.iter().any(|kw| w.eq_ignore_ascii_case(kw))
 }
 
+/// Returns `true` when `FILTER`/`OVER` appears as an ordinary prefix function call
+/// (`PendingKw::None`) rather than a postfix aggregate/window clause (`ExpectLParen`/`Over`).
+pub(super) fn is_prefix_non_clause_call(pending: PendingKw, w: &str) -> bool {
+    pending == PendingKw::None
+        && (w.eq_ignore_ascii_case("FILTER") || w.eq_ignore_ascii_case("OVER"))
+}
+
 /// Returns `true` for SQLite/PostgreSQL postfix null-test keywords (`ISNULL`, `NOTNULL`).
 pub(super) fn is_postfix_null_kw(w: &str) -> bool {
     w.eq_ignore_ascii_case("ISNULL") || w.eq_ignore_ascii_case("NOTNULL")

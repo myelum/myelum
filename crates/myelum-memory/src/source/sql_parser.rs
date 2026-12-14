@@ -1729,7 +1729,13 @@ END;
             "SELECT EXTRACT(SELECT 1);",
             "SELECT JSON_OBJECT(SELECT 1);",
             "SELECT JSON_ARRAY(SELECT 1 WHERE 1 2);",
+            "SELECT JSON_ARRAY(TABLE WHERE);",
+            "SELECT (TABLE WHERE);",
+            "UPDATE t SET a = (TABLE WHERE);",
             "SELECT CAST();",
+            "SELECT group();",
+            "UPDATE t SET a = count(*) FILTER ();",
+            "UPDATE t SET a = count(*) FILTER (SELECT 1);",
             // P2-3: malformed brackets in table column defaults still fail closed
             "CREATE TABLE t (a int[] DEFAULT ARRAY[1,2);",
             "CREATE TABLE t (a int[] DEFAULT ARRAY[1,]);",
@@ -1769,6 +1775,11 @@ END;
             "UPDATE t_arr SET a = 1 IN (), b = 1 NOT IN ();",
             "SELECT count(*) FILTER (WHERE x IN () AND x = (SELECT 1)) OVER ();",
             "SELECT JSON_ARRAY(SELECT id FROM t_arr ORDER BY id FORMAT JSON RETURNING jsonb);",
+            "SELECT JSON_ARRAY(TABLE t_arr);",
+            "SELECT (TABLE t_arr);",
+            "UPDATE t_arr SET a = (TABLE t_arr);",
+            "SELECT filter(), filter(1, 2), over(), over(1, 2), substring(), trim(), extract(), convert(), overlay(), json_object(), json_array();",
+            "UPDATE t_arr SET a = filter(), b = filter(1, 2), c = over(), d = substring();",
             "SELECT \u{1F600}(1), \u{1F600}(), caf\u{00E9}(2), cafe\u{0301}(3), sch_\u{1F600}.fn_\u{1F600}(4);",
         ];
         for sql in stmts {

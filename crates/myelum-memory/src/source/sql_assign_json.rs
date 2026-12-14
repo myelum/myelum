@@ -135,11 +135,7 @@ pub(super) fn validate_json_array(
     let body = strip_and_validate_json_suffix(source, inner, deadline)?;
     if is_subquery_head(source, body) {
         let q = strip_optional_format_json(source, body, deadline)?;
-        return if q.first().is_some_and(|t| is_word_ci(source, *t, "TABLE")) {
-            Ok(())
-        } else {
-            crate::source::sql_clauses::validate_query_body(source, q, deadline)
-        };
+        return crate::source::sql_clauses::validate_query_body(source, q, deadline);
     }
     if body.is_empty() {
         return Ok(());

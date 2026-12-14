@@ -13,12 +13,12 @@ use crate::source::sql_assign_special::{validate_call_arg_list, validate_special
 use crate::source::sql_clauses::validate_query_body;
 use crate::source::sql_expr_kw::{
     PendingKw, PendingWordAction, can_start_operand, classify_infix_kw, is_infix_only_reserved_kw,
-    is_postfix_null_kw, is_strict_prefix_kw, next_continues_interval, next_is_interval_unit,
-    step_pending_word,
+    is_postfix_null_kw, is_prefix_non_clause_call, is_strict_prefix_kw, next_continues_interval,
+    next_is_interval_unit, step_pending_word,
 };
 use crate::source::sql_expr_rules::{
-    CaseFrame, check_case_between, is_bad_after_op_or_kw, mark_case_head, step_between_infix,
-    step_case_kw, step_other_op,
+    CaseFrame, check_case_between, is_bad_after_op_or_kw, is_non_callable_before_empty_parens,
+    mark_case_head, step_between_infix, step_case_kw, step_other_op,
 };
 use crate::source::sql_lexer::{DEADLINE_CHECK_STRIDE, Tok, TokKind, check_deadline, is_word_ci};
 use crate::source::sql_stmt::find_matching_rparen;
@@ -200,25 +200,44 @@ fn step_rhs_lparen(
     let close = find_matching_rparen(slice, i, deadline)?;
     let inner = &slice[i + 1..close];
     let prev = i.checked_sub(1).map(|p| slice[p]);
-    let handled = match prev {
-        Some(p) if p.kind == TokKind::Word => validate_special_paren(
-            source,
-            &source[p.start..p.end],
-            inner,
-            nested_depth + 1,
-            deadline,
-        )?,
-        _ => false,
-    };
-    if !handled && inner.is_empty() {
-        if !is_call && st.pending_kw != PendingKw::In {
+    if inner.is_empty() {
+        let allow_empty = match st.pending_kw {
+            PendingKw::ExpectLParen => false,
+            PendingKw::Over | PendingKw::In => true,
+            _ => {
+                is_call
+                    && !prev.is_some_and(|p| {
+                        p.kind == TokKind::Word
+                            && is_non_callable_before_empty_parens(&source[p.start..p.end])
+                    })
+            }
+        };
+        if !allow_empty {
             return Err(FileSkipReason::ParseError);
         }
-    } else if !handled {
+        st.reset_value(false);
+        st.interval_unit = was_interval;
+        st.need_interval_unit = was_interval;
+        return Ok(close + 1);
+    }
+    let handled = match prev {
+        Some(p)
+            if p.kind == TokKind::Word
+                && !is_prefix_non_clause_call(st.pending_kw, &source[p.start..p.end]) =>
+        {
+            validate_special_paren(
+                source,
+                &source[p.start..p.end],
+                inner,
+                nested_depth + 1,
+                deadline,
+            )?
+        }
+        _ => false,
+    };
+    if !handled {
         if is_subquery_head(source, inner) {
-            if !is_word_ci(source, inner[0], "TABLE") {
-                validate_query_body(source, inner, deadline)?;
-            }
+            validate_query_body(source, inner, deadline)?;
         } else {
             let allow_sep = is_call
                 && prev.is_some_and(|p| {

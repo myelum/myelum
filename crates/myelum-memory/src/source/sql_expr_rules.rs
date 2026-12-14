@@ -378,9 +378,9 @@ pub(super) fn is_reserved_decl_name(word: &str) -> bool {
 pub(super) fn is_non_callable_before_empty_parens(w: &str) -> bool {
     #[rustfmt::skip]
     const NON_CALL: &[&str] = &[
-        "AND", "AS", "BETWEEN", "CHECK", "DEFAULT", "DISTINCT", "ELSE", "EXISTS", "FROM", "HAVING",
-        "IN", "IS", "JOIN", "LIKE", "NOT", "ON", "OR", "SELECT", "THEN", "USING", "VALUES", "WHEN",
-        "WHERE", "WITH",
+        "AND", "AS", "BETWEEN", "CAST", "CHECK", "DEFAULT", "DISTINCT", "ELSE", "EXISTS", "FROM",
+        "GROUP", "HAVING", "IN", "IS", "JOIN", "LIKE", "NOT", "ON", "OR", "SELECT", "THEN",
+        "USING", "VALUES", "WHEN", "WHERE", "WITH",
     ];
     NON_CALL.iter().any(|kw| w.eq_ignore_ascii_case(kw))
 }
