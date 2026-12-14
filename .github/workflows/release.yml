@@ -207,7 +207,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: myelum/ci/actions/setup-rust@5d853b59206784a172cc906b8ab86c4a7a4fab44
+      - uses: myelum/ci/actions/setup-rust@c68e9c066e7971980e561b9b51b5357c0f76767c
         with:
           toolchain: "1.99.0"
           targets: ${{ matrix.target }}

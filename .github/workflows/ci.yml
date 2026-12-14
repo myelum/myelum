@@ -26,7 +26,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends poppler-utils ripgrep fd-find
           sudo ln -sf /usr/bin/fdfind /usr/local/bin/fd
-      - uses: myelum/ci/actions/setup-rust@5d853b59206784a172cc906b8ab86c4a7a4fab44
+      - uses: myelum/ci/actions/setup-rust@c68e9c066e7971980e561b9b51b5357c0f76767c
         with:
           toolchain: "1.99"
           components: "rustfmt, clippy"
@@ -83,7 +83,7 @@ jobs:
         run: python3 -m unittest discover -s adapters/antigravity -p 'test_*.py' -v
 
   hygiene:
-    uses: myelum/ci/.github/workflows/hygiene-gate.yml@5d853b59206784a172cc906b8ab86c4a7a4fab44
+    uses: myelum/ci/.github/workflows/hygiene-gate.yml@c68e9c066e7971980e561b9b51b5357c0f76767c
     with:
       check-plans: false
       privkey-fixture-paths: "crates/myelum-core/src/secrets.rs,crates/myelum-cli/src/guard_lexer.rs,crates/myelum-memory/src/contract/secrets.rs,crates/myelum-memory/src/transport/cli_hints.rs,crates/myelum-memory/tests/conformance_v16_fr1.rs"
