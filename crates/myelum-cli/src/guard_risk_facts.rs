@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use engram::source::SourceEngine;
 use engram::store::{resolve_data_dir, resolve_registered_root};
 use myelum_core::detect_secret;
+use myelum_noci::{FeatureSet, classify_file};
 
 use crate::guard_lexer::is_test_path;
 use crate::guard_platform::discover_crate_name;
@@ -14,10 +15,19 @@ use crate::guard_platform::discover_crate_name;
 const BLAST_MICRO_DEADLINE: Duration = Duration::from_micros(400);
 const MAX_SYMBOLS: usize = 4;
 
+/// Per-file diff telemetry entry.
+pub(crate) struct FileStat {
+    pub(crate) path: String,
+    pub(crate) add: usize,
+    pub(crate) del: usize,
+    pub(crate) is_test: bool,
+    pub(crate) is_doc: bool,
+}
+
 /// Compact single-pass telemetry extracted from unified diff text.
 #[derive(Default)]
 pub(crate) struct DiffFacts {
-    pub(crate) files: Vec<(String, usize, usize, bool)>,
+    pub(crate) files: Vec<FileStat>,
     pub(crate) symbols: Vec<String>,
     pub(crate) total_add: usize,
     pub(crate) total_del: usize,
@@ -38,10 +48,25 @@ impl DiffFacts {
     pub(crate) fn top_prod_file(&self) -> Option<&str> {
         self.files
             .iter()
-            .filter(|f| !f.3)
-            .max_by_key(|f| f.1 + f.2)
-            .or_else(|| self.files.first())
-            .map(|f| f.0.as_str())
+            .filter(|f| !f.is_test && !f.is_doc)
+            .max_by_key(|f| f.add + f.del)
+            .or_else(|| self.files.iter().max_by_key(|f| f.add + f.del))
+            .map(|f| f.path.as_str())
+    }
+}
+
+#[derive(Default)]
+struct SymbolBucket {
+    items: Vec<String>,
+    seen: BTreeSet<String>,
+}
+
+impl SymbolBucket {
+    fn push(&mut self, sym: String) {
+        if self.items.len() < MAX_SYMBOLS && !has_any_secret(&sym) && self.seen.insert(sym.clone())
+        {
+            self.items.push(sym);
+        }
     }
 }
 
@@ -53,7 +78,8 @@ pub(crate) fn scan_diff_facts(diff: &str) -> DiffFacts {
         ..DiffFacts::default()
     };
     let mut cur_idx: Option<usize> = None;
-    let mut sym_seen = BTreeSet::new();
+    let mut prod_syms = SymbolBucket::default();
+    let mut test_syms = SymbolBucket::default();
     let mut file_map: BTreeMap<String, usize> = BTreeMap::new();
 
     for line in diff.lines() {
@@ -67,20 +93,74 @@ pub(crate) fn scan_diff_facts(diff: &str) -> DiffFacts {
             facts.hunks += 1;
             if let Some(after) = line.strip_prefix("@@ ").and_then(|s| s.split_once(" @@"))
                 && let Some(sym) = extract_decl_symbol(after.1.trim())
+                && let Some(idx) = cur_idx
             {
-                push_symbol(&mut facts.symbols, &mut sym_seen, sym);
+                record_symbol(&facts.files[idx], sym, &mut prod_syms, &mut test_syms);
             }
         } else if !line.starts_with("--- ")
             && !line.starts_with("diff --git ")
             && let Some(idx) = cur_idx
         {
-            ingest_body_line(line, idx, &mut facts, &mut sym_seen);
+            ingest_body_line(line, idx, &mut facts, &mut prod_syms, &mut test_syms);
         }
     }
+    facts.symbols = if prod_syms.items.is_empty() {
+        test_syms.items
+    } else {
+        prod_syms.items
+    };
     if facts.files.is_empty() {
         facts.docs_only = false;
     }
     facts
+}
+
+fn has_test_dir(path: &str) -> bool {
+    let mut it = path.split('/').peekable();
+    while let Some(seg) = it.next() {
+        if it.peek().is_some()
+            && (seg.eq_ignore_ascii_case("test")
+                || seg.eq_ignore_ascii_case("tests")
+                || seg.eq_ignore_ascii_case("__tests__")
+                || seg.eq_ignore_ascii_case("benches"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Polyglot test-file classifier aligned with `myelum_noci::classify_file(_, FeatureSet::V11)`
+/// plus Rust/Python `tests.*`, Kotlin `*.kt`/`*.kts`, `__tests__/`, and multi-dot `*.test.*`/`*.spec.*`.
+#[must_use]
+pub(crate) fn is_risk_test_path(path: &str) -> bool {
+    if classify_file(path, FeatureSet::V11).0.is_test || is_test_path(path) {
+        return true;
+    }
+    let fname = path.rsplit('/').next().unwrap_or(path);
+    let (stem, ext) = fname.rsplit_once('.').unwrap_or((fname, ""));
+    let low_fname = fname.to_ascii_lowercase();
+    if low_fname.contains(".test.")
+        || low_fname.contains(".spec.")
+        || path.starts_with("__tests__/")
+        || path.contains("/__tests__/")
+    {
+        return true;
+    }
+    if ext.eq_ignore_ascii_case("py") && stem.eq_ignore_ascii_case("tests") {
+        return true;
+    }
+    if ext.eq_ignore_ascii_case("kt") || ext.eq_ignore_ascii_case("kts") {
+        return has_test_dir(path)
+            || stem.starts_with("Test")
+            || stem.ends_with("Test")
+            || stem.ends_with("Tests")
+            || stem.ends_with("TestCase")
+            || stem.ends_with("IT")
+            || stem.eq_ignore_ascii_case("test")
+            || stem.eq_ignore_ascii_case("tests");
+    }
+    false
 }
 
 fn register_file(
@@ -97,7 +177,7 @@ fn register_file(
         || low.ends_with(".rst")
         || low.starts_with("docs/")
         || low.contains("/docs/");
-    let is_test = is_test_path(&path) || low.contains(".test.") || low.contains(".spec.");
+    let is_test = !is_doc && is_risk_test_path(&path);
     if !is_doc {
         facts.docs_only = false;
         if !is_test {
@@ -116,7 +196,13 @@ fn register_file(
     }
     let idx = facts.files.len();
     file_map.insert(path.clone(), idx);
-    facts.files.push((path, 0, 0, is_test));
+    facts.files.push(FileStat {
+        path,
+        add: 0,
+        del: 0,
+        is_test,
+        is_doc,
+    });
     idx
 }
 
@@ -124,22 +210,26 @@ fn ingest_body_line(
     line: &str,
     idx: usize,
     facts: &mut DiffFacts,
-    sym_seen: &mut BTreeSet<String>,
+    prod_syms: &mut SymbolBucket,
+    test_syms: &mut SymbolBucket,
 ) {
     let (is_add, body) = match line.as_bytes().first() {
         Some(b'+') => (true, &line[1..]),
         Some(b'-') => (false, &line[1..]),
         _ => return,
     };
-    let is_test = facts.files[idx].3;
+    let is_test = facts.files[idx].is_test;
+    let is_doc = facts.files[idx].is_doc;
     if is_add {
-        facts.files[idx].1 += 1;
+        facts.files[idx].add += 1;
         facts.total_add += 1;
-        scan_added_hazards(body, idx, is_test, facts);
+        if !is_doc {
+            scan_added_hazards(body, idx, is_test, facts);
+        }
     } else {
-        facts.files[idx].2 += 1;
+        facts.files[idx].del += 1;
         facts.total_del += 1;
-        if has_branch_kw(body) {
+        if !is_doc && has_branch_kw(body) {
             facts.branch_ops.1 += 1;
         }
     }
@@ -147,7 +237,7 @@ fn ingest_body_line(
         facts.test_lines += 1;
     }
     if let Some(sym) = extract_decl_symbol(body) {
-        push_symbol(&mut facts.symbols, sym_seen, sym);
+        record_symbol(&facts.files[idx], sym, prod_syms, test_syms);
     }
 }
 
@@ -170,7 +260,7 @@ fn scan_added_hazards(body: &str, idx: usize, is_test: bool, facts: &mut DiffFac
     .any(|n| t.contains(n))
     {
         facts.unsafe_or_ffi += 1;
-        facts.unsafe_files.insert(facts.files[idx].0.clone());
+        facts.unsafe_files.insert(facts.files[idx].path.clone());
     }
     if !is_test
         && [".unwrap()", ".expect(", "panic!("]
@@ -215,9 +305,19 @@ pub(crate) fn has_any_secret(s: &str) -> bool {
             .any(|(i, _)| detect_secret(&s[i + 1..]).is_some())
 }
 
-fn push_symbol(out: &mut Vec<String>, seen: &mut BTreeSet<String>, sym: String) {
-    if out.len() < MAX_SYMBOLS && !has_any_secret(&sym) && seen.insert(sym.clone()) {
-        out.push(sym);
+fn record_symbol(
+    file: &FileStat,
+    sym: String,
+    prod_syms: &mut SymbolBucket,
+    test_syms: &mut SymbolBucket,
+) {
+    if file.is_doc {
+        return;
+    }
+    if file.is_test {
+        test_syms.push(sym);
+    } else {
+        prod_syms.push(sym);
     }
 }
 
@@ -229,9 +329,9 @@ pub(crate) fn collect_crates(canon_root: Option<&Path>, facts: &DiffFacts) -> Ve
     };
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
-    for (path, _, _, _) in &facts.files {
-        if path.ends_with(".rs")
-            && let Some(pkg) = discover_crate_name(root, path)
+    for file in &facts.files {
+        if file.path.ends_with(".rs")
+            && let Some(pkg) = discover_crate_name(root, &file.path)
             && seen.insert(pkg.clone())
         {
             out.push(pkg);
@@ -265,4 +365,132 @@ pub(crate) fn fast_caller_count(canon_root: &Path, top_rel: &str) -> Option<usiz
     let targets = vec![(top_rel.to_owned(), Some(&live))];
     let (res, _) = engine.collect_cache_blast(&targets, deadline);
     res.first().map(|r| r.callers.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn polyglot_test_paths_are_detected_without_false_positives() {
+        let positives = [
+            "m42_code/test_phase1_family_cpu.py",
+            "conftest.py",
+            "m42_code/conftest.py",
+            "pkg/foo_test.py",
+            "pkg/foo_tests.py",
+            "test.py",
+            "app/tests.py",
+            "pkg/foo_test.go",
+            "foo_test.go",
+            "src/app.test.ts",
+            "src/app.spec.tsx",
+            "src/app.test.d.ts",
+            "__tests__/foo.ts",
+            "src/__tests__/Widget.svelte",
+            "src/main/java/TestFoo.java",
+            "src/main/java/FooTest.java",
+            "src/main/java/FooTests.java",
+            "src/main/java/FooTestCase.java",
+            "src/main/java/FooIT.java",
+            "src/test/java/com/acme/Helper.java",
+            "src/main/kotlin/FooTest.kt",
+            "src/main/kotlin/TestFoo.kt",
+            "src/main/kotlin/FooIT.kt",
+            "src/test/kotlin/com/acme/Helper.kt",
+            "tests/integration.rs",
+            "crates/core/tests/smoke.rs",
+            "src/foo_test.rs",
+            "src/foo_tests.rs",
+            "src/tests.rs",
+            "benches/perf.rs",
+            "test_parser.c",
+            "src/parser_test.cc",
+            "src/parser_test.cpp",
+        ];
+        for path in positives {
+            assert!(is_risk_test_path(path), "expected test path: {path}");
+        }
+
+        let negatives = [
+            "m42_code/train_m4_alora.py",
+            "m42_code/pytorch_alora/benchmarks/bench_cache_fork.py",
+            "src/attest.rs",
+            "src/latest.py",
+            "src/contest.go",
+            "src/protest.java",
+            "src/testimonial.ts",
+            "src/main/kotlin/Kit.kt",
+            "my.test.project/src/auth.rs",
+            "src/lib.rs",
+        ];
+        for path in negatives {
+            assert!(!is_risk_test_path(path), "unexpected test path: {path}");
+        }
+    }
+
+    #[test]
+    fn guard_lexer_is_test_path_stays_rust_scoped_for_antibodies() {
+        assert!(!is_test_path("m42_code/test_phase1_family_cpu.py"));
+        assert!(!is_test_path("conftest.py"));
+        assert!(!is_test_path("pkg/foo_test.go"));
+        assert!(!is_test_path("src/FooTest.java"));
+        assert!(!is_test_path("__tests__/foo.ts"));
+    }
+
+    #[test]
+    fn scan_diff_facts_counts_polyglot_test_lines_and_prefers_prod_locus() {
+        let diff = "\
+diff --git a/m42_code/test_phase1_family_cpu.py b/m42_code/test_phase1_family_cpu.py
+--- a/m42_code/test_phase1_family_cpu.py
++++ b/m42_code/test_phase1_family_cpu.py
+@@ -1,2 +1,7 @@ def test_alpha():
+-    assert old_val == 1
++    def test_one(): pass
++    def test_two(): pass
++    def test_three(): pass
++    def test_four(): pass
++    def test_five(): pass
++    assert new_val == 2
+diff --git a/m42_code/train_m4_alora.py b/m42_code/train_m4_alora.py
+--- a/m42_code/train_m4_alora.py
++++ b/m42_code/train_m4_alora.py
+@@ -10,2 +10,4 @@ def train_step():
++def build_loss():
++    return 0
+diff --git a/tests/README.md b/tests/README.md
+--- a/tests/README.md
++++ b/tests/README.md
+@@ -1,1 +1,3 @@
++# Test Notes
++fn fake_doc_symbol()
+";
+        let facts = scan_diff_facts(diff);
+        assert_eq!(facts.prod_files, 1);
+        assert_eq!(facts.test_lines, 7); // 6 added + 1 deleted in test_phase1_family_cpu.py
+        assert_eq!(facts.total_add, 10);
+        assert_eq!(facts.total_del, 1);
+        assert_eq!(facts.top_prod_file(), Some("m42_code/train_m4_alora.py"));
+        assert_eq!(
+            facts.symbols,
+            vec!["train_step".to_owned(), "build_loss".to_owned()]
+        );
+    }
+
+    #[test]
+    fn test_only_diff_falls_back_to_test_symbols_and_file() {
+        let diff = "\
+diff --git a/pkg/foo_test.go b/pkg/foo_test.go
+--- a/pkg/foo_test.go
++++ b/pkg/foo_test.go
+@@ -1,1 +1,3 @@
++func TestAuth() {}
++function helper_check() {}
+";
+        let facts = scan_diff_facts(diff);
+        assert_eq!(facts.prod_files, 0);
+        assert_eq!(facts.test_lines, 2);
+        assert_eq!(facts.top_prod_file(), Some("pkg/foo_test.go"));
+        assert_eq!(facts.symbols, vec!["helper_check".to_owned()]);
+    }
 }

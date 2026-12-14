@@ -399,4 +399,77 @@ mod tests {
             assert!(!exp.needs_attention);
         }
     }
+
+    #[test]
+    fn polyglot_test_files_emit_churn_spread_not_churn_no_tests() {
+        let cases = [
+            (
+                "m42_code/train_m4_alora.py",
+                "m42_code/test_phase1_family_cpu.py",
+            ),
+            ("pkg/service.py", "pkg/conftest.py"),
+            ("pkg/router.go", "pkg/router_test.go"),
+            ("src/app.ts", "src/__tests__/foo.ts"),
+            ("src/main/java/Foo.java", "src/main/java/FooTest.java"),
+        ];
+        for (prod_path, test_path) in cases {
+            let diff = format!(
+                "diff --git a/{test_path} b/{test_path}\n\
+--- a/{test_path}\n\
++++ b/{test_path}\n\
+@@ -1,1 +1,5 @@\n\
++def test_case_one():\n\
++    pass\n\
++def test_case_two():\n\
++    pass\n\
+diff --git a/{prod_path} b/{prod_path}\n\
+--- a/{prod_path}\n\
++++ b/{prod_path}\n\
+@@ -1,1 +1,3 @@\n\
++def prod_entry():\n\
++    return 1\n"
+            );
+            let facts = scan_diff_facts(&diff);
+            let factor = ground_group(FeatureGroup::ChurnSpread, 50_000, &facts, &[], None);
+            assert_eq!(factor.id, "churn_spread", "failed for {test_path}");
+            assert!(
+                factor.summary.contains("1 prod file(s)")
+                    && factor.summary.contains("(4 test lines updated)"),
+                "unexpected summary for {test_path}: {}",
+                factor.summary
+            );
+            let novelty = ground_group(FeatureGroup::StructuralNovelty, 40_000, &facts, &[], None);
+            assert!(
+                novelty.summary.contains(prod_path) && !novelty.summary.contains(test_path),
+                "expected prod locus for {prod_path}, got: {}",
+                novelty.summary
+            );
+        }
+    }
+
+    #[test]
+    fn prod_only_or_prod_plus_test_readme_emits_churn_no_tests() {
+        let diff = "\
+diff --git a/m42_code/train_m4_alora.py b/m42_code/train_m4_alora.py
+--- a/m42_code/train_m4_alora.py
++++ b/m42_code/train_m4_alora.py
+@@ -1,1 +1,3 @@
++def train_step():
++    return 42
+diff --git a/tests/README.md b/tests/README.md
+--- a/tests/README.md
++++ b/tests/README.md
+@@ -1,1 +1,2 @@
++Documented test plan.
+";
+        let facts = scan_diff_facts(diff);
+        let factor = ground_group(FeatureGroup::ChurnSpread, 50_000, &facts, &[], None);
+        assert_eq!(factor.id, "churn_no_tests");
+        assert!(
+            factor.summary.contains("1 prod file(s)")
+                && factor.summary.contains("(0 test lines updated)"),
+            "unexpected summary: {}",
+            factor.summary
+        );
+    }
 }

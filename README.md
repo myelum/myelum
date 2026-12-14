@@ -29,7 +29,7 @@ Prebuilt binaries for Linux x86_64, Linux ARM64, and Windows x86_64 ship on [Git
 **Linux:**
 
 ```sh
-VER=2.2.1
+VER=2.2.2
 TARGET=x86_64-unknown-linux-gnu   # ARM64: aarch64-unknown-linux-gnu
 BASE=https://github.com/myelum/myelum/releases/download/v$VER
 curl -fsSLO "$BASE/myelum-$VER-$TARGET.tar.gz" &&
@@ -42,7 +42,7 @@ install -Dm755 myelum ~/.local/bin/myelum
 **Windows (PowerShell):**
 
 ```powershell
-$ver = "2.2.1"
+$ver = "2.2.2"
 $asset = "myelum-$ver-x86_64-pc-windows-msvc.zip"
 $base = "https://github.com/myelum/myelum/releases/download/v$ver"
 Invoke-WebRequest "$base/$asset" -OutFile $asset
@@ -74,8 +74,8 @@ for name in engram engram-lens decide; do ln -sf ~/.local/bin/myelum ~/.local/bi
 <summary>Or let your coding agent install and verify it (copy this prompt)</summary>
 
 ```text
-Install and verify myelum v2.2.1 on this machine and set it up for the current repository:
-1. Detect OS and CPU architecture. Download the matching v2.2.1 archive and SHA256SUMS.txt from https://github.com/myelum/myelum/releases/tag/v2.2.1, or build with `cargo install --path crates/myelum-cli --locked` if none matches. Verify the SHA-256 checksum before extracting.
+Install and verify myelum v2.2.2 on this machine and set it up for the current repository:
+1. Detect OS and CPU architecture. Download the matching v2.2.2 archive and SHA256SUMS.txt from https://github.com/myelum/myelum/releases/tag/v2.2.2, or build with `cargo install --path crates/myelum-cli --locked` if none matches. Verify the SHA-256 checksum before extracting.
 2. Install `myelum` into `~/.local/bin` and ensure it is on PATH. Create symlinks `engram`, `engram-lens`, and `decide` pointing to `myelum`.
 3. Run `myelum --version` and `myelum doctor --explain-egress`, and report what can leave this machine.
 4. Only if no user config exists, run `myelum config init --path ~/.config/myelum/config.toml`. Never overwrite an existing config, and never trust a project-local `./myelum.toml` without showing its sensitive keys first.
@@ -317,6 +317,7 @@ The name comes from the myelin sheath, which insulates axons so nerve signals ju
 - [User guide](docs/USER-GUIDE.md): installation, configuration, workflows, harness integration, troubleshooting.
 - [Architecture](docs/ARCHITECTURE.md): crate firewall, storage invariants, packing, egress boundary.
 - [Benchmarks](docs/BENCHMARKS.md): latency baselines, 8-model A/B results, caveats, reproduction steps.
+- [Release notes (v2.2.2)](release-notes/2.2.2.md): v2.2.2 polyglot test-file detection and prod-locus grounding fix in `myelum guard risk` / `myelum noci`.
 - [Release notes (v2.2.1)](release-notes/2.2.1.md): v2.2.1 full Linux + Windows release (includes all v2.2.0 features plus Windows CI runner `unzip` fix).
 - [Release notes (v2.2.0)](release-notes/2.2.0.md): v2.2.0 changelog (`myelum-noci`, pure-Rust SQL parser v11, Core v2 speedups, reflex failover hardening).
 - [Release notes (v2.0.0)](release-notes/2.0.0.md): v2.0.0 changelog, replay oracle summary, breaking changes.
