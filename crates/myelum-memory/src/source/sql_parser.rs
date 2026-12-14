@@ -1269,4 +1269,53 @@ WHEN NOT MATCHED THEN
             .collect();
         assert_eq!(decls, vec!["arr_tbl", "tr_ok"]);
     }
+
+    #[test]
+    fn rejects_malformed_special_forms_and_accepts_separator_ident() {
+        for bad in [
+            "UPDATE t SET a = GROUP_CONCAT(name SEPARATOR);",
+            "UPDATE t SET a = CAST(1 b = 2 AS INT);",
+            "UPDATE t SET a = CAST(1 AS INT b = 2);",
+            "UPDATE t SET a = CAST();",
+            "UPDATE t SET a = CONVERT(1 b = 2, INT);",
+            "UPDATE t SET a = CONVERT(INT, 1 b = 2);",
+            "UPDATE t SET a = CONVERT(x USING utf8mb4 b = 2);",
+            "UPDATE t SET a = EXTRACT(YEAR FROM 1 b = 2);",
+            "UPDATE t SET a = SUBSTRING(1 b = 2 FROM 1 FOR 3);",
+            "UPDATE t SET a = TRIM(BOTH 'x' FROM 1 b = 2);",
+            "UPDATE t SET a = OVERLAY(1 b = 2 PLACING 'x' FROM 1);",
+            "UPDATE t SET a = count(*) FILTER (WHERE 1 b = 2);",
+            "UPDATE t SET a = count(*) OVER (PARTITION BY 1 b = 2);",
+            "UPDATE t SET a = count(*) OVER (ORDER BY 1 b = 2);",
+            "UPDATE t SET a = count(*) OVER (ROWS 1 b = 2 PRECEDING);",
+            "UPDATE t SET a = percentile_cont(0.5) WITHIN GROUP (ORDER BY 1 b = 2);",
+            "UPDATE t SET a = JSON_OBJECT(KEY 'a' VALUE 1 b = 2);",
+            "UPDATE t SET a = JSON_ARRAY(1 b = 2);",
+            "UPDATE t SET a = JSON_VALUE(1 b = 2, '$.a');",
+            "UPDATE t SET a = JSON_VALUE(doc, '$.a' DEFAULT 1 b = 2 ON EMPTY);",
+            "UPDATE t SET a = XMLELEMENT(NAME foo, 1 b = 2);",
+            "UPDATE t SET a = XMLFOREST(1 b = 2 AS x);",
+            "UPDATE t SET a = COALESCE(values, 1 b = 2);",
+        ] {
+            assert_eq!(
+                extract_sql_symbols(bad, None).expect_err(bad),
+                FileSkipReason::ParseError,
+                "malformed special form must fail closed: {bad}"
+            );
+        }
+
+        let valid = r#"
+CREATE TABLE sp_tbl (id INT);
+UPDATE sp_tbl SET sep1 = coalesce(separator, char(121)), sep2 = GROUP_CONCAT(separator SEPARATOR ','), sep3 = GROUP_CONCAT(a, separator), c1 = CAST(x AS VARCHAR(20)), c2 = CAST(x AS TIMESTAMP(6) WITH TIME ZONE), c3 = CONVERT(VARCHAR(50), x, 120), c4 = CONVERT(x, CHAR(10) CHARACTER SET utf8mb4), c5 = CONVERT(x USING utf8mb4), ex = EXTRACT(YEAR FROM ts), sb = SUBSTRING(s FROM 1 FOR 3), tr = TRIM(BOTH ' ' FROM s), ov = OVERLAY(s PLACING 'y' FROM 1 FOR 2), ps = POSITION('a' IN s), jo = JSON_OBJECT(KEY 'a' VALUE 1, 'b' VALUE 2 NULL ON NULL RETURNING JSONB), ja = JSON_ARRAY(1, 2 ABSENT ON NULL), jv = JSON_VALUE(doc, '$.a' RETURNING INT DEFAULT 0 ON EMPTY NULL ON ERROR), xe = XMLELEMENT(NAME item, XMLATTRIBUTES(id AS attr), name), xf = XMLFOREST(a AS x, b AS y);
+UPDATE sp_tbl SET w1 = count(*) FILTER (WHERE x > 0) OVER (PARTITION BY y ORDER BY z DESC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), w2 = percentile_cont(0.5) WITHIN GROUP (ORDER BY x DESC NULLS LAST);
+"#;
+        let syms =
+            extract_sql_symbols(valid, None).expect("valid separator ident and special forms");
+        let decls: Vec<&str> = syms
+            .iter()
+            .filter(|s| !s.is_call)
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(decls, vec!["sp_tbl"]);
+    }
 }
