@@ -1,5 +1,6 @@
 //! Strict JSON decoding (rejecting duplicate keys and deep nesting) and RFC 8785 canonical JSON.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -52,20 +53,22 @@ pub fn parse_strict_json(bytes: &[u8]) -> Result<CanonicalValue, StrictJsonError
     let text = std::str::from_utf8(bytes)
         .map_err(|_| StrictJsonError::Syntax("invalid UTF-8".to_owned()))?;
     let mut de = serde_json::Deserializer::from_str(text);
-    let mut strict_err = None;
+    let err_slot = RefCell::new(None);
     let seed = StrictSeed {
         depth: 0,
-        error: &mut strict_err,
+        err: &err_slot,
     };
     let value = match seed.deserialize(&mut de) {
-        Ok(value) => value,
+        Ok(v) => v,
         Err(_) => {
-            return Err(strict_err
+            return Err(err_slot
+                .into_inner()
                 .unwrap_or_else(|| StrictJsonError::Syntax("invalid JSON syntax".to_owned())));
         }
     };
-    de.end()
-        .map_err(|_| StrictJsonError::Syntax("invalid JSON syntax".to_owned()))?;
+    if de.end().is_err() {
+        return Err(StrictJsonError::Syntax("invalid JSON syntax".to_owned()));
+    }
     Ok(value)
 }
 
@@ -156,7 +159,7 @@ fn write_canonical_string(s: &str, out: &mut String) {
 
 struct StrictSeed<'a> {
     depth: usize,
-    error: &'a mut Option<StrictJsonError>,
+    err: &'a RefCell<Option<StrictJsonError>>,
 }
 
 impl<'de> DeserializeSeed<'de> for StrictSeed<'_> {
@@ -168,14 +171,24 @@ impl<'de> DeserializeSeed<'de> for StrictSeed<'_> {
     {
         deserializer.deserialize_any(StrictVisitor {
             depth: self.depth,
-            error: self.error,
+            err: self.err,
         })
     }
 }
 
 struct StrictVisitor<'a> {
     depth: usize,
-    error: &'a mut Option<StrictJsonError>,
+    err: &'a RefCell<Option<StrictJsonError>>,
+}
+
+impl StrictVisitor<'_> {
+    fn fail<E: de::Error>(&self, err: StrictJsonError) -> E {
+        let mut slot = self.err.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(err);
+        }
+        E::custom("strict JSON validation failed")
+    }
 }
 
 impl<'de> Visitor<'de> for StrictVisitor<'_> {
@@ -195,23 +208,20 @@ impl<'de> Visitor<'de> for StrictVisitor<'_> {
 
     fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
         if !(MIN_SAFE_INT..=MAX_SAFE_INT).contains(&v) {
-            *self.error = Some(StrictJsonError::InvalidNumber);
-            return Err(E::custom("invalid number"));
+            return Err(self.fail(StrictJsonError::InvalidNumber));
         }
         Ok(CanonicalValue::Int(v))
     }
 
     fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
         let Ok(n) = i64::try_from(v) else {
-            *self.error = Some(StrictJsonError::InvalidNumber);
-            return Err(E::custom("invalid number"));
+            return Err(self.fail(StrictJsonError::InvalidNumber));
         };
         self.visit_i64(n)
     }
 
     fn visit_f64<E: de::Error>(self, _v: f64) -> Result<Self::Value, E> {
-        *self.error = Some(StrictJsonError::InvalidNumber);
-        Err(E::custom("invalid number"))
+        Err(self.fail(StrictJsonError::InvalidNumber))
     }
 
     fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
@@ -225,13 +235,12 @@ impl<'de> Visitor<'de> for StrictVisitor<'_> {
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
         let next_depth = self.depth + 1;
         if next_depth > MAX_JSON_DEPTH {
-            *self.error = Some(StrictJsonError::DepthExceeded);
-            return Err(de::Error::custom("depth exceeded"));
+            return Err(self.fail(StrictJsonError::DepthExceeded));
         }
         let mut items = Vec::new();
         while let Some(elem) = seq.next_element_seed(StrictSeed {
             depth: next_depth,
-            error: self.error,
+            err: self.err,
         })? {
             items.push(elem);
         }
@@ -241,18 +250,16 @@ impl<'de> Visitor<'de> for StrictVisitor<'_> {
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         let next_depth = self.depth + 1;
         if next_depth > MAX_JSON_DEPTH {
-            *self.error = Some(StrictJsonError::DepthExceeded);
-            return Err(de::Error::custom("depth exceeded"));
+            return Err(self.fail(StrictJsonError::DepthExceeded));
         }
         let mut out = BTreeMap::new();
         while let Some(key) = map.next_key::<String>()? {
             if out.contains_key(&key) {
-                *self.error = Some(StrictJsonError::DuplicateKey(key));
-                return Err(de::Error::custom("duplicate key"));
+                return Err(self.fail(StrictJsonError::DuplicateKey(key)));
             }
             let val = map.next_value_seed(StrictSeed {
                 depth: next_depth,
-                error: self.error,
+                err: self.err,
             })?;
             out.insert(key, val);
         }
@@ -363,6 +370,14 @@ mod tests {
             let encoded = to_canonical_json(&val);
             let parsed = parse_strict_json(encoded.as_bytes()).expect("canonical output must parse");
             prop_assert_eq!(parsed, val);
+        }
+
+        #[test]
+        fn proptest_rt4_arbitrary_duplicate_key_never_spoofs_error(k in "[\\x20-\\x7E]{1,48}") {
+            let escaped = serde_json::to_string(&k).expect("escape key");
+            let raw = format!("{{{escaped}:1,{escaped}:2}}");
+            let err = parse_strict_json(raw.as_bytes()).expect_err("duplicate key");
+            prop_assert_eq!(err, StrictJsonError::DuplicateKey(k));
         }
     }
 }

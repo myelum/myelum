@@ -353,7 +353,7 @@ fn visit_discovery_candidate(
             st.changed_files += 1;
             report.published_any = true;
         }
-        RefreshOutcome::Skipped | RefreshOutcome::Unchanged => {}
+        RefreshOutcome::Skipped | RefreshOutcome::Unchanged | RefreshOutcome::CacheBusy => {}
     }
     Ok(true)
 }

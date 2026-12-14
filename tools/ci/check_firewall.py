@@ -57,7 +57,7 @@ REQUIRED_OFFLINE_WORKSPACE_CRATES: frozenset[str] = frozenset(
         "myelum-core",
         "myelum-memory",
         "myelum-lens",
-        "myelum-valence",
+        "myelum-noci",
     }
 )
 

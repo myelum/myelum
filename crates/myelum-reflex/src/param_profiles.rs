@@ -23,7 +23,10 @@ pub const DECIDE_RERANK_MODEL_ENV: &str = "DECIDE_RERANK_MODEL";
 /// Empirically locked primary model for `decide rerank-engram` (D917).
 pub const DEFAULT_RERANK_MODEL: &str = "perplexity/pplx-decider-v1.3:free";
 
-/// Empirically locked failover model for `decide rerank-engram` (D917).
+/// Empirically locked OpenRouter failover model for `decide rerank-engram` (D917).
+/// Paid model; only invoked on OpenRouter 429/5xx when `Config::allow_paid_fallback` is true
+/// (disable via `"allow_paid_fallback": false` or `DECIDE_NO_PAID_FALLBACK=1`). Never sent to
+/// `Provider::Gemini` or `Provider::OpenAiCompatible` (including local loopback endpoints).
 pub const DEFAULT_RERANK_FALLBACK_MODEL: &str = "liquid/d1.3-ultra";
 
 /// How `reasoning` should be serialized in OpenRouter Chat Completions payloads.

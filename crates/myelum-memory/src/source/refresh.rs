@@ -1,9 +1,11 @@
 //! Refreshes one source file into `cache.db`: confined read, blob hash, parse and publication
 //! fenced against the pre-read `file_gen`. Used by discovery, `index`, `recall` and `outline`.
 
+use std::time::Instant;
+
 use crate::contract::{DomainError, SkippedCounts};
 use crate::source::git::GitWorktreeInfo;
-use crate::source::parser::{PARSER_VERSION, extract_symbols};
+use crate::source::parser::{PARSER_VERSION, extract_symbols_with_deadline};
 use crate::source::paths::{
     FileSkipReason, RootHandle, SourceLanguage, VerifiedFileRead, language_for_path,
     read_confined_file,
@@ -17,6 +19,7 @@ pub enum RefreshOutcome {
     Unchanged,
     Removed,
     Skipped,
+    CacheBusy,
 }
 
 /// Target descriptor for refreshing one source file into `cache.db`.
@@ -143,11 +146,21 @@ pub fn publish_verified_read(
     cache: &mut WorktreeCache,
     skipped: &mut SkippedCounts,
 ) -> Result<RefreshOutcome, DomainError> {
+    publish_verified_read_with_deadline(input, cache, None, skipped)
+}
+
+/// Deadline-aware variant of [`publish_verified_read`] used by interactive `outline` paths.
+pub(crate) fn publish_verified_read_with_deadline(
+    input: PublishFileInput<'_>,
+    cache: &mut WorktreeCache,
+    deadline: Option<Instant>,
+    skipped: &mut SkippedCounts,
+) -> Result<RefreshOutcome, DomainError> {
     let Ok(text) = std::str::from_utf8(&input.read.bytes) else {
         skipped.non_utf8 += 1;
         return Ok(RefreshOutcome::Skipped);
     };
-    let extracted = match extract_symbols(input.lang, text) {
+    let extracted = match extract_symbols_with_deadline(input.lang, text, deadline) {
         Ok(s) => s,
         Err(reason) => {
             reason.record(skipped);
@@ -169,7 +182,7 @@ pub fn publish_verified_read(
         Some(_) => Ok(RefreshOutcome::Published(input.read.size)),
         None => {
             skipped.busy += 1;
-            Ok(RefreshOutcome::Skipped)
+            Ok(RefreshOutcome::CacheBusy)
         }
     }
 }

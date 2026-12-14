@@ -10,6 +10,7 @@ use std::io::{BufRead, Write};
 use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde_json::{Value, json};
 
+use crate::contract::json::{MAX_SAFE_INT, MIN_SAFE_INT};
 use crate::contract::{CanonicalValue, MAX_INPUT_BYTES, parse_strict_json};
 use crate::transport::mcp_protocol::dispatch_mcp_method;
 pub use crate::transport::mcp_roots::{
@@ -238,7 +239,12 @@ fn validate_rpc_id(id: Option<&CanonicalValue>) -> Result<Option<Value>, &'stati
         return Ok(None);
     };
     let json_id = match val {
-        CanonicalValue::Int(n) => Value::Number(serde_json::Number::from(*n)),
+        CanonicalValue::Int(n) => {
+            if !(MIN_SAFE_INT..=MAX_SAFE_INT).contains(n) {
+                return Err("JSON-RPC id integer exceeds IEEE-754 safe range");
+            }
+            Value::Number(serde_json::Number::from(*n))
+        }
         CanonicalValue::String(s) => Value::String(s.clone()),
         _ => return Err("JSON-RPC id must be a non-null string or integer"),
     };
@@ -403,5 +409,21 @@ mod tests {
         let raw = br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
         assert!(handle_mcp_frame_with_state(&mut router, &mut session, raw).is_none());
         assert_eq!(session.phase, McpSessionPhase::Ready);
+    }
+
+    #[test]
+    fn rt5_recover_rpc_id_rejects_ieee754_unsafe_integers() {
+        let mut router = McpRouter::dynamic(PathBuf::from("."), Capabilities::read_only(), None);
+        let mut session = McpSessionState::default();
+        let raw = br#"{"jsonrpc":"2.0","id":9007199254740992,"method":"ping","x":1,"x":2}"#;
+        let reply = handle_mcp_frame_with_state(&mut router, &mut session, raw).expect("reply");
+        assert_eq!(reply["id"], Value::Null, "{reply}");
+        assert_eq!(reply["error"]["code"], -32700, "{reply}");
+
+        let safe = br#"{"jsonrpc":"2.0","id":9007199254740991,"method":"ping","x":1,"x":2}"#;
+        let reply_safe =
+            handle_mcp_frame_with_state(&mut router, &mut session, safe).expect("safe reply");
+        assert_eq!(reply_safe["id"], json!(9_007_199_254_740_991_i64));
+        assert_eq!(reply_safe["error"]["code"], -32600);
     }
 }

@@ -136,10 +136,14 @@ where
         return Ok(encoded);
     }
     // Every remaining prefix carries a cursor whose length depends on the last item's sort key,
-    // so fitting is not monotone in `take`. Scanning downward from the byte-viable upper bound
-    // finds the exact largest fitting prefix without assuming monotonicity.
+    // so fitting is not strictly monotone in `take`. First tighten the upper bound via O(log N)
+    // binary search on the strictly monotone cursor-free lower bound (`next_cursor: None` always
+    // uses strictly fewer bytes and tokens than `Some(cursor)`), then scan downward from that
+    // tight ceiling to preserve 100% exactness under variable-length cursors.
     let clipped_hi = take_max.min(total - usize::from(final_page));
-    for take in (1..=clipped_hi).rev() {
+    let tight_hi =
+        binary_search_no_cursor_upper_bound(&candidates, clipped_hi, budget, &make_data)?;
+    for take in (1..=tight_hi).rev() {
         if let Some(encoded) = try_build_page(take)? {
             return Ok(encoded);
         }
@@ -148,6 +152,46 @@ where
     let (_, meas) = encode_envelope_with_lf(&single_env)
         .map_err(|_| DomainError::new(ErrorCode::InternalError, "list encode failed"))?;
     Err(budget_too_small(meas, "next item exceeds requested budget"))
+}
+
+/// Binary-searches `0..=upper` for the largest prefix whose cursor-free `truncated:true`
+/// envelope fits `budget`. Because omitting `nextCursor` strictly reduces both bytes and tokens
+/// and prefix size is monotone, no `take > result` can ever fit with a cursor.
+fn binary_search_no_cursor_upper_bound<T, D, FD>(
+    candidates: &[(String, T)],
+    upper: usize,
+    budget: EffectiveBudget,
+    make_data: &FD,
+) -> Result<usize, DomainError>
+where
+    T: Clone + serde::Serialize,
+    D: serde::Serialize,
+    FD: Fn(Vec<T>, Option<String>) -> D,
+{
+    if upper <= 4 {
+        return Ok(upper);
+    }
+    let mut lo = 0usize;
+    let mut hi = upper;
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let items: Vec<T> = candidates[..mid].iter().map(|(_, v)| v.clone()).collect();
+        let env = EnvelopeOk {
+            v: WIRE_VERSION,
+            ok: true,
+            data: make_data(items, None),
+            truncated: true,
+        };
+        let fits_mid = encode_envelope_if_fits(&env, budget)
+            .map_err(|_| DomainError::new(ErrorCode::InternalError, "list encode failed"))?
+            .is_some();
+        if fits_mid {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    Ok(lo)
 }
 
 /// Precomputes each item's serialized byte length once and returns the largest prefix length

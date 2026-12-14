@@ -4,11 +4,20 @@ use std::time::{Duration, Instant};
 
 use crate::contract::{DomainError, ErrorCode, SkippedCounts};
 use crate::source::SourceEngine;
-use crate::source::discovery::{PublishFileInput, RefreshOutcome, publish_verified_read};
+use crate::source::discovery::{PublishFileInput, RefreshOutcome};
 use crate::source::parser::PARSER_VERSION;
 use crate::source::paths::{FileSkipReason, SourceLanguage, VerifiedFileRead};
+use crate::source::refresh::publish_verified_read_with_deadline;
 use crate::store::cache::{CacheOpenResult, CachedSymbolRow, WorktreeCache};
 use crate::store::has_missing_sidecars;
+
+/// Outcome of attempting to resolve verified file symbols through `cache.db`.
+pub(super) enum CacheLookupOutcome {
+    Hit(Vec<CachedSymbolRow>),
+    FallbackParse,
+    /// The file already hit a terminal parse/secret/UTF-8/deadline skip recorded in `skipped`.
+    TerminalSkip,
+}
 
 impl SourceEngine {
     #[expect(
@@ -26,18 +35,20 @@ impl SourceEngine {
         now_secs: i64,
         deadline: Option<Instant>,
         skipped: &mut SkippedCounts,
-    ) -> Result<Option<Vec<CachedSymbolRow>>, DomainError> {
+    ) -> Result<CacheLookupOutcome, DomainError> {
         if deadline.is_some_and(|d| Instant::now() >= d) {
             skipped.busy += 1;
-            return Ok(None);
+            return Ok(CacheLookupOutcome::TerminalSkip);
         }
         let mut cache = match self.checkout_cache_until(can_publish, deadline)? {
             CacheOpenResult::Ready(c) => c,
             CacheOpenResult::Busy => {
                 skipped.busy += 1;
-                return Ok(None);
+                return Ok(CacheLookupOutcome::FallbackParse);
             }
-            CacheOpenResult::NeedsRebuild | CacheOpenResult::Unreadable(_) => return Ok(None),
+            CacheOpenResult::NeedsRebuild | CacheOpenResult::Unreadable(_) => {
+                return Ok(CacheLookupOutcome::FallbackParse);
+            }
         };
         if let Ok(Some(rows)) = cache.list_verified_file_symbols(
             &read.path_key,
@@ -46,29 +57,27 @@ impl SourceEngine {
             include_calls,
         ) {
             self.return_cache(can_publish, cache);
-            return Ok(Some(rows));
+            return Ok(CacheLookupOutcome::Hit(rows));
         }
         if !can_publish {
             self.return_cache(false, cache);
-            return Ok(None);
+            return Ok(CacheLookupOutcome::FallbackParse);
         }
-        let published = matches!(
-            publish_verified_read(
-                PublishFileInput {
-                    read,
-                    blob_id: live_blob,
-                    lang,
-                    index_oid: None,
-                    expected_file_gen: pre_io_gen,
-                    now_secs,
-                },
-                &mut cache,
-                skipped,
-            ),
-            Ok(RefreshOutcome::Published(_) | RefreshOutcome::Unchanged)
-        );
-        let res = if published {
-            cache
+        let outcome = publish_verified_read_with_deadline(
+            PublishFileInput {
+                read,
+                blob_id: live_blob,
+                lang,
+                index_oid: None,
+                expected_file_gen: pre_io_gen,
+                now_secs,
+            },
+            &mut cache,
+            deadline,
+            skipped,
+        )?;
+        let res = match outcome {
+            RefreshOutcome::Published(_) | RefreshOutcome::Unchanged => cache
                 .list_verified_file_symbols(
                     &read.path_key,
                     live_blob,
@@ -77,8 +86,9 @@ impl SourceEngine {
                 )
                 .ok()
                 .flatten()
-        } else {
-            None
+                .map_or(CacheLookupOutcome::FallbackParse, CacheLookupOutcome::Hit),
+            RefreshOutcome::Skipped | RefreshOutcome::Removed => CacheLookupOutcome::TerminalSkip,
+            RefreshOutcome::CacheBusy => CacheLookupOutcome::FallbackParse,
         };
         self.return_cache(true, cache);
         Ok(res)

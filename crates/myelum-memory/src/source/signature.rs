@@ -112,7 +112,7 @@ fn is_fast_clean_signature(raw: &str, lang: SourceLanguage, strip_defaults: bool
     }
     let reject_eq = strip_defaults && lang != SourceLanguage::Rust;
     let reject_hash = lang == SourceLanguage::Python;
-    let reject_dash = lang == SourceLanguage::Sql;
+    let reject_sql = lang == SourceLanguage::Sql;
     let mut prev_space = true;
     for &b in raw.as_bytes() {
         if !(0x20..0x7f).contains(&b) {
@@ -129,7 +129,7 @@ fn is_fast_clean_signature(raw: &str, lang: SourceLanguage, strip_defaults: bool
         if matches!(b, b'/' | b'"' | b'\'' | b'`' | b'{')
             || (reject_eq && b == b'=')
             || (reject_hash && b == b'#')
-            || (reject_dash && b == b'-')
+            || (reject_sql && matches!(b, b'-' | b'$'))
         {
             return false;
         }
@@ -165,11 +165,23 @@ fn sanitize_signature_slow(
             prev_space = false;
             continue;
         }
+        if lang == SourceLanguage::Sql
+            && let Some(next_i) = skip_sql_string_literal_at(&chars, i)
+        {
+            out.push_str("'...'");
+            i = next_i;
+            prev_space = false;
+            continue;
+        }
         if ch == '"' || ch == '\'' || ch == '`' {
             out.push(ch);
             out.push_str("...");
             out.push(ch);
-            i = skip_quoted_literal(&chars, i + 1, ch);
+            i = if lang == SourceLanguage::Sql && ch == '\'' {
+                skip_sql_quoted_literal(&chars, i + 1, false)
+            } else {
+                skip_quoted_literal(&chars, i + 1, ch)
+            };
             prev_space = false;
             continue;
         }
@@ -183,7 +195,7 @@ fn sanitize_signature_slow(
             && i > 0
             && !matches!(chars[i - 1], '!' | '<' | '>' | '=')
         {
-            i = skip_default_expr(&chars, i + 1, angle_depth > 0);
+            i = skip_default_expr(&chars, i + 1, angle_depth > 0, lang);
             continue;
         }
         if ch == '{' {
@@ -202,7 +214,10 @@ fn sanitize_signature_slow(
         i += 1;
     }
 
-    let trimmed = out.trim();
+    finalize_sanitized_signature(out.trim())
+}
+
+fn finalize_sanitized_signature(trimmed: &str) -> Result<SanitizedSignature, FileSkipReason> {
     if trimmed.len() <= limits::SIGNATURE {
         Ok(SanitizedSignature {
             text: trimmed.to_owned(),
@@ -301,13 +316,28 @@ fn is_rust_lifetime_at(chars: &[char], idx: usize) -> bool {
     next.is_ascii_alphabetic() || next == '_'
 }
 
-fn skip_default_expr(chars: &[char], mut idx: usize, stop_on_gt: bool) -> usize {
+fn skip_default_expr(
+    chars: &[char],
+    mut idx: usize,
+    stop_on_gt: bool,
+    lang: SourceLanguage,
+) -> usize {
     let mut depth = 0i32;
     let mut local_angle = 0i32;
     while idx < chars.len() {
+        if lang == SourceLanguage::Sql
+            && let Some(next_i) = skip_sql_string_literal_at(chars, idx)
+        {
+            idx = next_i;
+            continue;
+        }
         let c = chars[idx];
         if c == '"' || c == '\'' || c == '`' {
-            idx = skip_quoted_literal(chars, idx + 1, c);
+            idx = if lang == SourceLanguage::Sql && c == '\'' {
+                skip_sql_quoted_literal(chars, idx + 1, false)
+            } else {
+                skip_quoted_literal(chars, idx + 1, c)
+            };
             continue;
         }
         if matches!(c, '(' | '[' | '{') {
@@ -326,6 +356,73 @@ fn skip_default_expr(chars: &[char], mut idx: usize, stop_on_gt: bool) -> usize 
             local_angle -= 1;
         } else if depth == 0 && local_angle == 0 && matches!(c, ',' | ';' | '\n') {
             break;
+        }
+        idx += 1;
+    }
+    idx
+}
+
+fn skip_sql_string_literal_at(chars: &[char], i: usize) -> Option<usize> {
+    let ch = chars[i];
+    if ch == '$' {
+        let tag_end = probe_sql_dollar_tag(chars, i)?;
+        let tag = &chars[i..tag_end];
+        let mut j = tag_end;
+        while j + tag.len() <= chars.len() {
+            if &chars[j..j + tag.len()] == tag {
+                return Some(j + tag.len());
+            }
+            j += 1;
+        }
+        return Some(chars.len());
+    }
+    let at_boundary = i == 0 || !(chars[i - 1].is_ascii_alphanumeric() || chars[i - 1] == '_');
+    if !at_boundary {
+        return None;
+    }
+    let up = ch.to_ascii_uppercase();
+    if matches!(up, 'E' | 'X' | 'B' | 'N') && chars.get(i + 1).copied() == Some('\'') {
+        return Some(skip_sql_quoted_literal(chars, i + 2, up == 'E'));
+    }
+    if up == 'U'
+        && chars.get(i + 1).copied() == Some('&')
+        && chars.get(i + 2).copied() == Some('\'')
+    {
+        return Some(skip_sql_quoted_literal(chars, i + 3, false));
+    }
+    None
+}
+
+fn probe_sql_dollar_tag(chars: &[char], start: usize) -> Option<usize> {
+    let mut j = start + 1;
+    if chars.get(j).copied() == Some('$') {
+        return Some(j + 1);
+    }
+    if !chars
+        .get(j)
+        .is_some_and(|c| c.is_ascii_alphabetic() || *c == '_')
+    {
+        return None;
+    }
+    j += 1;
+    while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
+        j += 1;
+    }
+    (chars.get(j).copied() == Some('$')).then_some(j + 1)
+}
+
+fn skip_sql_quoted_literal(chars: &[char], mut idx: usize, allow_backslash: bool) -> usize {
+    while idx < chars.len() {
+        if allow_backslash && chars[idx] == '\\' && idx + 1 < chars.len() {
+            idx += 2;
+            continue;
+        }
+        if chars[idx] == '\'' {
+            if chars.get(idx + 1).copied() == Some('\'') {
+                idx += 2;
+                continue;
+            }
+            return idx + 1;
         }
         idx += 1;
     }

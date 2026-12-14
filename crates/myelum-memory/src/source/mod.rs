@@ -21,6 +21,8 @@ mod policy_ignore;
 mod refresh;
 mod signature;
 pub mod span;
+mod sql_lexer;
+mod sql_parser;
 mod walk;
 
 use std::path::PathBuf;
@@ -31,7 +33,9 @@ use crate::contract::{
     EvidenceRef, OutlineArgs, SkippedCounts, TrackedFileRef, validate_limit_with_default,
     validate_relative_path,
 };
-use crate::source::cache_session::{count_text_lines, map_evidence_skip_reason};
+use crate::source::cache_session::{
+    CacheLookupOutcome, count_text_lines, map_evidence_skip_reason,
+};
 use crate::source::cursors::{
     empty_partial_recall, pack_blob_paged_recall, read_live_with_retry, symbols_to_pairs,
     validate_blob_cursor, verify_live_blob,
@@ -322,7 +326,7 @@ impl SourceEngine {
         deadline: Option<Instant>,
         skipped: &mut SkippedCounts,
     ) -> Result<Vec<CachedSymbolRow>, DomainError> {
-        if let Some(rows) = self.try_cache_file_symbols(
+        match self.try_cache_file_symbols(
             read,
             live_blob,
             lang,
@@ -333,7 +337,9 @@ impl SourceEngine {
             deadline,
             skipped,
         )? {
-            return Ok(rows);
+            CacheLookupOutcome::Hit(rows) => return Ok(rows),
+            CacheLookupOutcome::TerminalSkip => return Ok(Vec::new()),
+            CacheLookupOutcome::FallbackParse => {}
         }
         if self.strict_zero_write && deadline.is_some_and(|d| Instant::now() >= d) {
             if skipped.busy == 0 {

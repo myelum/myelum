@@ -26,12 +26,12 @@ USAGE:
   myelum guard antibodies --stdin [--root <PATH>] [--strict] [--json]
   myelum guard antibodies --root <PATH> [--strict] [--json]
   myelum guard loop-check --stdin [--json]
-  myelum guard risk --stdin [--root <PATH>] [--json] [--model small|nano] [--warn-threshold 0.65] [--fail-on-high]
+  myelum guard risk --stdin [--root <PATH>] [--json] [--model small|nano|v11-small|v11-nano] [--warn-threshold 0.65] [--fail-on-high]
 
 SUBCOMMANDS:
   antibodies   Screen unified diffs or repository source trees for safety-invariant regressions
   loop-check   Detect edit doom loops via alpha-renamed patch IoR and integer CBF barriers
-  risk         Score unified diff defect risk offline with integer-only VALENCE v1.0
+  risk         Score unified diff defect risk offline with integer-only Noci (Valence v2)
 ";
 
 const ANTIBODIES_HELP: &str = "\

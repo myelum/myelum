@@ -1,18 +1,19 @@
 #![forbid(unsafe_code)]
 
-//! Warm in-process latency benchmark for `myelum-valence`.
+//! Warm in-process latency benchmark for `myelum-noci`.
 //!
 //! Reads a sequence of length-prefixed (`u32` LE byte length + payload) unified diffs from stdin,
-//! warms up the lazy `OnceLock` models, runs 3 timed passes over the stream, and prints JSON
-//! nanosecond summary statistics (`p50`, `p95`, `p99`, `mean`) for extraction and inference.
+//! warms up the lazy `OnceLock` models and reusable [`Workspace`], runs 3 timed passes over the
+//! stream, and prints JSON nanosecond summary statistics (`p50`, `p95`, `p99`, `mean`).
 
 use std::io::{self, Read};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use myelum_valence::{
-    MAX_GUARD_STDIN_BYTES, ValenceProfile, embedded_model, extract_full184_diff,
-    score_features_q10, score_unified_diff,
+use myelum_noci::{
+    CalibMode, DEFAULT_WARN_THRESHOLD_BPS, FeatureSet, MAX_GUARD_STDIN_BYTES, NociProfile,
+    TriageMode, Workspace, embedded_model, extract_full184_q10_with, score_features_q10,
+    score_with, triage_with,
 };
 
 const MAX_BENCH_STREAM_BYTES: u64 = 512 * 1024 * 1024;
@@ -102,13 +103,21 @@ fn fmt_stats(name: &str, s: &LatencyStats) -> String {
 
 fn run_bench() -> Result<(), String> {
     let diffs = read_framed_diffs()?;
-    let small = embedded_model(ValenceProfile::Small).map_err(|e| format!("{e}"))?;
-    let nano = embedded_model(ValenceProfile::Nano).map_err(|e| format!("{e}"))?;
+    let small = embedded_model(NociProfile::Small).map_err(|e| format!("{e}"))?;
+    let nano = embedded_model(NociProfile::Nano).map_err(|e| format!("{e}"))?;
+    let _ = embedded_model(NociProfile::V11Small).map_err(|e| format!("{e}"))?;
+    let mut ws = Workspace::new();
 
-    // Warm caches with one full untimed pass.
     let mut checksum: u64 = 0;
     for d in &diffs {
-        let r = score_unified_diff(d, ValenceProfile::Small).map_err(|e| format!("{e}"))?;
+        let r = score_with(
+            &mut ws,
+            d,
+            NociProfile::Small,
+            DEFAULT_WARN_THRESHOLD_BPS,
+            CalibMode::Step,
+        )
+        .map_err(|e| format!("{e}"))?;
         checksum = checksum.wrapping_add(u64::from(r.prob_q16));
     }
 
@@ -116,6 +125,7 @@ fn run_bench() -> Result<(), String> {
     let cap = diffs.len().saturating_mul(PASSES);
     let mut small_total = Vec::with_capacity(cap);
     let mut nano_total = Vec::with_capacity(cap);
+    let mut triage_total = Vec::with_capacity(cap);
     let mut extract_ns = Vec::with_capacity(cap);
     let mut small_infer = Vec::with_capacity(cap);
     let mut nano_infer = Vec::with_capacity(cap);
@@ -123,29 +133,53 @@ fn run_bench() -> Result<(), String> {
     for _ in 0..PASSES {
         for d in &diffs {
             let t0 = Instant::now();
-            let r_s = score_unified_diff(d, ValenceProfile::Small).map_err(|e| format!("{e}"))?;
+            let r_s = score_with(
+                &mut ws,
+                d,
+                NociProfile::Small,
+                DEFAULT_WARN_THRESHOLD_BPS,
+                CalibMode::Step,
+            )
+            .map_err(|e| format!("{e}"))?;
             small_total.push(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
             checksum = checksum.wrapping_add(u64::from(r_s.prob_q16));
 
             let t1 = Instant::now();
-            let r_n = score_unified_diff(d, ValenceProfile::Nano).map_err(|e| format!("{e}"))?;
+            let r_n = score_with(
+                &mut ws,
+                d,
+                NociProfile::Nano,
+                DEFAULT_WARN_THRESHOLD_BPS,
+                CalibMode::Step,
+            )
+            .map_err(|e| format!("{e}"))?;
             nano_total.push(u64::try_from(t1.elapsed().as_nanos()).unwrap_or(u64::MAX));
             checksum = checksum.wrapping_add(u64::from(r_n.prob_q16));
 
+            let tt = Instant::now();
+            let r_t = triage_with(
+                &mut ws,
+                d,
+                NociProfile::Small,
+                CalibMode::Step,
+                TriageMode::Band(DEFAULT_WARN_THRESHOLD_BPS),
+            )
+            .map_err(|e| format!("{e}"))?;
+            triage_total.push(u64::try_from(tt.elapsed().as_nanos()).unwrap_or(u64::MAX));
+            checksum = checksum.wrapping_add(u64::from(r_t.score.prob_hi_u16));
+
             let text = bounded_str(d);
             let t2 = Instant::now();
-            let ext = extract_full184_diff(&text);
+            let (feats, _, _, _) = extract_full184_q10_with(&mut ws, &text, FeatureSet::V10);
             extract_ns.push(u64::try_from(t2.elapsed().as_nanos()).unwrap_or(u64::MAX));
 
             let t3 = Instant::now();
-            let s_s = score_features_q10(small, &ext.features_q10, &ext.novel.code_subwords)
-                .map_err(|e| format!("{e}"))?;
+            let s_s = score_features_q10(small, &feats, &[]).map_err(|e| format!("{e}"))?;
             small_infer.push(u64::try_from(t3.elapsed().as_nanos()).unwrap_or(u64::MAX));
             checksum = checksum.wrapping_add(u64::from(s_s.prob_u16));
 
             let t4 = Instant::now();
-            let s_n = score_features_q10(nano, &ext.features_q10, &ext.novel.code_subwords)
-                .map_err(|e| format!("{e}"))?;
+            let s_n = score_features_q10(nano, &feats, &[]).map_err(|e| format!("{e}"))?;
             nano_infer.push(u64::try_from(t4.elapsed().as_nanos()).unwrap_or(u64::MAX));
             checksum = checksum.wrapping_add(u64::from(s_n.prob_u16));
         }
@@ -154,6 +188,7 @@ fn run_bench() -> Result<(), String> {
     let parts = [
         fmt_stats("small_total", &summarize_ns(small_total)),
         fmt_stats("nano_total", &summarize_ns(nano_total)),
+        fmt_stats("triage_total", &summarize_ns(triage_total)),
         fmt_stats("extract_only", &summarize_ns(extract_ns)),
         fmt_stats("small_infer_only", &summarize_ns(small_infer)),
         fmt_stats("nano_infer_only", &summarize_ns(nano_infer)),

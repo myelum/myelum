@@ -1,18 +1,19 @@
-//! Sub-millisecond pure-integer feature-group attribution for VALENCE v1.0.
+//! Sub-millisecond pure-integer feature-group attribution for Noci (Valence v2 engine).
 //!
 //! Zero dependencies, zero floats, zero `unsafe`. Computes exact causal `delta_logit_q16`
-//! per semantic feature group via 5 neutral-mean ablations over `score_prestd` plus the
-//! exact closed-form vocabulary fusion contribution (`t_voc`).
+//! per semantic feature group via 5 neutral-mean ablations over `score_prestd_with_calib`
+//! plus the exact closed-form vocabulary fusion contribution (`t_voc`), reusing a single
+//! zero-steady-state-allocation [`Workspace`] extraction pass.
 
-use crate::codec::ValenceError;
-use crate::full184::{VALENCE_FULL_DIM, extract_full184_diff};
-use crate::inference::{score_prestd, standardize_q10_to_q8};
+use crate::compat::{self, VALENCE_FULL_DIM};
+use crate::diff;
+use crate::infer::{prob_q16_to_bps, score_prestd_with_calib, standardize_q10_to_q8};
+use crate::intern::Workspace;
+use crate::model::CalibMode;
 use crate::weights::embedded_model;
-use crate::{
-    RiskBand, RiskReport, ValenceProfile, bounded_diff_text, classify_band, prob_q16_to_bps,
-};
+use crate::{NociError, NociProfile, RiskBand, RiskReport, classify_band};
 
-/// Semantic feature group for deterministic VALENCE logit attribution.
+/// Semantic feature group for deterministic Noci logit attribution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FeatureGroup {
     ChurnSpread,
@@ -47,11 +48,11 @@ pub struct GroupContribution {
 
 /// Pure-integer group attribution vector returned alongside [`RiskReport`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ValenceAttribution {
+pub struct NociAttribution {
     pub groups: [GroupContribution; 6],
 }
 
-impl ValenceAttribution {
+impl NociAttribution {
     /// Returns up to `cap` positive-contributing groups ordered by descending `delta_logit_q16`.
     #[must_use]
     pub fn top_positive(&self, cap: usize) -> Vec<GroupContribution> {
@@ -82,34 +83,50 @@ const ABLATION_SPECS: [(FeatureGroup, &[(usize, usize)]); 5] = [
 ];
 
 /// Scores a unified diff with bit-exact [`RiskReport`] parity and computes pure-integer
-/// causal feature-group attribution in a single extraction pass (`~20 us` ablation overhead).
+/// causal feature-group attribution in a single thread-local [`Workspace`] extraction pass.
 pub fn score_and_explain_diff(
     diff: &[u8],
-    profile: ValenceProfile,
+    profile: NociProfile,
     high_threshold_bps: u16,
-) -> Result<(RiskReport, ValenceAttribution), ValenceError> {
+) -> Result<(RiskReport, NociAttribution), NociError> {
+    compat::with_tls_workspace(|ws| {
+        score_and_explain_with(ws, diff, profile, high_threshold_bps, CalibMode::Step)
+    })
+}
+
+/// Scores and explains a unified diff reusing caller-owned [`Workspace`] buffers.
+pub fn score_and_explain_with(
+    ws: &mut Workspace,
+    diff: &[u8],
+    profile: NociProfile,
+    high_threshold_bps: u16,
+    calib: CalibMode,
+) -> Result<(RiskReport, NociAttribution), NociError> {
     let model = embedded_model(profile)?;
-    let (text, input_trunc) = bounded_diff_text(diff);
-    let ext = extract_full184_diff(text.as_ref());
+    let (text, input_trunc) = diff::bounded_diff_text(diff);
+    let need_vocab = model.vocab().is_some();
+    let (feats, ext_t, files_seen, hunks_seen) =
+        compat::extract_full184_into(ws, text.as_ref(), model.feature_set(), need_vocab);
+    let voc = if need_vocab {
+        ws.novel.code_subwords_sorted()
+    } else {
+        Vec::new()
+    };
 
     let mut x_std = [0i16; VALENCE_FULL_DIM];
     let mu_q10: &[i16] = if let Some(mlp) = model.mlp() {
-        standardize_q10_to_q8(
-            &ext.features_q10,
-            mlp.mu_q10(),
-            mlp.inv_sd_q16(),
-            &mut x_std,
-        )?;
+        standardize_q10_to_q8(&feats, mlp.mu_q10(), mlp.inv_sd_q16(), &mut x_std)?;
         mlp.mu_q10()
     } else {
         &[]
     };
 
-    let base = score_prestd(model, &ext.features_q10, &x_std, &ext.novel.code_subwords)?;
+    let base = score_prestd_with_calib(model, &feats, &x_std, &voc, calib)?;
     let prob_bps = prob_q16_to_bps(base.prob_u16);
     let band = classify_band(prob_bps, high_threshold_bps);
     let report = RiskReport {
         profile,
+        calib_mode: calib,
         logit_q16: base.total_q16,
         mlp_q16: base.mlp_q16,
         odt_q16: base.odt_q16,
@@ -117,9 +134,10 @@ pub fn score_and_explain_diff(
         prob_bps,
         band,
         recommend_escalate: band == RiskBand::Uncertain,
-        truncation_flags: u32::from(ext.truncated_flags | input_trunc),
-        files_seen: ext.novel.files_seen,
-        hunks_seen: ext.novel.hunks_seen,
+        tail_saturated: base.tail_saturated,
+        truncation_flags: u32::from(ext_t | input_trunc),
+        files_seen,
+        hunks_seen,
     };
 
     let mut groups = [GroupContribution {
@@ -130,10 +148,10 @@ pub fn score_and_explain_diff(
     let mut ablated_std = [0i16; VALENCE_FULL_DIM];
 
     for (idx, &(group, ranges)) in ABLATION_SPECS.iter().enumerate() {
-        ablated_q10.copy_from_slice(&ext.features_q10);
+        ablated_q10.copy_from_slice(&feats);
         ablated_std.copy_from_slice(&x_std);
         clamp_group_neutral(ranges, mu_q10, &mut ablated_q10, &mut ablated_std);
-        let ablated = score_prestd(model, &ablated_q10, &ablated_std, &ext.novel.code_subwords)?;
+        let ablated = score_prestd_with_calib(model, &ablated_q10, &ablated_std, &voc, calib)?;
         groups[idx] = GroupContribution {
             group,
             delta_logit_q16: base.total_q16.saturating_sub(ablated.total_q16),
@@ -150,7 +168,7 @@ pub fn score_and_explain_diff(
         delta_logit_q16: t_voc,
     };
 
-    Ok((report, ValenceAttribution { groups }))
+    Ok((report, NociAttribution { groups }))
 }
 
 fn clamp_group_neutral(
@@ -175,7 +193,7 @@ mod tests {
     use crate::{DEFAULT_WARN_THRESHOLD_BPS, score_unified_diff_with_threshold};
 
     #[test]
-    fn score_and_explain_is_bit_exact_with_score_unified_diff() {
+    fn score_and_explain_is_bit_exact_with_score_unified_diff_for_all_4_profiles() {
         let diff = b"diff --git a/crates/core/src/auth.rs b/crates/core/src/auth.rs\n\
 --- a/crates/core/src/auth.rs\n\
 +++ b/crates/core/src/auth.rs\n\
@@ -190,7 +208,12 @@ mod tests {
 +    let _ = path;\n\
      Ok(true)\n\
  }\n";
-        for profile in [ValenceProfile::Small, ValenceProfile::Nano] {
+        for profile in [
+            NociProfile::Small,
+            NociProfile::Nano,
+            NociProfile::V11Small,
+            NociProfile::V11Nano,
+        ] {
             let direct =
                 score_unified_diff_with_threshold(diff, profile, DEFAULT_WARN_THRESHOLD_BPS)
                     .expect("direct score");
@@ -201,7 +224,7 @@ mod tests {
             assert_eq!(attr.groups.len(), 6);
             assert!(
                 attr.groups.iter().any(|g| g.delta_logit_q16 != 0),
-                "expected non-zero attribution for non-trivial diff: {attr:?}"
+                "expected non-zero attribution for non-trivial diff ({profile:?}): {attr:?}"
             );
         }
     }

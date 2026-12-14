@@ -24,12 +24,13 @@ mod wire;
 pub use client::{Client, FailoverDecision, GEMINI_URL, OPENROUTER_URL};
 pub use client_http::DecisionTransport;
 pub use config::{
-    Config, DECIDE_BASE_URL_ENV, DECIDE_OFFLINE_ENV, DEFAULT_CONFIG_PATH, DEFAULT_SECRETS_FILE,
-    ENGRAM_RERANK_OFFLINE_ENV, EgressPermit, MYELUM_NO_EGRESS_SENTINEL, NO_EGRESS_PATHS,
-    NO_EGRESS_SENTINEL, OPENAI_COMPAT_DEFAULT_BASE_URL, Provider, ReflexMode, SentinelCheck,
-    apply_myelum_reflex_overrides, check_no_egress_sentinel, effective_api_key_env_for_config,
-    effective_base_url_for_config, find_no_egress_sentinel, has_api_key_configured, is_offline_env,
-    is_truthy_flag, offline_env_reason_with_env, validate_base_url,
+    Config, DECIDE_BASE_URL_ENV, DECIDE_NO_PAID_FALLBACK_ENV, DECIDE_OFFLINE_ENV,
+    DEFAULT_CONFIG_PATH, DEFAULT_SECRETS_FILE, ENGRAM_RERANK_OFFLINE_ENV, EgressPermit,
+    MYELUM_NO_EGRESS_SENTINEL, NO_EGRESS_PATHS, NO_EGRESS_SENTINEL, OPENAI_COMPAT_DEFAULT_BASE_URL,
+    Provider, ReflexMode, SentinelCheck, apply_myelum_reflex_overrides, check_no_egress_sentinel,
+    effective_api_key_env_for_config, effective_base_url_for_config, find_no_egress_sentinel,
+    has_api_key_configured, is_offline_env, is_truthy_flag, offline_env_reason_with_env,
+    validate_base_url,
 };
 pub use egress::{
     DECIDE_ALLOW_CUSTOM_BASE_URL_ENV, DECIDE_CUSTOM_API_KEY_ENV, EgressPolicy, ParsedUrl,

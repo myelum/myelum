@@ -1,5 +1,5 @@
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
-//! Integration & bit-exact parity tests for `myelum guard risk` against VALENCE v1.0.
+//! Integration & bit-exact parity tests for `myelum guard risk` and `myelum noci`.
 
 use std::io::Write;
 use std::path::Path;
@@ -9,11 +9,11 @@ use serde_json::Value;
 
 const DEFAULT_SMALL_WEIGHTS: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../myelum-valence/weights/valence_small_zv_fulldev9.valence1"
+    "/../myelum-noci/weights/valence_small_zv_fulldev9.valence1"
 );
 const DEFAULT_NANO_WEIGHTS: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../myelum-valence/weights/valence_nano_7kb_fulldev9.valence1"
+    "/../myelum-noci/weights/valence_nano_7kb_fulldev9.valence1"
 );
 
 fn ref_valence_bin() -> Option<String> {
@@ -32,6 +32,27 @@ fn ref_nano_weights() -> String {
 
 fn myelum_bin() -> &'static str {
     env!("CARGO_BIN_EXE_myelum")
+}
+
+fn run_myelum_noci(args: &[&str], stdin_bytes: &[u8]) -> (i32, String, String) {
+    let mut full_args = vec!["noci"];
+    full_args.extend_from_slice(args);
+    let mut child = Command::new(myelum_bin())
+        .args(&full_args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn myelum noci");
+    if let Some(mut sin) = child.stdin.take() {
+        let _ = sin.write_all(stdin_bytes);
+    }
+    let out = child.wait_with_output().expect("wait myelum noci");
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
 }
 
 fn run_myelum_risk(args: &[&str], stdin_bytes: &[u8]) -> (i32, String, String) {
@@ -212,7 +233,7 @@ fn fixture_diffs() -> Vec<(&'static str, Vec<u8>)> {
                 .output()
                 && out.status.success()
                 && !out.stdout.is_empty()
-                && out.stdout.len() <= myelum_valence::MAX_GUARD_STDIN_BYTES
+                && out.stdout.len() <= myelum_noci::MAX_GUARD_STDIN_BYTES
             {
                 v.push((label, out.stdout));
             }
@@ -301,8 +322,10 @@ fn guard_risk_cli_schema_flags_and_shadow_exit_codes() {
 
 fn check_diff_parity(name: &str, bytes: &[u8], ref_bin: Option<&str>, small_w: &str, nano_w: &str) {
     for (model_flag, profile, ref_weights) in [
-        ("small", myelum_valence::ValenceProfile::Small, small_w),
-        ("nano", myelum_valence::ValenceProfile::Nano, nano_w),
+        ("small", myelum_noci::NociProfile::Small, Some(small_w)),
+        ("nano", myelum_noci::NociProfile::Nano, Some(nano_w)),
+        ("v11-small", myelum_noci::NociProfile::V11Small, None),
+        ("v11-nano", myelum_noci::NociProfile::V11Nano, None),
     ] {
         let (code, stdout, stderr) =
             run_myelum_risk(&["--stdin", "--json", "--model", model_flag], bytes);
@@ -313,7 +336,7 @@ fn check_diff_parity(name: &str, bytes: &[u8], ref_bin: Option<&str>, small_w: &
         let prob_bps = v["prob_bps"].as_u64().expect("prob_bps") as u16;
         let trunc_flags = v["truncation_flags"].as_u64().expect("truncation_flags") as u32;
 
-        let direct = myelum_valence::score_unified_diff(bytes, profile).expect("direct score");
+        let direct = myelum_noci::score_unified_diff(bytes, profile).expect("direct score");
         assert_eq!(logit_q16, direct.logit_q16, "{name} ({model_flag}) logit");
         assert_eq!(prob_q16, direct.prob_q16, "{name} ({model_flag}) prob_q16");
         assert_eq!(prob_bps, direct.prob_bps, "{name} ({model_flag}) prob_bps");
@@ -321,9 +344,14 @@ fn check_diff_parity(name: &str, bytes: &[u8], ref_bin: Option<&str>, small_w: &
             trunc_flags, direct.truncation_flags,
             "{name} ({model_flag}) trunc"
         );
+        assert_eq!(
+            v["model"].as_str(),
+            Some(profile.wire_name()),
+            "{name} ({model_flag}) wire model name"
+        );
 
-        if let Some(bin) = ref_bin {
-            let r = run_ref_valence(bin, ref_weights, bytes);
+        if let (Some(bin), Some(rw)) = (ref_bin, ref_weights) {
+            let r = run_ref_valence(bin, rw, bytes);
             assert_eq!(
                 logit_q16, r.total_q16,
                 "BIT-EXACT logit on {name} ({model_flag})"
@@ -372,10 +400,10 @@ fn guard_risk_bit_exact_parity_across_20_plus_diffs_and_over_2mib_truncation() {
     let v_raw: Value = serde_json::from_str(&stdout).expect("raw binary json");
     assert_eq!(v_raw["ok"], Value::Bool(true));
 
-    let mut big = Vec::with_capacity(myelum_valence::MAX_GUARD_STDIN_BYTES + 8192);
+    let mut big = Vec::with_capacity(myelum_noci::MAX_GUARD_STDIN_BYTES + 8192);
     big.extend_from_slice(b"diff --git a/src/huge.rs b/src/huge.rs\n@@ -1,1 +1,80000 @@\n");
     let line = b"+let v = process_record(ctx, idx, payload_bytes);\n";
-    while big.len() <= myelum_valence::MAX_GUARD_STDIN_BYTES + 4096 {
+    while big.len() <= myelum_noci::MAX_GUARD_STDIN_BYTES + 4096 {
         big.extend_from_slice(line);
     }
     let (code, stdout, stderr) = run_myelum_risk(&["--stdin", "--json"], &big);
@@ -383,12 +411,12 @@ fn guard_risk_bit_exact_parity_across_20_plus_diffs_and_over_2mib_truncation() {
     let v_big: Value = serde_json::from_str(&stdout).expect("over-2MiB json");
     let trunc_big = v_big["truncation_flags"].as_u64().expect("trunc_flags") as u32;
     assert_ne!(
-        trunc_big & u32::from(myelum_valence::TRUNC_DIFF_BYTES),
+        trunc_big & u32::from(myelum_noci::TRUNC_DIFF_BYTES),
         0,
         "expected TRUNC_DIFF_BYTES bit set for > 2 MiB input"
     );
     if let Some(bin) = ref_bin.as_deref() {
-        let prefix = &big[..myelum_valence::MAX_GUARD_STDIN_BYTES];
+        let prefix = &big[..myelum_noci::MAX_GUARD_STDIN_BYTES];
         let r = run_ref_valence(bin, &small_w, prefix);
         assert_eq!(
             v_big["logit_q16"].as_i64().expect("big logit") as i32,
@@ -401,4 +429,90 @@ fn guard_risk_bit_exact_parity_across_20_plus_diffs_and_over_2mib_truncation() {
             "BIT-EXACT MISMATCH on >2MiB truncated prefix prob_q16"
         );
     }
+}
+
+#[test]
+fn myelum_noci_subcommand_v11_models_and_exact_triage_parity() {
+    let (code, help_out, _) = run_myelum_noci(&["--help"], b"");
+    assert_eq!(code, 0);
+    assert!(help_out.contains("myelum noci"));
+    assert!(help_out.contains("--triage"));
+    assert!(help_out.contains("v11-small"));
+
+    let (code, _, stderr) = run_myelum_noci(&["--json"], b"");
+    assert_eq!(code, 2);
+    assert!(stderr.contains("INVALID_INPUT"));
+
+    let diffs = fixture_diffs();
+    for (name, bytes) in &diffs {
+        for (model_flag, profile) in [
+            ("small", myelum_noci::NociProfile::Small),
+            ("v11-small", myelum_noci::NociProfile::V11Small),
+            ("v11-nano", myelum_noci::NociProfile::V11Nano),
+        ] {
+            let full = myelum_noci::score_unified_diff(bytes, profile).expect("full score");
+
+            let (code_tr, out_tr, err_tr) = run_myelum_noci(
+                &["--stdin", "--json", "--triage", "--model", model_flag],
+                bytes,
+            );
+            assert_eq!(code_tr, 0, "noci triage {name} ({model_flag}): {err_tr}");
+            let vj: Value = serde_json::from_str(&out_tr).expect("triage json");
+            assert_eq!(vj["ok"], Value::Bool(true));
+            assert_eq!(
+                vj["schema"],
+                Value::String(myelum_noci::SCHEMA_NOCI_TRIAGE_V1.into())
+            );
+            assert_eq!(vj["model"], Value::String(profile.wire_name().into()));
+            assert_eq!(vj["mode"], Value::String("band".into()));
+            assert_eq!(
+                vj["band"].as_str(),
+                Some(full.band.as_str()),
+                "triage band parity failed on {name} ({model_flag})"
+            );
+            assert_eq!(
+                vj["is_high"].as_bool(),
+                Some(full.band == myelum_noci::RiskBand::High),
+                "triage is_high parity failed on {name} ({model_flag})"
+            );
+            let eval_trees = vj["trees_evaluated"].as_u64().expect("trees_evaluated");
+            let total_trees = vj["trees_total"].as_u64().expect("trees_total");
+            assert!(eval_trees <= total_trees);
+        }
+    }
+
+    // Verify full `myelum noci` (non-triage) matches `myelum guard risk` bit-for-bit on v11-small
+    // and `--triage --fail-on-high` exits 1 when threshold forces high.
+    let sample = &diffs[3].1;
+    let (c1, o1, _) = run_myelum_risk(&["--stdin", "--json", "--model", "v11-small"], sample);
+    let (c2, o2, _) = run_myelum_noci(&["--stdin", "--json", "--model", "v11-small"], sample);
+    assert_eq!(c1, 0);
+    assert_eq!(c2, 0);
+    let v1: Value = serde_json::from_str(&o1).expect("v1");
+    let v2: Value = serde_json::from_str(&o2).expect("v2");
+    assert_eq!(v1["logit_q16"], v2["logit_q16"]);
+    assert_eq!(v1["prob_q16"], v2["prob_q16"]);
+    assert_eq!(v1["band"], v2["band"]);
+    assert_eq!(v1["factors"], v2["factors"]);
+
+    let (c_hi, out_hi, _) = run_myelum_noci(
+        &[
+            "--stdin",
+            "--json",
+            "--triage",
+            "--warn-threshold=0.0",
+            "--fail-on-high",
+        ],
+        sample,
+    );
+    assert_eq!(c_hi, 1);
+    let v_hi: Value = serde_json::from_str(&out_hi).expect("v_hi");
+    assert_eq!(v_hi["mode"], Value::String("fail-on-high".into()));
+    assert_eq!(v_hi["is_high"], Value::Bool(true));
+
+    let (c_txt, out_txt, _) =
+        run_myelum_noci(&["--stdin", "--triage", "--model=v11-small"], sample);
+    assert_eq!(c_txt, 0);
+    assert!(out_txt.starts_with("noci triage band="));
+    assert!(out_txt.contains("model=v11_small_52kb"));
 }

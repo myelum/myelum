@@ -1,8 +1,11 @@
-//! Incremental O(N) `boot.data.hot` packer with exact `bytes/4` token accounting.
+//! `O(log N)` binary-search prefix `boot.data.hot` packer with exact `bytes/4` accounting.
 //!
 //! Each ordinary candidate is serialized at most once and accepted in strict greedy priority order
-//! whenever the resulting byte length satisfies both `cur_bytes <= budget.bytes` and
-//! `cur_bytes.div_ceil(4) <= budget.tokens`.
+//! whenever the resulting byte length satisfies `cur_bytes <= budget.bytes` and
+//! `cur_bytes.div_ceil(4) <= budget.tokens` (equivalently `cur_bytes <= min(bytes, tokens * 4)`).
+//! Pass 2 resolves the maximal contiguous cached prefix via `O(log N)` binary search before
+//! lower-bound skip-scanning remaining items, and the shell-fallback path binary-searches
+//! `try_fit_boot` in `O(log N)` instead of `O(N^2)`.
 
 use crate::contract::{
     BootData, BootHotItem, DomainError, EffectiveBudget, EnvelopeMeasurement, EnvelopeOk,
@@ -15,21 +18,35 @@ const HOT_OPEN_PREFIX: &str = ",\"hot\":[";
 /// Shortest possible serialized `BootHotItem`: `{"id":"","kind":"file","text":"","heat":0}` (42 B).
 const MIN_HOT_ITEM_BYTES: usize = 42;
 
-/// Per-request cache of serialized `ordinary` hot items reused across Pass 1 (`truncated: false`)
-/// and Pass 2 (`truncated: true`) so no candidate is serialized twice.
+/// Exact effective byte ceiling enforcing both `bytes <= budget.bytes` and
+/// `bytes.div_ceil(4) <= budget.tokens` simultaneously.
+#[inline]
+const fn effective_byte_cap(budget: EffectiveBudget) -> usize {
+    let tok_bytes = budget.tokens.saturating_mul(4);
+    if budget.bytes < tok_bytes {
+        budget.bytes
+    } else {
+        tok_bytes
+    }
+}
+
+/// Per-request cache of serialized `ordinary` hot items and cumulative contiguous prefix byte
+/// deltas reused across Pass 1 (`truncated: false`) and Pass 2 (`truncated: true`).
 pub(crate) struct PreparedHotCache {
     entries: Vec<Option<String>>,
+    prefix_added: Vec<usize>,
+    prefix_has_pins: Option<bool>,
 }
 
 impl PreparedHotCache {
     pub(crate) fn new(len: usize) -> Self {
         let mut entries = Vec::with_capacity(len);
         entries.resize_with(len, || None);
-        Self { entries }
-    }
-
-    fn take_entry(&mut self, idx: usize) -> Option<String> {
-        self.entries.get_mut(idx)?.take()
+        Self {
+            entries,
+            prefix_added: Vec::new(),
+            prefix_has_pins: None,
+        }
     }
 
     fn store_entry(&mut self, idx: usize, json: String) {
@@ -38,8 +55,34 @@ impl PreparedHotCache {
         }
     }
 
+    fn drop_entry(&mut self, idx: usize) {
+        if let Some(slot) = self.entries.get_mut(idx) {
+            *slot = None;
+        }
+    }
+
     fn json_at(&self, idx: usize) -> Option<&str> {
         self.entries.get(idx)?.as_deref()
+    }
+
+    fn record_prefix_step(&mut self, idx: usize, added_bytes: usize, has_pins: bool) {
+        if self.prefix_has_pins != Some(has_pins) {
+            self.prefix_added.clear();
+            self.prefix_has_pins = Some(has_pins);
+        }
+        if idx == self.prefix_added.len() {
+            let prev = self.prefix_added.last().copied().unwrap_or(0);
+            self.prefix_added.push(prev.saturating_add(added_bytes));
+        }
+    }
+
+    /// `O(log N)` binary search for the longest contiguous cached prefix fitting `cap`.
+    fn binary_search_prefix(&self, base_bytes: usize, has_pins: bool, cap: usize) -> usize {
+        if self.prefix_has_pins != Some(has_pins) || self.prefix_added.is_empty() {
+            return 0;
+        }
+        self.prefix_added
+            .partition_point(|&cum| base_bytes.saturating_add(cum) <= cap)
     }
 
     #[cfg(test)]
@@ -108,21 +151,22 @@ impl IncrementalHot {
         Ok(st)
     }
 
-    fn cannot_fit_any_more(&self, budget: EffectiveBudget) -> bool {
+    #[inline]
+    fn cannot_fit_any_more(&self, cap: usize) -> bool {
         let sep_byte = usize::from(self.hot_count > 0);
-        let min_bytes = self.cur_bytes.saturating_add(MIN_HOT_ITEM_BYTES + sep_byte);
-        min_bytes > budget.bytes || min_bytes.div_ceil(4) > budget.tokens
+        self.cur_bytes.saturating_add(MIN_HOT_ITEM_BYTES + sep_byte) > cap
     }
 
-    fn try_accept(&mut self, json_len: usize, budget: EffectiveBudget) -> bool {
-        let added_bytes = json_len + usize::from(self.hot_count > 0);
-        let cand_bytes = self.cur_bytes.saturating_add(added_bytes);
-        if cand_bytes > budget.bytes || cand_bytes.div_ceil(4) > budget.tokens {
-            return false;
+    #[inline]
+    fn try_accept(&mut self, json_len: usize, cap: usize) -> Option<usize> {
+        let added = json_len + usize::from(self.hot_count > 0);
+        let cand_bytes = self.cur_bytes.saturating_add(added);
+        if cand_bytes > cap {
+            return None;
         }
         self.cur_bytes = cand_bytes;
         self.hot_count += 1;
-        true
+        Some(added)
     }
 
     fn assemble_encoded(
@@ -155,9 +199,9 @@ impl IncrementalHot {
     }
 }
 
-/// Packs ranked `ordinary` hot items in strict greedy priority order using exact incremental
-/// `bytes/4` token accounting. Returns early when `early_exit_on_truncate` is set and any
-/// candidate fails to fit.
+/// Packs ranked `ordinary` hot items in strict greedy priority order using `O(log N)` cached
+/// prefix binary search and exact `bytes/4` accounting. Returns early when `early_exit_on_truncate`
+/// is set and any candidate fails to fit.
 pub(crate) fn pack_ordinary_hot(
     st: &mut PackState,
     ordinary: &[BootHotItem],
@@ -171,48 +215,106 @@ pub(crate) fn pack_ordinary_hot(
         return pack_ordinary_fallback(st, ordinary, early_exit_on_truncate);
     };
     let mut inc = IncrementalHot::from_shell_and_pins(&shell, &st.data.hot)?;
+    let cap = effective_byte_cap(st.budget);
+    let has_pins = inc.hot_count > 0;
+    let base_bytes = inc.cur_bytes;
 
-    let mut accepted = Vec::new();
-    for (idx, item) in ordinary.iter().enumerate() {
-        if inc.cannot_fit_any_more(st.budget) {
+    let prefix_fit = cache.binary_search_prefix(base_bytes, has_pins, cap);
+    let mut accepted: Vec<usize> = (0..prefix_fit).collect();
+    if prefix_fit > 0 {
+        inc.cur_bytes = base_bytes.saturating_add(cache.prefix_added[prefix_fit - 1]);
+        inc.hot_count += prefix_fit;
+    }
+    let mut contiguous = prefix_fit;
+
+    for (offset, item) in ordinary[prefix_fit..].iter().enumerate() {
+        let idx = prefix_fit + offset;
+        if inc.cannot_fit_any_more(cap) {
             st.truncated = true;
             if early_exit_on_truncate {
                 return Ok(());
             }
+            drop_remaining_cache_entries(cache, idx, ordinary.len());
             break;
         }
-        let sep_byte = usize::from(inc.hot_count > 0);
-        let min_item_bytes = MIN_HOT_ITEM_BYTES
-            .saturating_add(item.id.len())
-            .saturating_add(item.text.len())
-            .saturating_add(sep_byte);
-        let min_total = inc.cur_bytes.saturating_add(min_item_bytes);
-        let json = if let Some(existing) = cache.take_entry(idx) {
-            existing
-        } else if min_total > st.budget.bytes || min_total.div_ceil(4) > st.budget.tokens {
-            st.truncated = true;
-            if early_exit_on_truncate {
-                return Ok(());
-            }
-            continue;
-        } else {
-            serde_json::to_string(item).map_err(|_| {
-                DomainError::new(ErrorCode::InternalError, "boot item encode failed")
-            })?
-        };
-        if inc.try_accept(json.len(), st.budget) {
-            cache.store_entry(idx, json);
+        let fit = try_pack_candidate(
+            &mut inc,
+            cache,
+            idx,
+            item,
+            cap,
+            has_pins,
+            &mut contiguous,
+            early_exit_on_truncate,
+        )?;
+        if fit {
             accepted.push(idx);
         } else {
             st.truncated = true;
             if early_exit_on_truncate {
-                cache.store_entry(idx, json);
                 return Ok(());
             }
-            // Final pass: drop rejected candidate so cache memory stays within output budget.
         }
     }
     apply_accepted(st, &shell, &inc, &accepted, ordinary, cache)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single-candidate greedy step threads incremental counters, cache, and prefix cursor"
+)]
+fn try_pack_candidate(
+    inc: &mut IncrementalHot,
+    cache: &mut PreparedHotCache,
+    idx: usize,
+    item: &BootHotItem,
+    cap: usize,
+    has_pins: bool,
+    contiguous: &mut usize,
+    early_exit_on_truncate: bool,
+) -> Result<bool, DomainError> {
+    if let Some(existing_len) = cache.json_at(idx).map(str::len) {
+        let Some(added) = inc.try_accept(existing_len, cap) else {
+            if !early_exit_on_truncate {
+                cache.drop_entry(idx);
+            }
+            return Ok(false);
+        };
+        if *contiguous == idx {
+            cache.record_prefix_step(idx, added, has_pins);
+            *contiguous += 1;
+        }
+        return Ok(true);
+    }
+    let sep_byte = usize::from(inc.hot_count > 0);
+    let min_item_bytes = MIN_HOT_ITEM_BYTES
+        .saturating_add(item.id.len())
+        .saturating_add(item.text.len())
+        .saturating_add(sep_byte);
+    if inc.cur_bytes.saturating_add(min_item_bytes) > cap {
+        return Ok(false);
+    }
+    let json = serde_json::to_string(item)
+        .map_err(|_| DomainError::new(ErrorCode::InternalError, "boot item encode failed"))?;
+    let Some(added) = inc.try_accept(json.len(), cap) else {
+        if early_exit_on_truncate {
+            cache.store_entry(idx, json);
+        }
+        return Ok(false);
+    };
+    cache.store_entry(idx, json);
+    if *contiguous == idx {
+        cache.record_prefix_step(idx, added, has_pins);
+        *contiguous += 1;
+    }
+    Ok(true)
+}
+
+fn drop_remaining_cache_entries(cache: &mut PreparedHotCache, start: usize, end: usize) {
+    let limit = cache.prefix_added.len().saturating_add(1).min(end);
+    for idx in start..limit {
+        cache.drop_entry(idx);
+    }
 }
 
 fn apply_accepted(
@@ -270,21 +372,58 @@ pub(crate) fn try_fit_boot(
         .map_err(|_| DomainError::new(ErrorCode::InternalError, "boot serialization failed"))
 }
 
+/// `O(log N)` binary-search prefix fallback used if envelope layout ever deviates from
+/// `HOT_EMPTY_MARKER`, preserving exact greedy parity without `O(N^2)` re-encoding.
 fn pack_ordinary_fallback(
     st: &mut PackState,
     ordinary: &[BootHotItem],
     early_exit_on_truncate: bool,
 ) -> Result<(), DomainError> {
-    for item in ordinary {
+    let base_hot_len = st.data.hot.len();
+    let n = ordinary.len();
+    st.data.hot.extend_from_slice(ordinary);
+    if let Some(enc) = try_fit_boot(&st.data, st.truncated, st.budget)? {
+        st.best_encoded = enc;
+        return Ok(());
+    }
+    st.data.hot.truncate(base_hot_len);
+    st.truncated = true;
+    if early_exit_on_truncate {
+        return Ok(());
+    }
+
+    let (mut lo, mut hi) = (0usize, n.saturating_sub(1));
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        st.data.hot.truncate(base_hot_len);
+        st.data.hot.extend_from_slice(&ordinary[..mid]);
+        if let Some(enc) = try_fit_boot(&st.data, st.truncated, st.budget)? {
+            lo = mid;
+            st.best_encoded = enc;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    st.data.hot.truncate(base_hot_len);
+    st.data.hot.extend_from_slice(&ordinary[..lo]);
+
+    let cap = effective_byte_cap(st.budget);
+    for item in ordinary.iter().skip(lo + 1) {
+        if !st.best_encoded.is_empty() {
+            let sep = usize::from(!st.data.hot.is_empty());
+            let min_add = MIN_HOT_ITEM_BYTES
+                .saturating_add(item.id.len())
+                .saturating_add(item.text.len())
+                .saturating_add(sep);
+            if st.best_encoded.len().saturating_add(min_add) > cap {
+                continue;
+            }
+        }
         st.data.hot.push(item.clone());
         if let Some(enc) = try_fit_boot(&st.data, st.truncated, st.budget)? {
             st.best_encoded = enc;
         } else {
             st.data.hot.pop();
-            st.truncated = true;
-            if early_exit_on_truncate {
-                return Ok(());
-            }
         }
     }
     Ok(())
@@ -292,8 +431,8 @@ fn pack_ordinary_fallback(
 
 #[cfg(test)]
 #[allow(
-    clippy::unwrap_used,
-    reason = "unit test verifying rejected boot candidates are released outside output budget"
+    clippy::expect_used,
+    reason = "unit test verifying boot_pack O(log N) prefix parity and cache memory bounds"
 )]
 mod tests {
     use super::*;
@@ -342,25 +481,27 @@ mod tests {
         };
         let mut cache = PreparedHotCache::new(ordinary.len());
 
-        // Pass 1 (truncated=false): stops at the very first oversized item (BIG-0000).
         let mut st1 = PackState {
             data: base_data.clone(),
-            best_encoded: try_fit_boot(&base_data, false, budget).unwrap().unwrap(),
+            best_encoded: try_fit_boot(&base_data, false, budget)
+                .expect("fit")
+                .expect("enc"),
             truncated: false,
             budget,
         };
-        pack_ordinary_hot(&mut st1, &ordinary, &mut cache, true).unwrap();
+        pack_ordinary_hot(&mut st1, &ordinary, &mut cache, true).expect("pass 1");
         assert!(st1.truncated);
         assert!(cache.retained_count() <= 2);
 
-        // Pass 2 (truncated=true, final pass): rejects all 512 BIG-* items and accepts FIT-LAST.
         let mut st2 = PackState {
             data: base_data.clone(),
-            best_encoded: try_fit_boot(&base_data, true, budget).unwrap().unwrap(),
+            best_encoded: try_fit_boot(&base_data, true, budget)
+                .expect("fit")
+                .expect("enc"),
             truncated: true,
             budget,
         };
-        pack_ordinary_hot(&mut st2, &ordinary, &mut cache, false).unwrap();
+        pack_ordinary_hot(&mut st2, &ordinary, &mut cache, false).expect("pass 2");
 
         let kept_ids: Vec<&str> = st2.data.hot.iter().map(|i| i.id.as_str()).collect();
         assert_eq!(kept_ids, vec!["FIT-FIRST", "FIT-LAST"]);
@@ -382,8 +523,6 @@ mod tests {
         let mut ordinary = Vec::with_capacity(66);
         ordinary.push(make_item("FIT-FIRST", "small first entry".to_owned()));
         for i in 0..64 {
-            // ~1,280 bytes (well under 16 KiB byte cap) but >256 bytes/4 tokens so rejection
-            // happens strictly on the token branch (`inc.try_accept == false`).
             ordinary.push(make_item(&format!("TOK-{i:03}"), "a!b@c#d$".repeat(160)));
         }
         ordinary.push(make_item("FIT-LAST", "ok".to_owned()));
@@ -401,20 +540,24 @@ mod tests {
 
         let mut st1 = PackState {
             data: base_data.clone(),
-            best_encoded: try_fit_boot(&base_data, false, budget).unwrap().unwrap(),
+            best_encoded: try_fit_boot(&base_data, false, budget)
+                .expect("fit")
+                .expect("enc"),
             truncated: false,
             budget,
         };
-        pack_ordinary_hot(&mut st1, &ordinary, &mut cache, true).unwrap();
+        pack_ordinary_hot(&mut st1, &ordinary, &mut cache, true).expect("pass 1");
         assert!(st1.truncated);
 
         let mut st2 = PackState {
             data: base_data.clone(),
-            best_encoded: try_fit_boot(&base_data, true, budget).unwrap().unwrap(),
+            best_encoded: try_fit_boot(&base_data, true, budget)
+                .expect("fit")
+                .expect("enc"),
             truncated: true,
             budget,
         };
-        pack_ordinary_hot(&mut st2, &ordinary, &mut cache, false).unwrap();
+        pack_ordinary_hot(&mut st2, &ordinary, &mut cache, false).expect("pass 2");
 
         let kept_ids: Vec<&str> = st2.data.hot.iter().map(|i| i.id.as_str()).collect();
         assert_eq!(kept_ids, vec!["FIT-FIRST", "FIT-LAST"]);
@@ -424,6 +567,102 @@ mod tests {
             "token-rejected candidates leaked into cache ({} bytes)",
             cache.retained_bytes()
         );
+    }
+
+    fn sequential_oracle_pack(
+        base_data: &BootData,
+        ordinary: &[BootHotItem],
+        budget: EffectiveBudget,
+    ) -> String {
+        let mut oracle = PackState {
+            data: base_data.clone(),
+            best_encoded: try_fit_boot(base_data, true, budget)
+                .expect("fit")
+                .expect("enc"),
+            truncated: true,
+            budget,
+        };
+        for item in ordinary {
+            oracle.data.hot.push(item.clone());
+            if let Some(enc) = try_fit_boot(&oracle.data, true, budget).expect("fit") {
+                oracle.best_encoded = enc;
+            } else {
+                oracle.data.hot.pop();
+            }
+        }
+        oracle.best_encoded
+    }
+
+    #[test]
+    fn binary_search_fast_path_and_fallback_match_sequential_greedy_bit_for_bit() {
+        let mut ordinary = Vec::new();
+        for i in 0..80 {
+            let len = if i % 7 == 0 {
+                240
+            } else if i % 5 == 0 {
+                15
+            } else {
+                55
+            };
+            ordinary.push(make_item(&format!("M-{i:03}"), "v".repeat(len)));
+        }
+        let base_data = BootData {
+            snapshot: "c".repeat(64),
+            as_of: "2026-12-07T12:00:00Z".to_owned(),
+            hot: Vec::new(),
+            ready: Vec::new(),
+            latest_handoff: None,
+            scoped_omitted: 0,
+            agent_rows_omitted: 0,
+        };
+        for budget in [
+            EffectiveBudget {
+                tokens: 512,
+                bytes: 2_048,
+            },
+            EffectiveBudget {
+                tokens: 400,
+                bytes: 4_096,
+            },
+            EffectiveBudget {
+                tokens: 1_024,
+                bytes: 3_500,
+            },
+        ] {
+            let oracle = sequential_oracle_pack(&base_data, &ordinary, budget);
+
+            let mut cache = PreparedHotCache::new(ordinary.len());
+            let mut pass1 = PackState {
+                data: base_data.clone(),
+                best_encoded: try_fit_boot(&base_data, false, budget)
+                    .expect("fit")
+                    .expect("enc"),
+                truncated: false,
+                budget,
+            };
+            pack_ordinary_hot(&mut pass1, &ordinary, &mut cache, true).expect("pass 1");
+            let mut fast = PackState {
+                data: base_data.clone(),
+                best_encoded: try_fit_boot(&base_data, true, budget)
+                    .expect("fit")
+                    .expect("enc"),
+                truncated: true,
+                budget,
+            };
+            pack_ordinary_hot(&mut fast, &ordinary, &mut cache, false).expect("pass 2");
+            assert_eq!(fast.best_encoded, oracle);
+
+            let mut fb = PackState {
+                data: base_data.clone(),
+                best_encoded: try_fit_boot(&base_data, true, budget)
+                    .expect("fit")
+                    .expect("enc"),
+                truncated: true,
+                budget,
+            };
+            pack_ordinary_fallback(&mut fb, &ordinary, false).expect("fallback");
+            assert_eq!(fb.best_encoded, oracle);
+        }
     }
 
     #[test]
@@ -449,7 +688,7 @@ mod tests {
                 contradicted_by: Vec::new(),
                 legacy_text: None,
             };
-            let json = serde_json::to_string(&item).unwrap();
+            let json = serde_json::to_string(&item).expect("serialize");
             assert!(
                 json.len() >= MIN_HOT_ITEM_BYTES,
                 "kind {kind:?} serialized to {} bytes < floor {}",

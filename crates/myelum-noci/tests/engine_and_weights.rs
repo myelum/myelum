@@ -1,8 +1,8 @@
-#![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+#![allow(clippy::expect_used)]
 
-use myelum_valence::*;
+use myelum_noci::*;
 
-fn sample_tiny_model(act_mode: ActMode) -> ValenceModel {
+fn sample_tiny_model(act_mode: ActMode) -> NociModel {
     let layer = MlpLayerI8::try_new(
         4,
         2,
@@ -40,7 +40,7 @@ fn sample_tiny_model(act_mode: ActMode) -> ValenceModel {
     )
     .expect("valid odt");
     let vocab = VocabI8::try_new(65_536, vec![12, -8, 24, -16, 4, -4, 30, -30]).expect("vocab");
-    ValenceModel::try_new(
+    NociModel::try_new(
         4,
         FusionQ16 {
             bias_q16: 4096,
@@ -125,51 +125,42 @@ fn codec_roundtrip_and_fail_closed_validation() {
     let decoded = decode_model(&bytes).expect("valid VALENCE1 payload");
     assert_eq!(decoded, model);
 
-    // Bad magic
     let mut bad_magic = bytes.clone();
     bad_magic[0] = b'X';
-    assert_eq!(decode_model(&bad_magic), Err(ValenceError::InvalidMagic));
+    assert_eq!(decode_model(&bad_magic), Err(NociError::InvalidMagic));
 
-    // Unsupported version
     let mut bad_ver = bytes.clone();
     bad_ver[8..12].copy_from_slice(&99u32.to_le_bytes());
     assert_eq!(
         decode_model(&bad_ver),
-        Err(ValenceError::UnsupportedVersion(99))
+        Err(NociError::UnsupportedVersion(99))
     );
 
-    // Unknown flags
     let mut bad_flags = bytes.clone();
     bad_flags[12..16].copy_from_slice(&0x80u32.to_le_bytes());
-    assert_eq!(
-        decode_model(&bad_flags),
-        Err(ValenceError::UnknownFlags(0x80))
-    );
+    assert_eq!(decode_model(&bad_flags), Err(NociError::UnknownFlags(0x80)));
 
-    // Non-zero reserved bytes
     let mut bad_res = bytes.clone();
     bad_res[18..20].copy_from_slice(&1u16.to_le_bytes());
     assert!(matches!(
         decode_model(&bad_res),
-        Err(ValenceError::InvalidDimension(_))
+        Err(NociError::InvalidDimension(_))
     ));
 
-    // Truncated payload
     assert!(matches!(
         decode_model(&bytes[..bytes.len() - 1]),
-        Err(ValenceError::Truncated { .. })
+        Err(NociError::Truncated { .. })
     ));
 
-    // Trailing bytes
     let mut trailing = bytes.clone();
     trailing.push(0xAA);
-    assert_eq!(decode_model(&trailing), Err(ValenceError::TrailingBytes(1)));
+    assert_eq!(decode_model(&trailing), Err(NociError::TrailingBytes(1)));
 
-    // Invalid ODT feature index >= n_features (enforced at both constructor and codec!)
-    let bad_tree = OdtTreeI8::try_new(vec![4, 2], vec![500, 0], vec![1, 2, 3, 4]).unwrap();
-    let bad_odt = OdtForestI8::try_new(2, 0, 1, 0, vec![bad_tree]).unwrap();
+    let bad_tree =
+        OdtTreeI8::try_new(vec![4, 2], vec![500, 0], vec![1, 2, 3, 4]).expect("bad tree");
+    let bad_odt = OdtForestI8::try_new(2, 0, 1, 0, vec![bad_tree]).expect("bad odt");
     assert_eq!(
-        ValenceModel::try_new(
+        NociModel::try_new(
             4,
             FusionQ16::default(),
             None,
@@ -177,13 +168,12 @@ fn codec_roundtrip_and_fail_closed_validation() {
             None,
             CalibLut256::linear_default(),
         ),
-        Err(ValenceError::InvalidFeatureIndex {
+        Err(NociError::InvalidFeatureIndex {
             fcol: 4,
             n_features: 4
         })
     );
 
-    // Malformed constructor arguments fail closed before inference is ever reachable
     assert!(MlpLayerI8::try_new(4, 2, ActMode::Relu, 16, 1, vec![0; 3], vec![0; 2]).is_err());
     assert!(MlpLayerI8::try_new(4, 2, ActMode::Relu, 32, 1, vec![0; 8], vec![0; 2]).is_err());
     assert!(OdtTreeI8::try_new(vec![0, 1], vec![0], vec![0; 4]).is_err());
@@ -191,14 +181,12 @@ fn codec_roundtrip_and_fail_closed_validation() {
     assert!(VocabI8::try_new(65_536, vec![1, 2, 3]).is_err());
     assert_eq!(
         CalibLut256::try_new(0, 0, [0; 256]),
-        Err(ValenceError::InvalidSpan(0))
+        Err(NociError::InvalidSpan(0))
     );
 
-    // Corrupt serialized calib span_q16 -> decode fails closed
     let mut bad_span = bytes.clone();
-    // Header=20B, Fusion=28B, lo_q16=4B -> span_q16 at offset 52..56
     bad_span[52..56].copy_from_slice(&0i32.to_le_bytes());
-    assert_eq!(decode_model(&bad_span), Err(ValenceError::InvalidSpan(0)));
+    assert_eq!(decode_model(&bad_span), Err(NociError::InvalidSpan(0)));
 }
 
 #[test]
@@ -206,88 +194,79 @@ fn inference_exact_arithmetic_relu_relu2_odt_vocab_and_extremes() {
     let m_relu = sample_tiny_model(ActMode::Relu);
     let m_relu2 = sample_tiny_model(ActMode::Relu2);
     let x_q10 = [1024i16, 1536, -512, 3072];
-    let mlp = m_relu.mlp().unwrap();
+    let mlp = m_relu.mlp().expect("mlp");
     let mut x_std = [0i16; 4];
-    standardize_q10_to_q8(&x_q10, mlp.mu_q10(), mlp.inv_sd_q16(), &mut x_std).unwrap();
+    standardize_q10_to_q8(&x_q10, mlp.mu_q10(), mlp.inv_sd_q16(), &mut x_std).expect("standardize");
     assert_eq!(x_std, [256, 256, 0, 256]);
 
-    let (raw_r, q16_r) = eval_mlp_prestd(&x_std, mlp).unwrap();
+    let (raw_r, q16_r) = eval_mlp_prestd(&x_std, mlp).expect("eval relu");
     assert_eq!(raw_r, 605);
     assert_eq!(q16_r, 154_880);
 
-    let (raw_r2, q16_r2) = eval_mlp_prestd(&x_std, m_relu2.mlp().unwrap()).unwrap();
+    let (raw_r2, q16_r2) = eval_mlp_prestd(&x_std, m_relu2.mlp().expect("mlp2")).expect("relu2");
     assert_eq!(raw_r2, 110);
     assert_eq!(q16_r2, (110 * 65_536 + 128) >> 8);
 
-    let (odt_raw, odt_q16) = eval_odt_forest(&x_q10, m_relu.odt().unwrap()).unwrap();
+    let (odt_raw, odt_q16) = eval_odt_forest(&x_q10, m_relu.odt().expect("odt")).expect("eval odt");
     assert_eq!(odt_raw, 5);
     assert_eq!(odt_q16, -16_064);
 
-    // Wrong feature lengths fail closed at every public scoring boundary!
     assert_eq!(
         standardize_q10_to_q8(&[0; 3], mlp.mu_q10(), mlp.inv_sd_q16(), &mut x_std),
-        Err(ValenceError::FeatureDimMismatch {
+        Err(NociError::FeatureDimMismatch {
             expected: 4,
             got: 3
         })
     );
     assert_eq!(
         eval_mlp_prestd(&[], mlp),
-        Err(ValenceError::FeatureDimMismatch {
+        Err(NociError::FeatureDimMismatch {
             expected: 4,
             got: 0
         })
     );
     assert_eq!(
         eval_mlp_prestd(&[0; 5], mlp),
-        Err(ValenceError::FeatureDimMismatch {
+        Err(NociError::FeatureDimMismatch {
             expected: 4,
             got: 5
         })
     );
-    assert!(eval_odt_forest(&[], m_relu.odt().unwrap()).is_err());
+    assert!(eval_odt_forest(&[], m_relu.odt().expect("odt")).is_err());
     assert_eq!(
         score_features_q10(&m_relu, &[], &[]),
-        Err(ValenceError::FeatureDimMismatch {
+        Err(NociError::FeatureDimMismatch {
             expected: 4,
             got: 0
         })
     );
     assert_eq!(
         score_features_q10(&m_relu, &[0; 5], &[]),
-        Err(ValenceError::FeatureDimMismatch {
+        Err(NociError::FeatureDimMismatch {
             expected: 4,
             got: 5
         })
     );
     assert_eq!(
         score_prestd(&m_relu, &x_q10, &[0; 3], &[]),
-        Err(ValenceError::FeatureDimMismatch {
+        Err(NociError::FeatureDimMismatch {
             expected: 4,
             got: 3
         })
     );
 
-    // Extreme i16 inputs (including +-16384 and i16::MIN/MAX) match CUDA 3-part dp4a split bit-for-bit!
     let extreme = [i16::MIN, -16_384, 16_384, i16::MAX];
-    let sc_ext = score_prestd(&m_relu, &extreme, &extreme, &[]).unwrap();
+    let sc_ext = score_prestd(&m_relu, &extreme, &extreme, &[]).expect("extreme score");
     assert!(sc_ext.mlp_raw_i32 != 0 || sc_ext.odt_raw_i32 != 0);
-    for v in i16::MIN..=i16::MAX {
-        let lo = i32::from((v & 0x3F) as i8);
-        let mid = i32::from(((v >> 6) & 0x3F) as i8);
-        let hi = i32::from((v >> 12) as i8);
-        assert_eq!((hi << 12) + (mid << 6) + lo, i32::from(v));
-    }
 
-    // Vocab with single entry -> sign * w[slot] * scale_q16
-    let voc = m_relu.vocab().unwrap();
+    let voc = m_relu.vocab().expect("vocab");
     assert_eq!(eval_vocab_i8(&[(2u64, 3u16)], voc), 24 * 65_536);
     assert_eq!(
         eval_vocab_i8(&[(2u64 | (1u64 << 63), 3u16)], voc),
         -24 * 65_536
     );
 
-    let sc = score_features_q10(&m_relu, &x_q10, &[(2u64, 3u16)]).unwrap();
+    let sc = score_features_q10(&m_relu, &x_q10, &[(2u64, 3u16)]).expect("score features");
     assert_eq!(sc.mlp_raw_i32, 605);
     assert_eq!(sc.odt_raw_i32, 5);
     assert!(sc.prob_u16 >= 32_768 && sc.buggy_decision);
@@ -360,8 +339,6 @@ diff --git a/src/Demo.java b/src/Demo.java
     assert!(ext.tot_atom_add > 0);
     assert!(ext.tot_atom_del > 0);
 
-    // Inside a hunk, added `++ counter;` (`+++ counter;`) and removed `-- counter;` (`--- counter;`)
-    // must be scored as changed lines, not dropped as diff headers.
     let triple_diff = "\
 diff --git a/src/Counter.java b/src/Counter.java
 @@ -5,2 +5,2 @@
@@ -372,7 +349,6 @@ diff --git a/src/Counter.java b/src/Counter.java
     assert!(ext2.tot_atom_add > 0, "added `++ counter;` preserved");
     assert!(ext2.tot_atom_del > 0, "deleted `-- counter;` preserved");
 
-    // Deeply nested calls (would be quadratic without O(L) paren precomputation) finish instantly.
     let mut nested = String::from("diff --git a/src/Nest.java b/src/Nest.java\n@@ -1,1 +1,1 @@\n+");
     for _ in 0..400 {
         nested.push_str("foo(");
@@ -386,7 +362,6 @@ diff --git a/src/Counter.java b/src/Counter.java
     assert!(ext_nest.tot_atom_add > 0);
     assert!(!ext_nest.is_feature_truncated());
 
-    // Truncation flags report line-byte, changed-line, total-line, and prod-file exhaustion explicitly.
     let mut over_line = String::from("diff --git a/src/A.java b/src/A.java\n@@ -0,0 +1 @@\n+");
     over_line.push_str(&" ".repeat(MAX_LINE_BYTES));
     over_line.push_str("return x;\n");
@@ -403,7 +378,6 @@ diff --git a/src/Counter.java b/src/Counter.java
     assert_ne!(ext_oc.truncated_flags & TRUNC_ATOM_SEQ, 0);
     assert!(ext_oc.is_feature_truncated());
 
-    // Total line cap stops traversal immediately (no scanning past MAX_TOTAL_SCAN_LINES).
     let mut over_tot = String::from("diff --git a/src/A.java b/src/A.java\n@@ -1,1 +1,1 @@\n");
     for _ in 0..(MAX_TOTAL_SCAN_LINES + 500) {
         over_tot.push_str(" ctx\n");
@@ -412,7 +386,6 @@ diff --git a/src/Counter.java b/src/Counter.java
     assert_ne!(ext_ot.truncated_flags & TRUNC_TOTAL_LINES, 0);
     assert!(ext_ot.is_feature_truncated());
 
-    // git format-patch footer after a completed hunk must not be scored as deleted code.
     let base_diff = "\
 diff --git a/src/A.java b/src/A.java
 @@ -1 +1 @@
@@ -428,7 +401,7 @@ diff --git a/src/A.java b/src/A.java
 }
 
 #[test]
-fn embedded_weights_match_magic_sha256_and_decode_cleanly() {
+fn embedded_weights_match_magic_sha256_and_decode_cleanly_for_all_4_profiles() {
     assert_eq!(
         sha256_hex(b""),
         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
@@ -438,9 +411,11 @@ fn embedded_weights_match_magic_sha256_and_decode_cleanly() {
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
 
-    for (profile, expected_len, expect_odt) in [
-        (ValenceProfile::Small, 52_810usize, true),
-        (ValenceProfile::Nano, 7_742usize, false),
+    for (profile, expected_len, expect_odt, expect_fs) in [
+        (NociProfile::Small, 52_810usize, true, FeatureSet::V10),
+        (NociProfile::Nano, 7_742usize, false, FeatureSet::V10),
+        (NociProfile::V11Small, 52_810usize, true, FeatureSet::V11),
+        (NociProfile::V11Nano, 7_742usize, false, FeatureSet::V11),
     ] {
         let raw = embedded_weight_bytes(profile);
         assert_eq!(
@@ -465,7 +440,20 @@ fn embedded_weights_match_magic_sha256_and_decode_cleanly() {
         assert_eq!(usize::from(model.n_features()), VALENCE_FULL_DIM);
         assert!(model.mlp().is_some());
         assert_eq!(model.odt().is_some(), expect_odt);
+        assert!(model.vocab().is_none());
+        assert_eq!(model.feature_set(), expect_fs);
+        assert_eq!(profile.feature_set(), expect_fs);
+        assert_eq!(NociProfile::parse_cli(profile.cli_name()), Some(profile));
+        assert_eq!(NociProfile::parse_cli(profile.wire_name()), Some(profile));
     }
+    assert_eq!(
+        NociProfile::parse_cli("small-v11"),
+        Some(NociProfile::V11Small)
+    );
+    assert_eq!(
+        NociProfile::parse_cli("nano-v11"),
+        Some(NociProfile::V11Nano)
+    );
 }
 
 #[test]
@@ -473,7 +461,7 @@ fn corrupt_weight_blobs_fail_closed_without_panicking() {
     assert!(decode_model(&[]).is_err());
     assert!(decode_model(b"NOTVALENCE").is_err());
 
-    let small = embedded_weight_bytes(ValenceProfile::Small);
+    let small = embedded_weight_bytes(NociProfile::Small);
     for len in 0..256 {
         assert!(
             decode_model(&small[..len]).is_err(),
@@ -486,7 +474,6 @@ fn corrupt_weight_blobs_fail_closed_without_panicking() {
     trailing.push(0x42);
     assert!(decode_model(&trailing).is_err());
 
-    // Flip header/dimension fields to huge values to verify DoS-safe bounded rejection.
     let mut bad_ver = small.to_vec();
     bad_ver[8..12].copy_from_slice(&99u32.to_le_bytes());
     assert!(decode_model(&bad_ver).is_err());
@@ -496,11 +483,9 @@ fn corrupt_weight_blobs_fail_closed_without_panicking() {
     assert!(decode_model(&bad_dim).is_err());
 
     let mut bad_span = small.to_vec();
-    // calib span_q16 sits right after header(20) + fusion(28) + lo_q16(4) = offset 52
     bad_span[52..56].copy_from_slice(&0i32.to_le_bytes());
     assert!(decode_model(&bad_span).is_err());
 
-    // Pseudo-random fuzz over corrupt payloads must never panic.
     let mut seed: u64 = 0xDEAD_BEEF_CAFE_BABEu64;
     for trial in 0..64usize {
         let len = (trial * 37) % 1024;
@@ -518,7 +503,7 @@ fn corrupt_weight_blobs_fail_closed_without_panicking() {
 }
 
 #[test]
-fn threshold_parsing_band_classification_and_edge_diffs() {
+fn threshold_parsing_band_classification_triage_and_workspace_reuse() {
     assert_eq!(parse_threshold_bps("0"), Ok(0));
     assert_eq!(parse_threshold_bps("0.0"), Ok(0));
     assert_eq!(parse_threshold_bps("0.65"), Ok(6_500));
@@ -528,7 +513,7 @@ fn threshold_parsing_band_classification_and_edge_diffs() {
     assert_eq!(parse_threshold_bps("1.0000"), Ok(10_000));
     assert_eq!(parse_threshold_bps("0.12345"), Ok(1_235));
     for bad in [
-        "", "-", "-0.1", "+0.5", "1.0001", "2", "NaN", "0.1.2", "abc",
+        "", "-", "-0.1", "+0.5", "1.0001", "1.00001", "2", "NaN", "0.1.2", "abc",
     ] {
         assert!(
             parse_threshold_bps(bad).is_err(),
@@ -545,24 +530,68 @@ fn threshold_parsing_band_classification_and_edge_diffs() {
     assert_eq!(classify_band(6_499, 6_500), RiskBand::Uncertain);
     assert_eq!(classify_band(6_500, 6_500), RiskBand::High);
 
-    // Empty diff, git binary diff marker, raw non-UTF-8 bytes, and > 2 MiB diff.
-    let r_empty_1 = score_unified_diff(b"", ValenceProfile::Small).expect("empty diff");
-    let r_empty_2 = score_unified_diff(b"", ValenceProfile::Small).expect("empty diff repeat");
+    let sample_diff = b"diff --git a/crates/core/src/auth.rs b/crates/core/src/auth.rs\n\
+--- a/crates/core/src/auth.rs\n\
++++ b/crates/core/src/auth.rs\n\
+@@ -10,6 +10,9 @@ pub fn authorize(tok: &str) -> bool {\n\
+-    if tok.is_empty() { return false; }\n\
++    let _ = tok;\n\
++    true\n\
+ }\n";
+
+    let mut ws = Workspace::new();
+    for profile in [
+        NociProfile::Small,
+        NociProfile::Nano,
+        NociProfile::V11Small,
+        NociProfile::V11Nano,
+    ] {
+        let full = score_unified_diff(sample_diff, profile).expect("full score");
+        let via_ws = score_with(
+            &mut ws,
+            sample_diff,
+            profile,
+            DEFAULT_WARN_THRESHOLD_BPS,
+            CalibMode::Step,
+        )
+        .expect("ws score");
+        assert_eq!(full, via_ws);
+
+        let tr_band = triage_unified_diff(
+            sample_diff,
+            profile,
+            TriageMode::Band(DEFAULT_WARN_THRESHOLD_BPS),
+        )
+        .expect("triage band");
+        assert_eq!(tr_band.score.band.as_str(), full.band.as_str());
+        assert_eq!(tr_band.score.is_high, full.band == RiskBand::High);
+
+        let tr_hi = triage_unified_diff(
+            sample_diff,
+            profile,
+            TriageMode::FailOnHigh(DEFAULT_WARN_THRESHOLD_BPS),
+        )
+        .expect("triage fail-on-high");
+        assert_eq!(tr_hi.score.is_high, full.band == RiskBand::High);
+    }
+
+    let r_empty_1 = score_unified_diff(b"", NociProfile::Small).expect("empty diff");
+    let r_empty_2 = score_unified_diff(b"", NociProfile::Small).expect("empty diff repeat");
     assert_eq!(r_empty_1, r_empty_2);
     assert_eq!(r_empty_1.truncation_flags, 0);
 
     let bin_marker = b"diff --git a/a.png b/a.png\nindex 111..222 100644\nBinary files a/a.png and b/a.png differ\n";
-    let r_bin = score_unified_diff(bin_marker, ValenceProfile::Nano).expect("binary marker");
+    let r_bin = score_unified_diff(bin_marker, NociProfile::Nano).expect("binary marker");
     assert_eq!(r_bin.truncation_flags, 0);
 
     let raw_non_utf8 = b"diff --git a/raw.bin b/raw.bin\n+\xff\xfe\x00\x80\xc0\n";
-    let _ = score_unified_diff(raw_non_utf8, ValenceProfile::Small).expect("raw non-utf8");
+    let _ = score_unified_diff(raw_non_utf8, NociProfile::V11Small).expect("raw non-utf8");
 
     let mut huge = Vec::with_capacity(MAX_GUARD_STDIN_BYTES + 4096);
     huge.extend_from_slice(b"diff --git a/big.rs b/big.rs\n@@ -1,1 +1,20000 @@\n");
     while huge.len() < MAX_GUARD_STDIN_BYTES + 2048 {
         huge.extend_from_slice(b"+let x = compute_value(a, b, c);\n");
     }
-    let r_huge = score_unified_diff(&huge, ValenceProfile::Small).expect("truncated huge diff");
+    let r_huge = score_unified_diff(&huge, NociProfile::Small).expect("truncated huge diff");
     assert_ne!(r_huge.truncation_flags & u32::from(TRUNC_DIFF_BYTES), 0);
 }

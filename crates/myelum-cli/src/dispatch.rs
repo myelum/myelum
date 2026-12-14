@@ -16,7 +16,7 @@ use crate::cli_args::{
 };
 #[cfg(feature = "reflex")]
 use crate::cli_args::{has_offline_flag, has_require_stored_consent_flag};
-use crate::{commands, consent, context, doctor, guard, hook, map, preflight, trust};
+use crate::{commands, consent, context, doctor, guard, guard_risk, hook, map, preflight, trust};
 
 /// Effective runtime options after merging `myelum.toml`, environment, sentinel, and CLI flags.
 #[derive(Debug, Clone)]
@@ -106,12 +106,15 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
     };
     let subargs = &rest[1..];
 
-    // `myelum trust`, `myelum guard`, and `myelum map` operate directly without requiring a trusted target myelum.toml.
+    // `myelum trust`, `myelum guard`, `myelum noci`, and `myelum map` operate directly without requiring a trusted target myelum.toml.
     if subcmd == "trust" {
         return trust::run(subargs);
     }
     if subcmd == "guard" {
         return guard::run(subargs);
+    }
+    if subcmd == "noci" {
+        return guard_risk::run_noci(subargs);
     }
     if subcmd == "map" {
         return map::run(subargs);
@@ -369,6 +372,7 @@ UNIFIED COMMANDS:
   config <show|init>  Inspect effective config or write starter myelum.toml
   consent [set|revoke] Inspect or set explicit reflex consent (separate from config.toml)
   guard               Offline safety antibodies and edit doom-loop governor
+  noci                Offline pure-integer diff defect risk & exact BnB triage (--triage)
   map                 Offline Poincare D^2 x altitude 3D repository map (--html)
   trust               Pin, inspect (--status), or revoke (--revoke) project myelum.toml trust
   doctor              Verify features, config, consent, no-egress sentinels, and SQLite

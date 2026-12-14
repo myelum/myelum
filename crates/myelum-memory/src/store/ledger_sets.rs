@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params, params_from_iter};
 
 use crate::contract::{DomainError, ErrorCode};
 use crate::core::ledger::{
@@ -215,7 +215,8 @@ pub fn load_single_id_bucket(
     Ok(map)
 }
 
-/// Loads all `(logical_id -> rev)` pairs from an id-set root.
+/// Loads all `(logical_id -> rev)` pairs from an id-set root in a single batched `IN (...)`
+/// SQLite query (1 query instead of up to 32 per-bucket round-trips).
 pub fn load_id_set_map(
     conn: &Connection,
     kind: IdSetKind,
@@ -223,28 +224,35 @@ pub fn load_id_set_map(
 ) -> Result<LoadedIdSet, DomainError> {
     let buckets = load_id_set_buckets(conn, kind, root_hash)?;
     let (_, _, members_tbl, _, _) = kind.tables();
-    let mut unique_buckets: BTreeSet<[u8; 32]> = BTreeSet::new();
-    let mut map = BTreeMap::new();
-    let mut stmt = conn
-        .prepare(&format!(
-            "SELECT logical_id, rev FROM {members_tbl} WHERE bucket_hash = ?1"
-        ))
-        .map_err(|e| map_sqlite_read_err(&e, "failed preparing bucket read"))?;
-
+    let mut unique_buckets: Vec<[u8; 32]> = Vec::with_capacity(NUM_BUCKETS);
+    let mut seen: BTreeSet<[u8; 32]> = BTreeSet::new();
     for bhash in &buckets {
-        if !unique_buckets.insert(*bhash) {
-            continue;
+        if seen.insert(*bhash) {
+            unique_buckets.push(*bhash);
         }
-        let rows = stmt
-            .query_map(params![bhash.as_slice()], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
-            })
-            .map_err(|e| map_sqlite_read_err(&e, "failed querying bucket members"))?;
-        for row in rows {
-            let (id, rev_bytes) =
-                row.map_err(|e| map_sqlite_read_err(&e, "bucket member decode failed"))?;
-            map.insert(id, blob_to_hash(&rev_bytes)?);
-        }
+    }
+    let mut map = BTreeMap::new();
+    if unique_buckets.is_empty() {
+        return Ok((map, buckets));
+    }
+    let placeholders = std::iter::repeat_n("?", unique_buckets.len())
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql =
+        format!("SELECT logical_id, rev FROM {members_tbl} WHERE bucket_hash IN ({placeholders})");
+    let mut stmt = conn
+        .prepare_cached(&sql)
+        .map_err(|e| map_sqlite_read_err(&e, "failed preparing batched bucket read"))?;
+    let rows = stmt
+        .query_map(
+            params_from_iter(unique_buckets.iter().map(|b| b.as_slice())),
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)),
+        )
+        .map_err(|e| map_sqlite_read_err(&e, "failed querying batched bucket members"))?;
+    for row in rows {
+        let (id, rev_bytes) =
+            row.map_err(|e| map_sqlite_read_err(&e, "bucket member decode failed"))?;
+        map.insert(id, blob_to_hash(&rev_bytes)?);
     }
     Ok((map, buckets))
 }

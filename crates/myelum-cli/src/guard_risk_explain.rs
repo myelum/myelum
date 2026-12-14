@@ -1,13 +1,13 @@
-//! Sub-millisecond concrete diff grounding and action synthesis for `myelum guard risk`.
+//! Sub-millisecond concrete diff grounding and action synthesis for `myelum guard risk` and `myelum noci`.
 //!
-//! Combines VALENCE pure-integer group attribution with single-pass diff telemetry,
+//! Combines Noci pure-integer group attribution with single-pass diff telemetry,
 //! cross-platform `UNTESTED_PLATFORM` advisories, safety antibody hits, optional
 //! micro-deadline blast caller counts, and 1 concrete `verify_cmd`.
 
 use std::path::Path;
 
 use myelum_core::{HostTarget, REDACTED_SECRET_LABEL, sanitize_urls_in_text, scrub_home_paths};
-use myelum_valence::{FeatureGroup, RiskBand, RiskReport, ValenceAttribution};
+use myelum_noci::{FeatureGroup, NociAttribution, RiskBand, RiskReport};
 use serde::Serialize;
 
 use crate::guard_antibodies::{AntibodyHit, parse_unified_diff, scan_unified_diff};
@@ -39,12 +39,12 @@ pub struct RiskExplanation {
     pub verify_cmd: String,
 }
 
-/// Builds a sub-millisecond concrete explanation from raw diff bytes, VALENCE report, and attribution.
+/// Builds a sub-millisecond concrete explanation from raw diff bytes, Noci report, and attribution.
 #[must_use]
 pub(crate) fn explain_risk(
     raw_diff: &[u8],
     report: &RiskReport,
-    attribution: &ValenceAttribution,
+    attribution: &NociAttribution,
     explicit_root: Option<&Path>,
     host: HostTarget,
 ) -> RiskExplanation {
@@ -92,7 +92,7 @@ fn compute_effective_band(
 
 fn build_factors(
     facts: &DiffFacts,
-    attr: &ValenceAttribution,
+    attr: &NociAttribution,
     untested: &[PlatformAdvisory],
     ab_hits: &[AntibodyHit],
     crates: &[String],
@@ -353,7 +353,7 @@ fn sanitize_summary(raw: &str) -> String {
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;
-    use myelum_valence::{DEFAULT_WARN_THRESHOLD_BPS, ValenceProfile, score_and_explain_diff};
+    use myelum_noci::{DEFAULT_WARN_THRESHOLD_BPS, NociProfile, score_and_explain_diff};
 
     #[test]
     fn guard_risk_explain_surfaces_factors_verify_cmd_and_scrubs_secrets() {
@@ -372,7 +372,7 @@ mod tests {
         );
         let (report, attr) = score_and_explain_diff(
             diff.as_bytes(),
-            ValenceProfile::Small,
+            NociProfile::Small,
             DEFAULT_WARN_THRESHOLD_BPS,
         )
         .expect("score");
@@ -391,7 +391,7 @@ mod tests {
     fn docs_only_diff_emits_bounded_factors() {
         let diff = b"diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1,2 +1,4 @@\n # Title\n+\n+New line.\n";
         let (report, attr) =
-            score_and_explain_diff(diff, ValenceProfile::Small, DEFAULT_WARN_THRESHOLD_BPS)
+            score_and_explain_diff(diff, NociProfile::Small, DEFAULT_WARN_THRESHOLD_BPS)
                 .expect("score");
         let exp = explain_risk(diff, &report, &attr, None, HostTarget::linux());
         assert!(!exp.factors.is_empty() && exp.factors.len() <= 3);

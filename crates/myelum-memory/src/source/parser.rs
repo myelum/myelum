@@ -6,16 +6,18 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ops::ControlFlow;
 use std::time::Instant;
 
-use tree_sitter::{Language, Node, Parser};
+use tree_sitter::{Language, Node, ParseOptions, Parser};
 
 use crate::contract::{detect_secret, limits};
 use crate::source::paths::{FileSkipReason, SourceLanguage};
 use crate::source::signature::{extract_signature_slice, sanitize_signature};
+use crate::source::sql_parser::extract_sql_symbols;
 
 /// Extractor grammar/query version stored alongside cached outlines.
-pub const PARSER_VERSION: i64 = 4;
+pub const PARSER_VERSION: i64 = 5;
 
 /// Hard AST nesting limit for iterative traversal so adversarial inputs cannot stack-overflow.
 const MAX_AST_DEPTH: usize = 256;
@@ -55,21 +57,10 @@ pub fn extract_symbols_with_deadline(
     if deadline.is_some_and(|d| Instant::now() >= d) {
         return Err(FileSkipReason::Raced);
     }
-    let tree = TS_PARSER.with(|cell| {
-        let mut guard = cell.borrow_mut();
-        guard.0.reset();
-        if guard.1 != Some(lang) {
-            guard
-                .0
-                .set_language(&tree_sitter_language(lang))
-                .map_err(|_| FileSkipReason::ParseError)?;
-            guard.1 = Some(lang);
-        }
-        guard
-            .0
-            .parse(source, None)
-            .ok_or(FileSkipReason::ParseError)
-    })?;
+    if lang == SourceLanguage::Sql {
+        return extract_sql_symbols(source, deadline);
+    }
+    let tree = parse_tree_sitter_with_deadline(lang, source, deadline)?;
     if deadline.is_some_and(|d| Instant::now() >= d) {
         return Err(FileSkipReason::Raced);
     }
@@ -94,14 +85,65 @@ pub fn extract_symbols_with_deadline(
     Ok(raw)
 }
 
-fn tree_sitter_language(lang: SourceLanguage) -> Language {
+fn parse_tree_sitter_with_deadline(
+    lang: SourceLanguage,
+    source: &str,
+    deadline: Option<Instant>,
+) -> Result<tree_sitter::Tree, FileSkipReason> {
+    let ts_lang = tree_sitter_language(lang).ok_or(FileSkipReason::Unsupported)?;
+    TS_PARSER.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        guard.0.reset();
+        if guard.1 != Some(lang) {
+            guard
+                .0
+                .set_language(&ts_lang)
+                .map_err(|_| FileSkipReason::ParseError)?;
+            guard.1 = Some(lang);
+        }
+        let Some(dl) = deadline else {
+            return guard
+                .0
+                .parse(source, None)
+                .ok_or(FileSkipReason::ParseError);
+        };
+        let bytes = source.as_bytes();
+        let mut timed_out = false;
+        let mut progress = |_state: &tree_sitter::ParseState| {
+            if Instant::now() >= dl {
+                timed_out = true;
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        };
+        let opts = ParseOptions::new().progress_callback(&mut progress);
+        let mut read = |offset: usize, _| {
+            if offset < bytes.len() {
+                &bytes[offset..]
+            } else {
+                &[]
+            }
+        };
+        let parsed = guard.0.parse_with_options(&mut read, None, Some(opts));
+        if timed_out {
+            guard.0.reset();
+            return Err(FileSkipReason::Raced);
+        }
+        parsed.ok_or(FileSkipReason::ParseError)
+    })
+}
+
+fn tree_sitter_language(lang: SourceLanguage) -> Option<Language> {
     match lang {
-        SourceLanguage::Rust => tree_sitter_rust::LANGUAGE.into(),
-        SourceLanguage::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
-        SourceLanguage::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
-        SourceLanguage::JavaScript | SourceLanguage::Jsx => tree_sitter_javascript::LANGUAGE.into(),
-        SourceLanguage::Python => tree_sitter_python::LANGUAGE.into(),
-        SourceLanguage::Sql => tree_sitter_sequel::LANGUAGE.into(),
+        SourceLanguage::Rust => Some(tree_sitter_rust::LANGUAGE.into()),
+        SourceLanguage::TypeScript => Some(tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()),
+        SourceLanguage::Tsx => Some(tree_sitter_typescript::LANGUAGE_TSX.into()),
+        SourceLanguage::JavaScript | SourceLanguage::Jsx => {
+            Some(tree_sitter_javascript::LANGUAGE.into())
+        }
+        SourceLanguage::Python => Some(tree_sitter_python::LANGUAGE.into()),
+        SourceLanguage::Sql => None,
     }
 }
 
@@ -223,7 +265,7 @@ fn classify_node<'a>(
         | SourceLanguage::JavaScript
         | SourceLanguage::Jsx => classify_js_ts(node, src),
         SourceLanguage::Python => classify_python(node, src),
-        SourceLanguage::Sql => classify_sql(node, src),
+        SourceLanguage::Sql => None,
     }
 }
 
@@ -329,43 +371,6 @@ fn classify_python<'a>(node: Node<'_>, src: &'a [u8]) -> Option<ClassifiedNode<'
     }
 }
 
-fn classify_sql<'a>(node: Node<'_>, src: &'a [u8]) -> Option<ClassifiedNode<'a>> {
-    let label = match node.kind() {
-        "create_table" => "table",
-        "create_view" => "view",
-        "create_function" => "fn",
-        "create_index" => "index",
-        "create_trigger" => "trigger",
-        "create_type" => "type",
-        "invocation" => {
-            let first = node.named_child(0)?;
-            let callee_end = node.child_by_field_name("function").map(|n| n.end_byte());
-            return Some((
-                "call",
-                true,
-                clean_callee(node_text(first, src)?)?,
-                callee_end,
-            ));
-        }
-        _ => return None,
-    };
-    let name = find_sql_object_name(node, src)?;
-    Some((label, false, name, None))
-}
-
-fn find_sql_object_name<'a>(node: Node<'_>, src: &'a [u8]) -> Option<&'a str> {
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        if matches!(child.kind(), "object_reference" | "identifier") {
-            let text = node_text(child, src)?.trim();
-            if !text.is_empty() {
-                return Some(text);
-            }
-        }
-    }
-    None
-}
-
 fn field_text<'a>(node: Node<'_>, field: &str, src: &'a [u8]) -> Option<&'a str> {
     let child = node.child_by_field_name(field)?;
     let text = node_text(child, src)?.trim();
@@ -377,7 +382,7 @@ fn node_text<'a>(node: Node<'_>, src: &'a [u8]) -> Option<&'a str> {
 }
 
 /// Accepts clean identifier/member-chain callees only; drops arbitrary computed expressions.
-fn clean_callee(raw: &str) -> Option<&str> {
+pub(crate) fn clean_callee(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.contains(['(', ')', '[', ']', '{', '}', ';', '\n', '"', '\'', '`'])

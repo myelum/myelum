@@ -41,6 +41,13 @@ pub const DECIDE_OFFLINE_ENV: &str = "DECIDE_OFFLINE";
 /// Environment variable forcing zero-egress offline mode (alias used by Engram hooks).
 pub const ENGRAM_RERANK_OFFLINE_ENV: &str = "ENGRAM_RERANK_OFFLINE";
 
+/// Environment variable disabling automatic OpenRouter paid failover (`liquid/d1.3-ultra`).
+pub const DECIDE_NO_PAID_FALLBACK_ENV: &str = "DECIDE_NO_PAID_FALLBACK";
+
+fn default_allow_paid_fallback() -> bool {
+    true
+}
+
 /// Relative per-repo sentinel path that automatically enforces zero-egress offline mode.
 pub const NO_EGRESS_SENTINEL: &str = ".engram/no-egress";
 
@@ -106,8 +113,14 @@ impl FromStr for Provider {
 pub struct Config {
     pub default_text_provider: Provider,
     pub default_text_model: String,
+    /// Config-only paid slug; never dispatched automatically without explicit caller selection.
     pub paid_text_model: String,
+    /// Config-only long-context slug; never dispatched automatically without explicit selection.
     pub long_context_model: String,
+    /// Permit OpenRouter `rerank-engram` 429/5xx failover to `DEFAULT_RERANK_FALLBACK_MODEL`.
+    /// Set to `false` (or `DECIDE_NO_PAID_FALLBACK=1`) to forbid paid fallback completely.
+    #[serde(default = "default_allow_paid_fallback")]
+    pub allow_paid_fallback: bool,
     pub default_multimodal_provider: Provider,
     pub default_multimodal_model: String,
     pub timeout_ms: u64,
@@ -138,6 +151,7 @@ impl Default for Config {
             default_text_model: "perplexity/pplx-decider-v1.3:free".to_owned(),
             paid_text_model: "liquid/d1.3-ultra".to_owned(),
             long_context_model: "baseten/bison-1".to_owned(),
+            allow_paid_fallback: true,
             default_multimodal_provider: Provider::Gemini,
             default_multimodal_model: "gemini-decision-1".to_owned(),
             timeout_ms: 5000,
@@ -267,6 +281,11 @@ impl Config {
             && is_truthy_flag(&raw_allow)
         {
             cfg.allow_custom_base_url = true;
+        }
+        if let Some(raw_no_paid) = str_env(DECIDE_NO_PAID_FALLBACK_ENV)
+            && is_truthy_flag(&raw_no_paid)
+        {
+            cfg.allow_paid_fallback = false;
         }
         if myelum_core::offline_env_reason_with_env(&env_lookup).is_some() {
             cfg.offline = true;

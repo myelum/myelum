@@ -1804,3 +1804,69 @@ fn symlink_before_dotdot_resolves_through_protected_repo() {
         tricky.display()
     );
 }
+
+#[test]
+fn paid_fallback_can_be_disabled_via_config_or_env_and_never_fires_on_gemini() {
+    // 1. OpenRouter with allow_paid_fallback = false (loaded via DECIDE_NO_PAID_FALLBACK=1)
+    // must dial only the primary free model and never fail over to liquid/d1.3-ultra.
+    let tmp = TempDir::new().expect("tempdir");
+    let missing_cfg = tmp.path().join("missing.json");
+    let cfg = Config::load_with_env(Some(&missing_cfg), |k| {
+        (k == engram_reflex::DECIDE_NO_PAID_FALLBACK_ENV).then(|| "1".to_owned())
+    })
+    .expect("load config");
+    assert!(!cfg.allow_paid_fallback);
+
+    let or_server = MockServer::start(1, |_req| {
+        MockReply::status_json(429, json!({"error": {"message": "rate limited"}}))
+    });
+    let or_client = Client::new(cfg)
+        .expect("client")
+        .with_egress_permit(EgressPermit::Loopback)
+        .with_endpoints(or_server.url("/api/alpha/decisions"), or_server.url("/gem"))
+        .with_api_key(
+            Provider::OpenRouter,
+            SecretString::new("or-test-key-abcdef"),
+        );
+    let boot = json!({"v":1,"ok":true,"data":{"hot":[{"id":"DEC-1","kind":"decision","text":"WAL","heat":500}]}});
+    let res = rerank_engram(
+        &or_client,
+        &boot,
+        "WAL",
+        5,
+        1.0,
+        &WorkflowOptions::default(),
+    )
+    .expect("rerank no-paid-fallback");
+    let RerankResult::Filtered { ok, stats, .. } = res else {
+        panic!("expected filtered");
+    };
+    assert!(ok);
+    assert!(stats.fallback_used);
+    assert_eq!(
+        or_server.captured().len(),
+        1,
+        "allow_paid_fallback=false must never dial paid fallback model"
+    );
+
+    // 2. Provider::Gemini must never send OpenRouter slug liquid/d1.3-ultra on 429.
+    let gem_server = MockServer::start(1, |_req| {
+        MockReply::status_json(429, json!({"error": {"message": "quota"}}))
+    });
+    let gem_client = Client::new(Config::default())
+        .expect("client")
+        .with_egress_permit(EgressPermit::Loopback)
+        .with_endpoints(gem_server.url("/or"), gem_server.url("/v1beta/decisions"))
+        .with_api_key(Provider::Gemini, SecretString::new("gem-test-key-abcdef"));
+    let gem_opts = WorkflowOptions {
+        provider: Some(Provider::Gemini),
+        ..WorkflowOptions::default()
+    };
+    let gem_res = rerank_engram(&gem_client, &boot, "WAL", 5, 1.0, &gem_opts).expect("gemini");
+    assert!(matches!(gem_res, RerankResult::Filtered { ok: true, .. }));
+    assert_eq!(
+        gem_server.captured().len(),
+        1,
+        "Provider::Gemini must never fail over to OpenRouter liquid/d1.3-ultra"
+    );
+}

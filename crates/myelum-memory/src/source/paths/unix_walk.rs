@@ -27,11 +27,12 @@ pub(super) fn walk_to_parent_unix(
         if !is_last && ftype != FileType::Directory {
             return Err(FileSkipReason::Denied);
         }
-        let exact_name = recover_os_entry_name_fd(
-            &cur_fd,
-            comp,
-            (i128::from(st.st_dev), u128::from(st.st_ino)),
-        )?;
+        let target_id = (i128::from(st.st_dev), u128::from(st.st_ino));
+        let exact_name = if is_exact_ascii_case_sensitive_entry(&cur_fd, comp, target_id) {
+            (*comp).to_owned()
+        } else {
+            recover_os_entry_name_fd(&cur_fd, comp, target_id)?
+        };
         exact_parts.push(exact_name.clone());
         if is_last {
             return Ok((cur_fd, exact_name, exact_parts.join("/")));
@@ -50,6 +51,38 @@ pub(super) fn walk_to_parent_unix(
         }
     }
     Err(FileSkipReason::Denied)
+}
+
+/// O(1) dcache-backed exact-spelling proof on case-sensitive Unix filesystems.
+///
+/// For pure ASCII `comp` containing at least one ASCII letter, flip the first letter's case to
+/// form `alt != comp`. On any case-insensitive filesystem, `statat(alt)` resolves to the same
+/// `(st_dev, st_ino)` and we fall back to `recover_os_entry_name_fd`. When `statat(alt)` does
+/// not match `target_dev_ino`, the directory is provably case-sensitive for `comp` and no
+/// Unicode normalization can apply to pure ASCII, so `comp` is guaranteed to be the exact OS name.
+fn is_exact_ascii_case_sensitive_entry(
+    parent_fd: &rustix::fd::OwnedFd,
+    comp: &str,
+    target_dev_ino: (i128, u128),
+) -> bool {
+    use rustix::fs::{AtFlags, statat};
+
+    if !comp.is_ascii() {
+        return false;
+    }
+    let Some(letter_pos) = comp.bytes().position(|b| b.is_ascii_alphabetic()) else {
+        return false;
+    };
+    let mut alt = comp.as_bytes().to_vec();
+    alt[letter_pos] ^= 0x20;
+    let Ok(alt_str) = std::str::from_utf8(&alt) else {
+        return false;
+    };
+    match statat(parent_fd, alt_str, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => (i128::from(st.st_dev), u128::from(st.st_ino)) != target_dev_ino,
+        Err(rustix::io::Errno::NOENT) => true,
+        Err(_) => false,
+    }
 }
 
 #[cfg(test)]
