@@ -76,7 +76,10 @@ fn validate_insert_stmt(
     if is_word_ci(source, *tok, "VALUES") {
         return validate_values_tuples(source, &stmt[i + 1..], deadline);
     }
-    if is_word_ci(source, *tok, "SELECT") || is_word_ci(source, *tok, "WITH") {
+    if is_word_ci(source, *tok, "SELECT")
+        || is_word_ci(source, *tok, "WITH")
+        || is_word_ci(source, *tok, "TABLE")
+    {
         let end = find_clause_boundary(source, stmt, i + 1, &["ON", "RETURNING"], true, deadline)?;
         validate_query_body(source, &stmt[i..end], deadline)?;
         return validate_dml_tail(source, &stmt[end..], deadline);

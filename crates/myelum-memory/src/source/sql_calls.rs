@@ -40,7 +40,9 @@ pub(super) fn extract_sql_calls(
         {
             continue;
         }
-        if is_non_call_prefix(source, stmt, i, ctx.deadline)? {
+        if is_non_call_prefix(source, stmt, i, ctx.deadline)?
+            || is_postfix_clause_call(source, stmt, i)
+        {
             continue;
         }
         let Some(callee) = extract_callee_name(source, stmt[i])? else {
@@ -209,15 +211,51 @@ pub(super) fn is_non_call_prefix(
         .any(|kw| is_word_ci(source, stmt[prev_idx], kw)))
 }
 
+/// Returns `true` when `stmt[i]` is a postfix `FILTER (WHERE ...)` or `OVER (...)` clause rather
+/// than an ordinary prefix or schema-qualified function call (`filter()`, `s.over(1)`).
+fn is_postfix_clause_call(source: &str, stmt: &[Tok], i: usize) -> bool {
+    if stmt[i].kind != TokKind::Word || i == 0 || stmt[i - 1].kind == TokKind::Dot {
+        return false;
+    }
+    let w = &source[stmt[i].start..stmt[i].end];
+    if w.eq_ignore_ascii_case("FILTER") {
+        return stmt
+            .get(i + 2)
+            .is_some_and(|t| is_word_ci(source, *t, "WHERE"));
+    }
+    if !w.eq_ignore_ascii_case("OVER") {
+        return false;
+    }
+    let prev = stmt[i - 1];
+    match prev.kind {
+        TokKind::RParen | TokKind::Number | TokKind::StringLit | TokKind::QuotedIdent => true,
+        TokKind::Other => &source[prev.start..prev.end] == "]",
+        TokKind::Word => !is_expr_intro_kw(&source[prev.start..prev.end]),
+        _ => false,
+    }
+}
+
+fn is_expr_intro_kw(w: &str) -> bool {
+    #[rustfmt::skip]
+    const INTRO: &[&str] = &[
+        "ALL", "AND", "AS", "BEGIN", "BETWEEN", "BY", "CALL", "CASE", "CHECK", "DEFAULT",
+        "DISTINCT", "DO", "ELSE", "ELSEIF", "ELSIF", "EXECUTE", "FILTER", "FROM", "HAVING", "IF",
+        "ILIKE", "IN", "INTO", "IS", "LIKE", "LIMIT", "LOOP", "NEXT", "NOT", "OFFSET", "ON", "OR",
+        "OVER", "PERFORM", "RAISE", "RETURN", "RETURNING", "SELECT", "SET", "SIMILAR", "THEN",
+        "TO", "UNTIL", "USING", "VALUES", "WHEN", "WHERE", "WHILE", "XOR",
+    ];
+    INTRO.iter().any(|kw| w.eq_ignore_ascii_case(kw))
+}
+
 #[rustfmt::skip]
 const SQL_NON_CALLS: &[&str] = &[
     "ALL", "AND", "ANY", "ARRAY", "AS", "BETWEEN", "BIGINT", "BINARY", "BIT", "BOOL", "BOOLEAN",
     "CASE", "CAST", "CHAR", "CHARACTER", "CHECK", "CONFLICT", "CONSTRAINT", "CREATE", "DECIMAL",
     "DEFAULT", "DELETE", "DISTINCT", "DOUBLE", "DROP", "ELSE", "ENUM", "EXCEPT", "EXISTS",
-    "FILTER", "FLOAT", "FOREIGN", "FROM", "GENERATED", "GROUP", "HAVING", "IF", "ILIKE", "IN",
+    "FLOAT", "FOREIGN", "FROM", "GENERATED", "GROUP", "HAVING", "IF", "ILIKE", "IN",
     "INDEX", "INNER", "INSERT", "INT", "INTEGER", "INTERSECT", "INTERVAL", "INTO", "IS", "JOIN",
     "KEY", "LATERAL", "LEFT", "LIKE", "LIMIT", "NOT", "NULL", "NUMERIC", "OFFSET", "ON", "ONLY",
-    "OR", "ORDER", "OUTER", "OVER", "PARTITION", "PRIMARY", "REFERENCES", "RETURNING", "RIGHT",
+    "OR", "ORDER", "OUTER", "PARTITION", "PRIMARY", "REFERENCES", "RETURNING", "RIGHT",
     "ROW", "SELECT", "SET", "SMALLINT", "SOME", "TABLE", "THEN", "TIME", "TIMESTAMP",
     "TIMESTAMPTZ", "TINYINT", "TRIGGER", "TYPE", "UNION", "UNIQUE", "UPDATE", "USING", "VALUES",
     "VARBINARY", "VARBIT", "VARCHAR", "NVARCHAR", "VIEW", "WHEN", "WHERE", "WINDOW", "WITH",

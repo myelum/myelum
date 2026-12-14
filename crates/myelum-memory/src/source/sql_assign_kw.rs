@@ -82,13 +82,7 @@ pub(super) fn is_subquery_head(source: &str, inner: &[Tok]) -> bool {
         return false;
     }
     if is_word_ci(source, inner[0], "TABLE") {
-        let simple =
-            inner.len() == 2 && matches!(inner[1].kind, TokKind::Word | TokKind::QuotedIdent);
-        let qualified = inner.len() == 4
-            && matches!(inner[1].kind, TokKind::Word | TokKind::QuotedIdent)
-            && inner[2].kind == TokKind::Dot
-            && matches!(inner[3].kind, TokKind::Word | TokKind::QuotedIdent);
-        return simple || qualified;
+        return matches!(inner[1].kind, TokKind::Word | TokKind::QuotedIdent);
     }
     const SUBQUERY_HEADS: &[&str] = &["SELECT", "WITH", "VALUES"];
     SUBQUERY_HEADS

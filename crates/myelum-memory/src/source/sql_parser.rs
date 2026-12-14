@@ -1733,6 +1733,20 @@ END;
             "SELECT (TABLE WHERE);",
             "UPDATE t SET a = (TABLE WHERE);",
             "SELECT CAST();",
+            "SELECT TRY_CAST();",
+            "SELECT TREAT();",
+            "SELECT TRY_CONVERT();",
+            "SELECT JSON_VALUE();",
+            "SELECT JSON_QUERY();",
+            "SELECT XMLELEMENT();",
+            "SELECT XMLFOREST();",
+            "SELECT XMLATTRIBUTES();",
+            "UPDATE t SET a = TRY_CAST();",
+            "UPDATE t SET a = TREAT();",
+            "UPDATE t SET a = JSON_VALUE();",
+            "UPDATE t SET a = XMLELEMENT();",
+            "TABLE WHERE;",
+            "WITH c AS (SELECT 1) TABLE WHERE;",
             "SELECT group();",
             "UPDATE t SET a = count(*) FILTER ();",
             "UPDATE t SET a = count(*) FILTER (SELECT 1);",
@@ -1776,9 +1790,14 @@ END;
             "SELECT count(*) FILTER (WHERE x IN () AND x = (SELECT 1)) OVER ();",
             "SELECT JSON_ARRAY(SELECT id FROM t_arr ORDER BY id FORMAT JSON RETURNING jsonb);",
             "SELECT JSON_ARRAY(TABLE t_arr);",
+            "SELECT JSON_ARRAY(TABLE t_arr ORDER BY id LIMIT 2);",
+            "TABLE t_arr;",
+            "TABLE t_arr ORDER BY id LIMIT 2;",
+            "WITH c AS (SELECT 1) TABLE c;",
+            "INSERT INTO t_arr TABLE t_arr;",
             "SELECT (TABLE t_arr);",
             "UPDATE t_arr SET a = (TABLE t_arr);",
-            "SELECT filter(), filter(1, 2), over(), over(1, 2), substring(), trim(), extract(), convert(), overlay(), json_object(), json_array();",
+            "SELECT filter(), filter(1, 2), over(), over(1, 2), s.filter(), s.over(1), substring(), trim(), extract(), convert(), overlay(), json_object(), json_array();",
             "UPDATE t_arr SET a = filter(), b = filter(1, 2), c = over(), d = substring();",
             "SELECT \u{1F600}(1), \u{1F600}(), caf\u{00E9}(2), cafe\u{0301}(3), sch_\u{1F600}.fn_\u{1F600}(4);",
         ];
@@ -1801,6 +1820,22 @@ END;
         assert!(calls.contains(&("caf\u{00E9}", "caf\u{00E9}")));
         assert!(calls.contains(&("cafe\u{0301}", "cafe\u{0301}")));
         assert!(calls.contains(&("fn_\u{1F600}", "sch_\u{1F600}.fn_\u{1F600}")));
+        assert!(calls.contains(&("filter", "filter")));
+        assert!(calls.contains(&("over", "over")));
+        assert!(calls.contains(&("filter", "s.filter")));
+        assert!(calls.contains(&("over", "s.over")));
+        // Postfix FILTER (WHERE ...) and OVER (...) clauses must NOT be emitted as calls.
+        let clause_syms = extract_sql_symbols(
+            "SELECT count(*) FILTER (WHERE x > 0) OVER (PARTITION BY y), sum(x) OVER () FROM t;",
+            None,
+        )
+        .expect("postfix clauses");
+        let clause_calls: Vec<&str> = clause_syms
+            .iter()
+            .filter(|s| s.is_call)
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(clause_calls, vec!["count", "sum"]);
         // Secret screening still blocks secret-bearing non-ASCII/qualified callees.
         assert_eq!(
             extract_sql_symbols(

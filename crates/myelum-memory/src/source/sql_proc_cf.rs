@@ -340,6 +340,7 @@ pub(super) fn is_query_start(source: &str, tok: Tok) -> bool {
     is_word_ci(source, tok, "SELECT")
         || is_word_ci(source, tok, "WITH")
         || is_word_ci(source, tok, "VALUES")
+        || is_word_ci(source, tok, "TABLE")
 }
 
 fn find_top_level_range_dots(

@@ -380,7 +380,10 @@ pub(super) fn validate_with_stmt(
     }
     let w = &source[first.start..first.end];
     const DML_KWS: &[&str] = &["INSERT", "REPLACE", "UPDATE", "DELETE", "MERGE"];
-    if w.eq_ignore_ascii_case("SELECT") || w.eq_ignore_ascii_case("VALUES") {
+    if w.eq_ignore_ascii_case("SELECT")
+        || w.eq_ignore_ascii_case("VALUES")
+        || w.eq_ignore_ascii_case("TABLE")
+    {
         validate_query_body(source, main, deadline)
     } else if DML_KWS.iter().any(|kw| w.eq_ignore_ascii_case(kw)) {
         validate_dml_stmt(source, main, w, deadline)

@@ -379,8 +379,9 @@ pub(super) fn is_non_callable_before_empty_parens(w: &str) -> bool {
     #[rustfmt::skip]
     const NON_CALL: &[&str] = &[
         "AND", "AS", "BETWEEN", "CAST", "CHECK", "DEFAULT", "DISTINCT", "ELSE", "EXISTS", "FROM",
-        "GROUP", "HAVING", "IN", "IS", "JOIN", "LIKE", "NOT", "ON", "OR", "SELECT", "THEN",
-        "USING", "VALUES", "WHEN", "WHERE", "WITH",
+        "GROUP", "HAVING", "IN", "IS", "JOIN", "JSON_QUERY", "JSON_VALUE", "LIKE", "NOT", "ON",
+        "OR", "SELECT", "THEN", "TREAT", "TRY_CAST", "TRY_CONVERT", "USING", "VALUES", "WHEN",
+        "WHERE", "WITH", "XMLATTRIBUTES", "XMLELEMENT", "XMLFOREST",
     ];
     NON_CALL.iter().any(|kw| w.eq_ignore_ascii_case(kw))
 }

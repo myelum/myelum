@@ -108,7 +108,7 @@ pub(super) fn validate_non_create_statement(
         return Err(FileSkipReason::ParseError);
     }
     let w = &source[first.start..first.end];
-    if w.eq_ignore_ascii_case("SELECT") {
+    if w.eq_ignore_ascii_case("SELECT") || w.eq_ignore_ascii_case("TABLE") {
         return validate_query_body(source, stmt, deadline);
     }
     if w.eq_ignore_ascii_case("WITH") {
@@ -328,7 +328,10 @@ fn validate_paren_subexpr(
     if is_word_ci(source, inner[0], "SELECT")
         || is_word_ci(source, inner[0], "WITH")
         || is_word_ci(source, inner[0], "VALUES")
-        || is_word_ci(source, inner[0], "TABLE")
+        || (is_word_ci(source, inner[0], "TABLE")
+            && inner
+                .get(1)
+                .is_some_and(|t| matches!(t.kind, TokKind::Word | TokKind::QuotedIdent)))
     {
         return validate_query_body(source, inner, deadline);
     }
