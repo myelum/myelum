@@ -2076,6 +2076,48 @@ fn assert_blocked_failovers(questions: &BTreeMap<String, Question>, dl: std::tim
     );
     assert!(!remote_out.response.ok && !remote_out.failover_used && remote_out.attempts == 1);
     assert_eq!(remote_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_blocked_custom_openrouter_failover(questions, dl);
+}
+
+fn assert_blocked_custom_openrouter_failover(
+    questions: &BTreeMap<String, Question>,
+    dl: std::time::Instant,
+) {
+    // 3b. Custom remote OpenRouter gateway MUST refuse `:free` fallback under DECIDE_NO_PAID_FALLBACK=1.
+    let custom_or_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let custom_or_cfg = Config {
+        default_text_provider: Provider::OpenRouter,
+        base_url: Some("https://custom-gateway.example.com/api/alpha/decisions".to_owned()),
+        allow_custom_base_url: true,
+        ..Config::default()
+    };
+    let custom_or_client = Client::new(custom_or_cfg)
+        .expect("custom openrouter client")
+        .with_egress_permit(EgressPermit::Remote)
+        .with_api_key(
+            Provider::OpenRouter,
+            SecretString::new("custom-gw-key-123456"),
+        )
+        .with_transport(Arc::new(CountingRetryableTransport {
+            calls: Arc::clone(&custom_or_calls),
+        }));
+    let custom_or_req = DecisionRequest {
+        text: "check custom openrouter gateway failover".to_owned(),
+        questions: questions.clone(),
+        provider: Some(Provider::OpenRouter),
+        model: None,
+        timeout_ms: Some(2000),
+    };
+    let custom_or_out = custom_or_client.decide_with_failover_deadline(
+        &custom_or_req,
+        "vendor/primary:free",
+        "vendor/backup:free",
+        dl,
+    );
+    assert!(
+        !custom_or_out.response.ok && !custom_or_out.failover_used && custom_or_out.attempts == 1
+    );
+    assert_eq!(custom_or_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
 fn assert_allowed_free_failovers(questions: &BTreeMap<String, Question>, dl: std::time::Instant) {

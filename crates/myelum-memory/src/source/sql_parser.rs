@@ -1196,4 +1196,58 @@ SELECT `backtick_fn`(1);
             "quoted declarations/DDL targets/CTEs must not be emitted as calls: {calls:?}"
         );
     }
+
+    #[test]
+    fn rejects_malformed_assignments_and_procedural_set_while_accepting_arrays_and_merge_case() {
+        for bad in [
+            "UPDATE t SET a = 1 b = 2;",
+            "UPDATE t SET a = 'x' b = 2;",
+            "UPDATE t SET a = (1 + 2) b = 2;",
+            "UPDATE t SET a = ARRAY[1, 2] b = 2;",
+            "UPDATE t SET a = ARRAY[1 2];",
+            "UPDATE t SET a = x::int b = 2;",
+            "UPDATE t SET a = CASE WHEN c THEN 1 END b = 2;",
+            "UPDATE t SET a = 1 (2);",
+            "UPDATE t SET a = (1 b = 2);",
+            "INSERT INTO t (id, a) VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET a = 1 b = 2;",
+            "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET a = 1 b = 2;",
+            "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW BEGIN SET NEW.a; END;",
+            "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW BEGIN IF NEW.x > 0 THEN SET NEW.a; END IF; END;",
+            "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW BEGIN SET NEW.a = 1 NEW.b = 2; END;",
+            "SET NEW.a;",
+        ] {
+            assert_eq!(
+                extract_sql_symbols(bad, None).expect_err(bad),
+                FileSkipReason::ParseError,
+                "malformed assignment/SET must fail closed: {bad}"
+            );
+        }
+
+        let valid = r#"
+CREATE TABLE arr_tbl (id INT);
+UPDATE arr_tbl SET a = ARRAY[1, 2], b = ARRAY[ARRAY[3, 4]], c = x::double precision, d = NOW() AT TIME ZONE 'UTC', e = INTERVAL '5' DAY, f = arr[1:3], g = ARRAY[]::int[];
+UPDATE arr_tbl SET arr[1][2] = 9, flag = a = b;
+SET search_path TO public, pg_temp;
+SET LOCAL work_mem = '64MB';
+SET TIME ZONE 'UTC';
+SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;
+SET NOCOUNT ON;
+CREATE TRIGGER tr_ok BEFORE INSERT ON arr_tbl FOR EACH ROW BEGIN
+    SET NEW.a = 1, @cnt := @cnt + 1;
+    SET NEW.b = ARRAY[1, 2];
+END;
+MERGE INTO arr_tbl USING src ON arr_tbl.id = src.id
+WHEN MATCHED AND CASE WHEN src.flag THEN true ELSE false END THEN
+    UPDATE SET a = CASE WHEN src.flag THEN 1 ELSE 0 END, b = ARRAY[1, 2]
+WHEN NOT MATCHED THEN
+    INSERT (id) VALUES (src.id);
+"#;
+        let syms = extract_sql_symbols(valid, None).expect("valid arrays, MERGE CASE, and SET");
+        let decls: Vec<&str> = syms
+            .iter()
+            .filter(|s| !s.is_call)
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(decls, vec!["arr_tbl", "tr_ok"]);
+    }
 }

@@ -101,10 +101,7 @@ impl Client {
         Self::new(Config::load(None)?)
     }
 
-    /// Authorize this client with an explicit resolved `EgressPermit`.
-    ///
-    /// Hard offline flags, env vars, and `.engram/no-egress` / `.myelum/no-egress` sentinels
-    /// still unconditionally override any permit.
+    /// Authorize this client with an explicit `EgressPermit` (offline flags/sentinels still win).
     pub fn with_egress_permit(mut self, permit: EgressPermit) -> Self {
         self.egress_permit = permit;
         self
@@ -309,10 +306,11 @@ impl Client {
         let primary = self.decide_attempt(&primary_req, Some(deadline));
         let primary_attempts = u8::from(primary.dialed);
         let retryable = is_retryable_status(primary.http_status) || primary.transport_retryable;
+        let fallback_url = self.validated_target_url(primary.response.provider);
         let fallback_allowed = !is_paid_fallback_model(
             primary.response.provider,
             fallback_model,
-            &self.openai_compat_chat_url(),
+            fallback_url.as_deref().unwrap_or(""),
         ) || self.effective_allow_paid_fallback();
         let can_failover = !primary.response.ok
             && !primary.response.offline

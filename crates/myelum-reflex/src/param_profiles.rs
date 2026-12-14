@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::config::Provider;
+use crate::egress::parse_http_url;
 
 /// Default OpenRouter Chat Completions endpoint for strict ZDR structured chat requests.
 pub const OPENROUTER_CHAT_URL: &str = "https://openrouter.ai/api/v1/chat/completions";
@@ -244,21 +245,21 @@ pub fn derive_chat_completions_url(decisions_or_base_url: &str) -> String {
 
 /// Return `true` when automatic failover to `(provider, model)` could invoke a billable endpoint.
 ///
-/// Strictly fail-closed: only OpenRouter `:free`-suffixed slugs and loopback OpenAI-compatible
-/// endpoints (`127.0.0.1`, `localhost`, `[::1]`) are non-billable; Gemini direct and all remote
-/// OpenAI-compatible URLs (even with `:free` model names) are treated as paid.
-pub(crate) fn is_paid_fallback_model(
-    provider: Provider,
-    model: &str,
-    openai_compat_url: &str,
-) -> bool {
+/// Strictly fail-closed: only official OpenRouter (`https://openrouter.ai` / `api.openrouter.ai`)
+/// or loopback OpenRouter endpoints with `:free`-suffixed slugs, and loopback OpenAI-compatible
+/// endpoints (`127.0.0.1`, `localhost`, `[::1]`) are non-billable. Custom remote OpenRouter
+/// gateways (even with `:free` slugs), Gemini direct, and all remote OpenAI-compatible URLs
+/// fail closed as paid.
+pub(crate) fn is_paid_fallback_model(provider: Provider, model: &str, endpoint_url: &str) -> bool {
     let is_openrouter_free = model.len() > 5
         && model.trim() == model
         && model.ends_with(":free")
         && !model[..model.len() - 5].trim().is_empty();
+    let is_trusted_or_loopback_openrouter =
+        parse_http_url(endpoint_url).is_ok_and(|u| u.is_trusted_openrouter() || u.is_loopback());
     match provider {
-        Provider::OpenRouter => !is_openrouter_free,
-        Provider::OpenAiCompatible => !myelum_core::is_loopback_http_url(openai_compat_url),
+        Provider::OpenRouter => !(is_openrouter_free && is_trusted_or_loopback_openrouter),
+        Provider::OpenAiCompatible => !myelum_core::is_loopback_http_url(endpoint_url),
         Provider::Gemini => true,
     }
 }
@@ -396,31 +397,54 @@ mod tests {
 
     #[test]
     fn paid_fallback_classification_fails_closed_for_gemini_and_remote_openai_compat() {
+        let official_or = "https://openrouter.ai/api/alpha/decisions";
+        let api_or = "https://api.openrouter.ai/api/alpha/decisions";
+        let loopback_or = "http://127.0.0.1:18080/api/alpha/decisions";
         let remote = "https://api.example.com/v1/chat/completions";
-        assert!(!is_paid_fallback_model(
-            Provider::OpenRouter,
-            "perplexity/pplx-decider-v1.3:free",
-            remote
-        ));
-        assert!(is_paid_fallback_model(
-            Provider::OpenRouter,
-            "liquid/d1.3-ultra",
-            remote
-        ));
+        for trusted_or in [official_or, api_or, loopback_or] {
+            assert!(
+                !is_paid_fallback_model(
+                    Provider::OpenRouter,
+                    "perplexity/pplx-decider-v1.3:free",
+                    trusted_or
+                ),
+                "trusted/loopback OpenRouter {trusted_or} with :free should be non-billable"
+            );
+            assert!(
+                is_paid_fallback_model(Provider::OpenRouter, "liquid/d1.3-ultra", trusted_or),
+                "paid slug on {trusted_or} must be blocked"
+            );
+        }
+        // Custom remote OpenRouter gateways and plaintext/malformed URLs fail closed even for `:free`.
+        for untrusted_or in [
+            "https://custom-gateway.example.com/api/alpha/decisions",
+            "http://openrouter.ai/api/alpha/decisions",
+            "",
+            "not-a-url",
+        ] {
+            assert!(
+                is_paid_fallback_model(
+                    Provider::OpenRouter,
+                    "perplexity/pplx-decider-v1.3:free",
+                    untrusted_or
+                ),
+                "untrusted OpenRouter endpoint {untrusted_or:?} must fail closed as paid"
+            );
+        }
         assert!(is_paid_fallback_model(
             Provider::OpenRouter,
             ":free",
-            remote
+            official_or
         ));
         assert!(is_paid_fallback_model(
             Provider::OpenRouter,
             "vendor/model:FREE",
-            remote
+            official_or
         ));
         assert!(is_paid_fallback_model(
             Provider::OpenRouter,
             " vendor/model:free ",
-            remote
+            official_or
         ));
         // Gemini direct is always billable / fail-closed.
         assert!(is_paid_fallback_model(

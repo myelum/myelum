@@ -3,6 +3,7 @@
 use std::time::Instant;
 
 use crate::source::paths::FileSkipReason;
+use crate::source::sql_assign::validate_set_stmt;
 use crate::source::sql_clauses::{validate_query_body, validate_values_tuples, validate_with_stmt};
 use crate::source::sql_dml::validate_dml_stmt;
 use crate::source::sql_lexer::{DEADLINE_CHECK_STRIDE, Tok, TokKind, check_deadline, is_word_ci};
@@ -122,6 +123,9 @@ pub(super) fn validate_non_create_statement(
     if w.eq_ignore_ascii_case("BEGIN") {
         return validate_begin_stmt(source, stmt, deadline);
     }
+    if w.eq_ignore_ascii_case("SET") {
+        return validate_set_stmt(source, &stmt[1..], deadline);
+    }
     #[rustfmt::skip]
     const SOLO_OK: &[&str] = &["COMMIT", "ROLLBACK", "END", "VACUUM", "ANALYZE", "REINDEX", "CHECKPOINT"];
     if SOLO_OK.iter().any(|kw| w.eq_ignore_ascii_case(kw)) {
@@ -129,7 +133,7 @@ pub(super) fn validate_non_create_statement(
     }
     #[rustfmt::skip]
     const NEEDS_ARG: &[&str] = &[
-        "TRUNCATE", "START", "SAVEPOINT", "RELEASE", "SET", "PRAGMA", "USE", "SHOW", "EXPLAIN",
+        "TRUNCATE", "START", "SAVEPOINT", "RELEASE", "PRAGMA", "USE", "SHOW", "EXPLAIN",
         "GRANT", "REVOKE", "COMMENT", "CALL", "DO", "PREPARE", "EXECUTE", "DEALLOCATE", "COPY",
         "ATTACH", "DETACH", "LOCK", "UNLOCK", "RESET", "DISCARD", "DECLARE", "FETCH", "CLOSE",
         "MOVE", "CLUSTER", "REFRESH", "SECURITY", "IMPORT", "LOAD", "LISTEN", "UNLISTEN", "NOTIFY",
@@ -192,7 +196,7 @@ pub(super) fn validate_expr_slice(
     if BAD_START.iter().any(|kw| is_word_ci(source, slice[0], kw)) {
         return Err(FileSkipReason::ParseError);
     }
-    let (mut i, mut case_depth, mut steps) = (0usize, 0usize, 0usize);
+    let (mut i, mut case_depth, mut bdepth, mut steps) = (0usize, 0usize, 0usize, 0usize);
     while i < slice.len() {
         steps += 1;
         if steps.is_multiple_of(DEADLINE_CHECK_STRIDE) {
@@ -220,6 +224,10 @@ pub(super) fn validate_expr_slice(
                     return Err(FileSkipReason::ParseError);
                 }
             }
+            TokKind::Other if &source[tok.start..tok.end] == "[" => bdepth += 1,
+            TokKind::Other if &source[tok.start..tok.end] == "]" => {
+                bdepth = bdepth.checked_sub(1).ok_or(FileSkipReason::ParseError)?;
+            }
             TokKind::Other
                 if is_dangling_op(&source[tok.start..tok.end])
                     && is_bad_after_op_or_kw(source, slice.get(i + 1)) =>
@@ -242,7 +250,7 @@ pub(super) fn validate_expr_slice(
         }
         i += 1;
     }
-    (case_depth == 0)
+    (case_depth == 0 && bdepth == 0)
         .then_some(())
         .ok_or(FileSkipReason::ParseError)
 }

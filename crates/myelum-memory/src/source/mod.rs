@@ -21,6 +21,8 @@ mod policy_ignore;
 mod refresh;
 mod signature;
 pub mod span;
+mod sql_assign;
+mod sql_assign_rhs;
 mod sql_calls;
 mod sql_clauses;
 mod sql_dml;

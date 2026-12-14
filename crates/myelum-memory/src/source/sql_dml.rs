@@ -3,11 +3,11 @@
 use std::time::Instant;
 
 use crate::source::paths::FileSkipReason;
+use crate::source::sql_assign::validate_set_assignments;
 use crate::source::sql_clauses::{
     validate_from_clause, validate_query_body, validate_values_tuples,
 };
 use crate::source::sql_lexer::{DEADLINE_CHECK_STRIDE, Tok, TokKind, check_deadline, is_word_ci};
-use crate::source::sql_proc::validate_set_assignments;
 use crate::source::sql_stmt::{
     find_matching_rparen, read_object_name, validate_comma_items, validate_expr_slice,
 };
@@ -376,7 +376,8 @@ pub(super) fn find_clause_boundary(
     upsert_only_on: bool,
     deadline: Option<Instant>,
 ) -> Result<usize, FileSkipReason> {
-    let (mut depth, mut i, mut steps) = (0usize, start, 0usize);
+    let (mut depth, mut bdepth, mut cdepth, mut i, mut steps) =
+        (0usize, 0usize, 0usize, start, 0usize);
     while i < tokens.len() {
         steps += 1;
         if steps.is_multiple_of(DEADLINE_CHECK_STRIDE) {
@@ -385,12 +386,21 @@ pub(super) fn find_clause_boundary(
         match tokens[i].kind {
             TokKind::LParen => depth += 1,
             TokKind::RParen => depth = depth.saturating_sub(1),
-            TokKind::Word
-                if depth == 0
+            TokKind::Other if &source[tokens[i].start..tokens[i].end] == "[" => bdepth += 1,
+            TokKind::Other if &source[tokens[i].start..tokens[i].end] == "]" => {
+                bdepth = bdepth.saturating_sub(1);
+            }
+            TokKind::Word if depth == 0 && bdepth == 0 => {
+                if is_word_ci(source, tokens[i], "CASE") {
+                    cdepth += 1;
+                } else if cdepth > 0 && is_word_ci(source, tokens[i], "END") {
+                    cdepth -= 1;
+                } else if cdepth == 0
                     && clauses.iter().any(|kw| is_word_ci(source, tokens[i], kw))
-                    && !is_non_boundary_expr_kw(source, tokens, start, i, upsert_only_on) =>
-            {
-                return Ok(i);
+                    && !is_non_boundary_expr_kw(source, tokens, start, i, upsert_only_on)
+                {
+                    return Ok(i);
+                }
             }
             _ => {}
         }
