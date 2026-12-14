@@ -217,26 +217,7 @@ fn is_using_access_method(
     using_idx: usize,
     deadline: Option<Instant>,
 ) -> Result<bool, FileSkipReason> {
-    if using_idx >= 1 && is_word_ci(source, stmt[using_idx - 1], "EXCLUDE") {
-        return Ok(true);
-    }
-    let (mut seg_start, mut steps) = (using_idx, 0usize);
-    while seg_start > 0 {
-        steps += 1;
-        if steps.is_multiple_of(DEADLINE_CHECK_STRIDE) {
-            check_deadline(deadline)?;
-        }
-        let t = stmt[seg_start - 1];
-        if t.kind == TokKind::Semi
-            || (t.kind == TokKind::Word
-                && ["BEGIN", "THEN", "ELSE", "LOOP", "DO"]
-                    .iter()
-                    .any(|kw| is_word_ci(source, t, kw)))
-        {
-            break;
-        }
-        seg_start -= 1;
-    }
+    let seg_start = find_inner_stmt_start(source, stmt, using_idx, deadline)?;
     if is_word_ci(source, stmt[seg_start], "CREATE")
         && is_create_header_using(source, &stmt[seg_start + 1..using_idx], deadline)?
     {
@@ -247,19 +228,25 @@ fn is_using_access_method(
     {
         return Ok(false);
     }
+    let is_unqualified_non_type = |idx: usize| {
+        idx == seg_start
+            || (stmt[idx - 1].kind != TokKind::Dot && !is_word_ci(source, stmt[idx - 1], "TYPE"))
+    };
     let is_idx_kw = |idx: usize| {
         stmt[idx].kind == TokKind::Word
             && ["INDEX", "KEY", "UNIQUE"]
                 .iter()
                 .any(|kw| is_word_ci(source, stmt[idx], kw))
-            && (idx == seg_start
-                || (stmt[idx - 1].kind != TokKind::Dot
-                    && !is_word_ci(source, stmt[idx - 1], "TYPE")))
+            && is_unqualified_non_type(idx)
     };
     let Some(p1) = using_idx.checked_sub(1).filter(|&p| p >= seg_start) else {
         return Ok(false);
     };
-    if is_idx_kw(p1) {
+    if is_idx_kw(p1)
+        || (stmt[p1].kind == TokKind::Word
+            && is_word_ci(source, stmt[p1], "EXCLUDE")
+            && is_unqualified_non_type(p1))
+    {
         return Ok(true);
     }
     Ok(
@@ -267,6 +254,44 @@ fn is_using_access_method(
             && p1 > seg_start
             && is_idx_kw(p1 - 1),
     )
+}
+
+fn find_inner_stmt_start(
+    source: &str,
+    stmt: &[Tok],
+    using_idx: usize,
+    deadline: Option<Instant>,
+) -> Result<usize, FileSkipReason> {
+    #[rustfmt::skip]
+    const BLOCK_DELIMS: &[&str] = &["BEGIN", "THEN", "ELSE", "LOOP", "DO", "ALSO", "INSTEAD"];
+    #[rustfmt::skip]
+    const STMT_STARTS: &[&str] = &[
+        "ALTER", "BEGIN", "CALL", "CASE", "CREATE", "DECLARE", "DELETE", "DROP", "EXECUTE",
+        "FOR", "IF", "INSERT", "LOOP", "MERGE", "OPEN", "PERFORM", "RAISE", "REPEAT", "RETURN",
+        "SELECT", "SET", "TABLE", "UPDATE", "VALUES", "WHILE", "WITH",
+    ];
+    let (mut seg_start, mut steps) = (using_idx, 0usize);
+    while seg_start > 0 {
+        steps += 1;
+        if steps.is_multiple_of(DEADLINE_CHECK_STRIDE) {
+            check_deadline(deadline)?;
+        }
+        let prev = stmt[seg_start - 1];
+        if prev.kind == TokKind::Semi {
+            break;
+        }
+        let prev_is_delim = prev.kind == TokKind::Word
+            && BLOCK_DELIMS.iter().any(|kw| is_word_ci(source, prev, kw));
+        let cur_is_stmt_start = stmt[seg_start].kind == TokKind::Word
+            && STMT_STARTS
+                .iter()
+                .any(|kw| is_word_ci(source, stmt[seg_start], kw));
+        if prev_is_delim && cur_is_stmt_start {
+            break;
+        }
+        seg_start -= 1;
+    }
+    Ok(seg_start)
 }
 
 fn is_create_header_using(
@@ -352,4 +377,20 @@ const SQL_NON_CALLS: &[&str] = &[
 
 fn is_sql_non_call_keyword(word: &str) -> bool {
     SQL_NON_CALLS.iter().any(|k| word.eq_ignore_ascii_case(k))
+}
+
+/// Returns `true` when `BEGIN` at `tokens[i]` occupies an object/table identifier position
+/// (e.g. `CREATE VIRTUAL TABLE begin USING fts5(...)`) rather than opening a procedural block.
+pub(super) fn is_ident_begin(source: &str, tokens: &[Tok], i: usize, start: usize) -> bool {
+    if i <= start {
+        return false;
+    }
+    let prev = tokens[i - 1];
+    #[rustfmt::skip]
+    const PREFIXES: &[&str] = &[
+        "TABLE", "INDEX", "VIEW", "SCHEMA", "DATABASE", "INTO", "FROM", "JOIN", "UPDATE", "ON",
+        "EXISTS", "CONCURRENTLY", "ONLY", "TRIGGER", "FUNCTION", "PROCEDURE", "TYPE",
+    ];
+    prev.kind == TokKind::Dot
+        || (prev.kind == TokKind::Word && PREFIXES.iter().any(|kw| is_word_ci(source, prev, kw)))
 }

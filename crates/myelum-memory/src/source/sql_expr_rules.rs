@@ -368,7 +368,7 @@ pub(super) fn is_dangling_expr_kw(w: &str) -> bool {
 pub(super) fn is_reserved_decl_name(word: &str) -> bool {
     #[rustfmt::skip]
     const RESERVED: &[&str] = &[
-        "AS", "BEGIN", "CREATE", "DELETE", "DROP", "ELSE", "END", "EXISTS", "FROM", "FUNCTION",
+        "AS", "CREATE", "DELETE", "DROP", "ELSE", "END", "EXISTS", "FROM", "FUNCTION",
         "IF", "IN", "INDEX", "INSERT", "INTO", "NOT", "ON", "OR", "SELECT", "SET", "TABLE", "THEN",
         "TRIGGER", "TYPE", "UPDATE", "VALUES", "VIEW", "WHEN", "WHERE", "WITH",
     ];

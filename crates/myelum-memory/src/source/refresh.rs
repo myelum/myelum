@@ -290,7 +290,7 @@ mod tests {
 
     #[test]
     fn parser_version_bump_invalidates_stale_cached_rows() {
-        assert_eq!(PARSER_VERSION, 7);
+        assert_eq!(PARSER_VERSION, 8);
         let read = VerifiedFileRead {
             path_key: "sql/q.sql".to_owned(),
             handle_identity: "dev:1".to_owned(),
@@ -312,19 +312,15 @@ mod tests {
             indexed_at: 100,
             payload_bytes: 0,
         };
-        assert!(!is_cached_row_unchanged(
-            Some(&row),
-            &read,
-            "blob1",
-            Some("oid1")
-        ));
-        row.parser_version = 6;
-        assert!(!is_cached_row_unchanged(
-            Some(&row),
-            &read,
-            "blob1",
-            Some("oid1")
-        ));
+        for stale in [5, 6, 7] {
+            row.parser_version = stale;
+            assert!(!is_cached_row_unchanged(
+                Some(&row),
+                &read,
+                "blob1",
+                Some("oid1")
+            ));
+        }
         row.parser_version = PARSER_VERSION;
         assert!(is_cached_row_unchanged(
             Some(&row),
