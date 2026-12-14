@@ -10,8 +10,7 @@ use crate::source::parser::{ExtractedSymbol, clean_callee};
 use crate::source::paths::{FileSkipReason, SourceLanguage};
 use crate::source::signature::sanitize_signature;
 use crate::source::sql_lexer::{
-    DEADLINE_CHECK_STRIDE, Tok, TokKind, check_deadline, is_sql_non_call_keyword, is_word_ci,
-    lex_sql,
+    DEADLINE_CHECK_STRIDE, Tok, TokKind, check_deadline, is_word_ci, lex_sql,
 };
 use crate::source::sql_stmt::{find_statement_end, validate_non_create_statement};
 use crate::source::sql_validate::{CreateParseOutcome, parse_and_validate_create};
@@ -290,7 +289,7 @@ fn extract_sql_calls(
         if ctx.skip_calls.contains(&Some(i)) || stmt[i].kind != TokKind::Word {
             continue;
         }
-        if is_non_call_prefix(source, stmt, i) {
+        if is_non_call_prefix(source, stmt, i, ctx.deadline)? {
             continue;
         }
         let word = &source[stmt[i].start..stmt[i].end];
@@ -333,20 +332,66 @@ fn extract_sql_calls(
     Ok(())
 }
 
-fn is_non_call_prefix(source: &str, stmt: &[Tok], i: usize) -> bool {
-    let prev_idx = if i >= 2 && stmt[i - 1].kind == TokKind::Dot {
-        if i >= 3 { i - 3 } else { return false }
-    } else if i >= 1 {
-        i - 1
-    } else {
-        return false;
+fn is_non_call_prefix(
+    source: &str,
+    stmt: &[Tok],
+    i: usize,
+    deadline: Option<Instant>,
+) -> Result<bool, FileSkipReason> {
+    let mut qual_start = i;
+    let mut steps = 0usize;
+    while qual_start >= 2
+        && stmt[qual_start - 1].kind == TokKind::Dot
+        && matches!(
+            stmt[qual_start - 2].kind,
+            TokKind::Word | TokKind::QuotedIdent
+        )
+    {
+        steps += 1;
+        if steps.is_multiple_of(DEADLINE_CHECK_STRIDE) {
+            check_deadline(deadline)?;
+        }
+        qual_start -= 2;
+    }
+    let Some(prev_idx) = qual_start.checked_sub(1) else {
+        return Ok(false);
     };
-    #[rustfmt::skip]
-    const PREFIXES: &[&str] = &["INTO", "TABLE", "VIEW", "REFERENCES", "FUNCTION", "PROCEDURE", "USING"];
-    stmt[prev_idx].kind == TokKind::Word
-        && PREFIXES
-            .iter()
-            .any(|kw| is_word_ci(source, stmt[prev_idx], kw))
+    if stmt[prev_idx].kind != TokKind::Word {
+        return Ok(false);
+    }
+    if is_word_ci(source, stmt[prev_idx], "FUNCTION")
+        || is_word_ci(source, stmt[prev_idx], "PROCEDURE")
+    {
+        // PostgreSQL `EXECUTE FUNCTION audit_fn()` / `EXECUTE PROCEDURE audit_proc()` is a call;
+        // `CREATE`/`DROP`/`ALTER FUNCTION/PROCEDURE name(...)` is a declaration/admin header.
+        let is_exec_call = prev_idx
+            .checked_sub(1)
+            .is_some_and(|p2| is_word_ci(source, stmt[p2], "EXECUTE"));
+        return Ok(!is_exec_call);
+    }
+    const PREFIXES: &[&str] = &["INTO", "TABLE", "VIEW", "REFERENCES", "USING"];
+    Ok(PREFIXES
+        .iter()
+        .any(|kw| is_word_ci(source, stmt[prev_idx], kw)))
+}
+
+#[rustfmt::skip]
+const SQL_NON_CALLS: &[&str] = &[
+    "ALL", "AND", "ANY", "ARRAY", "AS", "BETWEEN", "BIGINT", "BINARY", "BIT", "BOOL", "BOOLEAN",
+    "CASE", "CAST", "CHAR", "CHARACTER", "CHECK", "CONFLICT", "CONSTRAINT", "CREATE", "DECIMAL",
+    "DEFAULT", "DELETE", "DISTINCT", "DOUBLE", "DROP", "ELSE", "ENUM", "EXCEPT", "EXISTS",
+    "FILTER", "FLOAT", "FOREIGN", "FROM", "GENERATED", "GROUP", "HAVING", "IF", "ILIKE", "IN",
+    "INDEX", "INNER", "INSERT", "INT", "INTEGER", "INTERSECT", "INTERVAL", "INTO", "IS", "JOIN",
+    "KEY", "LATERAL", "LEFT", "LIKE", "LIMIT", "NOT", "NULL", "NUMERIC", "OFFSET", "ON", "ONLY",
+    "OR", "ORDER", "OUTER", "OVER", "PARTITION", "PRIMARY", "REFERENCES", "RETURNING", "RIGHT",
+    "ROW", "SELECT", "SET", "SMALLINT", "SOME", "TABLE", "THEN", "TIME", "TIMESTAMP",
+    "TIMESTAMPTZ", "TINYINT", "TRIGGER", "TYPE", "UNION", "UNIQUE", "UPDATE", "USING", "VALUES",
+    "VARBINARY", "VARBIT", "VARCHAR", "NVARCHAR", "VIEW", "WHEN", "WHERE", "WINDOW", "WITH",
+    "WITHOUT",
+];
+
+fn is_sql_non_call_keyword(word: &str) -> bool {
+    SQL_NON_CALLS.iter().any(|k| word.eq_ignore_ascii_case(k))
 }
 
 fn validate_symbol_fields(
@@ -1022,6 +1067,142 @@ END;
         assert!(
             cache.get_file("db/schema.sql").expect("get file").is_none(),
             "expired outline refresh must not publish into cache.db"
+        );
+    }
+
+    #[test]
+    fn rejects_dangling_clauses_and_malformed_query_dml_ddl_bodies() {
+        let malformed = [
+            "CREATE VIEW v AS SELECT 1 FROM;",
+            "CREATE VIEW v AS SELECT 1 WHERE;",
+            "CREATE TABLE t AS SELECT * FROM a JOIN;",
+            "CREATE VIEW v AS SELECT 1 FROM a GROUP BY;",
+            "CREATE VIEW v AS SELECT 1 FROM a ORDER BY;",
+            "CREATE VIEW v AS SELECT 1 FROM a GROUP;",
+            "CREATE VIEW v AS SELECT 1 FROM a ORDER;",
+            "CREATE VIEW v AS SELECT 1 FROM a LIMIT;",
+            "CREATE VIEW v AS SELECT 1 FROM a OFFSET;",
+            "CREATE VIEW v AS SELECT 1 FROM a GROUP BY id HAVING;",
+            "CREATE VIEW v AS SELECT 1 UNION;",
+            "CREATE VIEW v AS SELECT 1 INTERSECT;",
+            "CREATE VIEW v AS SELECT 1 EXCEPT;",
+            "CREATE VIEW v AS SELECT * FROM a JOIN b ON;",
+            "CREATE VIEW v AS SELECT * FROM a JOIN b USING;",
+            "CREATE VIEW v AS SELECT * FROM a JOIN b USING ();",
+            "CREATE VIEW v AS SELECT * FROM a LEFT;",
+            "CREATE VIEW v AS SELECT 1, FROM a;",
+            "CREATE VIEW v AS SELECT 1 AS;",
+            "CREATE VIEW v AS SELECT 1 +;",
+            "CREATE VIEW v AS SELECT 1 WHERE a =;",
+            "CREATE VIEW v AS SELECT 1 WHERE a = 1 AND;",
+            "CREATE VIEW v AS SELECT 1 WHERE AND a = 1;",
+            "CREATE VIEW v AS SELECT 1 WHERE a = 1 AND OR b = 2;",
+            "CREATE VIEW v AS SELECT CASE WHEN 1 = 1 THEN 1;",
+            "CREATE VIEW v AS SELECT ();",
+            "SELECT * FROM (SELECT 1 FROM) sub;",
+            "WITH c AS (SELECT 1 FROM) SELECT * FROM c;",
+            "WITH c AS () SELECT * FROM c;",
+            "WITH c AS (SELECT 1);",
+            "INSERT INTO t VALUES ();",
+            "INSERT INTO t SELECT 1 FROM;",
+            "UPDATE t SET;",
+            "UPDATE t SET a = 1 WHERE;",
+            "UPDATE t SET a = 1, WHERE id = 1;",
+            "DELETE FROM;",
+            "DELETE FROM t WHERE;",
+            "DROP TABLE;",
+            "DROP TABLE IF EXISTS;",
+            "ALTER TABLE users;",
+            "ALTER TABLE users ADD;",
+            "CREATE TABLE bad (id INT DEFAULT);",
+            "CREATE TABLE bad (id INT CHECK ());",
+            "CREATE TABLE bad (id INT REFERENCES);",
+            "CREATE TABLE bad (id INT PRIMARY);",
+            "CREATE INDEX idx ON tbl (a) WHERE a =;",
+            "CREATE TRIGGER trg AFTER INSERT ON tbl BEGIN SELECT 1 FROM; END;",
+            "CREATE TRIGGER trg AFTER INSERT ON tbl BEGIN END;",
+            "CREATE TRIGGER trg AFTER INSERT ON tbl WHEN () BEGIN SELECT now(); END;",
+            "CREATE VIEW v AS SELECT 1 ORDER BY a WHERE b = 1;",
+            "CREATE VIEW v AS SELECT 1 WHERE a = 1 FROM t;",
+            "CREATE TABLE bad_opt (id INT) WITH ();",
+            "CREATE FUNCTION bad_lang(x INT) RETURNS INT AS $$ SELECT x $$ LANGUAGE;",
+        ];
+        for sql in malformed {
+            assert_eq!(
+                extract_sql_symbols(sql, None),
+                Err(FileSkipReason::ParseError),
+                "malformed clause/body SQL must fail closed: {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn extracts_execute_function_and_procedure_trigger_calls_but_not_declarations() {
+        let sql = r#"
+CREATE FUNCTION foo(x INT) RETURNS INT RETURN x + 1;
+DROP FUNCTION foo(INT);
+ALTER FUNCTION foo(INT) IMMUTABLE;
+CREATE TRIGGER trg_fn AFTER INSERT ON public.users FOR EACH ROW EXECUTE FUNCTION audit_fn();
+CREATE TRIGGER trg_fn_q AFTER UPDATE ON public.users FOR EACH ROW EXECUTE FUNCTION auth.audit_qualified();
+CREATE TRIGGER trg_proc AFTER DELETE ON public.users FOR EACH ROW EXECUTE PROCEDURE audit_proc();
+"#;
+        let syms = extract_sql_symbols(sql, None).expect("extract execute fn/proc");
+        let calls: Vec<(&str, Option<&str>, &str)> = syms
+            .iter()
+            .filter(|s| s.is_call)
+            .map(|s| {
+                (
+                    s.name.as_str(),
+                    s.enclosing_symbol.as_deref(),
+                    s.signature.as_str(),
+                )
+            })
+            .collect();
+        assert!(
+            calls.contains(&("audit_fn", Some("trg_fn"), "audit_fn")),
+            "EXECUTE FUNCTION call missing: {calls:?}"
+        );
+        assert!(
+            calls.contains(&("audit_qualified", Some("trg_fn_q"), "auth.audit_qualified")),
+            "qualified EXECUTE FUNCTION call missing: {calls:?}"
+        );
+        assert!(
+            calls.contains(&("audit_proc", Some("trg_proc"), "audit_proc")),
+            "EXECUTE PROCEDURE call missing: {calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|(name, _, _)| *name == "foo"),
+            "CREATE/DROP/ALTER FUNCTION name must not be emitted as a call: {calls:?}"
+        );
+    }
+
+    #[test]
+    fn cancels_mid_scan_on_long_dotted_identifier_chain() {
+        use std::time::Duration;
+
+        use crate::source::sql_stmt::read_object_name;
+
+        let expired = Some(
+            Instant::now()
+                .checked_sub(Duration::from_millis(1))
+                .expect("past instant"),
+        );
+        let chain = (0..600usize)
+            .map(|i| format!("seg{i}"))
+            .collect::<Vec<_>>()
+            .join(".");
+        let sql = format!("CREATE TABLE {chain} (id INT);");
+        let toks = lex_sql(&sql, None).expect("lex dotted chain");
+        assert_eq!(
+            read_object_name(&sql, &toks, 2, expired),
+            Err(FileSkipReason::Raced)
+        );
+        let call_sql = format!("SELECT {chain}(1);");
+        let call_toks = lex_sql(&call_sql, None).expect("lex dotted call");
+        let last_seg = call_toks.len() - 5;
+        assert_eq!(
+            is_non_call_prefix(&call_sql, &call_toks, last_seg, expired),
+            Err(FileSkipReason::Raced)
         );
     }
 }

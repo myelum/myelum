@@ -15,7 +15,7 @@ use crate::config::{
 };
 use crate::egress::check_cwd_and_pwd_sentinel_with;
 use crate::openai_compat::derive_openai_compat_chat_url;
-use crate::param_profiles::derive_chat_completions_url;
+use crate::param_profiles::{derive_chat_completions_url, is_paid_fallback_model};
 use crate::secret::SecretString;
 use crate::types::{DecisionRequest, DecisionResponse, normalize_questions};
 use crate::wire::build_input_content;
@@ -223,19 +223,19 @@ impl Client {
     }
 
     /// Injectable variant of `effective_allow_paid_fallback` for deterministic library testing.
-    pub fn effective_allow_paid_fallback_with<F>(&self, env_lookup: F) -> bool
-    where
-        F: Fn(&str) -> Option<String>,
-    {
+    pub fn effective_allow_paid_fallback_with<F: Fn(&str) -> Option<String>>(
+        &self,
+        env_lookup: F,
+    ) -> bool {
         self.effective_allow_paid_fallback_with_os(|name| {
             env_lookup(name).map(std::ffi::OsString::from)
         })
     }
 
-    fn effective_allow_paid_fallback_with_os<F>(&self, env_lookup: F) -> bool
-    where
-        F: Fn(&str) -> Option<std::ffi::OsString>,
-    {
+    fn effective_allow_paid_fallback_with_os<F: Fn(&str) -> Option<std::ffi::OsString>>(
+        &self,
+        env_lookup: F,
+    ) -> bool {
         self.config.allow_paid_fallback && !is_no_paid_fallback_os_env(env_lookup)
     }
 
@@ -309,12 +309,18 @@ impl Client {
         let primary = self.decide_attempt(&primary_req, Some(deadline));
         let primary_attempts = u8::from(primary.dialed);
         let retryable = is_retryable_status(primary.http_status) || primary.transport_retryable;
+        let fallback_allowed = !is_paid_fallback_model(
+            primary.response.provider,
+            fallback_model,
+            &self.openai_compat_chat_url(),
+        ) || self.effective_allow_paid_fallback();
         let can_failover = !primary.response.ok
             && !primary.response.offline
             && req.model.is_none()
             && !fallback_model.trim().is_empty()
             && primary.response.model != fallback_model
             && retryable
+            && fallback_allowed
             && !deadline.saturating_duration_since(Instant::now()).is_zero();
         if !can_failover {
             return FailoverDecision {

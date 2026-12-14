@@ -43,9 +43,29 @@ pub(super) fn is_word_ci(source: &str, tok: Tok, kw: &str) -> bool {
     tok.kind == TokKind::Word && source[tok.start..tok.end].eq_ignore_ascii_case(kw)
 }
 
+fn contains_backslash_quote(
+    bytes: &[u8],
+    deadline: Option<Instant>,
+) -> Result<bool, FileSkipReason> {
+    const CHUNK: usize = 4096;
+    let mut pos = 0usize;
+    while pos + 1 < bytes.len() {
+        check_deadline(deadline)?;
+        let end = (pos + CHUNK).min(bytes.len());
+        if bytes[pos..end].windows(2).any(|w| w == b"\\'") {
+            return Ok(true);
+        }
+        if end == bytes.len() {
+            break;
+        }
+        pos = end - 1;
+    }
+    Ok(false)
+}
+
 pub(super) fn lex_sql(source: &str, deadline: Option<Instant>) -> Result<Vec<Tok>, FileSkipReason> {
     check_deadline(deadline)?;
-    if !source.contains("\\'") {
+    if !contains_backslash_quote(source.as_bytes(), deadline)? {
         return lex_sql_with_mode(source, deadline, false);
     }
     let ansi = lex_sql_with_mode(source, deadline, false);
@@ -421,23 +441,4 @@ pub(super) fn skip_dollar_quoted(
         i += 1;
     }
     Err(FileSkipReason::ParseError)
-}
-
-#[rustfmt::skip]
-const SQL_NON_CALLS: &[&str] = &[
-    "ALL", "AND", "ANY", "ARRAY", "AS", "BETWEEN", "BIGINT", "BINARY", "BIT", "BOOL", "BOOLEAN",
-    "CASE", "CAST", "CHAR", "CHARACTER", "CHECK", "CONFLICT", "CONSTRAINT", "CREATE", "DECIMAL",
-    "DEFAULT", "DELETE", "DISTINCT", "DOUBLE", "DROP", "ELSE", "ENUM", "EXCEPT", "EXISTS",
-    "FILTER", "FLOAT", "FOREIGN", "FROM", "GENERATED", "GROUP", "HAVING", "IF", "ILIKE", "IN",
-    "INDEX", "INNER", "INSERT", "INT", "INTEGER", "INTERSECT", "INTERVAL", "INTO", "IS", "JOIN",
-    "KEY", "LATERAL", "LEFT", "LIKE", "LIMIT", "NOT", "NULL", "NUMERIC", "OFFSET", "ON", "ONLY",
-    "OR", "ORDER", "OUTER", "OVER", "PARTITION", "PRIMARY", "REFERENCES", "RETURNING", "RIGHT",
-    "ROW", "SELECT", "SET", "SMALLINT", "SOME", "TABLE", "THEN", "TIME", "TIMESTAMP",
-    "TIMESTAMPTZ", "TINYINT", "TRIGGER", "TYPE", "UNION", "UNIQUE", "UPDATE", "USING", "VALUES",
-    "VARBINARY", "VARBIT", "VARCHAR", "NVARCHAR", "VIEW", "WHEN", "WHERE", "WINDOW", "WITH",
-    "WITHOUT",
-];
-
-pub(super) fn is_sql_non_call_keyword(word: &str) -> bool {
-    SQL_NON_CALLS.iter().any(|k| word.eq_ignore_ascii_case(k))
 }

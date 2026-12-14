@@ -1,9 +1,12 @@
-//! SQL statement boundary framing, non-CREATE statement validation, and shared token helpers.
+//! SQL statement boundary framing, shared token helpers, and non-CREATE statement dispatch.
 
 use std::time::Instant;
 
 use crate::source::paths::FileSkipReason;
+use crate::source::sql_clauses::{validate_query_body, validate_values_tuples, validate_with_stmt};
+use crate::source::sql_dml::{validate_ddl_admin_stmt, validate_dml_stmt, validate_expr_slice};
 use crate::source::sql_lexer::{DEADLINE_CHECK_STRIDE, Tok, TokKind, check_deadline, is_word_ci};
+use crate::source::sql_proc::{find_matching_block_end, validate_procedural_block};
 
 /// Finds the end token index of the SQL statement beginning at `start`, distinguishing standalone
 /// transaction `BEGIN` statements from procedural `BEGIN .. END` blocks (and nested `CASE .. END`).
@@ -14,10 +17,7 @@ pub(super) fn find_statement_end(
     start: usize,
     deadline: Option<Instant>,
 ) -> Result<usize, FileSkipReason> {
-    let mut depth = 0usize;
-    let mut begin_depth = 0usize;
-    let mut i = start;
-    let mut steps = 0usize;
+    let (mut depth, mut begin_depth, mut i, mut steps) = (0usize, 0usize, start, 0usize);
     while i < tokens.len() {
         steps += 1;
         if steps.is_multiple_of(DEADLINE_CHECK_STRIDE) {
@@ -48,10 +48,9 @@ pub(super) fn find_statement_end(
         i += 1;
     }
     check_deadline(deadline)?;
-    if begin_depth != 0 {
-        return Err(FileSkipReason::ParseError);
-    }
-    Ok(tokens.len())
+    (begin_depth == 0)
+        .then_some(tokens.len())
+        .ok_or(FileSkipReason::ParseError)
 }
 
 fn is_transaction_begin(source: &str, tokens: &[Tok], i: usize, start: usize) -> bool {
@@ -78,7 +77,7 @@ fn is_transaction_begin(source: &str, tokens: &[Tok], i: usize, start: usize) ->
         .any(|kw| next_word.eq_ignore_ascii_case(kw))
 }
 
-fn is_non_closing_end(source: &str, tokens: &[Tok], i: usize) -> bool {
+pub(super) fn is_non_closing_end(source: &str, tokens: &[Tok], i: usize) -> bool {
     const NON_CLOSING: &[&str] = &["IF", "LOOP", "WHILE", "REPEAT", "FOR"];
     tokens.get(i + 1).is_some_and(|next| {
         next.kind == TokKind::Word && NON_CLOSING.iter().any(|kw| is_word_ci(source, *next, kw))
@@ -99,49 +98,27 @@ pub(super) fn validate_non_create_statement(
     }
     let w = &source[first.start..first.end];
     if w.eq_ignore_ascii_case("SELECT") {
-        return validate_select_body(source, &stmt[1..]);
+        return validate_query_body(source, stmt, deadline);
     }
     if w.eq_ignore_ascii_case("WITH") {
         return validate_with_stmt(source, stmt, deadline);
     }
-    if w.eq_ignore_ascii_case("INSERT") || w.eq_ignore_ascii_case("REPLACE") {
-        return validate_has_any_top_kw(
-            source,
-            &stmt[1..],
-            &["VALUES", "SELECT", "DEFAULT", "SET", "WITH"],
-            deadline,
-        );
+    if w.eq_ignore_ascii_case("VALUES") {
+        return validate_values_tuples(source, &stmt[1..], deadline);
     }
-    if w.eq_ignore_ascii_case("UPDATE") {
-        return validate_has_any_top_kw(source, &stmt[1..], &["SET"], deadline);
+    if w.eq_ignore_ascii_case("INSERT")
+        || w.eq_ignore_ascii_case("REPLACE")
+        || w.eq_ignore_ascii_case("UPDATE")
+        || w.eq_ignore_ascii_case("DELETE")
+        || w.eq_ignore_ascii_case("MERGE")
+    {
+        return validate_dml_stmt(source, stmt, w, deadline);
     }
-    if w.eq_ignore_ascii_case("DELETE") {
-        return validate_has_any_top_kw(source, &stmt[1..], &["FROM"], deadline);
-    }
-    if w.eq_ignore_ascii_case("MERGE") {
-        return validate_has_any_top_kw(source, &stmt[1..], &["USING"], deadline);
-    }
-    if w.eq_ignore_ascii_case("ALTER") {
-        return (stmt.len() >= 4)
-            .then_some(())
-            .ok_or(FileSkipReason::ParseError);
-    }
-    if w.eq_ignore_ascii_case("DROP") {
-        return (stmt.len() >= 3)
-            .then_some(())
-            .ok_or(FileSkipReason::ParseError);
+    if w.eq_ignore_ascii_case("ALTER") || w.eq_ignore_ascii_case("DROP") {
+        return validate_ddl_admin_stmt(source, stmt, w, deadline);
     }
     if w.eq_ignore_ascii_case("BEGIN") {
-        return if is_transaction_begin(source, stmt, 0, 0) {
-            Ok(())
-        } else {
-            validate_has_any_top_kw(source, &stmt[1..], &["END"], deadline)
-        };
-    }
-    if w.eq_ignore_ascii_case("VALUES") {
-        return (stmt.get(1).map(|t| t.kind) == Some(TokKind::LParen))
-            .then_some(())
-            .ok_or(FileSkipReason::ParseError);
+        return validate_begin_stmt(source, stmt, deadline);
     }
     #[rustfmt::skip]
     const SOLO_OK: &[&str] = &["COMMIT", "ROLLBACK", "END", "VACUUM", "ANALYZE", "REINDEX", "CHECKPOINT"];
@@ -156,110 +133,47 @@ pub(super) fn validate_non_create_statement(
         "MOVE", "CLUSTER", "REFRESH", "SECURITY", "IMPORT", "LOAD", "LISTEN", "UNLISTEN", "NOTIFY",
     ];
     if NEEDS_ARG.iter().any(|kw| w.eq_ignore_ascii_case(kw)) && stmt.len() >= 2 {
-        return Ok(());
+        return validate_expr_slice(source, &stmt[1..], deadline);
     }
     Err(FileSkipReason::ParseError)
 }
 
-pub(super) fn validate_query_body(
-    source: &str,
-    body: &[Tok],
-    deadline: Option<Instant>,
-) -> Result<(), FileSkipReason> {
-    let Some(first) = body.first() else {
-        return Err(FileSkipReason::ParseError);
-    };
-    if first.kind == TokKind::LParen {
-        let close = find_matching_rparen(body, 0, deadline)?;
-        return (close > 1).then_some(()).ok_or(FileSkipReason::ParseError);
-    }
-    if first.kind != TokKind::Word {
-        return Err(FileSkipReason::ParseError);
-    }
-    let w = &source[first.start..first.end];
-    if w.eq_ignore_ascii_case("SELECT") {
-        validate_select_body(source, &body[1..])
-    } else if w.eq_ignore_ascii_case("WITH") {
-        validate_with_stmt(source, body, deadline)
-    } else if w.eq_ignore_ascii_case("VALUES") {
-        (body.get(1).map(|t| t.kind) == Some(TokKind::LParen))
-            .then_some(())
-            .ok_or(FileSkipReason::ParseError)
-    } else if w.eq_ignore_ascii_case("TABLE") && body.len() >= 2 {
-        Ok(())
-    } else {
-        Err(FileSkipReason::ParseError)
-    }
-}
-
-fn validate_select_body(source: &str, rest: &[Tok]) -> Result<(), FileSkipReason> {
-    let Some(first) = rest.first() else {
-        return Err(FileSkipReason::ParseError);
-    };
-    const BAD_AFTER_SELECT: &[&str] = &[
-        "FROM",
-        "WHERE",
-        "GROUP",
-        "ORDER",
-        "HAVING",
-        "LIMIT",
-        "OFFSET",
-        "UNION",
-        "INTERSECT",
-        "EXCEPT",
-    ];
-    if first.kind == TokKind::Word
-        && BAD_AFTER_SELECT
-            .iter()
-            .any(|kw| is_word_ci(source, *first, kw))
-    {
-        return Err(FileSkipReason::ParseError);
-    }
-    Ok(())
-}
-
-fn validate_with_stmt(
+fn validate_begin_stmt(
     source: &str,
     stmt: &[Tok],
     deadline: Option<Instant>,
 ) -> Result<(), FileSkipReason> {
-    if stmt.len() < 5 {
-        return Err(FileSkipReason::ParseError);
+    if is_transaction_begin(source, stmt, 0, 0) {
+        return Ok(());
     }
-    validate_has_any_top_kw(source, &stmt[1..], &["AS"], deadline)?;
-    validate_has_any_top_kw(
-        source,
-        &stmt[1..],
-        &["SELECT", "INSERT", "UPDATE", "DELETE", "VALUES", "MERGE"],
-        deadline,
-    )
-}
-
-fn validate_has_any_top_kw(
-    source: &str,
-    slice: &[Tok],
-    keywords: &[&str],
-    deadline: Option<Instant>,
-) -> Result<(), FileSkipReason> {
-    let mut depth = 0usize;
-    for (idx, tok) in slice.iter().enumerate() {
-        if idx > 0 && idx.is_multiple_of(DEADLINE_CHECK_STRIDE) {
+    let (mut i, mut steps) = (0usize, 0usize);
+    while i < stmt.len() {
+        steps += 1;
+        if steps.is_multiple_of(DEADLINE_CHECK_STRIDE) {
             check_deadline(deadline)?;
         }
-        match tok.kind {
-            TokKind::LParen => depth += 1,
-            TokKind::RParen => depth = depth.saturating_sub(1),
-            TokKind::Word
-                if depth == 0
-                    && keywords.iter().any(|kw| is_word_ci(source, *tok, kw))
-                    && (is_word_ci(source, *tok, "END") || idx + 1 < slice.len()) =>
-            {
-                return Ok(());
-            }
-            _ => {}
+        if !is_word_ci(source, stmt[i], "BEGIN") {
+            return Err(FileSkipReason::ParseError);
+        }
+        let end_idx = find_matching_block_end(source, stmt, i, deadline)?;
+        let body_start = if stmt
+            .get(i + 1)
+            .is_some_and(|t| is_word_ci(source, *t, "TRY") || is_word_ci(source, *t, "CATCH"))
+        {
+            i + 2
+        } else {
+            i + 1
+        };
+        validate_procedural_block(source, &stmt[body_start..end_idx], deadline)?;
+        i = end_idx + 1;
+        if stmt
+            .get(i)
+            .is_some_and(|t| is_word_ci(source, *t, "TRY") || is_word_ci(source, *t, "CATCH"))
+        {
+            i += 1;
         }
     }
-    Err(FileSkipReason::ParseError)
+    Ok(())
 }
 
 pub(super) fn find_matching_rparen(
@@ -297,8 +211,7 @@ pub(super) fn validate_comma_items(
             .then_some(())
             .ok_or(FileSkipReason::ParseError);
     }
-    let mut depth = 0usize;
-    let mut item_start = 0usize;
+    let (mut depth, mut item_start) = (0usize, 0usize);
     for (idx, tok) in inner.iter().enumerate() {
         if idx > 0 && idx.is_multiple_of(DEADLINE_CHECK_STRIDE) {
             check_deadline(deadline)?;
@@ -317,9 +230,7 @@ pub(super) fn validate_comma_items(
 }
 
 fn validate_single_item(item: &[Tok], require_ident_start: bool) -> Result<(), FileSkipReason> {
-    let Some(first) = item.first() else {
-        return Err(FileSkipReason::ParseError);
-    };
+    let first = item.first().ok_or(FileSkipReason::ParseError)?;
     if require_ident_start && !matches!(first.kind, TokKind::Word | TokKind::QuotedIdent) {
         return Err(FileSkipReason::ParseError);
     }
@@ -330,23 +241,30 @@ pub(super) fn read_object_name(
     source: &str,
     stmt: &[Tok],
     start: usize,
-) -> Option<(String, usize)> {
-    let tok = *stmt.get(start)?;
+    deadline: Option<Instant>,
+) -> Result<Option<(String, usize)>, FileSkipReason> {
+    let Some(tok) = stmt.get(start).copied() else {
+        return Ok(None);
+    };
     if tok.kind == TokKind::Word && is_reserved_decl_name(&source[tok.start..tok.end]) {
-        return None;
+        return Ok(None);
     }
     if !matches!(tok.kind, TokKind::Word | TokKind::QuotedIdent) {
-        return None;
+        return Ok(None);
     }
-    let mut end_idx = start;
+    let (mut end_idx, mut steps) = (start, 0usize);
     while end_idx + 2 < stmt.len()
         && stmt[end_idx + 1].kind == TokKind::Dot
         && matches!(stmt[end_idx + 2].kind, TokKind::Word | TokKind::QuotedIdent)
     {
+        steps += 1;
+        if steps.is_multiple_of(DEADLINE_CHECK_STRIDE) {
+            check_deadline(deadline)?;
+        }
         end_idx += 2;
     }
     let raw = source[stmt[start].start..stmt[end_idx].end].trim();
-    (!raw.is_empty()).then(|| (raw.to_owned(), end_idx))
+    Ok((!raw.is_empty()).then(|| (raw.to_owned(), end_idx)))
 }
 
 fn is_reserved_decl_name(word: &str) -> bool {
@@ -375,37 +293,4 @@ pub(super) fn skip_optional_if_not_exists(
     } else {
         Err(FileSkipReason::ParseError)
     }
-}
-
-pub(super) fn match_create_object_kind(word: &str) -> Option<&'static str> {
-    const KINDS: &[(&str, &str)] = &[
-        ("TABLE", "table"),
-        ("VIEW", "view"),
-        ("FUNCTION", "fn"),
-        ("INDEX", "index"),
-        ("TRIGGER", "trigger"),
-        ("TYPE", "type"),
-    ];
-    KINDS
-        .iter()
-        .find_map(|&(kw, lbl)| word.eq_ignore_ascii_case(kw).then_some(lbl))
-}
-
-pub(super) fn is_other_create_object_kind(word: &str) -> bool {
-    #[rustfmt::skip]
-    const OTHERS: &[&str] = &[
-        "SCHEMA", "DATABASE", "EXTENSION", "SEQUENCE", "DOMAIN", "ROLE", "USER", "POLICY", "RULE",
-        "PROCEDURE", "COLLATION", "TABLESPACE", "PUBLICATION", "SUBSCRIPTION", "AGGREGATE",
-        "OPERATOR", "CAST", "EVENT", "SERVER", "FOREIGN",
-    ];
-    OTHERS.iter().any(|k| word.eq_ignore_ascii_case(k))
-}
-
-pub(super) fn is_create_modifier(word: &str) -> bool {
-    #[rustfmt::skip]
-    const MODS: &[&str] = &[
-        "TEMP", "TEMPORARY", "UNLOGGED", "UNIQUE", "VIRTUAL", "MATERIALIZED", "CONSTRAINT",
-        "GLOBAL", "LOCAL",
-    ];
-    MODS.iter().any(|m| word.eq_ignore_ascii_case(m))
 }

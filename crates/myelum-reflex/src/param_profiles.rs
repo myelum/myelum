@@ -14,6 +14,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::config::Provider;
+
 /// Default OpenRouter Chat Completions endpoint for strict ZDR structured chat requests.
 pub const OPENROUTER_CHAT_URL: &str = "https://openrouter.ai/api/v1/chat/completions";
 
@@ -238,6 +240,30 @@ pub fn derive_chat_completions_url(decisions_or_base_url: &str) -> String {
         return format!("{prefix}/chat/completions");
     }
     format!("{trimmed}/api/v1/chat/completions")
+}
+
+/// Return `true` when automatic failover to `(provider, model)` would invoke a paid endpoint.
+///
+/// OpenRouter models without a `:free` suffix fail closed as paid; Gemini direct and loopback
+/// OpenAI-compatible endpoints are exempt.
+pub(crate) fn is_paid_fallback_model(
+    provider: Provider,
+    model: &str,
+    openai_compat_url: &str,
+) -> bool {
+    let slug = model.trim();
+    let is_free_tag = slug.len() > 5
+        && slug
+            .as_bytes()
+            .last_chunk::<5>()
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(b":free"));
+    match provider {
+        Provider::OpenRouter => !is_free_tag,
+        Provider::Gemini => false,
+        Provider::OpenAiCompatible => {
+            !is_free_tag && !myelum_core::is_loopback_http_url(openai_compat_url)
+        }
+    }
 }
 
 /// Return `true` when `model` is a strict-ZDR or reasoning model that rejects `temperature`.
