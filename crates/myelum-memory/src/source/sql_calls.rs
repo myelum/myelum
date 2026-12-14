@@ -4,10 +4,11 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use crate::contract::{detect_secret, limits};
-use crate::source::parser::{ExtractedSymbol, clean_callee};
+use crate::source::parser::ExtractedSymbol;
 use crate::source::paths::{FileSkipReason, SourceLanguage};
 use crate::source::signature::sanitize_signature;
 use crate::source::sql_lexer::{DEADLINE_CHECK_STRIDE, Tok, TokKind, check_deadline, is_word_ci};
+use crate::source::sql_lexer_num::{is_sql_ident_cont, is_sql_ident_start};
 use crate::source::sql_parser::{next_ordinal, validate_symbol_fields};
 
 const MAX_CALL_SIG_BYTES: usize = 128;
@@ -69,7 +70,7 @@ fn extract_callee_name(source: &str, tok: Tok) -> Result<Option<String>, FileSki
         if is_sql_non_call_keyword(raw) {
             return Ok(None);
         }
-        return Ok(clean_callee(raw).map(str::to_owned));
+        return Ok(clean_sql_word_callee(raw).map(str::to_owned));
     }
     let Some(unescaped) = unescape_quoted_ident(raw) else {
         return Ok(None);
@@ -84,6 +85,12 @@ fn extract_callee_name(source: &str, tok: Tok) -> Result<Option<String>, FileSki
         return Ok(None);
     }
     Ok(Some(unescaped))
+}
+
+fn clean_sql_word_callee(raw: &str) -> Option<&str> {
+    let mut chars = raw.chars();
+    let first = chars.next()?;
+    (is_sql_ident_start(first) && chars.all(is_sql_ident_cont)).then_some(raw)
 }
 
 fn unescape_quoted_ident(raw: &str) -> Option<String> {

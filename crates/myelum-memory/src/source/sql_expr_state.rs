@@ -5,19 +5,20 @@ use crate::source::sql_assign_kw::{
     is_cast_type_continuation, is_interval_unit_kw, is_type_lit_continuation, is_type_lit_prefix,
 };
 use crate::source::sql_expr_kw::{
-    PendingKw, PendingWordAction, can_start_operand, classify_infix_kw, is_infix_only_reserved_kw,
-    is_non_strict_dangling_kw, is_postfix_null_kw, is_strict_prefix_kw, next_continues_interval,
-    next_is_interval_unit, step_pending_word,
+    PendingKw, PendingWordAction, can_start_operand, classify_infix_kw, is_clause_str_prefix,
+    is_infix_only_reserved_kw, is_non_strict_dangling_kw, is_postfix_null_kw, is_strict_prefix_kw,
+    next_continues_interval, next_is_interval_unit, step_pending_word,
 };
 use crate::source::sql_expr_rules::{
-    CaseFrame, is_bad_after_op_or_kw, is_dangling_expr_kw, mark_case_head, step_case_kw,
-    step_expr_other,
+    CaseFrame, check_case_between, is_bad_after_op_or_kw, is_dangling_expr_kw, mark_case_head,
+    step_between_infix, step_case_kw, step_expr_other,
 };
 use crate::source::sql_lexer::{Tok, TokKind};
 
 #[derive(Default)]
 pub(super) struct ExprState {
     pub(super) case_stack: Vec<CaseFrame>,
+    pub(super) between_scopes: Vec<(usize, usize)>,
     pub(super) bdepth: usize,
     pub(super) expect_operand: bool,
     pub(super) prev_callable: bool,
@@ -44,27 +45,30 @@ impl ExprState {
         strict || !self.case_stack.is_empty()
     }
 
-    pub(super) fn reset_open(&mut self) {
+    pub(super) fn scope(&self) -> (usize, usize) {
+        (self.case_stack.len(), self.bdepth)
+    }
+
+    fn reset(&mut self, expect_operand: bool, callable: bool) {
         let case_stack = std::mem::take(&mut self.case_stack);
+        let between_scopes = std::mem::take(&mut self.between_scopes);
         let bdepth = self.bdepth;
         *self = Self {
             case_stack,
+            between_scopes,
             bdepth,
-            expect_operand: true,
+            expect_operand,
+            prev_callable: callable,
             ..Self::default()
         };
     }
 
+    pub(super) fn reset_open(&mut self) {
+        self.reset(true, false);
+    }
+
     pub(super) fn reset_value(&mut self, callable: bool) {
-        let case_stack = std::mem::take(&mut self.case_stack);
-        let bdepth = self.bdepth;
-        *self = Self {
-            case_stack,
-            bdepth,
-            expect_operand: false,
-            prev_callable: callable,
-            ..Self::default()
-        };
+        self.reset(false, callable);
     }
 
     pub(super) fn step_comma(
@@ -77,6 +81,7 @@ impl ExprState {
             .last()
             .is_some_and(|f| self.bdepth == f.bdepth);
         if in_case
+            || self.between_scopes.last() == Some(&self.scope())
             || (!allow_list && self.bdepth == 0)
             || self.expect_operand
             || self.need_interval_unit
@@ -113,6 +118,7 @@ impl ExprState {
 
     pub(super) fn is_complete(&self) -> bool {
         self.case_stack.is_empty()
+            && self.between_scopes.is_empty()
             && self.bdepth == 0
             && !self.expect_operand
             && !self.need_interval_unit
@@ -128,7 +134,11 @@ pub(super) fn step_state_other(
     allow_wildcard: bool,
     st: &mut ExprState,
 ) -> Result<usize, FileSkipReason> {
-    if st.need_interval_unit || !st.pending_kw.allows_expr_start() {
+    if st.need_interval_unit
+        || !st.pending_kw.allows_expr_start()
+        || (&source[slice[i].start..slice[i].end] == "]"
+            && st.between_scopes.last() == Some(&st.scope()))
+    {
         return Err(FileSkipReason::ParseError);
     }
     let (next_i, next_exp, mark_head) = step_expr_other(
@@ -233,6 +243,7 @@ pub(super) fn step_state_word(
     let w = &source[slice[i].start..slice[i].end];
     let next = slice.get(i + 1);
     let strict_here = st.is_strict(strict);
+    let prev_scope = st.scope();
     if let Some(is_end) = step_case_kw(
         w,
         &mut st.case_stack,
@@ -243,6 +254,7 @@ pub(super) fn step_state_word(
         if st.need_interval_unit || !st.pending_kw.allows_expr_start() {
             return Err(FileSkipReason::ParseError);
         }
+        check_case_between(w, prev_scope, &st.between_scopes)?;
         if is_end {
             st.reset_value(false);
         } else {
@@ -265,6 +277,12 @@ pub(super) fn step_state_word(
                 if is_bad_after_op_or_kw(source, next) {
                     return Err(FileSkipReason::ParseError);
                 }
+                step_between_infix(
+                    "",
+                    next_pending == PendingKw::Between,
+                    st.scope(),
+                    &mut st.between_scopes,
+                )?;
                 st.reset_open();
                 st.pending_kw = next_pending;
                 return Ok(());
@@ -312,12 +330,18 @@ fn step_word_after_value(
         if is_bad_after_op_or_kw(source, next) {
             return Err(FileSkipReason::ParseError);
         }
+        step_between_infix(
+            w,
+            pending == PendingKw::Between,
+            st.scope(),
+            &mut st.between_scopes,
+        )?;
         st.reset_open();
         st.pending_kw = pending;
         return Ok(());
     }
     if !strict_here && is_non_strict_dangling_kw(w) {
-        if is_bad_after_op_or_kw(source, next) {
+        if is_bad_after_op_or_kw(source, next) || st.between_scopes.last() == Some(&st.scope()) {
             return Err(FileSkipReason::ParseError);
         }
         st.reset_open();
@@ -417,18 +441,6 @@ fn is_clause_num_prefix(w: &str) -> bool {
         "BY", "FOR", "TO", "PLACING", "START", "INCREMENT", "MINVALUE", "MAXVALUE", "CACHE",
         "RESTART", "AUTO_INCREMENT", "RETURN", "USING", "VALUES", "VALUE", "CHECK", "GENERATED",
         "WITH", "NO", "PRECISION",
-    ];
-    KWS.iter().any(|kw| w.eq_ignore_ascii_case(kw))
-}
-
-fn is_clause_str_prefix(w: &str) -> bool {
-    #[rustfmt::skip]
-    const KWS: &[&str] = &[
-        "DEFAULT", "COMMENT", "ESCAPE", "SEPARATOR", "FORMAT", "DELIMITER", "QUOTE", "NULL",
-        "ENCODING", "LOCALE", "CHARSET", "COLLATE", "IDENTIFIED", "PASSWORD", "USING", "BY", "TO",
-        "FOR", "AS", "ON", "WITH", "CHECK", "LIKE", "ILIKE", "REGEXP", "RLIKE", "GLOB", "MATCH",
-        "IN", "FROM", "PLACING", "LEADING", "TRAILING", "BOTH", "VALUE", "KEY", "RETURNING",
-        "ZONE",
     ];
     KWS.iter().any(|kw| w.eq_ignore_ascii_case(kw))
 }

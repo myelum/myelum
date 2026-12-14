@@ -1689,4 +1689,118 @@ END;
             .collect();
         assert_eq!(decls, vec!["\u{1F600}", "\u{2764}\u{FE0F}"]);
     }
+
+    #[test]
+    fn rejects_pass15_malformed_between_special_paren_and_empty_parens() {
+        for bad in [
+            // P2-1: BETWEEN without AND + 2nd bound, or broken across OR/XOR/CASE/comma/bracket
+            "SELECT 1 WHERE 1 BETWEEN 2;",
+            "SELECT 1 WHERE 1 NOT BETWEEN 2;",
+            "SELECT 1 WHERE 1 BETWEEN SYMMETRIC 2;",
+            "SELECT 1 WHERE 1 NOT BETWEEN ASYMMETRIC 2;",
+            "SELECT 1 WHERE 1 BETWEEN 2 AND;",
+            "SELECT 1 WHERE 1 BETWEEN AND 3;",
+            "SELECT 1 WHERE 1 BETWEEN 2 OR 3 AND 4;",
+            "SELECT 1 WHERE 1 BETWEEN 2 XOR 3 AND 4;",
+            "SELECT 1 WHERE CASE WHEN 1 BETWEEN 2 THEN 1 ELSE 0 END;",
+            "SELECT 1 WHERE CASE 1 BETWEEN 2 WHEN 1 THEN 0 END;",
+            "SELECT 1 WHERE CASE WHEN 1 THEN 2 BETWEEN 3 END;",
+            "SELECT 1 WHERE CASE WHEN 1 THEN 2 ELSE 3 BETWEEN 4 END;",
+            "SELECT 1 BETWEEN 2;",
+            "SELECT 1 BETWEEN 2, 3 AND 4;",
+            "SELECT 1 BETWEEN 2 AS x AND 3;",
+            "SELECT ARRAY[1 BETWEEN 2];",
+            "SELECT ARRAY[1 BETWEEN 2, 3 AND 4];",
+            "SELECT a[1 BETWEEN 2][3 AND 4];",
+            "SELECT 1 WHERE 1 BETWEEN 2 BETWEEN 3 AND 4;",
+            "UPDATE t SET a = 1 BETWEEN 2;",
+            "UPDATE t SET a = 1 NOT BETWEEN 2;",
+            "UPDATE t SET a = 1 BETWEEN SYMMETRIC 2;",
+            "UPDATE t SET a = 1 BETWEEN 2 OR 3 AND 4;",
+            "UPDATE t SET a = CASE WHEN 1 BETWEEN 2 THEN 1 ELSE 0 END;",
+            "UPDATE t SET a = ARRAY[1 BETWEEN 2];",
+            "UPDATE t SET a = count(*) FILTER (WHERE 1 BETWEEN 2);",
+            // P2-2: special-form parens cannot bypass validation via subquery head
+            "SELECT 1 WHERE 1 FILTER (SELECT 1);",
+            "SELECT 1 WHERE 1 WITHIN GROUP (SELECT 1);",
+            "SELECT count(*) FILTER (SELECT 1);",
+            "SELECT count(*) OVER (SELECT 1);",
+            "SELECT CAST(SELECT 1);",
+            "SELECT EXTRACT(SELECT 1);",
+            "SELECT JSON_OBJECT(SELECT 1);",
+            "SELECT JSON_ARRAY(SELECT 1 WHERE 1 2);",
+            "SELECT CAST();",
+            // P2-3: malformed brackets in table column defaults still fail closed
+            "CREATE TABLE t (a int[] DEFAULT ARRAY[1,2);",
+            "CREATE TABLE t (a int[] DEFAULT ARRAY[1,]);",
+            // P2-4: empty parens remain rejected outside callable/OVER/IN
+            "SELECT 1 WHERE ();",
+            "SELECT 1 WHERE NOT ();",
+            "SELECT IN ();",
+            "SELECT 1 WHERE 1 + ();",
+            "UPDATE t SET a = ();",
+            "UPDATE t SET a = 1 + ();",
+        ] {
+            assert_eq!(
+                extract_sql_symbols(bad, None).expect_err(bad),
+                FileSkipReason::ParseError,
+                "malformed Pass 15 SQL must fail closed: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_pass15_valid_between_array_defaults_empty_in_and_unicode_calls() {
+        let stmts = [
+            "CREATE TABLE t_arr (a int[] DEFAULT ARRAY[1,2], b text[] DEFAULT ARRAY['x', 'y'], c int[][] DEFAULT ARRAY[ARRAY[1,2], ARRAY[3,4]]);",
+            "SELECT 1 WHERE 1 BETWEEN 2 AND 3;",
+            "SELECT 1 WHERE 1 NOT BETWEEN 2 AND 3;",
+            "SELECT 1 WHERE 1 BETWEEN SYMMETRIC 2 AND 3;",
+            "SELECT 1 WHERE 1 BETWEEN (2 OR 3) AND 4;",
+            "SELECT 1 WHERE 1 BETWEEN CASE WHEN 1 AND 2 THEN 2 ELSE 3 END AND 4;",
+            "SELECT 1 WHERE 1 BETWEEN ARRAY[2, 3] AND ARRAY[4, 5];",
+            "SELECT 1 WHERE 1 BETWEEN 2 BETWEEN 3 AND 4 AND 5;",
+            "SELECT 1 WHERE 1 BETWEEN 2 AND 3 BETWEEN 4 AND 5;",
+            "SELECT 1 WHERE CASE WHEN 1 BETWEEN 2 AND 3 THEN 1 ELSE 0 END;",
+            "UPDATE t_arr SET a = (1 BETWEEN 2 AND 3), b = 1 NOT BETWEEN SYMMETRIC 2 AND 3;",
+            "SELECT 1 WHERE 1 IN ();",
+            "SELECT 1 WHERE 1 NOT IN ();",
+            "SELECT 1 WHERE (1) IN () AND 2 NOT IN ();",
+            "UPDATE t_arr SET a = 1 IN (), b = 1 NOT IN ();",
+            "SELECT count(*) FILTER (WHERE x IN () AND x = (SELECT 1)) OVER ();",
+            "SELECT JSON_ARRAY(SELECT id FROM t_arr ORDER BY id FORMAT JSON RETURNING jsonb);",
+            "SELECT \u{1F600}(1), \u{1F600}(), caf\u{00E9}(2), cafe\u{0301}(3), sch_\u{1F600}.fn_\u{1F600}(4);",
+        ];
+        for sql in stmts {
+            extract_sql_symbols(sql, None)
+                .unwrap_or_else(|e| panic!("valid Pass 15 SQL failed ({e:?}): {sql}"));
+        }
+        let syms = extract_sql_symbols(&stmts.join("\n"), None).expect("combined Pass 15 SQL");
+        assert!(
+            syms.iter()
+                .any(|s| !s.is_call && s.kind == "table" && s.name == "t_arr"),
+            "table with ARRAY[1,2] default must remain in outline"
+        );
+        let calls: Vec<(&str, &str)> = syms
+            .iter()
+            .filter(|s| s.is_call)
+            .map(|s| (s.name.as_str(), s.signature.as_str()))
+            .collect();
+        assert!(calls.contains(&("\u{1F600}", "\u{1F600}")));
+        assert!(calls.contains(&("caf\u{00E9}", "caf\u{00E9}")));
+        assert!(calls.contains(&("cafe\u{0301}", "cafe\u{0301}")));
+        assert!(calls.contains(&("fn_\u{1F600}", "sch_\u{1F600}.fn_\u{1F600}")));
+        // Secret screening still blocks secret-bearing non-ASCII/qualified callees.
+        assert_eq!(
+            extract_sql_symbols(
+                "SELECT \u{1F600}.ghp_0123456789abcdef0123456789abcdef0123(1);",
+                None
+            ),
+            Err(FileSkipReason::Secret)
+        );
+        assert_eq!(
+            extract_sql_symbols("SELECT ghp_0123456789abcdef0123456789abcdef0123(1);", None),
+            Err(FileSkipReason::Secret)
+        );
+    }
 }

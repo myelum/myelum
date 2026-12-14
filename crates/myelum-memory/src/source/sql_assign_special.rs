@@ -4,14 +4,14 @@
 use std::time::Instant;
 
 use crate::source::paths::FileSkipReason;
-use crate::source::sql_assign::find_top_level_kw;
+use crate::source::sql_assign::{ItemMode, find_top_level_kw, is_other};
 use crate::source::sql_assign_json::{
     validate_json_array, validate_json_object, validate_json_value_or_query, validate_xml_as_list,
     validate_xmlelement,
 };
 use crate::source::sql_assign_kw::{
-    can_precede_clause, split_top_level_commas, validate_comma_list, validate_comma_scalar_items,
-    validate_sql_type_spec,
+    can_precede_clause, find_last_top_level_kw, split_top_level_commas, validate_comma_items,
+    validate_comma_list, validate_comma_scalar_items, validate_sql_type_spec,
 };
 use crate::source::sql_assign_rhs::validate_rhs_scalar_tokens;
 use crate::source::sql_lexer::{DEADLINE_CHECK_STRIDE, Tok, TokKind, check_deadline, is_word_ci};
@@ -362,6 +362,57 @@ fn validate_frame_bound(
         return Ok(());
     }
     validate_rhs_scalar_tokens(source, expr, nested_depth, deadline)
+}
+
+/// Validates a function call argument list (with optional `DISTINCT`/`ALL`, `ORDER BY`, or
+/// `GROUP_CONCAT ... SEPARATOR`) or parenthesized scalar comma list inside an assignment RHS.
+pub(super) fn validate_call_arg_list(
+    source: &str,
+    mut inner: &[Tok],
+    nested_depth: usize,
+    is_call: bool,
+    allow_sep: bool,
+    deadline: Option<Instant>,
+) -> Result<(), FileSkipReason> {
+    if is_call && inner.len() == 1 && is_other(source, inner[0], "*") {
+        return Ok(());
+    }
+    if is_call
+        && inner.len() > 1
+        && inner[1].kind != TokKind::Comma
+        && (is_word_ci(source, inner[0], "DISTINCT") || is_word_ci(source, inner[0], "ALL"))
+    {
+        inner = &inner[1..];
+    }
+    let (mut before_sep, mut sep_expr) = (inner, None);
+    if allow_sep
+        && let Some(sep_idx) = find_last_top_level_kw(source, inner, "SEPARATOR", deadline)?
+        && sep_idx > 0
+        && sep_idx + 1 < inner.len()
+        && can_precede_clause(source, inner[sep_idx - 1])
+    {
+        before_sep = &inner[..sep_idx];
+        sep_expr = Some(&inner[sep_idx + 1..]);
+    }
+    if let Some(sep) = sep_expr {
+        validate_rhs_scalar_tokens(source, sep, nested_depth, deadline)?;
+    }
+    if is_call
+        && let Some(ord_idx) = find_top_level_kw(source, before_sep, "ORDER", Some("BY"), deadline)?
+    {
+        let (args, ord_tail) = (&before_sep[..ord_idx], &before_sep[ord_idx + 2..]);
+        if args.is_empty() || ord_tail.is_empty() {
+            return Err(FileSkipReason::ParseError);
+        }
+        validate_comma_items(source, args, nested_depth, ItemMode::CallArg, deadline)?;
+        return validate_comma_items(source, ord_tail, nested_depth, ItemMode::OrderKey, deadline);
+    }
+    let mode = if is_call {
+        ItemMode::CallArg
+    } else {
+        ItemMode::Scalar
+    };
+    validate_comma_items(source, before_sep, nested_depth, mode, deadline)
 }
 
 fn find_window_frame_head(

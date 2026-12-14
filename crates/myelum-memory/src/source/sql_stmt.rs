@@ -9,7 +9,7 @@ use crate::source::sql_clauses::{validate_query_body, validate_values_tuples, va
 use crate::source::sql_dml::validate_dml_stmt;
 use crate::source::sql_expr_kw::PendingKw;
 use crate::source::sql_expr_rules::{
-    is_non_callable_before_empty_parens, is_reserved_decl_name, mark_case_head,
+    is_non_callable_before_empty_parens, is_reserved_decl_name, mark_case_head, validate_dot_step,
 };
 use crate::source::sql_expr_state::{
     ExprState, step_state_atom, step_state_other, step_state_word,
@@ -265,7 +265,15 @@ fn validate_expr_slice_opts(
                 if st.pending_kw == PendingKw::ExpectLParen && close == i + 1 {
                     return Err(FileSkipReason::ParseError);
                 }
-                validate_paren_subexpr(source, slice, i, close, st.is_strict(strict), deadline)?;
+                let prev = i.checked_sub(1).map(|p| slice[p]);
+                validate_paren_subexpr(
+                    source,
+                    &slice[i + 1..close],
+                    prev,
+                    st.is_strict(strict),
+                    st.pending_kw == PendingKw::In,
+                    deadline,
+                )?;
                 st.finish_lparen();
                 i = close + 1;
                 continue;
@@ -289,52 +297,35 @@ fn validate_expr_slice_opts(
         .ok_or(FileSkipReason::ParseError)
 }
 
-fn validate_dot_step(
-    source: &str,
-    slice: &[Tok],
-    i: usize,
-    expect_operand: bool,
-) -> Result<(), FileSkipReason> {
-    if expect_operand {
-        return Err(FileSkipReason::ParseError);
-    }
-    let next = slice.get(i + 1).ok_or(FileSkipReason::ParseError)?;
-    let ok = matches!(next.kind, TokKind::Word | TokKind::QuotedIdent)
-        || (next.kind == TokKind::Other && &source[next.start..next.end] == "*");
-    ok.then_some(()).ok_or(FileSkipReason::ParseError)
-}
-
 fn validate_paren_subexpr(
     source: &str,
-    slice: &[Tok],
-    lparen: usize,
-    close: usize,
+    inner: &[Tok],
+    prev: Option<Tok>,
     strict: bool,
+    allow_empty_in: bool,
     deadline: Option<Instant>,
 ) -> Result<(), FileSkipReason> {
-    let inner = &slice[lparen + 1..close];
-    let prev = lparen.checked_sub(1).map(|p| slice[p]);
+    if let Some(p) = prev
+        && p.kind == TokKind::Word
+        && validate_special_paren(source, &source[p.start..p.end], inner, 1, deadline)?
+    {
+        return Ok(());
+    }
     let is_callable = prev.is_some_and(|p| {
         p.kind == TokKind::QuotedIdent
             || (p.kind == TokKind::Word
                 && !is_non_callable_before_empty_parens(&source[p.start..p.end]))
     });
     if inner.is_empty() {
-        let allow_empty = is_callable
-            || prev.is_some_and(|p| p.kind == TokKind::Word && is_word_ci(source, p, "OVER"));
-        return allow_empty.then_some(()).ok_or(FileSkipReason::ParseError);
+        return (is_callable || allow_empty_in)
+            .then_some(())
+            .ok_or(FileSkipReason::ParseError);
     }
     if is_word_ci(source, inner[0], "SELECT")
         || is_word_ci(source, inner[0], "WITH")
         || is_word_ci(source, inner[0], "VALUES")
     {
         return validate_query_body(source, inner, deadline);
-    }
-    if let Some(p) = prev
-        && p.kind == TokKind::Word
-        && validate_special_paren(source, &source[p.start..p.end], inner, 1, deadline)?
-    {
-        return Ok(());
     }
     let allow_list = !prev.is_some_and(|p| is_word_ci(source, p, "CHECK"));
     validate_expr_slice_opts(

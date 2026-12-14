@@ -40,6 +40,8 @@ pub(super) enum PendingKw {
     Over,
     /// After `[NOT] BETWEEN`: optional `SYMMETRIC` / `ASYMMETRIC`, else normal operand.
     Between,
+    /// After `[NOT] IN`: accepts SQLite empty `()` list or any normal operand/subquery.
+    In,
     /// After `[NOT] MEMBER` / `SUBMULTISET`: optional `OF`, else normal operand.
     OptionalOf,
 }
@@ -64,6 +66,7 @@ impl PendingKw {
                 | Self::Is
                 | Self::IsNot
                 | Self::Between
+                | Self::In
                 | Self::OptionalOf
                 | Self::ExpectLParen
                 | Self::Over
@@ -73,7 +76,9 @@ impl PendingKw {
     /// Returns `true` when a `Number`, `StringLit`, or `QuotedIdent` token is permitted here.
     pub(super) const fn allows_atom(self, kind: TokKind) -> bool {
         match self {
-            Self::None | Self::Is | Self::IsNot | Self::Between | Self::OptionalOf => true,
+            Self::None | Self::Is | Self::IsNot | Self::Between | Self::In | Self::OptionalOf => {
+                true
+            }
             Self::Over => matches!(kind, TokKind::QuotedIdent),
             _ => false,
         }
@@ -83,7 +88,7 @@ impl PendingKw {
     pub(super) const fn allows_expr_start(self) -> bool {
         matches!(
             self,
-            Self::None | Self::Is | Self::IsNot | Self::Between | Self::OptionalOf
+            Self::None | Self::Is | Self::IsNot | Self::Between | Self::In | Self::OptionalOf
         )
     }
 }
@@ -97,6 +102,8 @@ pub(super) fn classify_infix_kw(w: &str) -> Option<PendingKw> {
         Some(PendingKw::Is)
     } else if w.eq_ignore_ascii_case("BETWEEN") {
         Some(PendingKw::Between)
+    } else if w.eq_ignore_ascii_case("IN") {
+        Some(PendingKw::In)
     } else if w.eq_ignore_ascii_case("SIMILAR") {
         Some(PendingKw::Similar)
     } else if w.eq_ignore_ascii_case("SOUNDS") {
@@ -121,7 +128,7 @@ pub(super) fn classify_infix_kw(w: &str) -> Option<PendingKw> {
 fn is_simple_infix_kw(w: &str) -> bool {
     #[rustfmt::skip]
     const SIMPLE: &[&str] = &[
-        "AND", "OR", "XOR", "IN", "LIKE", "ILIKE", "REGEXP", "RLIKE", "GLOB", "MATCH", "ESCAPE",
+        "AND", "OR", "XOR", "LIKE", "ILIKE", "REGEXP", "RLIKE", "GLOB", "MATCH", "ESCAPE",
         "COLLATE", "DIV", "MOD",
     ];
     SIMPLE.iter().any(|kw| w.eq_ignore_ascii_case(kw))
@@ -223,6 +230,7 @@ pub(super) fn step_pending_word(
                 Ok(PendingWordAction::FallthroughOperand)
             }
         }
+        PendingKw::In => Ok(PendingWordAction::FallthroughOperand),
         PendingKw::OptionalOf => {
             if w.eq_ignore_ascii_case("OF") {
                 Ok(PendingWordAction::Open(PendingKw::None))
@@ -236,10 +244,13 @@ pub(super) fn step_pending_word(
 fn step_not_infix(w: &str, strict_here: bool) -> Result<PendingWordAction, FileSkipReason> {
     #[rustfmt::skip]
     const SIMPLE_AFTER_NOT: &[&str] = &[
-        "IN", "LIKE", "ILIKE", "REGEXP", "RLIKE", "GLOB", "MATCH",
+        "LIKE", "ILIKE", "REGEXP", "RLIKE", "GLOB", "MATCH",
     ];
     if SIMPLE_AFTER_NOT.iter().any(|kw| w.eq_ignore_ascii_case(kw)) {
         return Ok(PendingWordAction::Open(PendingKw::None));
+    }
+    if w.eq_ignore_ascii_case("IN") {
+        return Ok(PendingWordAction::Open(PendingKw::In));
     }
     if w.eq_ignore_ascii_case("BETWEEN") {
         return Ok(PendingWordAction::Open(PendingKw::Between));
@@ -411,4 +422,16 @@ pub(super) fn is_upsert_on(source: &str, tokens: &[Tok], i: usize) -> bool {
     tokens
         .get(i + 1)
         .is_some_and(|n| is_word_ci(source, *n, "CONFLICT") || is_word_ci(source, *n, "DUPLICATE"))
+}
+
+pub(super) fn is_clause_str_prefix(w: &str) -> bool {
+    #[rustfmt::skip]
+    const KWS: &[&str] = &[
+        "DEFAULT", "COMMENT", "ESCAPE", "SEPARATOR", "FORMAT", "DELIMITER", "QUOTE", "NULL",
+        "ENCODING", "LOCALE", "CHARSET", "COLLATE", "IDENTIFIED", "PASSWORD", "USING", "BY", "TO",
+        "FOR", "AS", "ON", "WITH", "CHECK", "LIKE", "ILIKE", "REGEXP", "RLIKE", "GLOB", "MATCH",
+        "IN", "FROM", "PLACING", "LEADING", "TRAILING", "BOTH", "VALUE", "KEY", "RETURNING",
+        "ZONE",
+    ];
+    KWS.iter().any(|kw| w.eq_ignore_ascii_case(kw))
 }

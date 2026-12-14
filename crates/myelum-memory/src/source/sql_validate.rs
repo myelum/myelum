@@ -3,6 +3,7 @@
 use std::time::Instant;
 
 use crate::source::paths::FileSkipReason;
+use crate::source::sql_assign::is_other;
 use crate::source::sql_clauses::validate_query_body;
 use crate::source::sql_lexer::{DEADLINE_CHECK_STRIDE, Tok, TokKind, check_deadline, is_word_ci};
 use crate::source::sql_proc::{validate_fn_tail, validate_trigger_tail};
@@ -211,7 +212,7 @@ fn validate_table_columns(
     if inner.is_empty() {
         return Err(FileSkipReason::ParseError);
     }
-    let (mut depth, mut start) = (0usize, 0usize);
+    let (mut depth, mut bdepth, mut start) = (0usize, 0usize, 0usize);
     for (idx, tok) in inner.iter().enumerate() {
         if idx > 0 && idx.is_multiple_of(DEADLINE_CHECK_STRIDE) {
             check_deadline(deadline)?;
@@ -219,12 +220,19 @@ fn validate_table_columns(
         match tok.kind {
             TokKind::LParen => depth += 1,
             TokKind::RParen => depth = depth.saturating_sub(1),
-            TokKind::Comma if depth == 0 => {
+            TokKind::Other if is_other(source, *tok, "[") => bdepth += 1,
+            TokKind::Other if is_other(source, *tok, "]") => {
+                bdepth = bdepth.checked_sub(1).ok_or(FileSkipReason::ParseError)?;
+            }
+            TokKind::Comma if depth == 0 && bdepth == 0 => {
                 validate_single_col_def(source, &inner[start..idx], deadline)?;
                 start = idx + 1;
             }
             _ => {}
         }
+    }
+    if bdepth != 0 {
+        return Err(FileSkipReason::ParseError);
     }
     validate_single_col_def(source, &inner[start..], deadline)
 }

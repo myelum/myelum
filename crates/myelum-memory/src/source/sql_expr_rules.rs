@@ -384,3 +384,54 @@ pub(super) fn is_non_callable_before_empty_parens(w: &str) -> bool {
     ];
     NON_CALL.iter().any(|kw| w.eq_ignore_ascii_case(kw))
 }
+
+/// Tracks open `BETWEEN` scopes `(case_depth, bdepth)` for infix keywords (`BETWEEN`, `AND`,
+/// `OR`, `XOR`), rejecting `OR`/`XOR` before the matching `AND`.
+pub(super) fn step_between_infix(
+    w: &str,
+    is_between: bool,
+    scope: (usize, usize),
+    between_scopes: &mut Vec<(usize, usize)>,
+) -> Result<(), FileSkipReason> {
+    if is_between {
+        between_scopes.push(scope);
+        return Ok(());
+    }
+    if between_scopes.last() == Some(&scope) {
+        if w.eq_ignore_ascii_case("AND") {
+            between_scopes.pop();
+        } else if w.eq_ignore_ascii_case("OR") || w.eq_ignore_ascii_case("XOR") {
+            return Err(FileSkipReason::ParseError);
+        }
+    }
+    Ok(())
+}
+
+/// Rejects `CASE` clause terminators (`WHEN`/`THEN`/`ELSE`/`END`) that cross an unclosed
+/// `BETWEEN` at `prev_scope`.
+pub(super) fn check_case_between(
+    w: &str,
+    prev_scope: (usize, usize),
+    between_scopes: &[(usize, usize)],
+) -> Result<(), FileSkipReason> {
+    if !w.eq_ignore_ascii_case("CASE") && between_scopes.last() == Some(&prev_scope) {
+        return Err(FileSkipReason::ParseError);
+    }
+    Ok(())
+}
+
+/// Validates a member-access `.` token in an expression slice.
+pub(super) fn validate_dot_step(
+    source: &str,
+    slice: &[Tok],
+    i: usize,
+    expect_operand: bool,
+) -> Result<(), FileSkipReason> {
+    if expect_operand {
+        return Err(FileSkipReason::ParseError);
+    }
+    let next = slice.get(i + 1).ok_or(FileSkipReason::ParseError)?;
+    let ok = matches!(next.kind, TokKind::Word | TokKind::QuotedIdent)
+        || (next.kind == TokKind::Other && &source[next.start..next.end] == "*");
+    ok.then_some(()).ok_or(FileSkipReason::ParseError)
+}
