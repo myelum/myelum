@@ -1276,6 +1276,8 @@ WHEN NOT MATCHED THEN
             "UPDATE t SET a = GROUP_CONCAT(name SEPARATOR);",
             "UPDATE t SET a = CAST(1 b = 2 AS INT);",
             "UPDATE t SET a = CAST(1 AS INT b = 2);",
+            "UPDATE t SET a = CAST(TABLE b = 2);",
+            "UPDATE t SET a = CAST(1 + AS INT);",
             "UPDATE t SET a = CAST();",
             "UPDATE t SET a = CONVERT(1 b = 2, INT);",
             "UPDATE t SET a = CONVERT(INT, 1 b = 2);",
@@ -1308,6 +1310,7 @@ WHEN NOT MATCHED THEN
 CREATE TABLE sp_tbl (id INT);
 UPDATE sp_tbl SET sep1 = coalesce(separator, char(121)), sep2 = GROUP_CONCAT(separator SEPARATOR ','), sep3 = GROUP_CONCAT(a, separator), c1 = CAST(x AS VARCHAR(20)), c2 = CAST(x AS TIMESTAMP(6) WITH TIME ZONE), c3 = CONVERT(VARCHAR(50), x, 120), c4 = CONVERT(x, CHAR(10) CHARACTER SET utf8mb4), c5 = CONVERT(x USING utf8mb4), ex = EXTRACT(YEAR FROM ts), sb = SUBSTRING(s FROM 1 FOR 3), tr = TRIM(BOTH ' ' FROM s), ov = OVERLAY(s PLACING 'y' FROM 1 FOR 2), ps = POSITION('a' IN s), jo = JSON_OBJECT(KEY 'a' VALUE 1, 'b' VALUE 2 NULL ON NULL RETURNING JSONB), ja = JSON_ARRAY(1, 2 ABSENT ON NULL), jv = JSON_VALUE(doc, '$.a' RETURNING INT DEFAULT 0 ON EMPTY NULL ON ERROR), xe = XMLELEMENT(NAME item, XMLATTRIBUTES(id AS attr), name), xf = XMLFOREST(a AS x, b AS y);
 UPDATE sp_tbl SET w1 = count(*) FILTER (WHERE x > 0) OVER (PARTITION BY y ORDER BY z DESC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), w2 = percentile_cont(0.5) WITHIN GROUP (ORDER BY x DESC NULLS LAST);
+UPDATE sp_tbl SET g1 = GROUP_CONCAT(x ORDER BY separator DESC), g2 = GROUP_CONCAT(key SEPARATOR ','), j1 = JSON_OBJECT('a', value), j2 = JSON_OBJECT(KEY value VALUE 1), j3 = JSON_ARRAY(doc FORMAT JSON, 1), w3 = SUM(x) OVER (ORDER BY rows), n1 = CAST(x AS NUMERIC(10, -2)), sl = arr[1:], sl2 = arr[:3], c_star = count(*);
 "#;
         let syms =
             extract_sql_symbols(valid, None).expect("valid separator ident and special forms");

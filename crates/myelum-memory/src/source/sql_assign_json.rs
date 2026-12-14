@@ -6,10 +6,10 @@ use std::time::Instant;
 use crate::source::paths::FileSkipReason;
 use crate::source::sql_assign::find_top_level_kw;
 use crate::source::sql_assign_kw::{
-    find_first_top_level_comma, find_top_level_any_kw, find_top_level_single_colon,
-    split_top_level_commas, validate_sql_type_spec,
+    can_precede_clause, find_first_top_level_comma, find_top_level_any_kw,
+    find_top_level_single_colon, is_subquery_head, split_top_level_commas, validate_sql_type_spec,
 };
-use crate::source::sql_assign_rhs::{validate_comma_scalar_items, validate_rhs_scalar_tokens};
+use crate::source::sql_assign_rhs::validate_rhs_scalar_tokens;
 use crate::source::sql_lexer::{DEADLINE_CHECK_STRIDE, Tok, TokKind, check_deadline, is_word_ci};
 
 pub(super) fn validate_xml_as_list(
@@ -93,26 +93,31 @@ pub(super) fn validate_json_object(
         if part.is_empty() {
             return Err(FileSkipReason::ParseError);
         }
-        if let Some(vi) = find_top_level_kw(source, part, "VALUE", None, deadline)? {
+        if let Some(vi) = find_value_delimiter(source, part, deadline)? {
             let mut key = &part[..vi];
             if key.first().is_some_and(|t| is_word_ci(source, *t, "KEY")) {
                 key = &key[1..];
             }
-            let val = &part[vi + 1..];
+            let val = strip_optional_format_json(source, &part[vi + 1..], deadline)?;
             if key.is_empty() || val.is_empty() {
                 return Err(FileSkipReason::ParseError);
             }
             validate_rhs_scalar_tokens(source, key, nested_depth, deadline)?;
             validate_rhs_scalar_tokens(source, val, nested_depth, deadline)?;
         } else if let Some(ci) = find_top_level_single_colon(source, part, deadline)? {
-            let (key, val) = (&part[..ci], &part[ci + 1..]);
+            let key = &part[..ci];
+            let val = strip_optional_format_json(source, &part[ci + 1..], deadline)?;
             if key.is_empty() || val.is_empty() {
                 return Err(FileSkipReason::ParseError);
             }
             validate_rhs_scalar_tokens(source, key, nested_depth, deadline)?;
             validate_rhs_scalar_tokens(source, val, nested_depth, deadline)?;
         } else {
-            validate_rhs_scalar_tokens(source, part, nested_depth, deadline)?;
+            let elem = strip_optional_format_json(source, part, deadline)?;
+            if elem.is_empty() {
+                return Err(FileSkipReason::ParseError);
+            }
+            validate_rhs_scalar_tokens(source, elem, nested_depth, deadline)?;
         }
     }
     Ok(())
@@ -124,14 +129,78 @@ pub(super) fn validate_json_array(
     nested_depth: usize,
     deadline: Option<Instant>,
 ) -> Result<(), FileSkipReason> {
-    if inner.is_empty() {
+    if inner.is_empty() || is_subquery_head(source, inner) {
         return Ok(());
     }
     let body = strip_and_validate_json_suffix(source, inner, deadline)?;
     if body.is_empty() {
         return Ok(());
     }
-    validate_comma_scalar_items(source, body, nested_depth, deadline)
+    let parts = split_top_level_commas(source, body, deadline)?;
+    for (idx, part) in parts.iter().enumerate() {
+        if idx > 0 && idx.is_multiple_of(DEADLINE_CHECK_STRIDE) {
+            check_deadline(deadline)?;
+        }
+        let elem = strip_optional_format_json(source, part, deadline)?;
+        if elem.is_empty() {
+            return Err(FileSkipReason::ParseError);
+        }
+        validate_rhs_scalar_tokens(source, elem, nested_depth, deadline)?;
+    }
+    Ok(())
+}
+
+fn find_value_delimiter(
+    source: &str,
+    part: &[Tok],
+    deadline: Option<Instant>,
+) -> Result<Option<usize>, FileSkipReason> {
+    let (mut depth, mut bdepth) = (0usize, 0usize);
+    for (idx, tok) in part.iter().enumerate() {
+        if idx > 0 && idx.is_multiple_of(DEADLINE_CHECK_STRIDE) {
+            check_deadline(deadline)?;
+        }
+        match tok.kind {
+            TokKind::LParen => depth += 1,
+            TokKind::RParen => depth = depth.saturating_sub(1),
+            TokKind::Other if crate::source::sql_assign::is_other(source, *tok, "[") => bdepth += 1,
+            TokKind::Other if crate::source::sql_assign::is_other(source, *tok, "]") => {
+                bdepth = bdepth.checked_sub(1).ok_or(FileSkipReason::ParseError)?;
+            }
+            TokKind::Word
+                if depth == 0
+                    && bdepth == 0
+                    && idx > 0
+                    && idx + 1 < part.len()
+                    && is_word_ci(source, *tok, "VALUE")
+                    && !(idx == 1 && is_word_ci(source, part[0], "KEY"))
+                    && can_precede_clause(source, part[idx - 1]) =>
+            {
+                return Ok(Some(idx));
+            }
+            _ => {}
+        }
+    }
+    Ok(None)
+}
+
+fn strip_optional_format_json<'a>(
+    source: &str,
+    item: &'a [Tok],
+    deadline: Option<Instant>,
+) -> Result<&'a [Tok], FileSkipReason> {
+    let Some(fi) = find_top_level_kw(source, item, "FORMAT", Some("JSON"), deadline)? else {
+        return Ok(item);
+    };
+    let tail = &item[fi + 2..];
+    if !(tail.is_empty()
+        || (tail.len() == 2
+            && is_word_ci(source, tail[0], "ENCODING")
+            && matches!(tail[1].kind, TokKind::Word | TokKind::QuotedIdent)))
+    {
+        return Err(FileSkipReason::ParseError);
+    }
+    Ok(&item[..fi])
 }
 
 pub(super) fn validate_json_value_or_query(
@@ -184,9 +253,10 @@ fn validate_json_path_clauses(
         "PASSING", "RETURNING", "WITH", "WITHOUT", "KEEP", "OMIT", "ERROR", "NULL", "EMPTY",
         "DEFAULT", "TRUE", "FALSE", "STRICT", "FORMAT",
     ];
-    let mut i = 0usize;
+    let (mut i, mut steps) = (0usize, 0usize);
     while i < clauses.len() {
-        if i > 0 && i.is_multiple_of(DEADLINE_CHECK_STRIDE) {
+        steps += 1;
+        if steps.is_multiple_of(DEADLINE_CHECK_STRIDE) {
             check_deadline(deadline)?;
         }
         let tok = clauses[i];
@@ -280,25 +350,28 @@ fn strip_and_validate_json_suffix<'a>(
     inner: &'a [Tok],
     deadline: Option<Instant>,
 ) -> Result<&'a [Tok], FileSkipReason> {
-    let mut split = inner.len();
+    let tail_start = find_last_top_level_comma(source, inner, deadline)?.map_or(0, |c| c + 1);
+    let tail = &inner[tail_start..];
+    let mut rel_split = tail.len();
     for (kw, second) in [
         ("NULL", Some("ON")),
         ("ABSENT", Some("ON")),
         ("WITH", Some("UNIQUE")),
         ("WITHOUT", Some("UNIQUE")),
         ("RETURNING", None),
-        ("FORMAT", Some("JSON")),
     ] {
-        if let Some(idx) = find_top_level_kw(source, inner, kw, second, deadline)? {
-            split = split.min(idx);
+        if let Some(idx) = find_top_level_kw(source, tail, kw, second, deadline)? {
+            rel_split = rel_split.min(idx);
         }
     }
+    let split = tail_start + rel_split;
     let suffix = &inner[split..];
     #[rustfmt::skip]
     const SUFFIX_HEADS: &[&str] = &["NULL", "ABSENT", "WITH", "WITHOUT", "STRICT", "FORMAT", "RETURNING"];
-    let mut i = 0usize;
+    let (mut i, mut steps) = (0usize, 0usize);
     while i < suffix.len() {
-        if i > 0 && i.is_multiple_of(DEADLINE_CHECK_STRIDE) {
+        steps += 1;
+        if steps.is_multiple_of(DEADLINE_CHECK_STRIDE) {
             check_deadline(deadline)?;
         }
         let s = &suffix[i..];
@@ -322,4 +395,28 @@ fn strip_and_validate_json_suffix<'a>(
         }
     }
     Ok(&inner[..split])
+}
+
+fn find_last_top_level_comma(
+    source: &str,
+    slice: &[Tok],
+    deadline: Option<Instant>,
+) -> Result<Option<usize>, FileSkipReason> {
+    let (mut depth, mut bdepth, mut last) = (0usize, 0usize, None);
+    for (idx, tok) in slice.iter().enumerate() {
+        if idx > 0 && idx.is_multiple_of(DEADLINE_CHECK_STRIDE) {
+            check_deadline(deadline)?;
+        }
+        match tok.kind {
+            TokKind::LParen => depth += 1,
+            TokKind::RParen => depth = depth.saturating_sub(1),
+            TokKind::Other if crate::source::sql_assign::is_other(source, *tok, "[") => bdepth += 1,
+            TokKind::Other if crate::source::sql_assign::is_other(source, *tok, "]") => {
+                bdepth = bdepth.checked_sub(1).ok_or(FileSkipReason::ParseError)?;
+            }
+            TokKind::Comma if depth == 0 && bdepth == 0 => last = Some(idx),
+            _ => {}
+        }
+    }
+    Ok(last)
 }

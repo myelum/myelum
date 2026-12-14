@@ -10,12 +10,12 @@ use crate::source::sql_assign_json::{
     validate_xmlelement,
 };
 use crate::source::sql_assign_kw::{
-    find_top_level_any_kw, split_top_level_commas, validate_sql_type_spec,
+    can_precede_clause, split_top_level_commas, validate_sql_type_spec,
 };
 use crate::source::sql_assign_rhs::{
     validate_comma_list, validate_comma_scalar_items, validate_rhs_scalar_tokens,
 };
-use crate::source::sql_lexer::{Tok, TokKind, is_word_ci};
+use crate::source::sql_lexer::{DEADLINE_CHECK_STRIDE, Tok, TokKind, check_deadline, is_word_ci};
 
 /// Validates special SQL parenthesized constructs when `name` matches one; returns `Ok(false)` for
 /// ordinary function calls.
@@ -267,7 +267,7 @@ fn validate_over(
     nested_depth: usize,
     deadline: Option<Instant>,
 ) -> Result<(), FileSkipReason> {
-    let frame_idx = find_top_level_any_kw(source, inner, &["ROWS", "RANGE", "GROUPS"], deadline)?;
+    let frame_idx = find_window_frame_head(source, inner, deadline)?;
     let (before_frame, frame) = match frame_idx {
         Some(idx) => (&inner[..idx], Some(&inner[idx + 1..])),
         None => (inner, None),
@@ -363,4 +363,38 @@ fn validate_frame_bound(
         return Ok(());
     }
     validate_rhs_scalar_tokens(source, expr, nested_depth, deadline)
+}
+
+fn find_window_frame_head(
+    source: &str,
+    slice: &[Tok],
+    deadline: Option<Instant>,
+) -> Result<Option<usize>, FileSkipReason> {
+    let (mut depth, mut bdepth, mut last) = (0usize, 0usize, None);
+    for (idx, tok) in slice.iter().enumerate() {
+        if idx > 0 && idx.is_multiple_of(DEADLINE_CHECK_STRIDE) {
+            check_deadline(deadline)?;
+        }
+        match tok.kind {
+            TokKind::LParen => depth += 1,
+            TokKind::RParen => depth = depth.saturating_sub(1),
+            TokKind::Other if crate::source::sql_assign::is_other(source, *tok, "[") => bdepth += 1,
+            TokKind::Other if crate::source::sql_assign::is_other(source, *tok, "]") => {
+                bdepth = bdepth.checked_sub(1).ok_or(FileSkipReason::ParseError)?;
+            }
+            TokKind::Word
+                if depth == 0
+                    && bdepth == 0
+                    && idx + 1 < slice.len()
+                    && (is_word_ci(source, *tok, "ROWS")
+                        || is_word_ci(source, *tok, "RANGE")
+                        || is_word_ci(source, *tok, "GROUPS"))
+                    && (idx == 0 || can_precede_clause(source, slice[idx - 1])) =>
+            {
+                last = Some(idx);
+            }
+            _ => {}
+        }
+    }
+    Ok(last)
 }

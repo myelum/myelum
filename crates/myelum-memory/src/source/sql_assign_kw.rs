@@ -21,12 +21,20 @@ pub(super) fn is_rhs_infix_kw(w: &str) -> bool {
 pub(super) fn is_rhs_prefix_kw(w: &str) -> bool {
     #[rustfmt::skip]
     const PREFIX: &[&str] = &[
-        "NOT", "EXISTS", "ANY", "ALL", "SOME", "UNIQUE", "DISTINCT", "FROM", "TO", "GROUP",
-        "SIMILAR", "LIKE", "ILIKE", "IN", "BETWEEN", "IS", "ESCAPE", "COLLATE", "AT", "SOUNDS",
-        "REGEXP", "RLIKE", "GLOB", "MATCH", "OPERATOR", "ONLY", "LATERAL", "ARRAY", "ROW",
-        "STRUCT", "MAP", "BINARY", "NATIONAL", "NCHAR",
+        "NOT", "EXISTS", "ANY", "ALL", "SOME", "UNIQUE", "DISTINCT", "SIMILAR", "LIKE", "ILIKE",
+        "IN", "BETWEEN", "IS", "ESCAPE", "COLLATE", "AT", "SOUNDS", "REGEXP", "RLIKE", "GLOB",
+        "MATCH", "OPERATOR", "LATERAL",
     ];
     PREFIX.iter().any(|kw| w.eq_ignore_ascii_case(kw))
+}
+
+pub(super) fn is_rhs_soft_prefix_kw(w: &str) -> bool {
+    #[rustfmt::skip]
+    const SOFT: &[&str] = &[
+        "FROM", "TO", "GROUP", "ONLY", "ARRAY", "ROW", "STRUCT", "MAP", "BINARY", "NATIONAL",
+        "NCHAR",
+    ];
+    SOFT.iter().any(|kw| w.eq_ignore_ascii_case(kw))
 }
 
 pub(super) fn is_type_lit_prefix(w: &str) -> bool {
@@ -78,16 +86,42 @@ pub(super) fn is_sql_type_mod_kw(w: &str) -> bool {
     MODS.iter().any(|kw| w.eq_ignore_ascii_case(kw))
 }
 
-pub(super) fn can_precede_separator_clause(source: &str, tok: Tok) -> bool {
+pub(super) fn can_precede_clause(source: &str, tok: Tok) -> bool {
+    #[rustfmt::skip]
+    const NON_ENDERS: &[&str] = &[
+        "BY", "ORDER", "PARTITION", "CASE", "WHEN", "THEN", "ELSE", "AS", "ON", "FROM", "TO",
+        "GROUP", "DISTINCT", "ALL", "PLACING", "USING", "OVER", "FILTER", "WITHIN",
+    ];
     match tok.kind {
         TokKind::Number | TokKind::StringLit | TokKind::QuotedIdent | TokKind::RParen => true,
         TokKind::Other => is_other(source, tok, "]"),
         TokKind::Word => {
             let w = &source[tok.start..tok.end];
-            !is_rhs_prefix_kw(w) && !is_rhs_infix_kw(w)
+            !is_rhs_prefix_kw(w)
+                && !is_rhs_infix_kw(w)
+                && !NON_ENDERS.iter().any(|kw| w.eq_ignore_ascii_case(kw))
         }
         _ => false,
     }
+}
+
+pub(super) fn is_subquery_head(source: &str, inner: &[Tok]) -> bool {
+    if inner.len() < 2 || inner[1].kind == TokKind::Comma {
+        return false;
+    }
+    if is_word_ci(source, inner[0], "TABLE") {
+        let simple =
+            inner.len() == 2 && matches!(inner[1].kind, TokKind::Word | TokKind::QuotedIdent);
+        let qualified = inner.len() == 4
+            && matches!(inner[1].kind, TokKind::Word | TokKind::QuotedIdent)
+            && inner[2].kind == TokKind::Dot
+            && matches!(inner[3].kind, TokKind::Word | TokKind::QuotedIdent);
+        return simple || qualified;
+    }
+    const SUBQUERY_HEADS: &[&str] = &["SELECT", "WITH", "VALUES"];
+    SUBQUERY_HEADS
+        .iter()
+        .any(|kw| is_word_ci(source, inner[0], kw))
 }
 
 pub(super) fn validate_sql_type_spec(
@@ -108,8 +142,10 @@ pub(super) fn validate_sql_type_spec(
         i += 1;
         dots += 1;
     }
+    let mut steps = 0usize;
     while i < slice.len() {
-        if i.is_multiple_of(DEADLINE_CHECK_STRIDE) {
+        steps += 1;
+        if steps.is_multiple_of(DEADLINE_CHECK_STRIDE) {
             check_deadline(deadline)?;
         }
         let tok = slice[i];
@@ -173,6 +209,12 @@ fn validate_type_params(
         }
         if part.is_empty() || part.len() > 2 {
             return Err(FileSkipReason::ParseError);
+        }
+        if part.len() == 2 && (is_other(source, part[0], "-") || is_other(source, part[0], "+")) {
+            if part[1].kind != TokKind::Number {
+                return Err(FileSkipReason::ParseError);
+            }
+            continue;
         }
         for tok in *part {
             let ok = matches!(
@@ -328,4 +370,51 @@ pub(super) fn find_top_level_single_colon(
         }
     }
     Ok(None)
+}
+
+pub(super) fn validate_bracket_items(
+    source: &str,
+    inner: &[Tok],
+    nested_depth: usize,
+    deadline: Option<Instant>,
+) -> Result<(), FileSkipReason> {
+    if inner.is_empty() {
+        return Ok(());
+    }
+    let parts = split_top_level_commas(source, inner, deadline)?;
+    for (idx, part) in parts.iter().enumerate() {
+        if idx > 0 && idx.is_multiple_of(DEADLINE_CHECK_STRIDE) {
+            check_deadline(deadline)?;
+        }
+        if let Some(ci) = find_top_level_single_colon(source, part, deadline)? {
+            let (lo, hi) = (&part[..ci], &part[ci + 1..]);
+            if !lo.is_empty() {
+                crate::source::sql_assign_rhs::validate_rhs_scalar_tokens(
+                    source,
+                    lo,
+                    nested_depth,
+                    deadline,
+                )?;
+            }
+            if !hi.is_empty() {
+                crate::source::sql_assign_rhs::validate_rhs_scalar_tokens(
+                    source,
+                    hi,
+                    nested_depth,
+                    deadline,
+                )?;
+            }
+        } else {
+            if part.is_empty() {
+                return Err(FileSkipReason::ParseError);
+            }
+            crate::source::sql_assign_rhs::validate_rhs_scalar_tokens(
+                source,
+                part,
+                nested_depth,
+                deadline,
+            )?;
+        }
+    }
+    Ok(())
 }

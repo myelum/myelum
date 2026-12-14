@@ -30,10 +30,11 @@ pub(super) fn parse_and_validate_create(
     stmt: &[Tok],
     deadline: Option<Instant>,
 ) -> Result<CreateParseOutcome, FileSkipReason> {
-    let (mut i, mut is_virtual) = (1usize, false);
+    let (mut i, mut steps, mut is_virtual) = (1usize, 0usize, false);
     let (mut kind_label, mut other_kind) = (None, None);
     while i < stmt.len() {
-        if i.is_multiple_of(DEADLINE_CHECK_STRIDE) {
+        steps += 1;
+        if steps.is_multiple_of(DEADLINE_CHECK_STRIDE) {
             check_deadline(deadline)?;
         }
         if stmt[i].kind != TokKind::Word {

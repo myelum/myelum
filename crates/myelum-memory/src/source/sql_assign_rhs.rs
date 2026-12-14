@@ -6,9 +6,9 @@ use std::time::Instant;
 use crate::source::paths::FileSkipReason;
 use crate::source::sql_assign::{find_matching_rbracket, find_top_level_kw, is_other};
 use crate::source::sql_assign_kw::{
-    can_precede_separator_clause, find_last_top_level_kw, is_cast_type_continuation,
-    is_interval_unit_kw, is_rhs_infix_kw, is_rhs_prefix_kw, is_type_lit_continuation,
-    is_type_lit_prefix,
+    can_precede_clause, find_last_top_level_kw, is_cast_type_continuation, is_interval_unit_kw,
+    is_rhs_infix_kw, is_rhs_prefix_kw, is_rhs_soft_prefix_kw, is_subquery_head,
+    is_type_lit_continuation, is_type_lit_prefix, validate_bracket_items,
 };
 use crate::source::sql_assign_special::validate_special_paren;
 use crate::source::sql_lexer::{DEADLINE_CHECK_STRIDE, Tok, TokKind, check_deadline, is_word_ci};
@@ -77,12 +77,7 @@ pub(super) fn validate_rhs_scalar_tokens(
             TokKind::Other if is_other(source, tok, "[") => {
                 let was_interval = st.prev_interval;
                 let close = find_matching_rbracket(source, slice, i, deadline)?;
-                validate_comma_scalar_items(
-                    source,
-                    &slice[i + 1..close],
-                    nested_depth + 1,
-                    deadline,
-                )?;
+                validate_bracket_items(source, &slice[i + 1..close], nested_depth + 1, deadline)?;
                 i = close + 1;
                 st.reset_value(false);
                 st.interval_unit = was_interval;
@@ -113,11 +108,17 @@ pub(super) fn validate_rhs_scalar_tokens(
                 st.interval_unit = true;
                 st.need_interval_unit = true;
             }
-            TokKind::Word => step_rhs_word(&source[tok.start..tok.end], &mut st)?,
+            TokKind::Word => {
+                step_rhs_word(&source[tok.start..tok.end], i + 1 < slice.len(), &mut st)?
+            }
         }
         i += 1;
     }
-    (st.case_depth == 0 && !st.need_interval_unit)
+    let ends_with_star = slice.last().is_some_and(|t| is_other(source, *t, "*"))
+        && (slice.len() == 1 || slice[slice.len() - 2].kind == TokKind::Dot);
+    (st.case_depth == 0
+        && !st.need_interval_unit
+        && (slice.is_empty() || st.after_value || ends_with_star))
         .then_some(())
         .ok_or(FileSkipReason::ParseError)
 }
@@ -136,23 +137,21 @@ fn step_rhs_lparen(
     let was_interval = st.prev_interval;
     let close = find_matching_rparen(slice, i, deadline)?;
     let inner = &slice[i + 1..close];
-    if !is_subquery_head(source, inner) {
-        let prev = i.checked_sub(1).map(|p| slice[p]);
-        let handled = match prev {
-            Some(p) if p.kind == TokKind::Word => validate_special_paren(
-                source,
-                &source[p.start..p.end],
-                inner,
-                nested_depth + 1,
-                deadline,
-            )?,
-            _ => false,
-        };
-        if !handled && !inner.is_empty() {
-            let allow_sep = prev
-                .is_some_and(|p| p.kind == TokKind::Word && is_word_ci(source, p, "GROUP_CONCAT"));
-            validate_call_arg_list(source, inner, nested_depth + 1, allow_sep, deadline)?;
-        }
+    let prev = i.checked_sub(1).map(|p| slice[p]);
+    let handled = match prev {
+        Some(p) if p.kind == TokKind::Word => validate_special_paren(
+            source,
+            &source[p.start..p.end],
+            inner,
+            nested_depth + 1,
+            deadline,
+        )?,
+        _ => false,
+    };
+    if !handled && !inner.is_empty() && !is_subquery_head(source, inner) {
+        let allow_sep =
+            prev.is_some_and(|p| p.kind == TokKind::Word && is_word_ci(source, p, "GROUP_CONCAT"));
+        validate_call_arg_list(source, inner, nested_depth + 1, allow_sep, deadline)?;
     }
     st.reset_value(false);
     st.interval_unit = was_interval;
@@ -232,16 +231,6 @@ fn next_is_interval_unit(source: &str, slice: &[Tok], i: usize, prev_interval: b
         })
 }
 
-fn is_subquery_head(source: &str, inner: &[Tok]) -> bool {
-    if inner.len() < 2 || inner[1].kind == TokKind::Comma {
-        return false;
-    }
-    const SUBQUERY_HEADS: &[&str] = &["SELECT", "WITH", "VALUES", "TABLE"];
-    SUBQUERY_HEADS
-        .iter()
-        .any(|kw| is_word_ci(source, inner[0], kw))
-}
-
 fn validate_call_arg_list(
     source: &str,
     mut inner: &[Tok],
@@ -260,7 +249,7 @@ fn validate_call_arg_list(
         && let Some(sep_idx) = find_last_top_level_kw(source, inner, "SEPARATOR", deadline)?
         && sep_idx > 0
         && sep_idx + 1 < inner.len()
-        && can_precede_separator_clause(source, inner[sep_idx - 1])
+        && can_precede_clause(source, inner[sep_idx - 1])
     {
         before_sep = &inner[..sep_idx];
         sep_expr = Some(&inner[sep_idx + 1..]);
@@ -307,7 +296,7 @@ fn validate_item(
     validate_rhs_scalar_tokens(source, item, nested_depth, deadline)
 }
 
-fn step_rhs_word(w: &str, st: &mut RhsState) -> Result<(), FileSkipReason> {
+fn step_rhs_word(w: &str, has_next: bool, st: &mut RhsState) -> Result<(), FileSkipReason> {
     if w.eq_ignore_ascii_case("CASE") {
         if st.after_value {
             return Err(FileSkipReason::ParseError);
@@ -343,7 +332,7 @@ fn step_rhs_word(w: &str, st: &mut RhsState) -> Result<(), FileSkipReason> {
         st.after_value = true;
         return Ok(());
     }
-    if is_rhs_prefix_kw(w) {
+    if is_rhs_prefix_kw(w) || (has_next && is_rhs_soft_prefix_kw(w)) {
         return Ok(());
     }
     st.after_value = true;
