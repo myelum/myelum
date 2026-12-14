@@ -1607,7 +1607,7 @@ dependencies = [
 
 [[package]]
 name = "myelum-cli"
-version = "2.0.0"
+version = "2.2.0"
 dependencies = [
  "clap",
  "myelum-core",
@@ -1623,7 +1623,7 @@ dependencies = [
 
 [[package]]
 name = "myelum-core"
-version = "2.0.0"
+version = "2.2.0"
 dependencies = [
  "proptest",
  "serde",
@@ -1684,7 +1684,7 @@ dependencies = [
 
 [[package]]
 name = "myelum-noci"
-version = "2.0.0"
+version = "2.2.0"
 
 [[package]]
 name = "myelum-reflex"

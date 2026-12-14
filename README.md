@@ -29,7 +29,7 @@ Prebuilt binaries for Linux x86_64, Linux ARM64, and Windows x86_64 ship on [Git
 **Linux:**
 
 ```sh
-VER=2.0.0
+VER=2.2.0
 TARGET=x86_64-unknown-linux-gnu   # ARM64: aarch64-unknown-linux-gnu
 BASE=https://github.com/myelum/myelum/releases/download/v$VER
 curl -fsSLO "$BASE/myelum-$VER-$TARGET.tar.gz" &&
@@ -42,7 +42,7 @@ install -Dm755 myelum ~/.local/bin/myelum
 **Windows (PowerShell):**
 
 ```powershell
-$ver = "2.0.0"
+$ver = "2.2.0"
 $asset = "myelum-$ver-x86_64-pc-windows-msvc.zip"
 $base = "https://github.com/myelum/myelum/releases/download/v$ver"
 Invoke-WebRequest "$base/$asset" -OutFile $asset
@@ -74,8 +74,8 @@ for name in engram engram-lens decide; do ln -sf ~/.local/bin/myelum ~/.local/bi
 <summary>Or let your coding agent install and verify it (copy this prompt)</summary>
 
 ```text
-Install and verify myelum v2.0.0 on this machine and set it up for the current repository:
-1. Detect OS and CPU architecture. Download the matching v2.0.0 archive and SHA256SUMS.txt from https://github.com/myelum/myelum/releases/tag/v2.0.0, or build with `cargo install --path crates/myelum-cli --locked` if none matches. Verify the SHA-256 checksum before extracting.
+Install and verify myelum v2.2.0 on this machine and set it up for the current repository:
+1. Detect OS and CPU architecture. Download the matching v2.2.0 archive and SHA256SUMS.txt from https://github.com/myelum/myelum/releases/tag/v2.2.0, or build with `cargo install --path crates/myelum-cli --locked` if none matches. Verify the SHA-256 checksum before extracting.
 2. Install `myelum` into `~/.local/bin` and ensure it is on PATH. Create symlinks `engram`, `engram-lens`, and `decide` pointing to `myelum`.
 3. Run `myelum --version` and `myelum doctor --explain-egress`, and report what can leave this machine.
 4. Only if no user config exists, run `myelum config init --path ~/.config/myelum/config.toml`. Never overwrite an existing config, and never trust a project-local `./myelum.toml` without showing its sensitive keys first.
@@ -305,9 +305,9 @@ Full methodology, all 8 models, and reproducible micro-benchmark scripts: [docs/
 
 `myelum` is predominantly AI-built. `trykA123` directed architecture, invariants, constraints, and reviews using **Antigravity**, alongside **Claude**, **Codex**, and **Gemini** for implementation and independent read-only adversarial audits:
 
-- **5 Rust crates** (`myelum-core`, `myelum-memory`, `myelum-lens`, `myelum-reflex`, `myelum-cli`).
-- **`#![forbid(unsafe_code)]`** in `core`, `lens`, `reflex`, and `cli`. `myelum-memory` restricts `unsafe` to SQLite C-API deadline and WAL durability hooks in `sqlite_deadline.rs` and `sidecar_restore.rs`.
-- **Verified test coverage:** `901` workspace Rust tests (`+ 2` ignored), `98` air-gapped `--no-default-features` tests, `36` Python adapter tests (`23` Claude Code + `13` Antigravity), `10` bash adapter test scripts, and `20` Pi TypeScript tests.
+- **6 Rust crates** (`myelum-core`, `myelum-memory`, `myelum-lens`, `myelum-reflex`, `myelum-noci`, `myelum-cli`).
+- **`#![forbid(unsafe_code)]`** in `core`, `lens`, `reflex`, `noci`, and `cli`. `myelum-memory` restricts `unsafe` to SQLite C-API deadline and WAL durability hooks in `sqlite_deadline.rs` and `sidecar_restore.rs`.
+- **Verified test coverage:** `1089` workspace Rust tests (`+ 2` skipped), `139` air-gapped `--no-default-features` tests, `66` Python tests (`26` Claude Code + `18` Antigravity + `13` CI scripts + `9` external replay harness), `10` bash adapter test scripts, and `20` Pi TypeScript tests.
 - **CI quality gate:** `rustfmt`, `clippy -D warnings` (workspace and air-gapped), `cargo nextest`, air-gapped `cargo tree` zero-HTTP/TLS verification, `cargo deny`, Claude Code Python hook tests, and repository hygiene checks.
 
 The name comes from the myelin sheath, which insulates axons so nerve signals jump across nodes of Ranvier instead of leaking along the way.
@@ -317,6 +317,7 @@ The name comes from the myelin sheath, which insulates axons so nerve signals ju
 - [User guide](docs/USER-GUIDE.md): installation, configuration, workflows, harness integration, troubleshooting.
 - [Architecture](docs/ARCHITECTURE.md): crate firewall, storage invariants, packing, egress boundary.
 - [Benchmarks](docs/BENCHMARKS.md): latency baselines, 8-model A/B results, caveats, reproduction steps.
+- [Release notes (v2.2.0)](release-notes/2.2.0.md): v2.2.0 changelog (`myelum-noci`, pure-Rust SQL parser v7, Core v2 speedups, reflex failover hardening).
 - [Release notes (v2.0.0)](release-notes/2.0.0.md): v2.0.0 changelog, replay oracle summary, breaking changes.
 - [Harness adapters](adapters/README.md): Claude Code, Antigravity, Pi, Grok Build, and MCP setup.
 - [3D repository map](docs/myelum-3d-map.html): self-contained offline WebGL2 architecture map of `myelum`.
