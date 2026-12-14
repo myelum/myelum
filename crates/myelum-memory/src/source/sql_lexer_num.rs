@@ -3,7 +3,7 @@
 use std::time::Instant;
 
 use crate::source::paths::FileSkipReason;
-use crate::source::sql_lexer::{DEADLINE_CHECK_STRIDE, Tok, TokKind, check_deadline};
+use crate::source::sql_lexer::{DEADLINE_CHECK_STRIDE, Tok, TokKind, check_deadline, is_word_ci};
 
 /// Returns `true` for a valid SQL unquoted identifier start character (ASCII letter/`_`, Unicode
 /// `XID_Start`, or SQLite/PostgreSQL non-ASCII symbol/emoji characters excluding whitespace,
@@ -219,4 +219,80 @@ fn scan_digits(
         }
     }
     Ok((p, saw_digit))
+}
+
+/// Returns `true` when `BEGIN` at `tokens[i]` occupies an identifier position
+/// (e.g. `CREATE VIRTUAL TABLE begin USING fts5(...)`, `CREATE TRIGGER tr ON begin BEGIN ...`)
+/// rather than opening a procedural `BEGIN ... END` block.
+pub(super) fn is_ident_begin(
+    source: &str,
+    tokens: &[Tok],
+    i: usize,
+    start: usize,
+    begin_depth: usize,
+) -> bool {
+    if i <= start {
+        return false;
+    }
+    let prev = tokens[i - 1];
+    let is_dml_ident_prev = || {
+        #[rustfmt::skip]
+        const PREV_KWS: &[&str] = &["TABLE", "INDEX", "VIEW", "FROM", "INTO", "JOIN", "UPDATE", "ON"];
+        prev.kind == TokKind::Dot
+            || (prev.kind == TokKind::Word
+                && PREV_KWS.iter().any(|kw| is_word_ci(source, prev, kw)))
+    };
+    if begin_depth > 0 {
+        return is_dml_ident_prev();
+    }
+    if is_word_ci(source, tokens[start], "CREATE") {
+        if !is_procedural_create_stmt(source, tokens, start, i) {
+            return true;
+        }
+        let is_header_kind = prev.kind == TokKind::Word
+            && ["TRIGGER", "FUNCTION", "PROCEDURE", "EVENT"]
+                .iter()
+                .any(|kw| is_word_ci(source, prev, kw))
+            && i >= start + 2
+            && tokens[i - 2].kind != TokKind::Dot
+            && !is_word_ci(source, tokens[i - 2], "ON");
+        let is_if_not_exists = is_word_ci(source, prev, "EXISTS")
+            && i >= start + 3
+            && is_word_ci(source, tokens[i - 2], "NOT")
+            && is_word_ci(source, tokens[i - 3], "IF");
+        return prev.kind == TokKind::Dot
+            || is_word_ci(source, prev, "ON")
+            || is_header_kind
+            || is_if_not_exists;
+    }
+    #[rustfmt::skip]
+    const PROC_STARTS: &[&str] = &["BEGIN", "DECLARE", "IF", "WHILE", "FOR", "REPEAT", "LOOP"];
+    if tokens[start].kind == TokKind::Word
+        && PROC_STARTS
+            .iter()
+            .any(|kw| is_word_ci(source, tokens[start], kw))
+    {
+        return is_dml_ident_prev();
+    }
+    true
+}
+
+fn is_procedural_create_stmt(source: &str, tokens: &[Tok], start: usize, limit: usize) -> bool {
+    #[rustfmt::skip]
+    const MODS: &[&str] = &[
+        "OR", "REPLACE", "TEMP", "TEMPORARY", "UNLOGGED", "UNIQUE", "VIRTUAL", "MATERIALIZED",
+        "CONSTRAINT", "GLOBAL", "LOCAL",
+    ];
+    let mut k = start + 1;
+    while k < limit
+        && tokens[k].kind == TokKind::Word
+        && MODS.iter().any(|kw| is_word_ci(source, tokens[k], kw))
+    {
+        k += 1;
+    }
+    k < limit
+        && tokens[k].kind == TokKind::Word
+        && ["TRIGGER", "FUNCTION", "PROCEDURE", "EVENT"]
+            .iter()
+            .any(|kw| is_word_ci(source, tokens[k], kw))
 }

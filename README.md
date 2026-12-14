@@ -317,7 +317,7 @@ The name comes from the myelin sheath, which insulates axons so nerve signals ju
 - [User guide](docs/USER-GUIDE.md): installation, configuration, workflows, harness integration, troubleshooting.
 - [Architecture](docs/ARCHITECTURE.md): crate firewall, storage invariants, packing, egress boundary.
 - [Benchmarks](docs/BENCHMARKS.md): latency baselines, 8-model A/B results, caveats, reproduction steps.
-- [Release notes (v2.2.0)](release-notes/2.2.0.md): v2.2.0 changelog (`myelum-noci`, pure-Rust SQL parser v8, Core v2 speedups, reflex failover hardening).
+- [Release notes (v2.2.0)](release-notes/2.2.0.md): v2.2.0 changelog (`myelum-noci`, pure-Rust SQL parser v9, Core v2 speedups, reflex failover hardening).
 - [Release notes (v2.0.0)](release-notes/2.0.0.md): v2.0.0 changelog, replay oracle summary, breaking changes.
 - [Harness adapters](adapters/README.md): Claude Code, Antigravity, Pi, Grok Build, and MCP setup.
 - [3D repository map](docs/myelum-3d-map.html): self-contained offline WebGL2 architecture map of `myelum`.

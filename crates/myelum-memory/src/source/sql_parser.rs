@@ -1923,5 +1923,21 @@ CREATE TABLE t_idx (id INT, PRIMARY KEY USING btree (id), INDEX ix USING hash (i
             .map(|s| s.name.as_str())
             .collect();
         assert_eq!(ddl_calls, vec!["lower", "upper"]);
+
+        // Pass 21: triggers whose target table is named `only`, `begin`, `schema`, or `database`.
+        let trig_sql = r#"
+CREATE TRIGGER tr_only AFTER INSERT ON only BEGIN SELECT abs(1); END;
+CREATE TRIGGER tr_begin AFTER INSERT ON begin BEGIN SELECT abs(2); END;
+CREATE TRIGGER tr_schema AFTER INSERT ON schema BEGIN SELECT abs(3); END;
+CREATE TRIGGER begin AFTER INSERT ON only BEGIN SELECT abs(4); END;
+CREATE TABLE t_as_begin AS SELECT begin FROM only;
+"#;
+        let trig_syms = extract_sql_symbols(trig_sql, None).expect("valid keyword-named triggers");
+        let trig_calls: Vec<&str> = trig_syms
+            .iter()
+            .filter(|s| s.is_call)
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(trig_calls, vec!["abs", "abs", "abs", "abs"]);
     }
 }

@@ -5,7 +5,6 @@ use std::time::Instant;
 use crate::source::paths::FileSkipReason;
 use crate::source::sql_assign::validate_set_stmt;
 use crate::source::sql_assign_special::validate_special_paren;
-use crate::source::sql_calls::is_ident_begin;
 use crate::source::sql_clauses::{validate_query_body, validate_values_tuples, validate_with_stmt};
 use crate::source::sql_dml::validate_dml_stmt;
 use crate::source::sql_expr_kw::{PendingKw, is_prefix_non_clause_call};
@@ -16,6 +15,7 @@ use crate::source::sql_expr_state::{
     ExprState, step_state_atom, step_state_other, step_state_word,
 };
 use crate::source::sql_lexer::{DEADLINE_CHECK_STRIDE, Tok, TokKind, check_deadline, is_word_ci};
+use crate::source::sql_lexer_num::is_ident_begin;
 use crate::source::sql_proc::{
     find_matching_block_end, validate_ddl_admin_stmt, validate_procedural_block,
 };
@@ -42,7 +42,7 @@ pub(super) fn find_statement_end(
                 let w = &source[tokens[i].start..tokens[i].end];
                 let opens_block = (w.eq_ignore_ascii_case("BEGIN")
                     && !is_transaction_begin(source, tokens, i, start)
-                    && !is_ident_begin(source, tokens, i, start))
+                    && !is_ident_begin(source, tokens, i, start, begin_depth))
                     || (begin_depth > 0
                         && w.eq_ignore_ascii_case("CASE")
                         && !(i > 0 && is_word_ci(source, tokens[i - 1], "END")));

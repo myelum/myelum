@@ -378,19 +378,3 @@ const SQL_NON_CALLS: &[&str] = &[
 fn is_sql_non_call_keyword(word: &str) -> bool {
     SQL_NON_CALLS.iter().any(|k| word.eq_ignore_ascii_case(k))
 }
-
-/// Returns `true` when `BEGIN` at `tokens[i]` occupies an object/table identifier position
-/// (e.g. `CREATE VIRTUAL TABLE begin USING fts5(...)`) rather than opening a procedural block.
-pub(super) fn is_ident_begin(source: &str, tokens: &[Tok], i: usize, start: usize) -> bool {
-    if i <= start {
-        return false;
-    }
-    let prev = tokens[i - 1];
-    #[rustfmt::skip]
-    const PREFIXES: &[&str] = &[
-        "TABLE", "INDEX", "VIEW", "SCHEMA", "DATABASE", "INTO", "FROM", "JOIN", "UPDATE", "ON",
-        "EXISTS", "CONCURRENTLY", "ONLY", "TRIGGER", "FUNCTION", "PROCEDURE", "TYPE",
-    ];
-    prev.kind == TokKind::Dot
-        || (prev.kind == TokKind::Word && PREFIXES.iter().any(|kw| is_word_ci(source, prev, kw)))
-}
