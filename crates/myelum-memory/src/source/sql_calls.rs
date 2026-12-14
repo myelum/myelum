@@ -198,18 +198,102 @@ pub(super) fn is_non_call_prefix(
             .is_some_and(|p2| is_word_ci(source, stmt[p2], "EXECUTE"));
         return Ok(!is_exec_call);
     }
-    const PREFIXES: &[&str] = &[
-        "INTO",
-        "TABLE",
-        "VIEW",
-        "REFERENCES",
-        "USING",
-        "WITH",
-        "RECURSIVE",
-    ];
+    if is_word_ci(source, stmt[prev_idx], "USING") {
+        return is_using_access_method(source, stmt, prev_idx, deadline);
+    }
+    const PREFIXES: &[&str] = &["INTO", "TABLE", "VIEW", "REFERENCES", "WITH", "RECURSIVE"];
     Ok(PREFIXES
         .iter()
         .any(|kw| is_word_ci(source, stmt[prev_idx], kw)))
+}
+
+/// Returns `true` when `USING` at `using_idx` introduces an index/exclusion access method
+/// (`CREATE INDEX ... USING btree (...)`, `EXCLUDE USING gist (...)`, `KEY/INDEX ... USING hash (...)`)
+/// rather than a procedural `EXECUTE ... USING expr`, `ALTER COLUMN ... TYPE ... USING expr`,
+/// or `DELETE`/`MERGE ... USING tvf(...)` call expression.
+fn is_using_access_method(
+    source: &str,
+    stmt: &[Tok],
+    using_idx: usize,
+    deadline: Option<Instant>,
+) -> Result<bool, FileSkipReason> {
+    if using_idx >= 1 && is_word_ci(source, stmt[using_idx - 1], "EXCLUDE") {
+        return Ok(true);
+    }
+    let (mut seg_start, mut steps) = (using_idx, 0usize);
+    while seg_start > 0 {
+        steps += 1;
+        if steps.is_multiple_of(DEADLINE_CHECK_STRIDE) {
+            check_deadline(deadline)?;
+        }
+        let t = stmt[seg_start - 1];
+        if t.kind == TokKind::Semi
+            || (t.kind == TokKind::Word
+                && ["BEGIN", "THEN", "ELSE", "LOOP", "DO"]
+                    .iter()
+                    .any(|kw| is_word_ci(source, t, kw)))
+        {
+            break;
+        }
+        seg_start -= 1;
+    }
+    if is_word_ci(source, stmt[seg_start], "CREATE")
+        && is_create_header_using(source, &stmt[seg_start + 1..using_idx], deadline)?
+    {
+        return Ok(true);
+    }
+    if !(is_word_ci(source, stmt[seg_start], "CREATE")
+        || is_word_ci(source, stmt[seg_start], "ALTER"))
+    {
+        return Ok(false);
+    }
+    let is_idx_kw = |idx: usize| {
+        stmt[idx].kind == TokKind::Word
+            && ["INDEX", "KEY", "UNIQUE"]
+                .iter()
+                .any(|kw| is_word_ci(source, stmt[idx], kw))
+            && (idx == seg_start
+                || (stmt[idx - 1].kind != TokKind::Dot
+                    && !is_word_ci(source, stmt[idx - 1], "TYPE")))
+    };
+    let Some(p1) = using_idx.checked_sub(1).filter(|&p| p >= seg_start) else {
+        return Ok(false);
+    };
+    if is_idx_kw(p1) {
+        return Ok(true);
+    }
+    Ok(
+        matches!(stmt[p1].kind, TokKind::Word | TokKind::QuotedIdent)
+            && p1 > seg_start
+            && is_idx_kw(p1 - 1),
+    )
+}
+
+fn is_create_header_using(
+    source: &str,
+    prefix: &[Tok],
+    deadline: Option<Instant>,
+) -> Result<bool, FileSkipReason> {
+    let (mut depth, mut seen_header_using_kind, mut seen_where) = (0usize, false, false);
+    for (idx, tok) in prefix.iter().enumerate() {
+        if idx > 0 && idx.is_multiple_of(DEADLINE_CHECK_STRIDE) {
+            check_deadline(deadline)?;
+        }
+        match tok.kind {
+            TokKind::LParen => depth += 1,
+            TokKind::RParen => depth = depth.saturating_sub(1),
+            TokKind::Word
+                if depth == 0
+                    && (is_word_ci(source, *tok, "INDEX")
+                        || is_word_ci(source, *tok, "VIRTUAL")) =>
+            {
+                seen_header_using_kind = true;
+            }
+            TokKind::Word if depth == 0 && is_word_ci(source, *tok, "WHERE") => seen_where = true,
+            _ => {}
+        }
+    }
+    Ok(seen_header_using_kind && !seen_where && depth == 0)
 }
 
 /// Returns `true` when `stmt[i]` is a postfix `FILTER (WHERE ...)` or `OVER (...)` clause rather

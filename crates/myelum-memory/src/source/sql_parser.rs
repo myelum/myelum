@@ -1878,4 +1878,42 @@ END;
             );
         }
     }
+
+    #[test]
+    fn emits_calls_after_expr_using_and_skips_index_access_methods() {
+        let expr_using = r#"
+BEGIN
+    RETURN QUERY EXECUTE 'SELECT $1' USING over();
+    RETURN QUERY EXECUTE 'SELECT $1, $2' USING s.over(1), helper(2);
+END;
+DELETE FROM t USING tvf(1);
+MERGE INTO dst USING tvf2(1) AS src ON dst.id = src.id WHEN MATCHED THEN DELETE;
+ALTER TABLE t ALTER COLUMN c TYPE int USING cast_fn(c);
+"#;
+        let syms = extract_sql_symbols(expr_using, None).expect("valid expression USING calls");
+        let calls: Vec<(&str, &str)> = syms
+            .iter()
+            .filter(|s| s.is_call)
+            .map(|s| (s.name.as_str(), s.signature.as_str()))
+            .collect();
+        assert!(calls.contains(&("over", "over")));
+        assert!(calls.contains(&("over", "s.over")));
+        assert!(calls.contains(&("helper", "helper")));
+        assert!(calls.contains(&("tvf", "tvf")));
+        assert!(calls.contains(&("tvf2", "tvf2")));
+        assert!(calls.contains(&("cast_fn", "cast_fn")));
+
+        let ddl_using = r#"
+CREATE INDEX idx_t ON t USING btree (lower(name));
+CREATE VIRTUAL TABLE vt USING fts5(title, body);
+CREATE TABLE t_idx (id INT, PRIMARY KEY USING btree (id), INDEX ix USING hash (id));
+"#;
+        let ddl_syms = extract_sql_symbols(ddl_using, None).expect("valid DDL USING methods");
+        let ddl_calls: Vec<&str> = ddl_syms
+            .iter()
+            .filter(|s| s.is_call)
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(ddl_calls, vec!["lower"]);
+    }
 }
