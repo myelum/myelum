@@ -1381,4 +1381,71 @@ BEGIN IF 1 = 1 THEN UPDATE cf_tbl SET id = 1; ELSIF 2 = 2 THEN UPDATE cf_tbl SET
             extract_sql_symbols(valid, None).expect("valid CASE, wildcard, and control flow");
         assert!(syms.iter().any(|s| !s.is_call && s.name == "cf_tbl"));
     }
+
+    #[test]
+    fn supports_unicode_idents_and_rejects_bad_ops_for_headers_and_unterminated_repeat() {
+        for bad in [
+            "SELECT 1 + / 2;",
+            "SELECT / 1;",
+            "SELECT 1 = = 2;",
+            "SELECT 1 / / 2;",
+            "SELECT CASE WHEN / 1 THEN 2 END;",
+            "SELECT CASE WHEN 1 + THEN 2 END;",
+            "SELECT 1 AND OR 2;",
+            "UPDATE t SET a = 1 + / 2;",
+            "UPDATE t SET a = / 1;",
+            "BEGIN IF / 1 THEN UPDATE t SET a = 1; END IF; END;",
+            "BEGIN FOR / LOOP UPDATE t SET a = 1; END LOOP; END;",
+            "BEGIN FOR i IN LOOP UPDATE t SET a = 1; END LOOP; END;",
+            "BEGIN FOR i IN 1 .. / LOOP UPDATE t SET a = 1; END LOOP; END;",
+            "BEGIN FOR i IN 1 .. 10 BY / LOOP UPDATE t SET a = 1; END LOOP; END;",
+            "BEGIN FOR i IN REVERSE cur_items LOOP UPDATE t SET a = 1; END LOOP; END;",
+            "BEGIN FOR rec IN SELECT * + 1 FROM t LOOP UPDATE t SET a = 1; END LOOP; END;",
+            "BEGIN FOR i = 1 LOOP UPDATE t SET a = 1; END LOOP; END;",
+            "BEGIN REPEAT UPDATE t SET a = 1; END REPEAT; END;",
+            "BEGIN REPEAT UPDATE t SET a = 1; UNTIL x > 0; UPDATE t SET a = 2; END REPEAT; END;",
+            "BEGIN REPEAT UPDATE t SET a = 1; UNTIL / END REPEAT; END;",
+            "BEGIN REPEAT UPDATE t SET a = 1; UNTIL x > 0; UNTIL y > 0 END REPEAT; END;",
+        ] {
+            assert_eq!(
+                extract_sql_symbols(bad, None).expect_err(bad),
+                FileSkipReason::ParseError,
+                "malformed operator, FOR header, or REPEAT must fail closed: {bad}"
+            );
+        }
+
+        let valid = r#"
+CREATE TABLE café (id INT, имя TEXT);
+CREATE VIEW 日本語_v AS SELECT id, имя FROM café WHERE id != 0 AND id == 1;
+BEGIN
+    FOR i IN 1..10 LOOP
+        UPDATE café SET id = i + -1;
+    END LOOP;
+    FOR i IN REVERSE 10 .. 1 BY 2 LOOP
+        UPDATE café SET id = i;
+    END LOOP;
+    FOR rec IN SELECT id FROM café LOOP
+        UPDATE café SET id = rec.id;
+    END LOOP;
+    FOR r AS c CURSOR FOR SELECT id FROM café DO
+        UPDATE café SET id = r.id;
+    END FOR;
+    REPEAT
+        UPDATE café SET id = id + 1;
+    UNTIL id > 5 END REPEAT;
+    REPEAT
+        UPDATE café SET id = id + 1;
+    UNTIL id > 10;
+    END REPEAT;
+END;
+"#;
+        let syms = extract_sql_symbols(valid, None)
+            .expect("valid Unicode identifiers, FOR headers, and REPEAT..UNTIL");
+        let decls: Vec<&str> = syms
+            .iter()
+            .filter(|s| !s.is_call)
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(decls, vec!["café", "日本語_v"]);
+    }
 }

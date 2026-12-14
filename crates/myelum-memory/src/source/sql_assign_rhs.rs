@@ -13,7 +13,7 @@ use crate::source::sql_assign_kw::{
     is_type_lit_continuation, is_type_lit_prefix, validate_bracket_items,
 };
 use crate::source::sql_assign_special::validate_special_paren;
-use crate::source::sql_expr_rules::{CaseStage, mark_case_head, step_case_kw};
+use crate::source::sql_expr_rules::{CaseStage, mark_case_head, step_case_kw, step_other_op};
 use crate::source::sql_lexer::{DEADLINE_CHECK_STRIDE, Tok, TokKind, check_deadline, is_word_ci};
 use crate::source::sql_stmt::find_matching_rparen;
 
@@ -29,7 +29,6 @@ struct RhsState {
     interval_unit: bool,
     need_interval_unit: bool,
     in_cast_type: bool,
-    prev_colon: bool,
     prev_at_time: bool,
 }
 
@@ -105,7 +104,8 @@ pub(super) fn validate_rhs_scalar_tokens(
             }
             TokKind::Other => {
                 mark_case_head(&mut st.case_stack);
-                step_rhs_other(source, tok, &mut st)?;
+                i = step_rhs_other(source, slice, i, &mut st)?;
+                continue;
             }
             TokKind::Number | TokKind::StringLit | TokKind::QuotedIdent => {
                 mark_case_head(&mut st.case_stack);
@@ -178,19 +178,24 @@ fn step_rhs_lparen(
     Ok(close + 1)
 }
 
-fn step_rhs_other(source: &str, tok: Tok, st: &mut RhsState) -> Result<(), FileSkipReason> {
-    if is_other(source, tok, "*") && !st.after_value {
-        return Err(FileSkipReason::ParseError);
+fn step_rhs_other(
+    source: &str,
+    slice: &[Tok],
+    i: usize,
+    st: &mut RhsState,
+) -> Result<usize, FileSkipReason> {
+    let (next_i, next_expect) = step_other_op(source, slice, i, !st.after_value, false, 0)?;
+    let span = &source[slice[i].start..slice[next_i - 1].end];
+    let keep_interval = st.prev_interval && matches!(span, "+" | "-");
+    let entering_cast = span == "::";
+    if next_expect {
+        st.reset_open();
+    } else {
+        st.reset_value(false);
     }
-    let keep_interval =
-        st.prev_interval && (is_other(source, tok, "+") || is_other(source, tok, "-"));
-    let is_colon = is_other(source, tok, ":");
-    let entering_cast = st.prev_colon && is_colon;
-    st.reset_open();
-    st.prev_colon = is_colon && !entering_cast;
     st.in_cast_type = entering_cast;
     st.prev_interval = keep_interval;
-    Ok(())
+    Ok(next_i)
 }
 
 fn step_rhs_literal(

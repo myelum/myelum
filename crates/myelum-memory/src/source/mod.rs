@@ -33,6 +33,7 @@ mod sql_expr_rules;
 mod sql_lexer;
 mod sql_parser;
 mod sql_proc;
+mod sql_proc_cf;
 mod sql_stmt;
 mod sql_validate;
 mod walk;

@@ -7,8 +7,8 @@ use crate::source::sql_assign::validate_set_stmt;
 use crate::source::sql_clauses::{validate_query_body, validate_values_tuples, validate_with_stmt};
 use crate::source::sql_dml::validate_dml_stmt;
 use crate::source::sql_expr_rules::{
-    is_bad_after_op_or_kw, is_dangling_op, is_non_callable_before_empty_parens,
-    is_reserved_decl_name, mark_case_head, step_expr_word, validate_star_token,
+    is_non_callable_before_empty_parens, is_reserved_decl_name, mark_case_head, step_expr_other,
+    step_expr_word,
 };
 use crate::source::sql_lexer::{DEADLINE_CHECK_STRIDE, Tok, TokKind, check_deadline, is_word_ci};
 use crate::source::sql_proc::{
@@ -220,7 +220,7 @@ fn validate_expr_slice_opts(
         return Err(FileSkipReason::ParseError);
     }
     let (mut i, mut bdepth, mut steps) = (0usize, 0usize, 0usize);
-    let (mut case_stack, mut has_case_tok) = (Vec::new(), false);
+    let (mut case_stack, mut expect_operand) = (Vec::new(), true);
     while i < slice.len() {
         steps += 1;
         if steps.is_multiple_of(DEADLINE_CHECK_STRIDE) {
@@ -232,64 +232,75 @@ fn validate_expr_slice_opts(
                 mark_case_head(&mut case_stack);
                 let close = find_matching_rparen(slice, i, deadline)?;
                 validate_paren_subexpr(source, slice, i, close, deadline)?;
-                has_case_tok = true;
+                expect_operand = false;
                 i = close + 1;
                 continue;
             }
             TokKind::Comma => {
-                if !case_stack.is_empty() {
+                if !case_stack.is_empty() || expect_operand {
                     return Err(FileSkipReason::ParseError);
                 }
                 let next = slice.get(i + 1).ok_or(FileSkipReason::ParseError)?;
                 if next.kind == TokKind::Comma {
                     return Err(FileSkipReason::ParseError);
                 }
-                has_case_tok = true;
+                expect_operand = true;
             }
             TokKind::Dot => {
-                let next = slice.get(i + 1).ok_or(FileSkipReason::ParseError)?;
-                if !matches!(next.kind, TokKind::Word | TokKind::QuotedIdent)
-                    && !(next.kind == TokKind::Other && &source[next.start..next.end] == "*")
-                {
-                    return Err(FileSkipReason::ParseError);
-                }
+                validate_dot_step(source, slice, i, expect_operand)?;
                 mark_case_head(&mut case_stack);
-                has_case_tok = true;
+                expect_operand = true;
             }
             TokKind::Other => {
-                let sym = &source[tok.start..tok.end];
-                if sym == "[" {
+                let (next_i, next_exp, mark_head) = step_expr_other(
+                    source,
+                    slice,
+                    i,
+                    expect_operand,
+                    allow_wildcard,
+                    &mut bdepth,
+                )?;
+                if mark_head {
                     mark_case_head(&mut case_stack);
-                    bdepth += 1;
-                } else if sym == "]" {
-                    bdepth = bdepth.checked_sub(1).ok_or(FileSkipReason::ParseError)?;
-                } else if sym == "*" {
-                    mark_case_head(&mut case_stack);
-                    validate_star_token(source, slice, i, allow_wildcard)?;
-                } else if is_dangling_op(sym) && is_bad_after_op_or_kw(source, slice.get(i + 1)) {
-                    return Err(FileSkipReason::ParseError);
                 }
-                has_case_tok = true;
+                expect_operand = next_exp;
+                i = next_i;
+                continue;
             }
             TokKind::Word => {
-                has_case_tok = step_expr_word(
+                expect_operand = step_expr_word(
                     source,
                     &source[tok.start..tok.end],
                     slice.get(i + 1),
                     &mut case_stack,
-                    has_case_tok,
+                    expect_operand,
                 )?;
             }
             _ => {
                 mark_case_head(&mut case_stack);
-                has_case_tok = true;
+                expect_operand = false;
             }
         }
         i += 1;
     }
-    (case_stack.is_empty() && bdepth == 0)
+    (case_stack.is_empty() && bdepth == 0 && !expect_operand)
         .then_some(())
         .ok_or(FileSkipReason::ParseError)
+}
+
+fn validate_dot_step(
+    source: &str,
+    slice: &[Tok],
+    i: usize,
+    expect_operand: bool,
+) -> Result<(), FileSkipReason> {
+    if expect_operand {
+        return Err(FileSkipReason::ParseError);
+    }
+    let next = slice.get(i + 1).ok_or(FileSkipReason::ParseError)?;
+    let ok = matches!(next.kind, TokKind::Word | TokKind::QuotedIdent)
+        || (next.kind == TokKind::Other && &source[next.start..next.end] == "*");
+    ok.then_some(()).ok_or(FileSkipReason::ParseError)
 }
 
 fn validate_paren_subexpr(

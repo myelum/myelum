@@ -4,8 +4,8 @@ use std::time::Instant;
 
 use crate::source::paths::FileSkipReason;
 use crate::source::sql_assign::validate_set_stmt;
-use crate::source::sql_expr_rules::{strip_control_flow_prefix, try_consume_cf_terminator};
 use crate::source::sql_lexer::{DEADLINE_CHECK_STRIDE, Tok, TokKind, check_deadline, is_word_ci};
+use crate::source::sql_proc_cf::{strip_control_flow_prefix, try_consume_cf_terminator};
 use crate::source::sql_stmt::{
     find_matching_rparen, find_statement_end, is_non_closing_end, is_transaction_begin,
     read_object_name, validate_comma_items, validate_expr_slice, validate_non_create_statement,

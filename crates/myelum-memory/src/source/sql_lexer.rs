@@ -47,18 +47,14 @@ fn contains_backslash_quote(
     bytes: &[u8],
     deadline: Option<Instant>,
 ) -> Result<bool, FileSkipReason> {
-    const CHUNK: usize = 4096;
     let mut pos = 0usize;
     while pos + 1 < bytes.len() {
         check_deadline(deadline)?;
-        let end = (pos + CHUNK).min(bytes.len());
+        let end = (pos + 4096).min(bytes.len());
         if bytes[pos..end].windows(2).any(|w| w == b"\\'") {
             return Ok(true);
         }
-        if end == bytes.len() {
-            break;
-        }
-        pos = end - 1;
+        pos = if end == bytes.len() { end } else { end - 1 };
     }
     Ok(false)
 }
@@ -142,22 +138,21 @@ fn lex_next_token(state: &mut LexState<'_>, i: usize) -> Result<usize, FileSkipR
         return skip_block_comment(bytes, i + 2, &mut state.line, state.deadline);
     }
     if b == b'\'' {
-        let tok_line = state.line;
-        let end = if state.backslash_escape {
-            skip_escape_quoted(bytes, i + 1, &mut state.line, state.deadline)?
-        } else {
-            skip_quoted(bytes, i + 1, b'\'', &mut state.line, state.deadline)?
-        };
+        let (tok_line, esc) = (state.line, state.backslash_escape);
+        let end = skip_quoted_inner(bytes, i + 1, b'\'', esc, &mut state.line, state.deadline)?;
         push_tok(&mut state.tokens, TokKind::StringLit, i, end, tok_line);
         return Ok(end);
     }
-    if let Some((quote_idx, explicit_escape)) = probe_prefixed_string_literal(bytes, i) {
-        let tok_line = state.line;
-        let end = if explicit_escape || state.backslash_escape {
-            skip_escape_quoted(bytes, quote_idx + 1, &mut state.line, state.deadline)?
-        } else {
-            skip_quoted(bytes, quote_idx + 1, b'\'', &mut state.line, state.deadline)?
-        };
+    if let Some((q_idx, explicit_esc)) = probe_prefixed_string_literal(bytes, i) {
+        let (tok_line, esc) = (state.line, explicit_esc || state.backslash_escape);
+        let end = skip_quoted_inner(
+            bytes,
+            q_idx + 1,
+            b'\'',
+            esc,
+            &mut state.line,
+            state.deadline,
+        )?;
         push_tok(&mut state.tokens, TokKind::StringLit, i, end, tok_line);
         return Ok(end);
     }
@@ -165,13 +160,8 @@ fn lex_next_token(state: &mut LexState<'_>, i: usize) -> Result<usize, FileSkipR
         && let Some((tag_end, true)) = probe_dollar_quote(bytes, i, state.deadline)?
     {
         let tok_line = state.line;
-        let end = skip_dollar_quoted(
-            bytes,
-            tag_end,
-            &bytes[i..tag_end],
-            &mut state.line,
-            state.deadline,
-        )?;
+        let tag = &bytes[i..tag_end];
+        let end = skip_dollar_quoted(bytes, tag_end, tag, &mut state.line, state.deadline)?;
         push_tok(&mut state.tokens, TokKind::StringLit, i, end, tok_line);
         return Ok(end);
     }
@@ -199,7 +189,6 @@ fn push_tok(tokens: &mut Vec<Tok>, kind: TokKind, start: usize, end: usize, line
 
 fn lex_atom_token(state: &mut LexState<'_>, i: usize) -> Result<usize, FileSkipReason> {
     let bytes = state.source.as_bytes();
-    let len = bytes.len();
     let line = state.line;
     let b = bytes[i];
     if b == b'(' {
@@ -211,10 +200,10 @@ fn lex_atom_token(state: &mut LexState<'_>, i: usize) -> Result<usize, FileSkipR
         return Ok(i + 1);
     }
     if b == b')' {
-        if state.paren_depth == 0 {
-            return Err(FileSkipReason::ParseError);
-        }
-        state.paren_depth -= 1;
+        state.paren_depth = state
+            .paren_depth
+            .checked_sub(1)
+            .ok_or(FileSkipReason::ParseError)?;
         push_tok(&mut state.tokens, TokKind::RParen, i, i + 1, line);
         return Ok(i + 1);
     }
@@ -227,39 +216,70 @@ fn lex_atom_token(state: &mut LexState<'_>, i: usize) -> Result<usize, FileSkipR
         push_tok(&mut state.tokens, kind, i, i + 1, line);
         return Ok(i + 1);
     }
-    if b.is_ascii_alphabetic() || b == b'_' {
-        let mut end = i + 1;
-        let mut steps = 0usize;
-        while end < len && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'_' | b'$'))
-        {
-            steps += 1;
-            if steps.is_multiple_of(DEADLINE_CHECK_STRIDE) {
-                check_deadline(state.deadline)?;
-            }
-            end += 1;
-        }
-        push_tok(&mut state.tokens, TokKind::Word, i, end, line);
-        return Ok(end);
+    let first_ch = if b.is_ascii() {
+        b as char
+    } else {
+        state.source[i..].chars().next().unwrap_or('\0')
+    };
+    if first_ch.is_alphabetic() || first_ch == '_' {
+        return lex_ident_token(state, i, first_ch.len_utf8());
     }
     if b.is_ascii_digit() {
-        let mut end = i + 1;
-        let mut steps = 0usize;
-        while end < len && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'.') {
-            steps += 1;
-            if steps.is_multiple_of(DEADLINE_CHECK_STRIDE) {
-                check_deadline(state.deadline)?;
-            }
-            end += 1;
-        }
-        push_tok(&mut state.tokens, TokKind::Number, i, end, line);
-        return Ok(end);
+        return lex_number_token(state, i);
     }
     if b < 0x20 {
         return Err(FileSkipReason::ParseError);
     }
-    let ch_len = state.source[i..].chars().next().map_or(1, char::len_utf8);
+    let ch_len = first_ch.len_utf8().max(1);
     push_tok(&mut state.tokens, TokKind::Other, i, i + ch_len, line);
     Ok(i + ch_len)
+}
+
+fn lex_ident_token(
+    state: &mut LexState<'_>,
+    i: usize,
+    first_len: usize,
+) -> Result<usize, FileSkipReason> {
+    let bytes = state.source.as_bytes();
+    let (mut end, mut steps) = (i + first_len, 0usize);
+    while end < bytes.len() {
+        steps += 1;
+        if steps.is_multiple_of(DEADLINE_CHECK_STRIDE) {
+            check_deadline(state.deadline)?;
+        }
+        let nb = bytes[end];
+        if nb.is_ascii() {
+            if !(nb.is_ascii_alphanumeric() || matches!(nb, b'_' | b'$')) {
+                break;
+            }
+            end += 1;
+        } else if let Some(ch) = state.source[end..].chars().next()
+            && (ch.is_alphanumeric() || matches!(ch, '_' | '$'))
+        {
+            end += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    push_tok(&mut state.tokens, TokKind::Word, i, end, state.line);
+    Ok(end)
+}
+
+fn lex_number_token(state: &mut LexState<'_>, i: usize) -> Result<usize, FileSkipReason> {
+    let bytes = state.source.as_bytes();
+    let (mut end, mut steps) = (i + 1, 0usize);
+    while end < bytes.len()
+        && (bytes[end].is_ascii_alphanumeric()
+            || (bytes[end] == b'.' && bytes.get(end + 1) != Some(&b'.')))
+    {
+        steps += 1;
+        if steps.is_multiple_of(DEADLINE_CHECK_STRIDE) {
+            check_deadline(state.deadline)?;
+        }
+        end += 1;
+    }
+    push_tok(&mut state.tokens, TokKind::Number, i, end, state.line);
+    Ok(end)
 }
 
 pub(super) fn skip_line_comment(
@@ -321,48 +341,31 @@ fn probe_prefixed_string_literal(bytes: &[u8], i: usize) -> Option<(usize, bool)
     None
 }
 
+#[cfg(test)]
 pub(super) fn skip_escape_quoted(
     bytes: &[u8],
-    mut i: usize,
+    i: usize,
     line: &mut u32,
     deadline: Option<Instant>,
 ) -> Result<usize, FileSkipReason> {
-    let mut steps = 0usize;
-    while i < bytes.len() {
-        steps += 1;
-        if steps.is_multiple_of(DEADLINE_CHECK_STRIDE) {
-            check_deadline(deadline)?;
-        }
-        let b = bytes[i];
-        if b == b'\n' {
-            *line = line.saturating_add(1);
-        }
-        if b == b'\\' {
-            if i + 1 >= bytes.len() {
-                return Err(FileSkipReason::ParseError);
-            }
-            if bytes[i + 1] == b'\n' {
-                *line = line.saturating_add(1);
-            }
-            i += 2;
-            continue;
-        }
-        if b == b'\'' {
-            if bytes.get(i + 1) == Some(&b'\'') {
-                i += 2;
-                continue;
-            }
-            return Ok(i + 1);
-        }
-        i += 1;
-    }
-    Err(FileSkipReason::ParseError)
+    skip_quoted_inner(bytes, i, b'\'', true, line, deadline)
 }
 
 pub(super) fn skip_quoted(
     bytes: &[u8],
+    i: usize,
+    quote: u8,
+    line: &mut u32,
+    deadline: Option<Instant>,
+) -> Result<usize, FileSkipReason> {
+    skip_quoted_inner(bytes, i, quote, false, line, deadline)
+}
+
+fn skip_quoted_inner(
+    bytes: &[u8],
     mut i: usize,
     quote: u8,
+    backslash_escape: bool,
     line: &mut u32,
     deadline: Option<Instant>,
 ) -> Result<usize, FileSkipReason> {
@@ -375,6 +378,12 @@ pub(super) fn skip_quoted(
         let b = bytes[i];
         if b == b'\n' {
             *line = line.saturating_add(1);
+        }
+        if backslash_escape && b == b'\\' {
+            let next = *bytes.get(i + 1).ok_or(FileSkipReason::ParseError)?;
+            *line = line.saturating_add(u32::from(next == b'\n'));
+            i += 2;
+            continue;
         }
         if b == quote {
             if bytes.get(i + 1) == Some(&quote) {
@@ -412,11 +421,7 @@ fn probe_dollar_quote(
         }
         j += 1;
     }
-    if bytes.get(j) == Some(&b'$') {
-        Ok(Some((j + 1, true)))
-    } else {
-        Ok(None)
-    }
+    Ok((bytes.get(j) == Some(&b'$')).then_some((j + 1, true)))
 }
 
 pub(super) fn skip_dollar_quoted(
