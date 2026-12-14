@@ -6,9 +6,11 @@ use crate::source::paths::FileSkipReason;
 use crate::source::sql_assign::validate_set_stmt;
 use crate::source::sql_lexer::{DEADLINE_CHECK_STRIDE, Tok, TokKind, check_deadline, is_word_ci};
 use crate::source::sql_stmt::{
-    find_matching_rparen, find_statement_end, is_non_closing_end, read_object_name,
-    validate_comma_items, validate_expr_slice, validate_non_create_statement,
+    find_matching_rparen, find_statement_end, is_non_closing_end, is_transaction_begin,
+    read_object_name, validate_comma_items, validate_expr_slice, validate_non_create_statement,
 };
+
+const MAX_PROC_BLOCK_DEPTH: usize = 64;
 
 /// Finds the matching `END` token index for a procedural `BEGIN` at `begin_idx`.
 pub(super) fn find_matching_block_end(
@@ -62,7 +64,16 @@ pub(super) fn validate_procedural_block(
     body: &[Tok],
     deadline: Option<Instant>,
 ) -> Result<(), FileSkipReason> {
-    if body.is_empty() {
+    validate_procedural_block_at(source, body, 0, deadline)
+}
+
+fn validate_procedural_block_at(
+    source: &str,
+    body: &[Tok],
+    block_depth: usize,
+    deadline: Option<Instant>,
+) -> Result<(), FileSkipReason> {
+    if body.is_empty() || block_depth > MAX_PROC_BLOCK_DEPTH {
         return Err(FileSkipReason::ParseError);
     }
     let (mut idx, mut steps) = (0usize, 0usize);
@@ -85,7 +96,9 @@ pub(super) fn validate_procedural_block(
                 "SELECT", "WITH", "INSERT", "REPLACE", "UPDATE", "DELETE", "MERGE", "DROP",
                 "ALTER", "SET",
             ];
-            if SQL_STMTS.iter().any(|kw| w.eq_ignore_ascii_case(kw)) {
+            if w.eq_ignore_ascii_case("BEGIN") {
+                validate_nested_begin(source, stmt, block_depth + 1, deadline)?;
+            } else if SQL_STMTS.iter().any(|kw| w.eq_ignore_ascii_case(kw)) {
                 validate_non_create_statement(source, stmt, deadline)?;
             }
         }
@@ -94,6 +107,45 @@ pub(super) fn validate_procedural_block(
         } else {
             end
         };
+    }
+    Ok(())
+}
+
+fn validate_nested_begin(
+    source: &str,
+    stmt: &[Tok],
+    next_depth: usize,
+    deadline: Option<Instant>,
+) -> Result<(), FileSkipReason> {
+    if is_transaction_begin(source, stmt, 0, 0) {
+        return Ok(());
+    }
+    let (mut i, mut steps) = (0usize, 0usize);
+    while i < stmt.len() {
+        steps += 1;
+        if steps.is_multiple_of(DEADLINE_CHECK_STRIDE) {
+            check_deadline(deadline)?;
+        }
+        if !is_word_ci(source, stmt[i], "BEGIN") {
+            return Err(FileSkipReason::ParseError);
+        }
+        let end_idx = find_matching_block_end(source, stmt, i, deadline)?;
+        let body_start = if stmt
+            .get(i + 1)
+            .is_some_and(|t| is_word_ci(source, *t, "TRY") || is_word_ci(source, *t, "CATCH"))
+        {
+            i + 2
+        } else {
+            i + 1
+        };
+        validate_procedural_block_at(source, &stmt[body_start..end_idx], next_depth, deadline)?;
+        i = end_idx + 1;
+        if stmt
+            .get(i)
+            .is_some_and(|t| is_word_ci(source, *t, "TRY") || is_word_ci(source, *t, "CATCH"))
+        {
+            i += 1;
+        }
     }
     Ok(())
 }

@@ -4,8 +4,11 @@
 use std::time::Instant;
 
 use crate::source::paths::FileSkipReason;
-use crate::source::sql_assign::find_matching_rbracket;
-use crate::source::sql_assign::is_other;
+use crate::source::sql_assign::{find_matching_rbracket, find_top_level_kw, is_other};
+use crate::source::sql_assign_kw::{
+    is_cast_type_continuation, is_interval_unit_kw, is_rhs_infix_kw, is_rhs_prefix_kw,
+    is_type_lit_continuation, is_type_lit_prefix,
+};
 use crate::source::sql_lexer::{DEADLINE_CHECK_STRIDE, Tok, TokKind, check_deadline, is_word_ci};
 use crate::source::sql_stmt::find_matching_rparen;
 
@@ -70,6 +73,7 @@ pub(super) fn validate_rhs_scalar_tokens(
                 continue;
             }
             TokKind::Other if is_other(source, tok, "[") => {
+                let was_interval = st.prev_interval;
                 let close = find_matching_rbracket(source, slice, i, deadline)?;
                 validate_comma_scalar_items(
                     source,
@@ -79,6 +83,8 @@ pub(super) fn validate_rhs_scalar_tokens(
                 )?;
                 i = close + 1;
                 st.reset_value(false);
+                st.interval_unit = was_interval;
+                st.need_interval_unit = was_interval;
                 continue;
             }
             TokKind::Other if is_other(source, tok, "]") => {
@@ -87,10 +93,18 @@ pub(super) fn validate_rhs_scalar_tokens(
             TokKind::Comma | TokKind::RParen | TokKind::Semi => {
                 return Err(FileSkipReason::ParseError);
             }
-            TokKind::Dot => st.reset_open(),
+            TokKind::Dot => {
+                let keep = st.prev_interval;
+                st.reset_open();
+                st.prev_interval = keep;
+            }
             TokKind::Other => step_rhs_other(source, tok, &mut st),
             TokKind::Number | TokKind::StringLit | TokKind::QuotedIdent => {
                 step_rhs_literal(source, slice, i, &mut st)?;
+            }
+            TokKind::Word if st.prev_interval && next_continues_interval_expr(source, slice, i) => {
+                st.reset_value(true);
+                st.prev_interval = true;
             }
             TokKind::Word if st.prev_interval && next_is_interval_unit(source, slice, i, true) => {
                 st.reset_value(false);
@@ -121,8 +135,7 @@ fn step_rhs_lparen(
     let close = find_matching_rparen(slice, i, deadline)?;
     let inner = &slice[i + 1..close];
     if should_validate_paren_scalar(source, slice, i, inner) {
-        let args = trim_call_arg_modifiers(source, inner, deadline)?;
-        validate_comma_scalar_items(source, args, nested_depth + 1, deadline)?;
+        validate_call_arg_list(source, inner, nested_depth + 1, deadline)?;
     }
     st.reset_value(false);
     st.interval_unit = was_interval;
@@ -166,6 +179,11 @@ fn step_rhs_literal(
             st.interval_unit = was_interval;
         }
         TokKind::QuotedIdent => {
+            if was_interval && next_continues_interval_expr(source, slice, i) {
+                st.reset_value(true);
+                st.prev_interval = true;
+                return Ok(());
+            }
             if st.after_value && !next_is_interval_unit(source, slice, i, was_interval) {
                 return Err(FileSkipReason::ParseError);
             }
@@ -176,6 +194,18 @@ fn step_rhs_literal(
         _ => {}
     }
     Ok(())
+}
+
+fn next_continues_interval_expr(source: &str, slice: &[Tok], i: usize) -> bool {
+    let tok = slice[i];
+    if tok.kind == TokKind::Word
+        && (is_word_ci(source, tok, "CASE") || is_word_ci(source, tok, "END"))
+    {
+        return false;
+    }
+    slice.get(i + 1).is_some_and(|n| {
+        matches!(n.kind, TokKind::LParen | TokKind::Dot) || is_other(source, *n, "[")
+    })
 }
 
 fn next_is_interval_unit(source: &str, slice: &[Tok], i: usize, prev_interval: bool) -> bool {
@@ -212,43 +242,66 @@ fn should_validate_paren_scalar(source: &str, slice: &[Tok], lparen: usize, inne
     !SPECIAL_PARENS.iter().any(|kw| is_word_ci(source, prev, kw))
 }
 
-fn trim_call_arg_modifiers<'a>(
+fn validate_call_arg_list(
     source: &str,
-    mut inner: &'a [Tok],
+    mut inner: &[Tok],
+    nested_depth: usize,
     deadline: Option<Instant>,
-) -> Result<&'a [Tok], FileSkipReason> {
+) -> Result<(), FileSkipReason> {
     if inner
         .first()
         .is_some_and(|t| is_word_ci(source, *t, "DISTINCT") || is_word_ci(source, *t, "ALL"))
     {
         inner = &inner[1..];
     }
-    let (mut depth, mut bdepth) = (0usize, 0usize);
-    for (idx, tok) in inner.iter().enumerate() {
-        if idx > 0 && idx.is_multiple_of(DEADLINE_CHECK_STRIDE) {
-            check_deadline(deadline)?;
+    let (mut before_sep, mut sep_expr) = (inner, None);
+    if let Some(sep_idx) = find_top_level_kw(source, inner, "SEPARATOR", None, deadline)? {
+        before_sep = &inner[..sep_idx];
+        sep_expr = Some(&inner[sep_idx + 1..]);
+    }
+    if let Some(sep) = sep_expr {
+        if sep.is_empty() {
+            return Err(FileSkipReason::ParseError);
         }
-        match tok.kind {
-            TokKind::LParen => depth += 1,
-            TokKind::RParen => depth = depth.saturating_sub(1),
-            TokKind::Other if is_other(source, *tok, "[") => bdepth += 1,
-            TokKind::Other if is_other(source, *tok, "]") => {
-                bdepth = bdepth.saturating_sub(1);
-            }
-            TokKind::Word
-                if depth == 0
-                    && bdepth == 0
-                    && is_word_ci(source, *tok, "ORDER")
-                    && inner
-                        .get(idx + 1)
-                        .is_some_and(|n| is_word_ci(source, *n, "BY")) =>
-            {
-                return Ok(&inner[..idx]);
-            }
-            _ => {}
+        validate_rhs_scalar_tokens(source, sep, nested_depth, deadline)?;
+    }
+    if let Some(ord_idx) = find_top_level_kw(source, before_sep, "ORDER", Some("BY"), deadline)? {
+        let (args, ord_tail) = (&before_sep[..ord_idx], &before_sep[ord_idx + 2..]);
+        if args.is_empty() || ord_tail.is_empty() {
+            return Err(FileSkipReason::ParseError);
+        }
+        validate_comma_list(source, args, nested_depth, false, deadline)?;
+        return validate_comma_list(source, ord_tail, nested_depth, true, deadline);
+    }
+    validate_comma_list(source, before_sep, nested_depth, false, deadline)
+}
+
+fn validate_item(
+    source: &str,
+    mut item: &[Tok],
+    nested_depth: usize,
+    strip_order_dir: bool,
+    deadline: Option<Instant>,
+) -> Result<(), FileSkipReason> {
+    if strip_order_dir {
+        if item.len() >= 2
+            && is_word_ci(source, item[item.len() - 2], "NULLS")
+            && (is_word_ci(source, item[item.len() - 1], "FIRST")
+                || is_word_ci(source, item[item.len() - 1], "LAST"))
+        {
+            item = &item[..item.len() - 2];
+        }
+        if item
+            .last()
+            .is_some_and(|t| is_word_ci(source, *t, "ASC") || is_word_ci(source, *t, "DESC"))
+        {
+            item = &item[..item.len() - 1];
         }
     }
-    Ok(inner)
+    if item.is_empty() {
+        return Err(FileSkipReason::ParseError);
+    }
+    validate_rhs_scalar_tokens(source, item, nested_depth, deadline)
 }
 
 fn step_rhs_word(w: &str, st: &mut RhsState) -> Result<(), FileSkipReason> {
@@ -346,6 +399,16 @@ pub(super) fn validate_comma_scalar_items(
     nested_depth: usize,
     deadline: Option<Instant>,
 ) -> Result<(), FileSkipReason> {
+    validate_comma_list(source, inner, nested_depth, false, deadline)
+}
+
+fn validate_comma_list(
+    source: &str,
+    inner: &[Tok],
+    nested_depth: usize,
+    strip_order_dir: bool,
+    deadline: Option<Instant>,
+) -> Result<(), FileSkipReason> {
     if inner.is_empty() {
         return Ok(());
     }
@@ -362,67 +425,23 @@ pub(super) fn validate_comma_scalar_items(
                 bdepth = bdepth.checked_sub(1).ok_or(FileSkipReason::ParseError)?;
             }
             TokKind::Comma if depth == 0 && bdepth == 0 => {
-                validate_rhs_scalar_tokens(source, &inner[start..idx], nested_depth, deadline)?;
+                validate_item(
+                    source,
+                    &inner[start..idx],
+                    nested_depth,
+                    strip_order_dir,
+                    deadline,
+                )?;
                 start = idx + 1;
             }
             _ => {}
         }
     }
-    validate_rhs_scalar_tokens(source, &inner[start..], nested_depth, deadline)
-}
-
-fn is_rhs_infix_kw(w: &str) -> bool {
-    #[rustfmt::skip]
-    const INFIX: &[&str] = &[
-        "AND", "OR", "XOR", "IS", "NOT", "IN", "BETWEEN", "LIKE", "ILIKE", "SIMILAR", "REGEXP",
-        "RLIKE", "GLOB", "MATCH", "ESCAPE", "COLLATE", "AT", "DIV", "MOD", "SOUNDS", "OVER",
-        "FILTER", "WITHIN", "MEMBER", "SUBMULTISET",
-    ];
-    INFIX.iter().any(|kw| w.eq_ignore_ascii_case(kw))
-}
-
-fn is_rhs_prefix_kw(w: &str) -> bool {
-    #[rustfmt::skip]
-    const PREFIX: &[&str] = &[
-        "NOT", "EXISTS", "ANY", "ALL", "SOME", "UNIQUE", "DISTINCT", "FROM", "TO", "GROUP",
-        "SIMILAR", "LIKE", "ILIKE", "IN", "BETWEEN", "IS", "ESCAPE", "COLLATE", "AT", "SOUNDS",
-        "REGEXP", "RLIKE", "GLOB", "MATCH", "OPERATOR", "ONLY", "LATERAL", "ARRAY", "ROW",
-        "STRUCT", "MAP", "BINARY", "NATIONAL", "NCHAR",
-    ];
-    PREFIX.iter().any(|kw| w.eq_ignore_ascii_case(kw))
-}
-
-fn is_type_lit_prefix(w: &str) -> bool {
-    #[rustfmt::skip]
-    const TYPES: &[&str] = &[
-        "DATE", "TIME", "TIMESTAMP", "INTERVAL", "NUMERIC", "DECIMAL", "JSON", "JSONB", "UUID",
-        "INET", "CIDR", "BYTEA", "BIT", "VARBIT", "CHAR", "VARCHAR", "TEXT", "INT", "INTEGER",
-        "BIGINT", "SMALLINT", "FLOAT", "REAL", "DOUBLE", "BOOLEAN", "BOOL", "CHARACTER",
-    ];
-    TYPES.iter().any(|kw| w.eq_ignore_ascii_case(kw))
-}
-
-fn is_type_lit_continuation(w: &str) -> bool {
-    #[rustfmt::skip]
-    const CONT: &[&str] = &["WITH", "WITHOUT", "TIME", "ZONE", "PRECISION", "VARYING", "LOCAL"];
-    CONT.iter().any(|kw| w.eq_ignore_ascii_case(kw))
-}
-
-fn is_cast_type_continuation(w: &str) -> bool {
-    #[rustfmt::skip]
-    const CONT: &[&str] = &[
-        "PRECISION", "VARYING", "WITH", "WITHOUT", "TIME", "ZONE", "UNSIGNED", "SIGNED",
-        "CHARACTER", "SET", "INT", "INTEGER", "DOUBLE", "LOCAL",
-    ];
-    CONT.iter().any(|kw| w.eq_ignore_ascii_case(kw))
-}
-
-fn is_interval_unit_kw(w: &str) -> bool {
-    #[rustfmt::skip]
-    const UNITS: &[&str] = &[
-        "YEAR", "YEARS", "MONTH", "MONTHS", "WEEK", "WEEKS", "DAY", "DAYS", "HOUR", "HOURS",
-        "MINUTE", "MINUTES", "SECOND", "SECONDS", "MILLISECOND", "MILLISECONDS", "MICROSECOND",
-        "MICROSECONDS",
-    ];
-    UNITS.iter().any(|kw| w.eq_ignore_ascii_case(kw))
+    validate_item(
+        source,
+        &inner[start..],
+        nested_depth,
+        strip_order_dir,
+        deadline,
+    )
 }

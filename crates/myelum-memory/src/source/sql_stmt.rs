@@ -56,7 +56,7 @@ pub(super) fn find_statement_end(
         .ok_or(FileSkipReason::ParseError)
 }
 
-fn is_transaction_begin(source: &str, tokens: &[Tok], i: usize, start: usize) -> bool {
+pub(super) fn is_transaction_begin(source: &str, tokens: &[Tok], i: usize, start: usize) -> bool {
     if i != start {
         return false;
     }

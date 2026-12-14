@@ -33,6 +33,9 @@ pub(super) fn validate_set_stmt(
     if let Some(to_idx) = find_top_level_to_before_eq(source, body, deadline)? {
         validate_assign_target(source, &body[..to_idx], true, deadline)?;
         let rhs = &body[to_idx + 1..];
+        if has_top_level_eq(source, rhs, deadline)? {
+            return Err(FileSkipReason::ParseError);
+        }
         validate_expr_slice(source, rhs, deadline)?;
         return validate_comma_scalar_items(source, rhs, 0, deadline);
     }
@@ -82,14 +85,48 @@ fn pg_set_list_eq_idx(
         return Ok(None);
     };
     let lhs = &body[..eq];
-    let is_guc = !lhs.is_empty()
-        && matches!(lhs[0].kind, TokKind::Word | TokKind::QuotedIdent)
-        && !is_word_ci(source, lhs[0], "NEW")
-        && !is_word_ci(source, lhs[0], "OLD")
-        && lhs
-            .iter()
-            .all(|t| matches!(t.kind, TokKind::Word | TokKind::QuotedIdent | TokKind::Dot));
-    Ok(is_guc.then_some(eq))
+    if lhs.is_empty()
+        || !matches!(lhs[0].kind, TokKind::Word | TokKind::QuotedIdent)
+        || is_word_ci(source, lhs[0], "NEW")
+        || is_word_ci(source, lhs[0], "OLD")
+    {
+        return Ok(None);
+    }
+    for (idx, t) in lhs.iter().enumerate() {
+        if idx > 0 && idx.is_multiple_of(DEADLINE_CHECK_STRIDE) {
+            check_deadline(deadline)?;
+        }
+        if !matches!(t.kind, TokKind::Word | TokKind::QuotedIdent | TokKind::Dot) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(eq))
+}
+
+fn has_top_level_eq(
+    source: &str,
+    slice: &[Tok],
+    deadline: Option<Instant>,
+) -> Result<bool, FileSkipReason> {
+    let (mut depth, mut bdepth) = (0usize, 0usize);
+    for (idx, tok) in slice.iter().enumerate() {
+        if idx > 0 && idx.is_multiple_of(DEADLINE_CHECK_STRIDE) {
+            check_deadline(deadline)?;
+        }
+        match tok.kind {
+            TokKind::LParen => depth += 1,
+            TokKind::RParen => depth = depth.saturating_sub(1),
+            TokKind::Other if is_other(source, *tok, "[") => bdepth += 1,
+            TokKind::Other if is_other(source, *tok, "]") => {
+                bdepth = bdepth.checked_sub(1).ok_or(FileSkipReason::ParseError)?;
+            }
+            TokKind::Other if depth == 0 && bdepth == 0 && is_other(source, *tok, "=") => {
+                return Ok(true);
+            }
+            _ => {}
+        }
+    }
+    Ok(false)
 }
 
 /// Validates comma-separated DML `SET` assignments (`UPDATE`, `MERGE`, `ON CONFLICT`, `ON DUPLICATE`).
@@ -320,4 +357,41 @@ pub(super) fn find_matching_rbracket(
 #[inline]
 pub(super) fn is_other(source: &str, tok: Tok, sym: &str) -> bool {
     tok.kind == TokKind::Other && &source[tok.start..tok.end] == sym
+}
+
+pub(super) fn find_top_level_kw(
+    source: &str,
+    slice: &[Tok],
+    kw: &str,
+    second: Option<&str>,
+    deadline: Option<Instant>,
+) -> Result<Option<usize>, FileSkipReason> {
+    let (mut depth, mut bdepth) = (0usize, 0usize);
+    for (idx, tok) in slice.iter().enumerate() {
+        if idx > 0 && idx.is_multiple_of(DEADLINE_CHECK_STRIDE) {
+            check_deadline(deadline)?;
+        }
+        match tok.kind {
+            TokKind::LParen => depth += 1,
+            TokKind::RParen => depth = depth.saturating_sub(1),
+            TokKind::Other if is_other(source, *tok, "[") => bdepth += 1,
+            TokKind::Other if is_other(source, *tok, "]") => {
+                bdepth = bdepth.checked_sub(1).ok_or(FileSkipReason::ParseError)?;
+            }
+            TokKind::Word
+                if depth == 0
+                    && bdepth == 0
+                    && is_word_ci(source, *tok, kw)
+                    && second.is_none_or(|s| {
+                        slice
+                            .get(idx + 1)
+                            .is_some_and(|n| is_word_ci(source, *n, s))
+                    }) =>
+            {
+                return Ok(Some(idx));
+            }
+            _ => {}
+        }
+    }
+    Ok(None)
 }
