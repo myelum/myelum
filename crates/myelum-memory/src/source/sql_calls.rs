@@ -9,6 +9,7 @@ use crate::source::paths::{FileSkipReason, SourceLanguage};
 use crate::source::signature::sanitize_signature;
 use crate::source::sql_expr_kw::{classify_infix_kw, is_strict_prefix_kw};
 use crate::source::sql_lexer::{DEADLINE_CHECK_STRIDE, Tok, TokKind, check_deadline, is_word_ci};
+use crate::source::sql_lexer_num::is_ident_begin;
 use crate::source::sql_lexer_num::{is_sql_ident_cont, is_sql_ident_start};
 use crate::source::sql_parser::{next_ordinal, validate_symbol_fields};
 
@@ -377,4 +378,53 @@ const SQL_NON_CALLS: &[&str] = &[
 
 fn is_sql_non_call_keyword(word: &str) -> bool {
     SQL_NON_CALLS.iter().any(|k| word.eq_ignore_ascii_case(k))
+}
+
+pub(super) fn is_trigger_event(w: &str) -> bool {
+    const EVENTS: &[&str] = &["INSERT", "UPDATE", "DELETE", "TRUNCATE"];
+    EVENTS.iter().any(|kw| w.eq_ignore_ascii_case(kw))
+}
+
+/// Advances trigger `WHEN` scanning at `stmt[i]`, updating nested `CASE` depth and returning
+/// `true` when `stmt[i]` starts the trigger body outside any nested `CASE`.
+pub(super) fn step_trigger_when(
+    source: &str,
+    stmt: &[Tok],
+    i: usize,
+    seen_event: bool,
+    case_depth: &mut usize,
+) -> bool {
+    let w = &source[stmt[i].start..stmt[i].end];
+    if w.eq_ignore_ascii_case("CASE") && !(i > 0 && is_word_ci(source, stmt[i - 1], "END")) {
+        *case_depth += 1;
+        return false;
+    }
+    if *case_depth > 0 && w.eq_ignore_ascii_case("END") {
+        *case_depth -= 1;
+        return false;
+    }
+    *case_depth == 0 && is_trigger_body_start_at(source, stmt, i, seen_event, true)
+}
+
+pub(super) fn is_trigger_body_start_at(
+    source: &str,
+    stmt: &[Tok],
+    i: usize,
+    seen_event: bool,
+    in_when: bool,
+) -> bool {
+    let w = &source[stmt[i].start..stmt[i].end];
+    if w.eq_ignore_ascii_case("BEGIN") {
+        return !is_ident_begin(source, stmt, i, 0, 0);
+    }
+    if in_when && (i == 0 || stmt[i - 1].kind != TokKind::RParen) {
+        return false;
+    }
+    #[rustfmt::skip]
+    const ALWAYS: &[&str] = &[
+        "BEGIN", "EXECUTE", "SET", "CALL", "DO", "RETURN", "DECLARE", "IF", "SELECT", "WITH", "AS",
+    ];
+    const POST_EVENT: &[&str] = &["INSERT", "UPDATE", "DELETE"];
+    ALWAYS.iter().any(|kw| w.eq_ignore_ascii_case(kw))
+        || (seen_event && POST_EVENT.iter().any(|kw| w.eq_ignore_ascii_case(kw)))
 }

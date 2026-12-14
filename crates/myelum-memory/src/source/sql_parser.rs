@@ -13,6 +13,7 @@ use crate::source::sql_calls::{CallCtx, extract_sql_calls};
 use crate::source::sql_lexer::{
     DEADLINE_CHECK_STRIDE, Tok, TokKind, check_deadline, is_word_ci, lex_sql,
 };
+use crate::source::sql_lexer_num::is_ident_begin;
 use crate::source::sql_stmt::{find_statement_end, validate_non_create_statement};
 use crate::source::sql_validate::{CreateParseOutcome, parse_and_validate_create};
 
@@ -75,8 +76,14 @@ fn extract_statement(
                 ddl_target_end_idx,
             } => {
                 let last = stmt.last().unwrap_or(first);
-                let header_end =
-                    find_create_header_end(source, stmt, kind_label, name_end_idx, deadline)?;
+                let header_end = find_create_header_end(
+                    source,
+                    stmt,
+                    kind_label,
+                    name_end_idx,
+                    ddl_target_end_idx,
+                    deadline,
+                )?;
                 let rendered = render_create_header(source, &stmt[..header_end], deadline)?;
                 let sig = sanitize_signature(&rendered, SourceLanguage::Sql, true)?.text;
                 validate_symbol_fields(&name, &sig, None)?;
@@ -117,6 +124,7 @@ fn find_create_header_end(
     stmt: &[Tok],
     kind_label: &str,
     name_end_idx: usize,
+    ddl_target_end_idx: Option<usize>,
     deadline: Option<Instant>,
 ) -> Result<usize, FileSkipReason> {
     let after_name = (name_end_idx + 1).min(stmt.len());
@@ -124,8 +132,10 @@ fn find_create_header_end(
         return Ok(after_name);
     }
     let mut depth = 0usize;
-    let mut seen_on = false;
-    let mut i = after_name;
+    let mut seen_on = ddl_target_end_idx.is_some();
+    let mut i = ddl_target_end_idx
+        .map_or(after_name, |t| (t + 1).min(stmt.len()))
+        .max(after_name);
     let mut steps = 0usize;
     while i < stmt.len() {
         steps += 1;
@@ -153,6 +163,13 @@ fn find_create_header_end(
                     && is_word_ci(source, stmt[i - 1], "EACH")
                 {
                     return Ok(i + 1);
+                }
+                if kind_label == "fn"
+                    && w.eq_ignore_ascii_case("BEGIN")
+                    && is_ident_begin(source, stmt, i, 0, 0)
+                {
+                    i += 1;
+                    continue;
                 }
                 if is_header_stop_word(kind_label, w, seen_on) {
                     return Ok(i);
@@ -1923,13 +1940,24 @@ CREATE TABLE t_idx (id INT, PRIMARY KEY USING btree (id), INDEX ix USING hash (i
             .map(|s| s.name.as_str())
             .collect();
         assert_eq!(ddl_calls, vec!["lower", "upper"]);
+    }
 
-        // Pass 21: triggers whose target table is named `only`, `begin`, `schema`, or `database`.
+    #[test]
+    fn parses_triggers_with_begin_identifiers_and_signatures() {
+        // Pass 21 & 22: triggers whose target table, WHEN condition, or body references `begin`,
+        // `only`, `schema`, or qualified `new.begin` / `s.begin` (plus exact header signatures).
         let trig_sql = r#"
 CREATE TRIGGER tr_only AFTER INSERT ON only BEGIN SELECT abs(1); END;
 CREATE TRIGGER tr_begin AFTER INSERT ON begin BEGIN SELECT abs(2); END;
 CREATE TRIGGER tr_schema AFTER INSERT ON schema BEGIN SELECT abs(3); END;
 CREATE TRIGGER begin AFTER INSERT ON only BEGIN SELECT abs(4); END;
+CREATE TRIGGER tr_from_begin AFTER INSERT ON t BEGIN SELECT abs(x) FROM begin; END;
+CREATE TRIGGER tr_when_qual AFTER INSERT ON t WHEN new.begin > 0 BEGIN SELECT abs(5); END;
+CREATE TRIGGER tr_when_unqual AFTER INSERT ON t WHEN begin > 0 BEGIN SELECT abs(6); END;
+CREATE TRIGGER tr_when_bool AFTER INSERT ON t WHEN begin BEGIN SELECT abs(7); END;
+CREATE TRIGGER tr_when_case AFTER INSERT ON t WHEN CASE WHEN new.begin > 0 THEN new.begin ELSE 0 END > 0 BEGIN SELECT CASE WHEN x THEN begin ELSE begin END FROM begin; END;
+CREATE TRIGGER tr_upd_begin AFTER UPDATE OF begin, set ON s.begin WHEN new.set = 1 BEGIN SELECT abs(8) FROM begin WHERE begin > 0; END;
+CREATE TRIGGER tr_when_returns AFTER INSERT ON t WHEN returns BEGIN SELECT abs(9); END;
 CREATE TABLE t_as_begin AS SELECT begin FROM only;
 "#;
         let trig_syms = extract_sql_symbols(trig_sql, None).expect("valid keyword-named triggers");
@@ -1938,6 +1966,45 @@ CREATE TABLE t_as_begin AS SELECT begin FROM only;
             .filter(|s| s.is_call)
             .map(|s| s.name.as_str())
             .collect();
-        assert_eq!(trig_calls, vec!["abs", "abs", "abs", "abs"]);
+        assert_eq!(
+            trig_calls,
+            vec![
+                "abs", "abs", "abs", "abs", "abs", "abs", "abs", "abs", "abs", "abs"
+            ]
+        );
+        let sig_of = |name: &str| {
+            trig_syms
+                .iter()
+                .find(|s| !s.is_call && s.name == name)
+                .map(|s| s.signature.as_str())
+        };
+        assert_eq!(
+            sig_of("tr_begin"),
+            Some("CREATE TRIGGER tr_begin AFTER INSERT ON begin")
+        );
+        assert_eq!(
+            sig_of("tr_upd_begin"),
+            Some("CREATE TRIGGER tr_upd_begin AFTER UPDATE OF begin, set ON s.begin")
+        );
+        assert_eq!(
+            sig_of("tr_when_qual"),
+            Some("CREATE TRIGGER tr_when_qual AFTER INSERT ON t")
+        );
+        // Empty WHEN before BEGIN must still fail closed.
+        assert_eq!(
+            extract_sql_symbols(
+                "CREATE TRIGGER bad AFTER INSERT ON t WHEN BEGIN SELECT 1; END;",
+                None
+            ),
+            Err(FileSkipReason::ParseError)
+        );
+        // Malformed empty nested BEGIN END inside procedure must still fail closed.
+        assert_eq!(
+            extract_sql_symbols(
+                "CREATE PROCEDURE bad_p() BEGIN SELECT 1; BEGIN END; END;",
+                None
+            ),
+            Err(FileSkipReason::ParseError)
+        );
     }
 }

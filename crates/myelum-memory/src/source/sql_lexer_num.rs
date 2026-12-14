@@ -222,8 +222,9 @@ fn scan_digits(
 }
 
 /// Returns `true` when `BEGIN` at `tokens[i]` occupies an identifier position
-/// (e.g. `CREATE VIRTUAL TABLE begin USING fts5(...)`, `CREATE TRIGGER tr ON begin BEGIN ...`)
-/// rather than opening a procedural `BEGIN ... END` block.
+/// (e.g. `CREATE VIRTUAL TABLE begin USING fts5(...)`, `CREATE TRIGGER tr ON begin BEGIN ...`,
+/// `SELECT abs(x) FROM begin;`, `WHEN new.begin > 0 BEGIN ...`) rather than opening a procedural
+/// `BEGIN ... END` block.
 pub(super) fn is_ident_begin(
     source: &str,
     tokens: &[Tok],
@@ -234,36 +235,14 @@ pub(super) fn is_ident_begin(
     if i <= start {
         return false;
     }
-    let prev = tokens[i - 1];
-    let is_dml_ident_prev = || {
-        #[rustfmt::skip]
-        const PREV_KWS: &[&str] = &["TABLE", "INDEX", "VIEW", "FROM", "INTO", "JOIN", "UPDATE", "ON"];
-        prev.kind == TokKind::Dot
-            || (prev.kind == TokKind::Word
-                && PREV_KWS.iter().any(|kw| is_word_ci(source, prev, kw)))
-    };
     if begin_depth > 0 {
-        return is_dml_ident_prev();
+        return !opens_nested_begin(source, tokens, i, start);
     }
     if is_word_ci(source, tokens[start], "CREATE") {
         if !is_procedural_create_stmt(source, tokens, start, i) {
             return true;
         }
-        let is_header_kind = prev.kind == TokKind::Word
-            && ["TRIGGER", "FUNCTION", "PROCEDURE", "EVENT"]
-                .iter()
-                .any(|kw| is_word_ci(source, prev, kw))
-            && i >= start + 2
-            && tokens[i - 2].kind != TokKind::Dot
-            && !is_word_ci(source, tokens[i - 2], "ON");
-        let is_if_not_exists = is_word_ci(source, prev, "EXISTS")
-            && i >= start + 3
-            && is_word_ci(source, tokens[i - 2], "NOT")
-            && is_word_ci(source, tokens[i - 3], "IF");
-        return prev.kind == TokKind::Dot
-            || is_word_ci(source, prev, "ON")
-            || is_header_kind
-            || is_if_not_exists;
+        return is_create_header_ident_begin(source, tokens, i, start);
     }
     #[rustfmt::skip]
     const PROC_STARTS: &[&str] = &["BEGIN", "DECLARE", "IF", "WHILE", "FOR", "REPEAT", "LOOP"];
@@ -272,9 +251,148 @@ pub(super) fn is_ident_begin(
             .iter()
             .any(|kw| is_word_ci(source, tokens[start], kw))
     {
-        return is_dml_ident_prev();
+        return !opens_nested_begin(source, tokens, i, start);
     }
     true
+}
+
+/// Returns `true` when `tokens[i]` opens a procedural `BEGIN` or `CASE` block while scanning from
+/// `begin_idx`. Shares `is_ident_begin` with statement framing so identifier `begin` never drifts.
+pub(super) fn opens_procedural_block(
+    source: &str,
+    tokens: &[Tok],
+    i: usize,
+    begin_idx: usize,
+    begin_depth: usize,
+) -> bool {
+    (is_word_ci(source, tokens[i], "BEGIN")
+        && !is_ident_begin(source, tokens, i, begin_idx, begin_depth))
+        || (begin_depth > 0
+            && is_word_ci(source, tokens[i], "CASE")
+            && !(i > 0 && is_word_ci(source, tokens[i - 1], "END")))
+}
+
+fn opens_nested_begin(source: &str, tokens: &[Tok], i: usize, start: usize) -> bool {
+    let prev = tokens[i - 1];
+    if prev.kind == TokKind::Semi {
+        return !is_inline_tx_begin(source, tokens, i);
+    }
+    if is_word_ci(source, prev, "BEGIN") {
+        return true;
+    }
+    if (is_word_ci(source, prev, "TRY") || is_word_ci(source, prev, "CATCH"))
+        && i >= start + 2
+        && (is_word_ci(source, tokens[i - 2], "BEGIN") || is_word_ci(source, tokens[i - 2], "END"))
+    {
+        return true;
+    }
+    if prev.kind == TokKind::Other && &source[prev.start..prev.end] == ":" {
+        return i >= start + 2
+            && tokens[i - 2].kind == TokKind::Word
+            && starts_nested_begin_body(source, tokens, i);
+    }
+    const CF_DELIMS: &[&str] = &["THEN", "ELSE", "LOOP", "DO", "REPEAT"];
+    prev.kind == TokKind::Word
+        && CF_DELIMS.iter().any(|kw| is_word_ci(source, prev, kw))
+        && starts_nested_begin_body(source, tokens, i)
+}
+
+fn is_inline_tx_begin(source: &str, tokens: &[Tok], i: usize) -> bool {
+    let Some(next) = tokens.get(i + 1) else {
+        return false;
+    };
+    if next.kind == TokKind::Semi {
+        return true;
+    }
+    if next.kind != TokKind::Word {
+        return false;
+    }
+    #[rustfmt::skip]
+    const TX_FOLLOWERS: &[&str] = &[
+        "TRAN", "TRANSACTION", "WORK", "DEFERRED", "IMMEDIATE", "EXCLUSIVE", "ISOLATION", "READ",
+        "DEFERRABLE", "NOT",
+    ];
+    TX_FOLLOWERS.iter().any(|kw| is_word_ci(source, *next, kw))
+}
+
+fn starts_nested_begin_body(source: &str, tokens: &[Tok], i: usize) -> bool {
+    let Some(next) = tokens.get(i + 1) else {
+        return false;
+    };
+    if next.kind != TokKind::Word {
+        return false;
+    }
+    #[rustfmt::skip]
+    const BODY_STARTS: &[&str] = &[
+        "TRY", "CATCH", "ATOMIC", "BEGIN", "DECLARE", "IF", "WHILE", "FOR", "LOOP", "REPEAT",
+        "CASE", "SELECT", "WITH", "INSERT", "REPLACE", "UPDATE", "DELETE", "MERGE", "SET",
+        "RETURN", "CALL", "DO", "EXECUTE", "PERFORM", "RAISE", "DROP", "ALTER", "CREATE",
+        "TRUNCATE", "VALUES", "TABLE", "OPEN", "CLOSE", "FETCH", "MOVE", "COMMIT", "ROLLBACK",
+        "SAVEPOINT", "RELEASE", "PRAGMA", "ATTACH", "DETACH", "VACUUM", "ANALYZE", "REINDEX",
+        "CHECKPOINT", "LOCK", "UNLOCK", "GRANT", "REVOKE", "COMMENT", "PREPARE", "DEALLOCATE",
+        "COPY", "EXPLAIN", "SHOW", "USE", "START", "RESET", "DISCARD", "LISTEN", "UNLISTEN",
+        "NOTIFY", "PRINT", "SIGNAL", "RESIGNAL", "LEAVE", "ITERATE", "EXIT", "CONTINUE", "GOTO",
+        "GET",
+    ];
+    if BODY_STARTS.iter().any(|kw| is_word_ci(source, *next, kw)) {
+        return true;
+    }
+    tokens.get(i + 2).is_some_and(|t| {
+        t.kind == TokKind::Other && matches!(&source[t.start..t.end], ":" | ":=" | "=")
+    })
+}
+
+fn is_create_header_ident_begin(source: &str, tokens: &[Tok], i: usize, start: usize) -> bool {
+    let prev = tokens[i - 1];
+    if prev.kind == TokKind::Dot || prev.kind == TokKind::Comma {
+        return true;
+    }
+    if prev.kind == TokKind::Other && &source[prev.start..prev.end] != "]" {
+        return true;
+    }
+    if i >= start + 2
+        && (tokens[i - 2].kind == TokKind::Dot || is_word_ci(source, tokens[i - 2], "ON"))
+    {
+        return false;
+    }
+    if prev.kind != TokKind::Word {
+        return false;
+    }
+    if is_word_ci(source, prev, "EXISTS")
+        && i >= start + 3
+        && is_word_ci(source, tokens[i - 2], "NOT")
+        && is_word_ci(source, tokens[i - 3], "IF")
+    {
+        return true;
+    }
+    #[rustfmt::skip]
+    const UNCOND_PREV: &[&str] = &[
+        "TRIGGER", "FUNCTION", "PROCEDURE", "EVENT", "ON", "OF", "WHEN", "AND", "OR", "XOR",
+        "NOT", "IS", "IN", "LIKE", "ILIKE", "BETWEEN", "CASE", "THEN", "ELSE", "ESCAPE",
+        "COLLATE", "SIMILAR", "TO", "DISTINCT", "FROM",
+    ];
+    if UNCOND_PREV.iter().any(|kw| is_word_ci(source, prev, kw)) {
+        return true;
+    }
+    const CTX_PREV: &[&str] = &[
+        "RETURNS", "FOLLOWS", "PRECEDES", "GLOB", "MATCH", "REGEXP", "RLIKE", "DIV", "MOD",
+    ];
+    if !CTX_PREV.iter().any(|kw| is_word_ci(source, prev, kw)) {
+        return false;
+    }
+    !(i >= start + 2 && is_expr_value_prefix(source, tokens[i - 2]))
+}
+
+fn is_expr_value_prefix(source: &str, tok: Tok) -> bool {
+    if matches!(tok.kind, TokKind::LParen | TokKind::Comma) {
+        return true;
+    }
+    if tok.kind == TokKind::Other && &source[tok.start..tok.end] != "]" {
+        return true;
+    }
+    #[rustfmt::skip]
+    const PREFIX_KWS: &[&str] = &["WHEN", "AND", "OR", "XOR", "NOT", "THEN", "ELSE", "CASE"];
+    tok.kind == TokKind::Word && PREFIX_KWS.iter().any(|kw| is_word_ci(source, tok, kw))
 }
 
 fn is_procedural_create_stmt(source: &str, tokens: &[Tok], start: usize, limit: usize) -> bool {

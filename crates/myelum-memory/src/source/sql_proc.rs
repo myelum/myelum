@@ -4,8 +4,10 @@ use std::time::Instant;
 
 use crate::source::paths::FileSkipReason;
 use crate::source::sql_assign::validate_set_stmt;
+use crate::source::sql_calls::{is_trigger_body_start_at, is_trigger_event, step_trigger_when};
 use crate::source::sql_clauses::validate_query_body;
 use crate::source::sql_lexer::{DEADLINE_CHECK_STRIDE, Tok, TokKind, check_deadline, is_word_ci};
+use crate::source::sql_lexer_num::{is_ident_begin, opens_procedural_block};
 use crate::source::sql_proc_cf::{
     is_query_start, strip_control_flow_prefix, try_consume_cf_terminator, validate_for_execute,
 };
@@ -34,7 +36,8 @@ pub(super) fn find_matching_block_end(
             TokKind::LParen => depth += 1,
             TokKind::RParen => depth = depth.saturating_sub(1),
             TokKind::Word
-                if depth == 0 && opens_procedural_block(source, tokens, i, begin_depth) =>
+                if depth == 0
+                    && opens_procedural_block(source, tokens, i, begin_idx, begin_depth) =>
             {
                 begin_depth += 1;
             }
@@ -54,13 +57,6 @@ pub(super) fn find_matching_block_end(
         i += 1;
     }
     Err(FileSkipReason::ParseError)
-}
-
-fn opens_procedural_block(source: &str, tokens: &[Tok], i: usize, begin_depth: usize) -> bool {
-    is_word_ci(source, tokens[i], "BEGIN")
-        || (begin_depth > 0
-            && is_word_ci(source, tokens[i], "CASE")
-            && !(i > 0 && is_word_ci(source, tokens[i - 1], "END")))
 }
 
 /// Validates statements inside a procedural `BEGIN ... END` block (triggers / functions / TRY).
@@ -183,6 +179,10 @@ fn validate_nested_begin(
     if is_transaction_begin(source, stmt, 0, 0) {
         return Ok(());
     }
+    let is_tc = |k: usize| {
+        stmt.get(k)
+            .is_some_and(|t| is_word_ci(source, *t, "TRY") || is_word_ci(source, *t, "CATCH"))
+    };
     let (mut i, mut steps) = (0usize, 0usize);
     while i < stmt.len() {
         steps += 1;
@@ -193,22 +193,9 @@ fn validate_nested_begin(
             return Err(FileSkipReason::ParseError);
         }
         let end_idx = find_matching_block_end(source, stmt, i, deadline)?;
-        let body_start = if stmt
-            .get(i + 1)
-            .is_some_and(|t| is_word_ci(source, *t, "TRY") || is_word_ci(source, *t, "CATCH"))
-        {
-            i + 2
-        } else {
-            i + 1
-        };
+        let body_start = i + 1 + usize::from(is_tc(i + 1));
         validate_procedural_block_at(source, &stmt[body_start..end_idx], next_depth, deadline)?;
-        i = end_idx + 1;
-        if stmt
-            .get(i)
-            .is_some_and(|t| is_word_ci(source, *t, "TRY") || is_word_ci(source, *t, "CATCH"))
-        {
-            i += 1;
-        }
+        i = end_idx + 1 + usize::from(is_tc(end_idx + 1));
     }
     Ok(())
 }
@@ -220,7 +207,7 @@ pub(super) fn validate_trigger_tail(
     after: usize,
     deadline: Option<Instant>,
 ) -> Result<usize, FileSkipReason> {
-    let (mut depth, mut seen_event, mut when_idx) = (0usize, false, None);
+    let (mut depth, mut case_depth, mut seen_event, mut when_idx) = (0usize, 0usize, false, None);
     let (mut target_end, mut body_idx) = (None, None);
     let (mut i, mut steps) = (after, 0usize);
 
@@ -241,6 +228,16 @@ pub(super) fn validate_trigger_tail(
                     i = end + 1;
                     continue;
                 }
+                if when_idx.is_some()
+                    && step_trigger_when(source, stmt, i, seen_event, &mut case_depth)
+                {
+                    body_idx = Some(i);
+                    break;
+                }
+                if when_idx.is_some() {
+                    i += 1;
+                    continue;
+                }
                 let cont_event = i > after
                     && (stmt[i - 1].kind == TokKind::Comma
                         || is_word_ci(source, stmt[i - 1], "OR"));
@@ -248,7 +245,9 @@ pub(super) fn validate_trigger_tail(
                     seen_event = true;
                 } else if target_end.is_some() && w.eq_ignore_ascii_case("WHEN") {
                     when_idx = Some(i);
-                } else if target_end.is_some() && is_trigger_body_start(w, seen_event) {
+                } else if target_end.is_some()
+                    && is_trigger_body_start_at(source, stmt, i, seen_event, false)
+                {
                     body_idx = Some(i);
                     break;
                 }
@@ -339,7 +338,11 @@ pub(super) fn validate_fn_tail(
             TokKind::Word if depth == 0 && is_word_ci(source, stmt[i], "AS") => {
                 return validate_fn_as_body(source, stmt, i + 1, deadline);
             }
-            TokKind::Word if depth == 0 && is_word_ci(source, stmt[i], "BEGIN") => {
+            TokKind::Word
+                if depth == 0
+                    && is_word_ci(source, stmt[i], "BEGIN")
+                    && !is_ident_begin(source, stmt, i, 0, 0) =>
+            {
                 let end_idx = find_matching_block_end(source, stmt, i, deadline)?;
                 return validate_procedural_block(source, &stmt[i + 1..end_idx], deadline);
             }
@@ -379,21 +382,6 @@ fn validate_fn_as_body(
     } else {
         Err(FileSkipReason::ParseError)
     }
-}
-
-fn is_trigger_event(w: &str) -> bool {
-    const EVENTS: &[&str] = &["INSERT", "UPDATE", "DELETE", "TRUNCATE"];
-    EVENTS.iter().any(|kw| w.eq_ignore_ascii_case(kw))
-}
-
-fn is_trigger_body_start(w: &str, seen_event: bool) -> bool {
-    #[rustfmt::skip]
-    const ALWAYS: &[&str] = &[
-        "BEGIN", "EXECUTE", "SET", "CALL", "DO", "RETURN", "DECLARE", "IF", "SELECT", "WITH", "AS",
-    ];
-    const POST_EVENT: &[&str] = &["INSERT", "UPDATE", "DELETE"];
-    ALWAYS.iter().any(|kw| w.eq_ignore_ascii_case(kw))
-        || (seen_event && POST_EVENT.iter().any(|kw| w.eq_ignore_ascii_case(kw)))
 }
 
 /// Validates `DROP` and `ALTER` DDL statements fail-closed.
