@@ -4,6 +4,9 @@
 use std::time::Instant;
 
 use crate::source::paths::FileSkipReason;
+use crate::source::sql_lexer_num::{
+    is_leading_dot_number, is_sql_ident_start, scan_sql_ident, scan_sql_number,
+};
 
 const MAX_PAREN_DEPTH: usize = 256;
 pub(super) const DEADLINE_CHECK_STRIDE: usize = 256;
@@ -207,11 +210,25 @@ fn lex_atom_token(state: &mut LexState<'_>, i: usize) -> Result<usize, FileSkipR
         push_tok(&mut state.tokens, TokKind::RParen, i, i + 1, line);
         return Ok(i + 1);
     }
-    if matches!(b, b';' | b'.' | b',') {
-        let kind = match b {
-            b';' => TokKind::Semi,
-            b'.' => TokKind::Dot,
-            _ => TokKind::Comma,
+    if b == b'.' {
+        if bytes.get(i + 1) == Some(&b'.') {
+            push_tok(&mut state.tokens, TokKind::Dot, i, i + 1, line);
+            push_tok(&mut state.tokens, TokKind::Dot, i + 1, i + 2, line);
+            return Ok(i + 2);
+        }
+        if is_leading_dot_number(state.source, &state.tokens, i) {
+            let end = scan_sql_number(state.source, i, true, state.deadline)?;
+            push_tok(&mut state.tokens, TokKind::Number, i, end, line);
+            return Ok(end);
+        }
+        push_tok(&mut state.tokens, TokKind::Dot, i, i + 1, line);
+        return Ok(i + 1);
+    }
+    if matches!(b, b';' | b',') {
+        let kind = if b == b';' {
+            TokKind::Semi
+        } else {
+            TokKind::Comma
         };
         push_tok(&mut state.tokens, kind, i, i + 1, line);
         return Ok(i + 1);
@@ -221,11 +238,15 @@ fn lex_atom_token(state: &mut LexState<'_>, i: usize) -> Result<usize, FileSkipR
     } else {
         state.source[i..].chars().next().unwrap_or('\0')
     };
-    if first_ch.is_alphabetic() || first_ch == '_' {
-        return lex_ident_token(state, i, first_ch.len_utf8());
+    if is_sql_ident_start(first_ch) {
+        let end = scan_sql_ident(state.source, i, first_ch.len_utf8(), state.deadline)?;
+        push_tok(&mut state.tokens, TokKind::Word, i, end, line);
+        return Ok(end);
     }
     if b.is_ascii_digit() {
-        return lex_number_token(state, i);
+        let end = scan_sql_number(state.source, i, false, state.deadline)?;
+        push_tok(&mut state.tokens, TokKind::Number, i, end, line);
+        return Ok(end);
     }
     if b < 0x20 {
         return Err(FileSkipReason::ParseError);
@@ -233,53 +254,6 @@ fn lex_atom_token(state: &mut LexState<'_>, i: usize) -> Result<usize, FileSkipR
     let ch_len = first_ch.len_utf8().max(1);
     push_tok(&mut state.tokens, TokKind::Other, i, i + ch_len, line);
     Ok(i + ch_len)
-}
-
-fn lex_ident_token(
-    state: &mut LexState<'_>,
-    i: usize,
-    first_len: usize,
-) -> Result<usize, FileSkipReason> {
-    let bytes = state.source.as_bytes();
-    let (mut end, mut steps) = (i + first_len, 0usize);
-    while end < bytes.len() {
-        steps += 1;
-        if steps.is_multiple_of(DEADLINE_CHECK_STRIDE) {
-            check_deadline(state.deadline)?;
-        }
-        let nb = bytes[end];
-        if nb.is_ascii() {
-            if !(nb.is_ascii_alphanumeric() || matches!(nb, b'_' | b'$')) {
-                break;
-            }
-            end += 1;
-        } else if let Some(ch) = state.source[end..].chars().next()
-            && (ch.is_alphanumeric() || matches!(ch, '_' | '$'))
-        {
-            end += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    push_tok(&mut state.tokens, TokKind::Word, i, end, state.line);
-    Ok(end)
-}
-
-fn lex_number_token(state: &mut LexState<'_>, i: usize) -> Result<usize, FileSkipReason> {
-    let bytes = state.source.as_bytes();
-    let (mut end, mut steps) = (i + 1, 0usize);
-    while end < bytes.len()
-        && (bytes[end].is_ascii_alphanumeric()
-            || (bytes[end] == b'.' && bytes.get(end + 1) != Some(&b'.')))
-    {
-        steps += 1;
-        if steps.is_multiple_of(DEADLINE_CHECK_STRIDE) {
-            check_deadline(state.deadline)?;
-        }
-        end += 1;
-    }
-    push_tok(&mut state.tokens, TokKind::Number, i, end, state.line);
-    Ok(end)
 }
 
 pub(super) fn skip_line_comment(

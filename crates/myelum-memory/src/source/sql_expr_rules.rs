@@ -15,19 +15,28 @@ pub(super) enum CaseStage {
     Else,
 }
 
-pub(super) fn mark_case_head(stack: &mut [CaseStage]) {
-    if let Some(top @ CaseStage::Init) = stack.last_mut() {
-        *top = CaseStage::Head;
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(super) struct CaseFrame {
+    pub(super) stage: CaseStage,
+    pub(super) bdepth: usize,
+}
+
+pub(super) fn mark_case_head(stack: &mut [CaseFrame]) {
+    if let Some(top) = stack.last_mut()
+        && top.stage == CaseStage::Init
+    {
+        top.stage = CaseStage::Head;
     }
 }
 
-/// Steps a `CASE`/`WHEN`/`THEN`/`ELSE`/`END` keyword on `stack`.
+/// Steps a `CASE`/`WHEN`/`THEN`/`ELSE`/`END` keyword on `stack`, enforcing matching bracket depth.
 /// Returns `Ok(None)` if `w` is not a `CASE` clause keyword, `Ok(Some(true))` on `END` (value),
 /// or `Ok(Some(false))` on `CASE`/`WHEN`/`THEN`/`ELSE` (expects expression).
 pub(super) fn step_case_kw(
     w: &str,
-    stack: &mut Vec<CaseStage>,
+    stack: &mut Vec<CaseFrame>,
     has_val: bool,
+    bdepth: usize,
     reject_case_after_val: bool,
 ) -> Result<Option<bool>, FileSkipReason> {
     if w.eq_ignore_ascii_case("CASE") {
@@ -35,17 +44,24 @@ pub(super) fn step_case_kw(
             return Err(FileSkipReason::ParseError);
         }
         mark_case_head(stack);
-        stack.push(CaseStage::Init);
+        stack.push(CaseFrame {
+            stage: CaseStage::Init,
+            bdepth,
+        });
         return Ok(Some(false));
     }
     if w.eq_ignore_ascii_case("WHEN") {
         return match stack.last_mut() {
-            Some(s @ CaseStage::Init) => {
-                *s = CaseStage::When;
+            Some(f) if f.bdepth == bdepth && f.stage == CaseStage::Init => {
+                f.stage = CaseStage::When;
                 Ok(Some(false))
             }
-            Some(s @ (CaseStage::Head | CaseStage::Then)) if has_val => {
-                *s = CaseStage::When;
+            Some(f)
+                if f.bdepth == bdepth
+                    && matches!(f.stage, CaseStage::Head | CaseStage::Then)
+                    && has_val =>
+            {
+                f.stage = CaseStage::When;
                 Ok(Some(false))
             }
             _ => Err(FileSkipReason::ParseError),
@@ -53,8 +69,8 @@ pub(super) fn step_case_kw(
     }
     if w.eq_ignore_ascii_case("THEN") {
         return match stack.last_mut() {
-            Some(s @ CaseStage::When) if has_val => {
-                *s = CaseStage::Then;
+            Some(f) if f.bdepth == bdepth && f.stage == CaseStage::When && has_val => {
+                f.stage = CaseStage::Then;
                 Ok(Some(false))
             }
             _ => Err(FileSkipReason::ParseError),
@@ -62,8 +78,8 @@ pub(super) fn step_case_kw(
     }
     if w.eq_ignore_ascii_case("ELSE") {
         return match stack.last_mut() {
-            Some(s @ CaseStage::Then) if has_val => {
-                *s = CaseStage::Else;
+            Some(f) if f.bdepth == bdepth && f.stage == CaseStage::Then && has_val => {
+                f.stage = CaseStage::Else;
                 Ok(Some(false))
             }
             _ => Err(FileSkipReason::ParseError),
@@ -71,7 +87,13 @@ pub(super) fn step_case_kw(
     }
     if w.eq_ignore_ascii_case("END") {
         return match stack.pop() {
-            Some(CaseStage::Then | CaseStage::Else) if has_val => Ok(Some(true)),
+            Some(f)
+                if f.bdepth == bdepth
+                    && matches!(f.stage, CaseStage::Then | CaseStage::Else)
+                    && has_val =>
+            {
+                Ok(Some(true))
+            }
             _ => Err(FileSkipReason::ParseError),
         };
     }
@@ -341,31 +363,6 @@ pub(super) fn is_dangling_expr_kw(w: &str) -> bool {
         "CASE", "OVER", "FILTER", "PARTITION", "COLLATE", "FROM",
     ];
     KWS.iter().any(|kw| w.eq_ignore_ascii_case(kw))
-}
-
-/// Steps a word token inside `validate_expr_slice`, updating `case_stack` and returning
-/// the updated `expect_operand` flag.
-pub(super) fn step_expr_word(
-    source: &str,
-    w: &str,
-    next: Option<&Tok>,
-    case_stack: &mut Vec<CaseStage>,
-    expect_operand: bool,
-) -> Result<bool, FileSkipReason> {
-    if let Some(is_end) = step_case_kw(w, case_stack, !expect_operand, false)? {
-        return Ok(!is_end);
-    }
-    if (w.eq_ignore_ascii_case("AND") || w.eq_ignore_ascii_case("OR")) && expect_operand {
-        return Err(FileSkipReason::ParseError);
-    }
-    mark_case_head(case_stack);
-    if is_dangling_expr_kw(w) {
-        if is_bad_after_op_or_kw(source, next) {
-            return Err(FileSkipReason::ParseError);
-        }
-        return Ok(true);
-    }
-    Ok(false)
 }
 
 pub(super) fn is_reserved_decl_name(word: &str) -> bool {

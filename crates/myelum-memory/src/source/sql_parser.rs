@@ -1448,4 +1448,115 @@ END;
             .collect();
         assert_eq!(decls, vec!["café", "日本語_v"]);
     }
+
+    #[test]
+    fn rejects_bad_numbers_for_cursors_and_adjacent_operands() {
+        for bad in [
+            "CREATE VIEW v AS SELECT 1.2.3;",
+            "SELECT .5.6;",
+            "SELECT 123abc;",
+            "SELECT 1.2foo;",
+            "SELECT 1e;",
+            "SELECT 1e+;",
+            "SELECT 1e2.3;",
+            "SELECT 0x;",
+            "SELECT 0x1g;",
+            "SELECT 0b2;",
+            "SELECT 0o8;",
+            "SELECT 1_2_;",
+            "SELECT 1__2;",
+            "SELECT 1._2;",
+            "SELECT 1_.2;",
+            "SELECT a.5 FROM t;",
+            "SELECT 'foo'.5;",
+            "SELECT (a b);",
+            "SELECT CAST(a b AS INT);",
+            "CREATE TABLE bad_chk (a INT CHECK (a b));",
+            "BEGIN FOR i IN 1..10 BY 2 BY 3 LOOP UPDATE t SET a = 1; END LOOP; END;",
+            "SELECT \u{2018}curly\u{2019};",
+            "SELECT ARRAY[CASE WHEN true THEN 1, 2 END];",
+            "SELECT CASE WHEN true THEN ARRAY[1 END];",
+            "SELECT CASE WHEN true THEN ARRAY[1 2] END;",
+            "BEGIN FOR i IN cursor_name + 1 LOOP UPDATE t SET a = 1; END LOOP; END;",
+            "BEGIN FOR i IN cursor_name(1) + 1 LOOP UPDATE t SET a = 1; END LOOP; END;",
+            "BEGIN FOR i IN (1 + 2) LOOP UPDATE t SET a = 1; END LOOP; END;",
+            "BEGIN FOR i IN (SELECT 1) + 1 LOOP UPDATE t SET a = 1; END LOOP; END;",
+            "BEGIN FOR i IN cur_items(1 2) LOOP UPDATE t SET a = 1; END LOOP; END;",
+            "SELECT CASE WHEN 1 2 THEN 3 END;",
+            "SELECT CASE WHEN a b THEN 3 END;",
+            "SELECT CASE WHEN 1 \"a\" THEN 2 END;",
+            "SELECT CASE WHEN (1) (2) THEN 3 END;",
+            "SELECT CASE WHEN 1 (2) THEN 3 END;",
+            "SELECT 1 2;",
+            "SELECT a 2 FROM t;",
+            "SELECT (1) 2;",
+            "SELECT 1 (2);",
+            "SELECT 'a' 2;",
+            "SELECT 1 'a';",
+            "SELECT 1 FROM t WHERE 1 2;",
+            "SELECT 1 FROM t WHERE a b;",
+            "SELECT 1 FROM t HAVING a b;",
+            "SELECT 1 FROM a JOIN b ON a.id b.id;",
+            "BEGIN IF a b THEN UPDATE t SET a = 1; END IF; END;",
+            "BEGIN WHILE 1 2 DO UPDATE t SET a = 1; END WHILE; END;",
+            "BEGIN FOR i IN 1 2..10 LOOP UPDATE t SET a = 1; END LOOP; END;",
+            "BEGIN FOR i IN a b..10 LOOP UPDATE t SET a = 1; END LOOP; END;",
+            "BEGIN FOR i IN 1..10 BY 2 3 LOOP UPDATE t SET a = 1; END LOOP; END;",
+            "BEGIN REPEAT UPDATE t SET a = 1; UNTIL x y END REPEAT; END;",
+            "INSERT INTO t VALUES (1 2);",
+            "INSERT INTO t VALUES (a b);",
+        ] {
+            assert_eq!(
+                extract_sql_symbols(bad, None).expect_err(bad),
+                FileSkipReason::ParseError,
+                "malformed Pass 13 SQL must fail closed: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_unicode_combining_marks_leading_dot_numbers_and_case_arrays() {
+        let valid = "
+CREATE TABLE cafe\u{0301} (id INT);
+CREATE TABLE नाम (id INT);
+SELECT .5, -.25, 1 + .5, (.5), 5., 1.5e-2, .5e+3, 1_000.2_5, 0xFF, 0X1a_2b, 0b1010, 0o755;
+SELECT CASE WHEN true THEN ARRAY[1,2] ELSE ARRAY[3,4] END;
+SELECT CASE WHEN true THEN a ELSE b END alias FROM cafe\u{0301} WHERE (a, b) IN ((1, 2), (3, 4));
+SELECT CASE WHEN x > .5 THEN ARRAY[1, 2, 3] ELSE ARRAY[]::int[] END FROM cafe\u{0301};
+SELECT a alias_a, 1 total FROM cafe\u{0301}
+WHERE a IS NOT DISTINCT FROM b
+  AND c BETWEEN SYMMETRIC 1 AND 2
+  AND d = DATE '2026-01-01'
+  AND e = NOW() AT TIME ZONE 'UTC'
+  AND f = x::double precision
+  AND g = INTERVAL 1 DAY
+  AND h = INTERVAL '5' DAY TO SECOND
+  AND i = CAST(x AS VARCHAR(20))
+  AND EXISTS (SELECT 1 FROM नाम);
+BEGIN
+    FOR i IN 1..5 LOOP
+        UPDATE cafe\u{0301} SET id = i;
+    END LOOP;
+    FOR r IN cur_items LOOP
+        UPDATE cafe\u{0301} SET id = r.id;
+    END LOOP;
+    FOR r IN pkg.cur_items(1, x => 2) LOOP
+        UPDATE cafe\u{0301} SET id = r.id;
+    END LOOP;
+    FOR r IN cur_items() LOOP
+        UPDATE cafe\u{0301} SET id = r.id;
+    END LOOP;
+    FOR r IN (SELECT id FROM cafe\u{0301}) LOOP
+        UPDATE cafe\u{0301} SET id = r.id;
+    END LOOP;
+END;
+";
+        let syms = extract_sql_symbols(valid, None).expect("valid Pass 13 SQL");
+        let decls: Vec<&str> = syms
+            .iter()
+            .filter(|s| !s.is_call)
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(decls, vec!["cafe\u{0301}", "नाम"]);
+    }
 }

@@ -10,7 +10,7 @@ use crate::source::sql_clauses::{
 use crate::source::sql_lexer::{DEADLINE_CHECK_STRIDE, Tok, TokKind, check_deadline, is_word_ci};
 use crate::source::sql_stmt::{
     find_matching_rparen, read_object_name, validate_comma_items, validate_expr_slice,
-    validate_proj_expr_slice,
+    validate_proj_expr_slice, validate_strict_expr_slice,
 };
 
 /// Validates `INSERT` / `REPLACE`, `UPDATE`, `DELETE`, and `MERGE` statements fail-closed.
@@ -182,7 +182,7 @@ fn validate_merge_stmt(
         return Err(FileSkipReason::ParseError);
     }
     validate_expr_slice(source, &stmt[using_idx + 1..on_idx], deadline)?;
-    validate_expr_slice(source, &stmt[on_idx + 1..when_idx], deadline)?;
+    validate_strict_expr_slice(source, &stmt[on_idx + 1..when_idx], deadline)?;
     let (mut pos, mut steps) = (when_idx, 0usize);
     while pos < stmt.len() && is_word_ci(source, stmt[pos], "WHEN") {
         steps += 1;
@@ -302,6 +302,11 @@ pub(super) fn validate_dml_tail(
             validate_upsert_body(source, body, deadline)?;
         } else if is_word_ci(source, tok, "RETURNING") {
             validate_proj_expr_slice(source, body, deadline)?;
+        } else if is_word_ci(source, tok, "WHERE")
+            || is_word_ci(source, tok, "LIMIT")
+            || is_word_ci(source, tok, "OFFSET")
+        {
+            validate_strict_expr_slice(source, body, deadline)?;
         } else {
             validate_expr_slice(source, body, deadline)?;
         }

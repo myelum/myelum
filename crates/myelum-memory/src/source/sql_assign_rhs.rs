@@ -13,7 +13,8 @@ use crate::source::sql_assign_kw::{
     is_type_lit_continuation, is_type_lit_prefix, validate_bracket_items,
 };
 use crate::source::sql_assign_special::validate_special_paren;
-use crate::source::sql_expr_rules::{CaseStage, mark_case_head, step_case_kw, step_other_op};
+use crate::source::sql_clauses::validate_query_body;
+use crate::source::sql_expr_rules::{CaseFrame, mark_case_head, step_case_kw, step_other_op};
 use crate::source::sql_lexer::{DEADLINE_CHECK_STRIDE, Tok, TokKind, check_deadline, is_word_ci};
 use crate::source::sql_stmt::find_matching_rparen;
 
@@ -21,7 +22,7 @@ const MAX_NESTING_DEPTH: usize = 64;
 
 #[derive(Default)]
 struct RhsState {
-    case_stack: Vec<CaseStage>,
+    case_stack: Vec<CaseFrame>,
     after_value: bool,
     prev_callable: bool,
     prev_type_lit: bool,
@@ -159,18 +160,25 @@ fn step_rhs_lparen(
         )?,
         _ => false,
     };
-    if !handled && !inner.is_empty() && !is_subquery_head(source, inner) {
-        let allow_sep = is_call
-            && prev
-                .is_some_and(|p| p.kind == TokKind::Word && is_word_ci(source, p, "GROUP_CONCAT"));
-        validate_call_arg_list(
-            source,
-            inner,
-            nested_depth + 1,
-            is_call,
-            allow_sep,
-            deadline,
-        )?;
+    if !handled && !inner.is_empty() {
+        if is_subquery_head(source, inner) {
+            if !is_word_ci(source, inner[0], "TABLE") {
+                validate_query_body(source, inner, deadline)?;
+            }
+        } else {
+            let allow_sep = is_call
+                && prev.is_some_and(|p| {
+                    p.kind == TokKind::Word && is_word_ci(source, p, "GROUP_CONCAT")
+                });
+            validate_call_arg_list(
+                source,
+                inner,
+                nested_depth + 1,
+                is_call,
+                allow_sep,
+                deadline,
+            )?;
+        }
     }
     st.reset_value(false);
     st.interval_unit = was_interval;
@@ -309,7 +317,7 @@ fn validate_call_arg_list(
 }
 
 fn step_rhs_word(w: &str, has_next: bool, st: &mut RhsState) -> Result<(), FileSkipReason> {
-    if let Some(is_end) = step_case_kw(w, &mut st.case_stack, st.after_value, true)? {
+    if let Some(is_end) = step_case_kw(w, &mut st.case_stack, st.after_value, 0, true)? {
         if is_end {
             st.reset_value(false);
         } else {

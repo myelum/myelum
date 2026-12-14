@@ -9,7 +9,7 @@ use crate::source::sql_dml::{
 use crate::source::sql_lexer::{DEADLINE_CHECK_STRIDE, Tok, TokKind, check_deadline, is_word_ci};
 use crate::source::sql_stmt::{
     find_matching_rparen, read_object_name, validate_comma_items, validate_expr_slice,
-    validate_proj_expr_slice,
+    validate_proj_expr_slice, validate_strict_expr_slice,
 };
 
 /// Validates a SQL query body (`SELECT`, `WITH`, `VALUES`, `TABLE`, or parenthesized query)
@@ -132,6 +132,8 @@ fn validate_select_tail_clauses(
             if body.is_empty() {
                 return Err(FileSkipReason::ParseError);
             }
+        } else if (bit & (2 | 8 | 64 | 128)) != 0 {
+            validate_strict_expr_slice(source, body, deadline)?;
         } else {
             validate_expr_slice(source, body, deadline)?;
         }
@@ -273,7 +275,7 @@ fn validate_from_segment(
             TokKind::RParen => depth = depth.saturating_sub(1),
             TokKind::Word if depth == 0 && is_word_ci(source, seg[i], "ON") => {
                 validate_expr_slice(source, &seg[..i], deadline)?;
-                return validate_expr_slice(source, &seg[i + 1..], deadline);
+                return validate_strict_expr_slice(source, &seg[i + 1..], deadline);
             }
             TokKind::Word if depth == 0 && is_word_ci(source, seg[i], "USING") => {
                 validate_expr_slice(source, &seg[..i], deadline)?;
@@ -315,7 +317,7 @@ pub(super) fn validate_values_tuples(
             return Err(FileSkipReason::ParseError);
         }
         let close = find_matching_rparen(tuples, i, deadline)?;
-        validate_expr_slice(source, &tuples[i + 1..close], deadline)?;
+        validate_strict_expr_slice(source, &tuples[i + 1..close], deadline)?;
         i = close + 1;
         if i == tuples.len() {
             break;

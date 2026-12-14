@@ -9,6 +9,7 @@ use crate::source::sql_proc_cf::{strip_control_flow_prefix, try_consume_cf_termi
 use crate::source::sql_stmt::{
     find_matching_rparen, find_statement_end, is_non_closing_end, is_transaction_begin,
     read_object_name, validate_comma_items, validate_expr_slice, validate_non_create_statement,
+    validate_strict_expr_slice,
 };
 
 const MAX_PROC_BLOCK_DEPTH: usize = 64;
@@ -223,7 +224,7 @@ pub(super) fn validate_trigger_tail(
         return Err(FileSkipReason::ParseError);
     }
     if let Some(wi) = when_idx {
-        validate_expr_slice(source, &stmt[wi + 1..b_idx], deadline)?;
+        validate_strict_expr_slice(source, &stmt[wi + 1..b_idx], deadline)?;
     }
     validate_trigger_body(source, stmt, b_idx, deadline)?;
     Ok(t_end)
@@ -301,7 +302,7 @@ pub(super) fn validate_fn_tail(
                 return validate_procedural_block(source, &stmt[i + 1..end_idx], deadline);
             }
             TokKind::Word if depth == 0 && is_word_ci(source, stmt[i], "RETURN") => {
-                return validate_expr_slice(source, &stmt[i + 1..], deadline);
+                return validate_strict_expr_slice(source, &stmt[i + 1..], deadline);
             }
             _ => {}
         }
@@ -332,7 +333,7 @@ fn validate_fn_as_body(
         let end_idx = find_matching_block_end(source, stmt, idx, deadline)?;
         validate_procedural_block(source, &stmt[idx + 1..end_idx], deadline)
     } else if is_word_ci(source, *tok, "RETURN") {
-        validate_expr_slice(source, &stmt[idx + 1..], deadline)
+        validate_strict_expr_slice(source, &stmt[idx + 1..], deadline)
     } else {
         Err(FileSkipReason::ParseError)
     }

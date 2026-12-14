@@ -1,0 +1,187 @@
+//! Strict SQL numeric literal lexing and Unicode UAX #31 identifier character classification.
+
+use std::time::Instant;
+
+use crate::source::paths::FileSkipReason;
+use crate::source::sql_lexer::{DEADLINE_CHECK_STRIDE, Tok, TokKind, check_deadline};
+
+/// Returns `true` for a valid SQL unquoted identifier start character (ASCII letter/`_` or
+/// Unicode `XID_Start`).
+#[inline]
+pub(super) fn is_sql_ident_start(ch: char) -> bool {
+    if ch.is_ascii() {
+        ch.is_ascii_alphabetic() || ch == '_'
+    } else {
+        unicode_ident::is_xid_start(ch)
+    }
+}
+
+/// Returns `true` for a valid SQL unquoted identifier continuation character (ASCII
+/// alphanumeric/`_`/`$`, Unicode `XID_Continue` including combining marks `Mn`/`Mc`, or ZWNJ/ZWJ).
+#[inline]
+pub(super) fn is_sql_ident_cont(ch: char) -> bool {
+    if ch.is_ascii() {
+        ch.is_ascii_alphanumeric() || matches!(ch, '_' | '$')
+    } else {
+        unicode_ident::is_xid_continue(ch) || matches!(ch, '\u{200C}' | '\u{200D}')
+    }
+}
+
+/// Scans a SQL unquoted identifier starting at `i` (after verifying `first_len` bytes of the
+/// leading character via `is_sql_ident_start`), enforcing mid-loop deadline checks.
+pub(super) fn scan_sql_ident(
+    source: &str,
+    i: usize,
+    first_len: usize,
+    deadline: Option<Instant>,
+) -> Result<usize, FileSkipReason> {
+    let bytes = source.as_bytes();
+    let (mut end, mut steps) = (i + first_len, 0usize);
+    while end < bytes.len() {
+        steps += 1;
+        if steps.is_multiple_of(DEADLINE_CHECK_STRIDE) {
+            check_deadline(deadline)?;
+        }
+        let nb = bytes[end];
+        if nb.is_ascii() {
+            if !(nb.is_ascii_alphanumeric() || matches!(nb, b'_' | b'$')) {
+                break;
+            }
+            end += 1;
+        } else if let Some(ch) = source[end..].chars().next()
+            && is_sql_ident_cont(ch)
+        {
+            end += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    Ok(end)
+}
+
+/// Returns `true` when `.` at `i` followed by an ASCII digit starts a leading-dot float literal
+/// (e.g. `.5`, `(.5)`, `1 + .5`) rather than an invalid member access touching an operand (`a.5`).
+pub(super) fn is_leading_dot_number(source: &str, tokens: &[Tok], i: usize) -> bool {
+    let bytes = source.as_bytes();
+    if bytes.get(i + 1).is_none_or(|b| !b.is_ascii_digit()) {
+        return false;
+    }
+    let Some(prev) = tokens.last().copied() else {
+        return true;
+    };
+    if prev.end != i {
+        return true;
+    }
+    !matches!(
+        prev.kind,
+        TokKind::Word
+            | TokKind::QuotedIdent
+            | TokKind::StringLit
+            | TokKind::RParen
+            | TokKind::Number
+    ) && !(prev.kind == TokKind::Other && &source[prev.start..prev.end] == "]")
+}
+
+/// Lexes a strict SQL numeric literal starting at `i` (either a digit or leading `.` when
+/// `dot_start` is `true`). Stops before `..` range operators and fails closed on multiple dots
+/// (`1.2.3`), dangling exponents (`1e+`), bad radix literals (`0x`, `0x1g`), or trailing junk.
+pub(super) fn scan_sql_number(
+    source: &str,
+    i: usize,
+    dot_start: bool,
+    deadline: Option<Instant>,
+) -> Result<usize, FileSkipReason> {
+    let bytes = source.as_bytes();
+    let end = if dot_start {
+        let (p, ok) = scan_digits(bytes, i + 1, u8::is_ascii_digit, deadline)?;
+        if !ok {
+            return Err(FileSkipReason::ParseError);
+        }
+        scan_optional_exponent(bytes, p, deadline)?
+    } else if bytes[i] == b'0'
+        && let Some(pred) = radix_digit_pred(bytes.get(i + 1).copied())
+    {
+        let (p, ok) = scan_digits(bytes, i + 2, pred, deadline)?;
+        if !ok {
+            return Err(FileSkipReason::ParseError);
+        }
+        p
+    } else {
+        let (mut p, _) = scan_digits(bytes, i, u8::is_ascii_digit, deadline)?;
+        if bytes.get(p) == Some(&b'.') && bytes.get(p + 1) != Some(&b'.') {
+            p += 1;
+            if bytes.get(p) == Some(&b'_') {
+                return Err(FileSkipReason::ParseError);
+            }
+            (p, _) = scan_digits(bytes, p, u8::is_ascii_digit, deadline)?;
+        }
+        scan_optional_exponent(bytes, p, deadline)?
+    };
+
+    if bytes.get(end) == Some(&b'.') && bytes.get(end + 1) != Some(&b'.') {
+        return Err(FileSkipReason::ParseError);
+    }
+    if let Some(ch) = source[end..].chars().next()
+        && is_sql_ident_cont(ch)
+    {
+        return Err(FileSkipReason::ParseError);
+    }
+    Ok(end)
+}
+
+fn radix_digit_pred(prefix: Option<u8>) -> Option<fn(&u8) -> bool> {
+    match prefix {
+        Some(b'x' | b'X') => Some(u8::is_ascii_hexdigit),
+        Some(b'b' | b'B') => Some(is_bin_digit),
+        Some(b'o' | b'O') => Some(is_oct_digit),
+        _ => None,
+    }
+}
+
+fn is_bin_digit(b: &u8) -> bool {
+    matches!(*b, b'0' | b'1')
+}
+
+fn is_oct_digit(b: &u8) -> bool {
+    matches!(*b, b'0'..=b'7')
+}
+
+fn scan_optional_exponent(
+    bytes: &[u8],
+    end: usize,
+    deadline: Option<Instant>,
+) -> Result<usize, FileSkipReason> {
+    if !bytes.get(end).is_some_and(|b| matches!(*b, b'e' | b'E')) {
+        return Ok(end);
+    }
+    let mut p = end + 1;
+    if bytes.get(p).is_some_and(|b| matches!(*b, b'+' | b'-')) {
+        p += 1;
+    }
+    let (p, ok) = scan_digits(bytes, p, u8::is_ascii_digit, deadline)?;
+    ok.then_some(p).ok_or(FileSkipReason::ParseError)
+}
+
+fn scan_digits(
+    bytes: &[u8],
+    start: usize,
+    is_digit: fn(&u8) -> bool,
+    deadline: Option<Instant>,
+) -> Result<(usize, bool), FileSkipReason> {
+    let (mut p, mut saw_digit, mut steps) = (start, false, 0usize);
+    while p < bytes.len() {
+        steps += 1;
+        if steps.is_multiple_of(DEADLINE_CHECK_STRIDE) {
+            check_deadline(deadline)?;
+        }
+        if is_digit(&bytes[p]) {
+            saw_digit = true;
+            p += 1;
+        } else if saw_digit && bytes[p] == b'_' && bytes.get(p + 1).is_some_and(is_digit) {
+            p += 1;
+        } else {
+            break;
+        }
+    }
+    Ok((p, saw_digit))
+}

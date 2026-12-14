@@ -8,7 +8,7 @@ use crate::source::sql_lexer::{DEADLINE_CHECK_STRIDE, Tok, TokKind, check_deadli
 use crate::source::sql_proc::{validate_fn_tail, validate_trigger_tail};
 use crate::source::sql_stmt::{
     find_matching_rparen, read_object_name, skip_optional_if_not_exists, validate_comma_items,
-    validate_expr_slice,
+    validate_expr_slice, validate_strict_expr_slice,
 };
 
 /// Validated `CREATE` declaration metadata plus optional DDL `ON <table>` target token index.
@@ -343,7 +343,7 @@ fn validate_index_tail(
             return Err(FileSkipReason::ParseError);
         }
         if kw.eq_ignore_ascii_case("WHERE") {
-            validate_expr_slice(source, &stmt[tail + 1..], deadline)?;
+            validate_strict_expr_slice(source, &stmt[tail + 1..], deadline)?;
         }
     }
     Ok(target_end)

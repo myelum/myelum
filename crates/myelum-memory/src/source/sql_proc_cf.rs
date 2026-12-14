@@ -6,7 +6,10 @@ use std::time::Instant;
 use crate::source::paths::FileSkipReason;
 use crate::source::sql_expr_rules::is_reserved_decl_name;
 use crate::source::sql_lexer::{DEADLINE_CHECK_STRIDE, Tok, TokKind, check_deadline, is_word_ci};
-use crate::source::sql_stmt::{validate_expr_slice, validate_non_create_statement};
+use crate::source::sql_stmt::{
+    find_matching_rparen, read_object_name, validate_non_create_statement,
+    validate_strict_expr_slice,
+};
 
 const MAX_CF_DEPTH: usize = 64;
 
@@ -98,7 +101,7 @@ fn consume_until_cf(
     } else {
         (false, stmt.len())
     };
-    validate_expr_slice(source, &stmt[1..cond_end], deadline)?;
+    validate_strict_expr_slice(source, &stmt[1..cond_end], deadline)?;
     if has_end_repeat {
         cf_stack.pop();
     } else if let Some(CfKind::Repeat { saw_until }) = cf_stack.last_mut() {
@@ -189,7 +192,7 @@ fn validate_cf_header(
         cf_stack.push(kind);
         return Ok(());
     }
-    validate_expr_slice(source, header, deadline)?;
+    validate_strict_expr_slice(source, header, deadline)?;
     if w.eq_ignore_ascii_case("IF") {
         cf_stack.push(CfKind::If { saw_else: false });
     } else if w.eq_ignore_ascii_case("WHILE") {
@@ -250,23 +253,44 @@ fn validate_for_header(
         (false, rest)
     };
     if let Some(dots) = find_top_level_range_dots(body, deadline)? {
-        validate_expr_slice(source, &body[..dots], deadline)?;
+        validate_strict_expr_slice(source, &body[..dots], deadline)?;
         let upper = require_non_empty(&body[dots + 2..])?;
         if let Some(by_idx) = find_top_level_kw(source, upper, "BY", deadline)? {
-            validate_expr_slice(source, &upper[..by_idx], deadline)?;
-            return validate_expr_slice(source, &upper[by_idx + 1..], deadline);
+            validate_strict_expr_slice(source, &upper[..by_idx], deadline)?;
+            return validate_strict_expr_slice(source, &upper[by_idx + 1..], deadline);
         }
-        return validate_expr_slice(source, upper, deadline);
+        return validate_strict_expr_slice(source, upper, deadline);
     }
-    if reverse
-        || !matches!(
-            body[0].kind,
-            TokKind::Word | TokKind::QuotedIdent | TokKind::LParen
-        )
-    {
+    if reverse {
         return Err(FileSkipReason::ParseError);
     }
-    validate_expr_slice(source, body, deadline)
+    if body[0].kind == TokKind::LParen {
+        let close = find_matching_rparen(body, 0, deadline)?;
+        if close + 1 != body.len() {
+            return Err(FileSkipReason::ParseError);
+        }
+        let inner = require_non_empty(&body[1..close])?;
+        if !is_query_start(source, inner[0]) {
+            return Err(FileSkipReason::ParseError);
+        }
+        return validate_non_create_statement(source, inner, deadline);
+    }
+    let (_, name_end) =
+        read_object_name(source, body, 0, deadline)?.ok_or(FileSkipReason::ParseError)?;
+    if name_end + 1 == body.len() {
+        return Ok(());
+    }
+    if body.get(name_end + 1).map(|t| t.kind) == Some(TokKind::LParen) {
+        let close = find_matching_rparen(body, name_end + 1, deadline)?;
+        if close + 1 != body.len() {
+            return Err(FileSkipReason::ParseError);
+        }
+        if close > name_end + 2 {
+            validate_strict_expr_slice(source, &body[name_end + 2..close], deadline)?;
+        }
+        return Ok(());
+    }
+    Err(FileSkipReason::ParseError)
 }
 
 fn parse_for_targets(
@@ -301,10 +325,10 @@ fn validate_for_execute(
 ) -> Result<(), FileSkipReason> {
     require_non_empty(rest)?;
     if let Some(u_idx) = find_top_level_kw(source, rest, "USING", deadline)? {
-        validate_expr_slice(source, &rest[..u_idx], deadline)?;
-        return validate_expr_slice(source, &rest[u_idx + 1..], deadline);
+        validate_strict_expr_slice(source, &rest[..u_idx], deadline)?;
+        return validate_strict_expr_slice(source, &rest[u_idx + 1..], deadline);
     }
-    validate_expr_slice(source, rest, deadline)
+    validate_strict_expr_slice(source, rest, deadline)
 }
 
 fn is_valid_ident(source: &str, tok: Tok) -> bool {

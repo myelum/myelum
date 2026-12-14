@@ -4,11 +4,14 @@ use std::time::Instant;
 
 use crate::source::paths::FileSkipReason;
 use crate::source::sql_assign::validate_set_stmt;
+use crate::source::sql_assign_special::validate_special_paren;
 use crate::source::sql_clauses::{validate_query_body, validate_values_tuples, validate_with_stmt};
 use crate::source::sql_dml::validate_dml_stmt;
 use crate::source::sql_expr_rules::{
-    is_non_callable_before_empty_parens, is_reserved_decl_name, mark_case_head, step_expr_other,
-    step_expr_word,
+    is_non_callable_before_empty_parens, is_reserved_decl_name, mark_case_head,
+};
+use crate::source::sql_expr_state::{
+    ExprState, step_state_atom, step_state_other, step_state_word,
 };
 use crate::source::sql_lexer::{DEADLINE_CHECK_STRIDE, Tok, TokKind, check_deadline, is_word_ci};
 use crate::source::sql_proc::{
@@ -193,7 +196,17 @@ pub(super) fn validate_expr_slice(
     slice: &[Tok],
     deadline: Option<Instant>,
 ) -> Result<(), FileSkipReason> {
-    validate_expr_slice_opts(source, slice, false, deadline)
+    validate_expr_slice_opts(source, slice, false, false, deadline)
+}
+
+/// Validates a strict scalar SQL expression/condition slice, rejecting wildcards and adjacent
+/// value operands (e.g. `1 2`, `a b`, `CASE WHEN 1 2 THEN 3 END`).
+pub(super) fn validate_strict_expr_slice(
+    source: &str,
+    slice: &[Tok],
+    deadline: Option<Instant>,
+) -> Result<(), FileSkipReason> {
+    validate_expr_slice_opts(source, slice, false, true, deadline)
 }
 
 /// Validates a non-empty SQL projection/call-argument slice where standalone `*` / `t.*` wildcards
@@ -203,13 +216,14 @@ pub(super) fn validate_proj_expr_slice(
     slice: &[Tok],
     deadline: Option<Instant>,
 ) -> Result<(), FileSkipReason> {
-    validate_expr_slice_opts(source, slice, true, deadline)
+    validate_expr_slice_opts(source, slice, true, false, deadline)
 }
 
 fn validate_expr_slice_opts(
     source: &str,
     slice: &[Tok],
     allow_wildcard: bool,
+    strict: bool,
     deadline: Option<Instant>,
 ) -> Result<(), FileSkipReason> {
     if slice.is_empty() || matches!(slice[0].kind, TokKind::Comma | TokKind::Dot) {
@@ -219,71 +233,42 @@ fn validate_expr_slice_opts(
     if BAD_START.iter().any(|kw| is_word_ci(source, slice[0], kw)) {
         return Err(FileSkipReason::ParseError);
     }
-    let (mut i, mut bdepth, mut steps) = (0usize, 0usize, 0usize);
-    let (mut case_stack, mut expect_operand) = (Vec::new(), true);
+    let (mut i, mut steps) = (0usize, 0usize);
+    let mut st = ExprState::new();
     while i < slice.len() {
         steps += 1;
         if steps.is_multiple_of(DEADLINE_CHECK_STRIDE) {
             check_deadline(deadline)?;
         }
-        let tok = slice[i];
-        match tok.kind {
+        match slice[i].kind {
             TokKind::LParen => {
-                mark_case_head(&mut case_stack);
+                if st.need_interval_unit
+                    || (!st.expect_operand && !st.prev_callable && !st.prev_interval)
+                {
+                    return Err(FileSkipReason::ParseError);
+                }
+                mark_case_head(&mut st.case_stack);
                 let close = find_matching_rparen(slice, i, deadline)?;
-                validate_paren_subexpr(source, slice, i, close, deadline)?;
-                expect_operand = false;
+                validate_paren_subexpr(source, slice, i, close, st.is_strict(strict), deadline)?;
+                st.finish_lparen();
                 i = close + 1;
                 continue;
             }
-            TokKind::Comma => {
-                if !case_stack.is_empty() || expect_operand {
-                    return Err(FileSkipReason::ParseError);
-                }
-                let next = slice.get(i + 1).ok_or(FileSkipReason::ParseError)?;
-                if next.kind == TokKind::Comma {
-                    return Err(FileSkipReason::ParseError);
-                }
-                expect_operand = true;
-            }
+            TokKind::Comma => st.step_comma(slice.get(i + 1))?,
             TokKind::Dot => {
-                validate_dot_step(source, slice, i, expect_operand)?;
-                mark_case_head(&mut case_stack);
-                expect_operand = true;
+                validate_dot_step(source, slice, i, st.expect_operand)?;
+                st.step_dot()?;
             }
             TokKind::Other => {
-                let (next_i, next_exp, mark_head) = step_expr_other(
-                    source,
-                    slice,
-                    i,
-                    expect_operand,
-                    allow_wildcard,
-                    &mut bdepth,
-                )?;
-                if mark_head {
-                    mark_case_head(&mut case_stack);
-                }
-                expect_operand = next_exp;
-                i = next_i;
+                i = step_state_other(source, slice, i, allow_wildcard, &mut st)?;
                 continue;
             }
-            TokKind::Word => {
-                expect_operand = step_expr_word(
-                    source,
-                    &source[tok.start..tok.end],
-                    slice.get(i + 1),
-                    &mut case_stack,
-                    expect_operand,
-                )?;
-            }
-            _ => {
-                mark_case_head(&mut case_stack);
-                expect_operand = false;
-            }
+            TokKind::Word => step_state_word(source, slice, i, strict, &mut st)?,
+            _ => step_state_atom(source, slice, i, strict, &mut st)?,
         }
         i += 1;
     }
-    (case_stack.is_empty() && bdepth == 0 && !expect_operand)
+    st.is_complete()
         .then_some(())
         .ok_or(FileSkipReason::ParseError)
 }
@@ -308,6 +293,7 @@ fn validate_paren_subexpr(
     slice: &[Tok],
     lparen: usize,
     close: usize,
+    strict: bool,
     deadline: Option<Instant>,
 ) -> Result<(), FileSkipReason> {
     let inner = &slice[lparen + 1..close];
@@ -326,10 +312,15 @@ fn validate_paren_subexpr(
         || is_word_ci(source, inner[0], "WITH")
         || is_word_ci(source, inner[0], "VALUES")
     {
-        validate_query_body(source, inner, deadline)
-    } else {
-        validate_expr_slice_opts(source, inner, is_callable, deadline)
+        return validate_query_body(source, inner, deadline);
     }
+    if let Some(p) = prev
+        && p.kind == TokKind::Word
+        && validate_special_paren(source, &source[p.start..p.end], inner, 1, deadline)?
+    {
+        return Ok(());
+    }
+    validate_expr_slice_opts(source, inner, is_callable, strict || !is_callable, deadline)
 }
 
 pub(super) fn find_matching_rparen(
