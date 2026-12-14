@@ -27,6 +27,7 @@ pub(super) fn find_matching_block_end(
     deadline: Option<Instant>,
 ) -> Result<usize, FileSkipReason> {
     let (mut depth, mut begin_depth, mut i, mut steps) = (0usize, 0usize, begin_idx, 0usize);
+    let mut last_begin_idx: Option<usize> = None;
     while i < tokens.len() {
         steps += 1;
         if steps.is_multiple_of(DEADLINE_CHECK_STRIDE) {
@@ -37,9 +38,19 @@ pub(super) fn find_matching_block_end(
             TokKind::RParen => depth = depth.saturating_sub(1),
             TokKind::Word
                 if depth == 0
-                    && opens_procedural_block(source, tokens, i, begin_idx, begin_depth) =>
+                    && opens_procedural_block(
+                        source,
+                        tokens,
+                        i,
+                        begin_idx,
+                        begin_depth,
+                        last_begin_idx,
+                    ) =>
             {
                 begin_depth += 1;
+                if is_word_ci(source, tokens[i], "BEGIN") {
+                    last_begin_idx = Some(i);
+                }
             }
             TokKind::Word
                 if depth == 0
@@ -341,7 +352,7 @@ pub(super) fn validate_fn_tail(
             TokKind::Word
                 if depth == 0
                     && is_word_ci(source, stmt[i], "BEGIN")
-                    && !is_ident_begin(source, stmt, i, 0, 0) =>
+                    && !is_ident_begin(source, stmt, i, 0, 0, None) =>
             {
                 let end_idx = find_matching_block_end(source, stmt, i, deadline)?;
                 return validate_procedural_block(source, &stmt[i + 1..end_idx], deadline);

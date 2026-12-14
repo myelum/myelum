@@ -307,7 +307,7 @@ Full methodology, all 8 models, and reproducible micro-benchmark scripts: [docs/
 
 - **6 Rust crates** (`myelum-core`, `myelum-memory`, `myelum-lens`, `myelum-reflex`, `myelum-noci`, `myelum-cli`).
 - **`#![forbid(unsafe_code)]`** in `core`, `lens`, `reflex`, `noci`, and `cli`. `myelum-memory` restricts `unsafe` to SQLite C-API deadline and WAL durability hooks in `sqlite_deadline.rs` and `sidecar_restore.rs`.
-- **Verified test coverage:** `1089` workspace Rust tests (`+ 2` skipped), `139` air-gapped `--no-default-features` tests, `66` Python tests (`26` Claude Code + `18` Antigravity + `13` CI scripts + `9` external replay harness), `10` bash adapter test scripts, and `20` Pi TypeScript tests.
+- **Verified test coverage:** `1090` workspace Rust tests (`+ 2` skipped), `139` air-gapped `--no-default-features` tests, `66` Python tests (`26` Claude Code + `18` Antigravity + `13` CI scripts + `9` external replay harness), `10` bash adapter test scripts, and `20` Pi TypeScript tests.
 - **CI quality gate:** `rustfmt`, `clippy -D warnings` (workspace and air-gapped), `cargo nextest`, air-gapped `cargo tree` zero-HTTP/TLS verification, `cargo deny`, Claude Code Python hook tests, and repository hygiene checks.
 
 The name comes from the myelin sheath, which insulates axons so nerve signals jump across nodes of Ranvier instead of leaking along the way.
@@ -317,7 +317,7 @@ The name comes from the myelin sheath, which insulates axons so nerve signals ju
 - [User guide](docs/USER-GUIDE.md): installation, configuration, workflows, harness integration, troubleshooting.
 - [Architecture](docs/ARCHITECTURE.md): crate firewall, storage invariants, packing, egress boundary.
 - [Benchmarks](docs/BENCHMARKS.md): latency baselines, 8-model A/B results, caveats, reproduction steps.
-- [Release notes (v2.2.0)](release-notes/2.2.0.md): v2.2.0 changelog (`myelum-noci`, pure-Rust SQL parser v9, Core v2 speedups, reflex failover hardening).
+- [Release notes (v2.2.0)](release-notes/2.2.0.md): v2.2.0 changelog (`myelum-noci`, pure-Rust SQL parser v11, Core v2 speedups, reflex failover hardening).
 - [Release notes (v2.0.0)](release-notes/2.0.0.md): v2.0.0 changelog, replay oracle summary, breaking changes.
 - [Harness adapters](adapters/README.md): Claude Code, Antigravity, Pi, Grok Build, and MCP setup.
 - [3D repository map](docs/myelum-3d-map.html): self-contained offline WebGL2 architecture map of `myelum`.

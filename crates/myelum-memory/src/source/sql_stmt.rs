@@ -30,6 +30,7 @@ pub(super) fn find_statement_end(
     deadline: Option<Instant>,
 ) -> Result<usize, FileSkipReason> {
     let (mut depth, mut begin_depth, mut i, mut steps) = (0usize, 0usize, start, 0usize);
+    let mut last_begin_idx: Option<usize> = None;
     while i < tokens.len() {
         steps += 1;
         if steps.is_multiple_of(DEADLINE_CHECK_STRIDE) {
@@ -40,14 +41,15 @@ pub(super) fn find_statement_end(
             TokKind::RParen => depth = depth.saturating_sub(1),
             TokKind::Word if depth == 0 => {
                 let w = &source[tokens[i].start..tokens[i].end];
-                let opens_block = (w.eq_ignore_ascii_case("BEGIN")
+                let opens_begin = w.eq_ignore_ascii_case("BEGIN")
                     && !is_transaction_begin(source, tokens, i, start)
-                    && !is_ident_begin(source, tokens, i, start, begin_depth))
-                    || (begin_depth > 0
-                        && w.eq_ignore_ascii_case("CASE")
-                        && !(i > 0 && is_word_ci(source, tokens[i - 1], "END")));
-                if opens_block {
+                    && !is_ident_begin(source, tokens, i, start, begin_depth, last_begin_idx);
+                let opens_case = begin_depth > 0
+                    && w.eq_ignore_ascii_case("CASE")
+                    && !(i > 0 && is_word_ci(source, tokens[i - 1], "END"));
+                if opens_begin || opens_case {
                     begin_depth += 1;
+                    last_begin_idx = opens_begin.then_some(i).or(last_begin_idx);
                 } else if begin_depth > 0
                     && w.eq_ignore_ascii_case("END")
                     && !is_non_closing_end(source, tokens, i)

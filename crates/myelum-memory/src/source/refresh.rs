@@ -290,7 +290,7 @@ mod tests {
 
     #[test]
     fn parser_version_bump_invalidates_stale_cached_rows() {
-        assert_eq!(PARSER_VERSION, 10);
+        assert_eq!(PARSER_VERSION, 11);
         let read = VerifiedFileRead {
             path_key: "sql/q.sql".to_owned(),
             handle_identity: "dev:1".to_owned(),

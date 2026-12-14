@@ -166,7 +166,7 @@ fn find_create_header_end(
                 }
                 if kind_label == "fn"
                     && w.eq_ignore_ascii_case("BEGIN")
-                    && is_ident_begin(source, stmt, i, 0, 0)
+                    && is_ident_begin(source, stmt, i, 0, 0, None)
                 {
                     i += 1;
                     continue;
@@ -1958,6 +1958,8 @@ CREATE TRIGGER tr_when_bool AFTER INSERT ON t WHEN begin BEGIN SELECT abs(7); EN
 CREATE TRIGGER tr_when_case AFTER INSERT ON t WHEN CASE WHEN new.begin > 0 THEN new.begin ELSE 0 END > 0 BEGIN SELECT CASE WHEN x THEN begin ELSE begin END FROM begin; END;
 CREATE TRIGGER tr_upd_begin AFTER UPDATE OF begin, set ON s.begin WHEN new.set = 1 BEGIN SELECT abs(8) FROM begin WHERE begin > 0; END;
 CREATE TRIGGER tr_when_returns AFTER INSERT ON t WHEN returns BEGIN SELECT abs(9); END;
+CREATE TRIGGER tr_alias_begin AFTER INSERT ON t BEGIN SELECT begin begin FROM begin begin; END;
+CREATE TRIGGER tr_nested_begin AFTER INSERT ON begin BEGIN BEGIN SELECT begin begin FROM begin begin; END; END;
 CREATE TABLE t_as_begin AS SELECT begin FROM only;
 "#;
         let trig_syms = extract_sql_symbols(trig_sql, None).expect("valid keyword-named triggers");
@@ -2004,6 +2006,10 @@ CREATE TABLE t_as_begin AS SELECT begin FROM only;
                 "CREATE PROCEDURE bad_p() BEGIN SELECT 1; BEGIN END; END;",
                 None
             ),
+            Err(FileSkipReason::ParseError)
+        );
+        assert_eq!(
+            extract_sql_symbols("CREATE PROCEDURE bad_p2() BEGIN BEGIN END; END;", None),
             Err(FileSkipReason::ParseError)
         );
     }

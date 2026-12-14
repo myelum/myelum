@@ -231,12 +231,13 @@ pub(super) fn is_ident_begin(
     i: usize,
     start: usize,
     begin_depth: usize,
+    last_begin_idx: Option<usize>,
 ) -> bool {
     if i <= start {
         return false;
     }
     if begin_depth > 0 {
-        return !opens_nested_begin(source, tokens, i, start);
+        return !opens_nested_begin(source, tokens, i, start, last_begin_idx);
     }
     if is_word_ci(source, tokens[start], "CREATE") {
         if !is_procedural_create_stmt(source, tokens, start, i) {
@@ -251,7 +252,7 @@ pub(super) fn is_ident_begin(
             .iter()
             .any(|kw| is_word_ci(source, tokens[start], kw))
     {
-        return !opens_nested_begin(source, tokens, i, start);
+        return !opens_nested_begin(source, tokens, i, start, last_begin_idx);
     }
     true
 }
@@ -264,27 +265,38 @@ pub(super) fn opens_procedural_block(
     i: usize,
     begin_idx: usize,
     begin_depth: usize,
+    last_begin_idx: Option<usize>,
 ) -> bool {
     (is_word_ci(source, tokens[i], "BEGIN")
-        && !is_ident_begin(source, tokens, i, begin_idx, begin_depth))
+        && !is_ident_begin(source, tokens, i, begin_idx, begin_depth, last_begin_idx))
         || (begin_depth > 0
             && is_word_ci(source, tokens[i], "CASE")
             && !(i > 0 && is_word_ci(source, tokens[i - 1], "END")))
 }
 
-fn opens_nested_begin(source: &str, tokens: &[Tok], i: usize, start: usize) -> bool {
+fn opens_nested_begin(
+    source: &str,
+    tokens: &[Tok],
+    i: usize,
+    start: usize,
+    last_begin_idx: Option<usize>,
+) -> bool {
     let prev = tokens[i - 1];
     if prev.kind == TokKind::Semi {
         return !is_inline_tx_begin(source, tokens, i);
     }
     if is_word_ci(source, prev, "BEGIN") {
-        return true;
+        return last_begin_idx == Some(i - 1);
     }
-    if (is_word_ci(source, prev, "TRY") || is_word_ci(source, prev, "CATCH"))
-        && i >= start + 2
-        && (is_word_ci(source, tokens[i - 2], "BEGIN") || is_word_ci(source, tokens[i - 2], "END"))
-    {
-        return true;
+    if (is_word_ci(source, prev, "TRY") || is_word_ci(source, prev, "CATCH")) && i >= start + 2 {
+        let after_block_begin =
+            is_word_ci(source, tokens[i - 2], "BEGIN") && last_begin_idx == Some(i - 2);
+        let after_end_tc = is_word_ci(source, tokens[i - 2], "END")
+            && (starts_nested_begin_body(source, tokens, i)
+                || tokens
+                    .get(i + 1)
+                    .is_some_and(|t| is_word_ci(source, *t, "CATCH")));
+        return after_block_begin || after_end_tc;
     }
     if prev.kind == TokKind::Other && &source[prev.start..prev.end] == ":" {
         return i >= start + 2

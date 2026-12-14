@@ -415,7 +415,7 @@ pub(super) fn is_trigger_body_start_at(
 ) -> bool {
     let w = &source[stmt[i].start..stmt[i].end];
     if w.eq_ignore_ascii_case("BEGIN") {
-        return !is_ident_begin(source, stmt, i, 0, 0);
+        return !is_ident_begin(source, stmt, i, 0, 0, None);
     }
     if in_when && (i == 0 || stmt[i - 1].kind != TokKind::RParen) {
         return false;
