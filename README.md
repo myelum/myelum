@@ -152,6 +152,13 @@ special-token inference, cache discounts and billing. Files must be under the wo
 directory and pass the source path and ignore checks. Both commands also accept `-`
 for stdin. Input is limited to 1 MiB. Binary and invalid UTF-8 inputs fail closed.
 
+For a persistent local counter, launch `myelum tokens --worker` with private
+stdin/stdout pipes. The worker writes `o200k_base/1` or `cl100k_base/1` and LF.
+Send a little-endian u32 byte length followed by up to 4 MiB of UTF-8 per request.
+The response is one little-endian u32 token count. Invalid UTF-8 returns
+`0xffffffff`. Oversized and incomplete frames end the process with an error.
+The worker never echoes input and does not add separators to counted text.
+
 With no selector, `focus` lists declaration ranges and names. Use `--at LINE` to
 resolve overloads or repeated matches. Use `--language kotlin` with stdin or an
 unrecognized extension. `--find` and `--lines` work on any eligible text without a

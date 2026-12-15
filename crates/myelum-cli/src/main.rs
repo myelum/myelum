@@ -52,6 +52,7 @@ mod map_webgl_js;
 mod preflight;
 mod preflight_reflex;
 mod reflex_bridge;
+mod token_worker;
 mod trust;
 
 use std::ffi::OsString;

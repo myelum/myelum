@@ -246,3 +246,38 @@ fn explicit_symbol_pack_finds_each_new_grammar() {
         );
     }
 }
+
+#[test]
+fn persistent_counter_uses_the_same_ordinary_tokenizer_for_independent_frames() {
+    use std::io::Write;
+    for enc in [Tokenizer::O200kBase, Tokenizer::Cl100kBase] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_myelum"))
+            .args(["tokens", "--worker", "--tokenizer", enc.name()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("launch worker");
+        let mut input = child.stdin.take().expect("stdin");
+        let mut want = format!("{}/1\n", enc.name()).into_bytes();
+        for bytes in [
+            b"".as_slice(),
+            b"1234",
+            b"foo\0bar",
+            b"\xff",
+            "お誕生日おめでとう".as_bytes(),
+        ] {
+            input
+                .write_all(&(bytes.len() as u32).to_le_bytes())
+                .expect("frame");
+            input.write_all(bytes).expect("data");
+            let count = std::str::from_utf8(bytes)
+                .map(|s| enc.count(s) as u32)
+                .unwrap_or(u32::MAX);
+            want.extend_from_slice(&count.to_le_bytes());
+        }
+        drop(input);
+        let got = child.wait_with_output().expect("counts");
+        assert!(got.status.success());
+        assert_eq!(got.stdout, want);
+    }
+}

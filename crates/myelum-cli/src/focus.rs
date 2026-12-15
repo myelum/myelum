@@ -25,6 +25,9 @@ struct Count {
     path: String,
     #[arg(long)]
     json: bool,
+    /// Stream length-prefixed UTF-8 requests on stdin for a persistent local meter.
+    #[arg(long, conflicts_with = "json")]
+    worker: bool,
     #[arg(long)]
     tokenizer: Option<Tokenizer>,
 }
@@ -138,6 +141,13 @@ fn choose(local: Option<Tokenizer>, global: Option<Tokenizer>) -> Result<Tokeniz
 
 fn count(opt: Count, global: Option<Tokenizer>) -> Result<String, String> {
     let tokenizer = choose(opt.tokenizer, global)?;
+    if opt.worker {
+        if opt.path != "-" {
+            return Err("--worker only accepts framed input on stdin".into());
+        }
+        crate::token_worker::serve(tokenizer).map_err(|_| "invalid or interrupted token stream")?;
+        return Ok(String::new());
+    }
     let source = read_text(&opt.path)?;
     let tokens = tokenizer.count(&source);
     Ok(if opt.json {
