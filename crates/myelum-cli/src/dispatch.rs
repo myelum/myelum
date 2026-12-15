@@ -94,10 +94,14 @@ fn read_command(
     if subcmd == "compute-worker" && offline && subargs.is_empty() {
         return Some(crate::accelerator::serve());
     }
-    if matches!(subcmd, "brief" | "gather" | "focus" | "tokens" | "verify") {
+    if matches!(
+        subcmd,
+        "brief" | "gather" | "focus" | "tokens" | "verify" | "resume"
+    ) {
         crate::compute::enable(offline);
     }
     match subcmd {
+        "resume" => return Some(crate::resume::run(subargs, tokenizer)),
         "brief" => return Some(crate::brief::run(subargs, tokenizer)),
         "gather" => return Some(crate::gather::run(subargs, tokenizer)),
         "verify" if tokenizer.is_none() => return Some(crate::verify::run(subargs)),
@@ -406,6 +410,7 @@ UNIFIED COMMANDS:
   init                Initialize project ledger and build the initial L2 code index
   tokens [PATH|-]     Count literal UTF-8 tokens offline (default o200k_base)
   focus PATH          Select a symbol, line range or literal with an exact token budget
+  resume [--risk]     Recall the latest handoff, pins and live file status in one packet
   brief [SYMBOL…]     Select definitions, adjacent dependencies and usage within a token cap
   gather PATH:QUERY…  Merge selections across files, optionally reuse verified source spans
   verify [--run]      Assess the tracked diff with NOCI and select affected local tests

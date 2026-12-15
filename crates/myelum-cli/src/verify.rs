@@ -180,6 +180,14 @@ fn execute(plan: &Plan) -> Result<Vec<Option<bool>>> {
     Ok(passed)
 }
 
+pub(crate) fn resume_risk() -> &'static str {
+    if !git(&["rev-parse", "--show-prefix"], 4096).is_ok_and(|s| s == b"\n") {
+        return "unavailable";
+    }
+    let has_head = git(&["rev-parse", "--verify", "HEAD"], 160).is_ok();
+    tracked_risk(has_head).unwrap_or("unavailable")
+}
+
 fn tracked_risk(has_head: bool) -> Result<&'static str> {
     if !has_head {
         return Ok("no_head");

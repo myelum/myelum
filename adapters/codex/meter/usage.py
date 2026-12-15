@@ -149,7 +149,10 @@ class Usage:
             if comparison:
                 request["comparisons"] = [comparison]
             cached = self.cache.get(model)
-            if not cached or cached[0] != request or now >= cached[3]:
+            if executable is None:
+                # A/B clients price both records together with one catalog.
+                cached = (request, None, None, now)
+            elif not cached or cached[0] != request or now >= cached[3]:
                 try:
                     if time.monotonic() - now < 0.5:
                         price, measured = read_meter(executable, root, request)

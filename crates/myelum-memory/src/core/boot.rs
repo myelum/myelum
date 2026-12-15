@@ -520,6 +520,87 @@ mod tests {
     }
 
     #[test]
+    fn tight_boot_keeps_whole_step_prefixes_with_required_pins() {
+        let mut input = base_input();
+        input.active_memories.push(pin_candidate("pin".repeat(100)));
+        let steps = vec![
+            "Run \"cargo test\" 🔎".to_owned(),
+            "Review failures".to_owned(),
+        ];
+        let mut handoff = BootHandoffCandidate {
+            id: "7".to_owned(),
+            at: format_utc_timestamp(input.as_of_secs),
+            story: None,
+            branch: None,
+            summary: "Current state. ".repeat(80),
+            next_steps: steps.clone(),
+            verification: None,
+            tier: HandoffTier::Auto,
+        };
+        for keep in [2, 1] {
+            // Measure the exact packet containing the desired prefix and the required pin.
+            handoff.next_steps = steps[..keep].to_vec();
+            input.latest_handoff = Some(handoff.clone());
+            let reference = pack_boot_envelope(input.clone()).unwrap();
+            let mut expected: serde_json::Value = serde_json::from_str(&reference).unwrap();
+            assert_eq!(expected["data"]["hot"][0]["id"], "P1");
+            expected["truncated"] = true.into();
+            let mut tight = input.clone();
+            tight.latest_handoff = Some(BootHandoffCandidate {
+                next_steps: steps.clone(),
+                verification: Some("verified".repeat(64)),
+                ..handoff.clone()
+            });
+            tight.budget.bytes = reference.len() - 1; // true is one byte shorter than false.
+            let packed = pack_boot_envelope(tight.clone()).unwrap();
+            assert_eq!(packed.len(), tight.budget.bytes);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&packed).unwrap(),
+                expected
+            );
+            if keep == 1 {
+                tight.budget.bytes -= 1;
+                let packed = pack_boot_envelope(tight).unwrap();
+                let packet: serde_json::Value = serde_json::from_str(&packed).unwrap();
+                let hint = &packet["data"]["latestHandoff"];
+                assert!(hint.get("nextSteps").is_none());
+                assert_eq!(
+                    hint["summary"],
+                    &handoff.summary[..BOOT_HANDOFF_SUMMARY_FALLBACK_BYTES]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn oversized_second_step_preserves_first_without_duplicate_tiers() {
+        let mut input = base_input();
+        let handoff = BootHandoffCandidate {
+            id: "8".to_owned(),
+            at: format_utc_timestamp(input.as_of_secs),
+            story: None,
+            branch: None,
+            summary: "Review pending".to_owned(),
+            next_steps: vec!["Check changes".to_owned(), "a!b@".repeat(1_600)],
+            verification: None,
+            tier: HandoffTier::Rich,
+        };
+        let (rich, fallbacks) = build_handoff_tiers(&handoff);
+        assert!(!hint_within_cap(&rich).unwrap());
+        assert_eq!(fallbacks.len(), 2);
+        assert_eq!(fallbacks[0].next_steps, ["Check changes"]);
+        assert!(fallbacks[1].next_steps.is_empty());
+        input.latest_handoff = Some(handoff);
+        let packed = pack_boot_envelope(input).unwrap();
+        let packet: serde_json::Value = serde_json::from_str(&packed).unwrap();
+        assert_eq!(packet["truncated"], true);
+        assert_eq!(
+            packet["data"]["latestHandoff"],
+            serde_json::json!(fallbacks[0])
+        );
+    }
+
+    #[test]
     fn optional_items_failing_by_one_byte_under_false_are_kept_under_final_true() {
         let t0 = 1_795_700_000;
         let snapshot = "a".repeat(64);

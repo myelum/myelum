@@ -130,6 +130,36 @@ myelum --offline preflight --path src/lib.rs --pack --compact
 cargo test 2>&1 | myelum ci-slice --format ir
 ```
 
+### Resuming work from project memory
+
+Run `myelum --offline resume` in a registered worktree for a short account of
+the last open handoff, pinned memories, next steps, questions and evidence.
+This is a read of existing project state. The command never executes a saved
+check or treats a previous pass as a current test result.
+
+```bash
+myelum --offline resume --budget 1200 --stats
+myelum --offline resume --focus parser --risk
+```
+
+The packet uses one read-only dispatcher. Engram chooses the checkpoint
+using the same rules as boot. The reader checks the ledger snapshot and
+epoch before combining the two responses. For each file with a saved blob
+digest, Myelum checks the working bytes again, including uncommitted changes.
+A missing file and a file that cannot be checked are separate states.
+Only checks with complete, matching file evidence and a prior pass are
+labeled as having unchanged listed files. Other checks say `recheck`.
+At the registered Git root, `--risk` adds advisory NOCI analysis of the
+current tracked diff against HEAD. Its scope can differ from the handoff.
+
+The default cap is 1,200 o200k_base tokens. Required pins, the handoff summary
+and the state counts must fit. Optional rows are admitted whole in priority
+order. `[more omitted]` signals a budget cut. The compact view excludes notes,
+saved command strings and most ordinary memories. Use `myelum handoff --id ID`
+for the original checkpoint. The normal Engram boot hint now tries complete
+next steps without verification before falling back to summary-only text.
+The native preflight hook shows the first next step ahead of ordinary memories.
+
 ### Exact offline token counts and focused reads
 
 Build this checkout to use these commands. The v2.2.2 release predates them.

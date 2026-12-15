@@ -138,43 +138,48 @@ pub(crate) fn cap_agent_rows(
     seen.saturating_sub(u32::from(cap))
 }
 
-/// Builds the rich handoff hint and its summary-only degradation tiers.
+/// Keeps the full summary and whole steps in order before degrading to summary prefixes.
 pub(crate) fn build_handoff_tiers(
     c: &BootHandoffCandidate,
 ) -> (BootHandoffHint, Vec<BootHandoffHint>) {
-    let rich = BootHandoffHint {
+    let hint = |summary, next_steps, verification| BootHandoffHint {
         id: c.id.clone(),
         at: c.at.clone(),
         story: c.story.clone(),
         branch: c.branch.clone(),
-        summary: c.summary.clone(),
-        next_steps: c
-            .next_steps
+        summary,
+        next_steps,
+        verification,
+        tier: c.tier,
+    };
+    let rich = hint(
+        c.summary.clone(),
+        c.next_steps
             .iter()
             .take(BOOT_HANDOFF_MAX_NEXT_STEPS)
             .cloned()
             .collect(),
-        verification: c
-            .verification
+        c.verification
             .as_deref()
             .map(|v| truncate_utf8_bytes(v, BOOT_HANDOFF_VERIFICATION_MAX_BYTES)),
-        tier: c.tier,
-    };
-    let mut fallbacks = Vec::with_capacity(2);
+    );
+    let mut fallbacks = Vec::with_capacity(rich.next_steps.len() + 2);
+    for keep in (1..=rich.next_steps.len()).rev() {
+        // Without verification the longest prefix is already rich.
+        if keep == rich.next_steps.len() && rich.verification.is_none() {
+            continue;
+        }
+        fallbacks.push(hint(
+            c.summary.clone(),
+            rich.next_steps[..keep].to_vec(),
+            None,
+        ));
+    }
     for max_bytes in [
         BOOT_HANDOFF_SUMMARY_FALLBACK_BYTES,
         BOOT_HANDOFF_SUMMARY_MIN_BYTES,
     ] {
-        let fb = BootHandoffHint {
-            id: c.id.clone(),
-            at: c.at.clone(),
-            story: c.story.clone(),
-            branch: c.branch.clone(),
-            summary: truncate_utf8_bytes(&c.summary, max_bytes),
-            next_steps: Vec::new(),
-            verification: None,
-            tier: c.tier,
-        };
+        let fb = hint(truncate_utf8_bytes(&c.summary, max_bytes), Vec::new(), None);
         if fb != rich && fallbacks.last() != Some(&fb) {
             fallbacks.push(fb);
         }

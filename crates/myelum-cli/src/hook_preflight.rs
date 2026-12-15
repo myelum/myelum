@@ -91,35 +91,42 @@ pub(super) fn run_hook_preflight(input: &HookInput, ctx: &RuntimeContext) -> Opt
 fn format_preflight_summary(boot: &Value, sockets_dialed: u64, offline_flag: bool) -> String {
     let mut out =
         format!("myelum preflight (offline={offline_flag} sockets_dialed={sockets_dialed}):\n");
-    for item in boot
-        .pointer("/data/hot")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .take(12)
-    {
-        let id = item.get("id").and_then(Value::as_str).unwrap_or("?");
-        let kind = item.get("kind").and_then(Value::as_str).unwrap_or("note");
-        let text = item
-            .get("text")
-            .and_then(Value::as_str)
-            .map(clean_text)
-            .unwrap_or_default();
-        let line = format!("  [{kind}] {id}: {}", first_line(&text));
-        if out.len().saturating_add(line.len()).saturating_add(1) > PREFLIGHT_CONTEXT_CAP {
-            break;
+    let hot = boot.pointer("/data/hot").and_then(Value::as_array);
+    let mut seen = std::collections::BTreeSet::new();
+    let mut push = |label: &str, value: &str| {
+        let cleaned = clean_text(value);
+        let text = first_line(&cleaned);
+        if text.is_empty() || seen.contains(text) {
+            return;
         }
-        let _ = writeln!(out, "{line}");
-    }
-    if let Some(summary) = boot
-        .pointer("/data/latestHandoff/summary")
-        .and_then(Value::as_str)
-    {
-        let cleaned = clean_text(summary);
-        let clean_sum = first_line(&cleaned);
-        let line = format!("  [handoff] {clean_sum}");
-        if out.len().saturating_add(line.len()).saturating_add(1) <= PREFLIGHT_CONTEXT_CAP {
+        let line = format!("  {label} {text}");
+        if out.len() + line.len() < PREFLIGHT_CONTEXT_CAP {
+            seen.insert(text.to_owned());
             let _ = writeln!(out, "{line}");
+        }
+    };
+    // A long list of ordinary memories must not crowd out the resumption point.
+    for pinned in [true, false] {
+        for item in hot
+            .into_iter()
+            .flatten()
+            .take(12)
+            .filter(|v| (v["pinned"] == true) == pinned)
+        {
+            let id = item.get("id").and_then(Value::as_str).unwrap_or("?");
+            let kind = item.get("kind").and_then(Value::as_str).unwrap_or("note");
+            if let Some(text) = item.get("text").and_then(Value::as_str) {
+                push(&format!("[{kind}] {id}:"), text);
+            }
+        }
+        if pinned {
+            let handoff = &boot["data"]["latestHandoff"];
+            if let Some(summary) = handoff["summary"].as_str() {
+                push("[handoff]", summary);
+            }
+            if let Some(step) = handoff["nextSteps"][0].as_str() {
+                push("[next]", step);
+            }
         }
     }
     out.trim_end().to_owned()
@@ -358,4 +365,26 @@ fn maybe_run_hook_reflex(
 
 fn first_line(text: &str) -> &str {
     text.lines().find(|l| !l.trim().is_empty()).unwrap_or("")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn preflight_preserves_pin_then_handoff_and_one_new_action_under_pressure() {
+        let boot = json!({"data":{
+            "hot":[
+                {"id":"P","pinned":true,"text":"preserve priority"},
+                {"id":"M","text":"old context".repeat(400)},
+                {"id":"D","text":"check parser"}
+            ],
+            "latestHandoff":{"summary":"restore parser","nextSteps":["check parser","not requested"]}
+        }});
+        let s = format_preflight_summary(&boot, 0, true);
+        assert!(s.contains("preserve priority\n  [handoff] restore parser\n  [next] check parser"));
+        assert_eq!(s.matches("check parser").count(), 1);
+        assert!(!s.contains("not requested") && s.len() <= PREFLIGHT_CONTEXT_CAP);
+    }
 }

@@ -9,6 +9,7 @@
 //! - anything else -> unified `myelum` CLI router
 
 mod accelerator;
+mod activity;
 mod cli_args;
 mod compute;
 mod commands {
@@ -61,6 +62,7 @@ mod predict;
 mod preflight;
 mod preflight_reflex;
 mod reflex_bridge;
+mod resume;
 mod token_worker;
 mod trust;
 mod verify;
@@ -83,12 +85,19 @@ fn run_multicall(args: Vec<OsString>) -> ExitCode {
         .map(strip_exe_suffix)
         .unwrap_or("myelum");
 
-    match invoked_as {
+    let op = activity::operation(invoked_as, args.get(1..).unwrap_or_default()).map(str::to_owned);
+    let result = match invoked_as {
         "engram" => dispatch::run_engram_compat(args),
         "engram-lens" => dispatch::run_lens_compat(args),
         "decide" => dispatch::run_decide_compat(args),
         _ => dispatch::run(args),
+    };
+    if result == ExitCode::SUCCESS
+        && let Some(name) = op
+    {
+        let _ = activity::record(&name);
     }
+    result
 }
 
 fn strip_exe_suffix(name: &str) -> &str {
