@@ -38,17 +38,17 @@ fn literal_and_line_reads_revalidate_each_selection() {
     assert_eq!(raw["tokens"], Tokenizer::O200kBase.count(source));
     assert_eq!(raw["tokenizer"], "o200k_base");
     let out = run(root, &["focus", "note.custom", "--find", "țară", "--stats"]);
-    assert_eq!(out.stdout, "2|țară ☕\n".as_bytes());
+    assert_eq!(out.stdout, "2:2\nțară ☕\n".as_bytes());
     let stats: Value = serde_json::from_slice(&out.stderr).expect("stats");
     assert_eq!(
         stats["emitted_tokens"],
-        Tokenizer::O200kBase.count("2|țară ☕\n")
+        Tokenizer::O200kBase.count("2:2\nțară ☕\n")
     );
     let digest = stats["sha256"].as_str().expect("digest");
     let args = ["focus", "note.custom", "--lines", "2:2", "--known", digest];
     assert_eq!(run(root, &args).stdout, b"unchanged\n");
     fs::write(root.join("note.custom"), "preamble\nupdated\n").expect("change");
-    assert_eq!(run(root, &args).stdout, b"2|updated\n");
+    assert_eq!(run(root, &args).stdout, b"2:2\nupdated\n");
     for invalid in [
         &["focus", "note.custom", "--lines", "1:2", "--budget", "1"][..],
         &["focus", "note.custom", "--symbol", "updated"],
@@ -85,9 +85,9 @@ fn kotlin_script_overloads_require_disambiguation_and_keep_original_lines() {
             "4",
         ],
     );
-    assert_eq!(out.stdout, b"4|  fun paint(n: Int) = n\n");
+    assert_eq!(out.stdout, b"4:4\n  fun paint(n: Int) = n\n");
     let out = run(root, &["focus", "panel.kts", "--symbol", "Panel::size"]);
-    assert_eq!(out.stdout, b"2|  val size = 123456\n");
+    assert_eq!(out.stdout, b"2:2\n  val size = 123456\n");
     let out = run(root, &["pack", "--target", "panel.kts:Panel::paint"]);
     let text = String::from_utf8(out.stdout).expect("pack text");
     assert!(text.contains("fun paint()") && text.contains("fun paint(n: Int)"));
@@ -217,7 +217,7 @@ fn extensionless_input_has_explicit_language_or_literal_selection() {
             .write_all(input.as_bytes())
             .expect("write fixture");
         let out = child.wait_with_output().expect("read output");
-        assert_eq!(out.stdout, b"1|fun tick() = true\n");
+        assert_eq!(out.stdout, b"1:1\nfun tick() = true\n");
     }
 }
 
@@ -297,14 +297,27 @@ fn compact_preserves_body_bounds_budget_and_receipt() {
         "1",
         "--compact",
     ];
+    let default = &params[..params.len() - 1];
     let mut cmd = params.to_vec();
     cmd.push("--stats");
     let out = run(root, &cmd);
     assert_eq!(out.stdout, "2:4\nα β\n\n  padded   \n".as_bytes());
+    assert_eq!(run(root, default).stdout, out.stdout);
+    let mut legacy = default.to_vec();
+    legacy.push("--numbered");
+    assert_eq!(
+        run(root, &legacy).stdout,
+        "2|α β\n3|\n4|  padded   \n".as_bytes()
+    );
+    let mut both = legacy.clone();
+    both.push("--compact");
+    assert!(!run(root, &both).status.success());
     let stats: Value = serde_json::from_slice(&out.stderr).expect("stats");
     let hash = stats["sha256"].as_str().expect("hash");
-    let mut cmd = params.to_vec();
+    let mut cmd = default.to_vec();
     cmd.extend(["--known", hash]);
+    legacy.extend(["--known", hash]);
+    assert!(run(root, &legacy).stdout.starts_with(b"2|"));
     assert_eq!(run(root, &cmd).stdout, b"unchanged\n");
     let mut cmd = params.to_vec();
     cmd.extend(["--budget", "2"]);

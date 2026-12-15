@@ -66,9 +66,12 @@ struct Focus {
     /// Suppress previously seen output when its SHA-256 is unchanged.
     #[arg(long)]
     known: Option<String>,
-    /// Emit one FIRST:LAST header instead of a line label on every source line.
-    #[arg(long)]
+    /// Emit one FIRST:LAST header and the selected source (default).
+    #[arg(long, conflicts_with = "numbered")]
     compact: bool,
+    /// Use the original N|source format on every line.
+    #[arg(long)]
+    numbered: bool,
     /// Report counts and the selection SHA-256 on stderr.
     #[arg(long)]
     stats: bool,
@@ -271,11 +274,11 @@ fn render(lines: &[&str], start: usize, end: usize, opt: &Focus) -> String {
     let from = start.saturating_sub(1).saturating_sub(opt.context);
     let to = end.saturating_add(opt.context).min(lines.len());
     let mut result = String::new();
-    if opt.compact {
+    if !opt.numbered {
         let _ = writeln!(result, "{}:{to}", from + 1);
     }
     for (i, line) in lines.iter().enumerate().take(to).skip(from) {
-        if opt.compact {
+        if !opt.numbered {
             let _ = writeln!(result, "{line}");
         } else {
             let _ = writeln!(result, "{}|{line}", i + 1);

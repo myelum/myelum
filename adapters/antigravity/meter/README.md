@@ -58,11 +58,20 @@ The reverse check is `git apply -R --check "$patch_file"` from the plugin root.
 * Rollover retains previous context size only. Historical estimates remain
   separate under legacyEstimates in the stats summary. No history is rewritten.
 
-## Repeated numbered text
+## Repeated source text
 
-The readDiagnostics summary and HUD report observed repeated numbered
+The readDiagnostics summary and HUD report observed repeated source
 tokens separately. They do not modify packet deltas, provider counts or
 cost. Repeated content can be intentional or come from different files.
+
+Myelum focus returns a single `FIRST:LAST` header by default. Existing
+`--compact` calls continue to work. Use `--numbered` for line labels. The
+adapter recognizes complete compact ranges starting at the beginning of a
+packet or immediately following a complete range. A declared range that
+extends past the end is skipped. Compact lines use their original numbers
+for matching a previous `N|source` read. Only the repeated source body in
+the current format is tokenized. The field name `repeatedNumberedTokens`
+is retained for compatibility with existing ledgers.
 
 For each GENERIC model packet with complete string content, compare exact
 windows of six consecutively numbered lines (colon or pipe, at least 150

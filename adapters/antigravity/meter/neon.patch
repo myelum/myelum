@@ -1,6 +1,6 @@
 --- /dev/null
 +++ b/scripts/myelum_meter.py
-@@ -0,0 +1,128 @@
+@@ -0,0 +1,147 @@
 +"""Offline measurements. Only aggregated counts and model identifiers reach meter."""
 +import hashlib
 +import json
@@ -66,12 +66,13 @@
 +
 +
 +class NumberedReads:
-+    """Match exact numbered spans across packets within one context."""
++    """Match numbered spans and complete compact reads within one context."""
 +    WINDOW = 6
 +    MAX_HASHES = 2048
 +    MAX_CHARS = 65536
 +    MAX_CALLS = 4
 +    MAX_SECONDS = 0.8
++    COMPACT = re.compile(r"([1-9][0-9]{0,8}):([1-9][0-9]{0,8})")
 +    NUMBER = re.compile(r"^[ \t]*([0-9]{1,9})[ \t]*[:|]")
 +
 +    def __init__(self, stats):
@@ -91,9 +92,24 @@
 +        run = 0
 +        spans = []
 +        current = {}
++        # A compact selection starts at the beginning of a packet or immediately
++        # after another complete selection. Skip its header when counting repeats.
++        first = stop = base = 0
 +        for i, line in enumerate(lines):
-+            match = self.NUMBER.match(line)
-+            number = int(match[1]) if match else None
++            header = self.COMPACT.fullmatch(line.rstrip("\r\n")) if i == stop else None
++            if header:
++                base, last = map(int, header.groups())
++                first = i + 1
++                stop = first + last - base + 1
++                if last < base or stop > len(lines):
++                    self.stats["read_skips"] += 1
++                    return
++                previous = None
++                run = 0
++                continue
++            compact = first <= i < stop
++            match = None if compact else self.NUMBER.match(line)
++            number = base + i - first if compact else int(match[1]) if match else None
 +            run = run + 1 if previous is not None and number == previous + 1 else 1
 +            previous = number
 +            if run < self.WINDOW:
@@ -102,6 +118,9 @@
 +            block = "".join(lines[start:i+1])
 +            if len(block) < 150:
 +                continue
++            if compact:
++                # Match a previous N|source read without counting those labels.
++                block = "".join(f"{base + j - first}|{lines[j]}" for j in range(start, i + 1))
 +            try:
 +                key = hashlib.blake2b(block.encode(), digest_size=16).hexdigest()
 +            except UnicodeError:
@@ -131,15 +150,15 @@
 +            self.stats["read_tokens"] += count
 --- a/scripts/session_start.py
 +++ b/scripts/session_start.py
-@@ -10,6 +10,8 @@
+@@ -9,6 +9,8 @@
+ import shutil
  import subprocess
  import sys
-
-+import myelum_meter
 +
++import myelum_meter
+
  DEFAULT_RERANK_MIN_HOT = 12
  DEFAULT_RERANK_MIN_TOKENS = 3500
- DEFAULT_RERANK_TOP_K = 6
 @@ -366,7 +368,8 @@
          tiny_diff=tiny_diff,
          raw_boot_tokens=raw_boot_tokens,
@@ -243,6 +262,7 @@
          ):
              start_offset = prev_offset
              stats = dict(prev_stats)
+-
 +            # Snapshots from older versions did not track missing usage.
 +            stats.setdefault("usage_complete", not stats["turns"])
 +            # Old snapshots only retained the last model. Preserve their totals unpriced.
@@ -256,7 +276,7 @@
 +                stats["by_model"] = {k: list(v) for k, v in groups.items()}
 +            else:
 +                stats["by_model"] = {"": totals} if stats["turns"] else {}
-
++
 +    stats.setdefault("read_hashes", [])
 +    stats.setdefault("read_skips", stats["tool_calls"])
 +    stats.setdefault("read_tokens", 0)
@@ -298,7 +318,7 @@
      if prev_state is not None and prev_state.get("sig") == sig:
          print("{}")
          return 0
-@@ -278,19 +309,9 @@
+@@ -278,18 +309,8 @@
      boot_tokens = boot_meta.get("boot_tokens")
      raw_boot_tokens = boot_meta.get("raw_boot_tokens")
      reranked = bool(boot_meta.get("reranked"))
@@ -309,15 +329,14 @@
 -    )
      repo_name = boot_meta.get("repo") or (
          pathlib.Path(str(hook_input.get("cwd", ""))).name if hook_input.get("cwd") else ""
-     )
+-    )
 -    boot_saved_vs_prose = (
 -        max(0, PROSE_HANDOFF_BASELINE_TOKENS - boot_tokens)
 -        if isinstance(boot_tokens, int) and boot_tokens > 0
 -        else None
--    )
+     )
      total_prompt = stats["total_input_tokens"] + stats["total_cache_read_tokens"]
      cache_hit_ratio = round(stats["total_cache_read_tokens"] / total_prompt, 3) if total_prompt > 0 else 0.0
-     uncached_per_turn = round(stats["total_input_tokens"] / stats["turns"], 1) if stats["turns"] > 0 else 0.0
 @@ -317,10 +338,11 @@
          "engramBootTokensRaw": raw_boot_tokens,
          "engramReranked": reranked if boot_meta else None,
@@ -473,7 +492,7 @@
 
 --- /dev/null
 +++ b/scripts/test_myelum_meter.py
-@@ -0,0 +1,157 @@
+@@ -0,0 +1,183 @@
 +import json
 +import pathlib
 +import tempfile
@@ -595,6 +614,32 @@
 +                self.assertEqual(reset["stats"]["read_tokens"], 51)
 +                self.assertEqual(tokens.call_count, 1)
 +                self.assertEqual(append([], reset), reset)
++
++    def test_compact_after_numbered_counts_body_only(self):
++        state = telemetry._empty_stats()
++        reads = meter.NumberedReads(state)
++        old = block(separator="|")
++        body = "".join(row.split("|", 1)[1] for row in old.splitlines(True))
++        with patch.object(meter, "tokens", return_value=33) as tokenizer:
++            reads.observe(packet(old))
++            reads.observe(packet("1:9\n" + body))
++            self.assertEqual(tokenizer.call_args.args[0], body)
++            self.assertEqual(state["read_tokens"], 33)
++            reads.observe(packet("1:10\n" + body))
++            self.assertEqual(state["read_skips"], 1)
++            self.assertEqual(tokenizer.call_count, 1)
++
++    def test_compact_overlap_does_not_repeat_within_a_packet(self):
++        state = telemetry._empty_stats()
++        reads = meter.NumberedReads(state)
++        body = ["    val item%d = someSyntheticValue + index\n" % n for n in range(10)]
++        first = "1:9\n" + "".join(body[:9])
++        with patch.object(meter, "tokens", return_value=51) as tokenizer:
++            reads.observe(packet(first + first))
++            tokenizer.assert_not_called()
++            reads.observe(packet("3:10\n" + "".join(body[2:])))
++            self.assertEqual(tokenizer.call_args.args[0], "".join(body[2:9]))
++            self.assertEqual(state["read_tokens"], 51)
 +
 +    def test_skip_truncated_broken_and_short(self):
 +        state = telemetry._empty_stats()
@@ -757,7 +802,7 @@
 +  const partial = skippedReadPackets > 0 || observedSessions < sessions.total;
    const items: [string, string, string][] = [
 -    ['Tokens saved by Engram boot', fmtTokens(telemetry.bootTokensSaved), 'estimate: boot packet vs. a written prose handoff'],
-+    ['Repeated numbered tokens', repeatedNumberedTokens == null ? 'N/A' : fmtCount(repeatedNumberedTokens),
++    ['Repeated source tokens', repeatedNumberedTokens == null ? 'N/A' : fmtCount(repeatedNumberedTokens),
 +      `${partial ? 'Partial · ' : ''}${observedSessions}/${sessions.total} sessions · ${skippedReadPackets} packets skipped · diagnostic only`],
 +    ['Rerank packet Δ', packetDelta == null ? 'N/A' : (packetDelta > 0 ? '+' : '') + String(packetDelta),
 +      `${telemetry.comparedPackets} packets · raw minus reranked (o200k_base), before rereads`],
@@ -789,7 +834,7 @@
      `Active context: ${fmtTokens(active.contextTokens)} / ${limit} handoff threshold [${STATUS_LABELS[active.status]}]`,
      `Model: ${active.model ?? 'unknown'} | Turns: ${fmtCount(active.turns)} | Compactions: ${active.compactions}`,
 -    `Engram: ${fmtCount(sessions.total)} sessions logged, ${fmtCount(rollovers)} rollovers, ${fmtTokens(bootTokensSaved)} boot tokens saved (estimate)`,
-+    `Repeated numbered tokens (diagnostic only): ${repeatedNumberedTokens ?? 'N/A'}, ${skippedReadPackets} skipped packets, ${observedSessions}/${sessions.total} sessions${skippedReadPackets || observedSessions < sessions.total ? ' (partial)' : ''}`,
++    `Repeated source tokens (diagnostic only): ${repeatedNumberedTokens ?? 'N/A'}, ${skippedReadPackets} skipped packets, ${observedSessions}/${sessions.total} sessions${skippedReadPackets || observedSessions < sessions.total ? ' (partial)' : ''}`,
 +    `Engram: ${fmtCount(sessions.total)} sessions logged, ${fmtCount(rollovers)} rollovers, rerank packet Δ ${packetDelta ?? 'N/A'} before rereads, uncached ${uncached}, cached ${cached}, output ${output}, estimated USD ${estimatedCostUsd?.toFixed(6) ?? 'N/A'}, estimated API subtotal USD ${pricedSubtotalUsd?.toFixed(6) ?? 'N/A'} (${pricedSessions}/${sessions.total} sessions priced)`,
      `Verdicts (all harnesses): ${answered('helped')} helped, ${answered('neutral')} neutral, ${answered('hindered')} hindered`,
    ].join('\n');

@@ -140,7 +140,8 @@ printf 'Bună lume' | myelum tokens --tokenizer cl100k_base
 myelum focus src/Panel.kt
 myelum focus src/Panel.kt --symbol Panel::draw --stats --budget 400
 myelum focus README.md --find 'Quick start' --context 3
-myelum focus input.custom --lines 17:26 --compact
+myelum focus input.custom --lines 17:26
+myelum focus input.custom --lines 17:26 --numbered
 myelum --tokenizer o200k_base pack --target src/Panel.kt:draw --budget-tokens 400
 myelum --tokenizer o200k_base outline src/Panel.kt --budget 512
 myelum --tokenizer o200k_base mcp --read-only
@@ -162,7 +163,7 @@ The worker never echoes input and does not add separators to counted text.
 With no selector, `focus` lists declaration ranges and names. Use `--at LINE` to
 resolve overloads or repeated matches. Use `--language kotlin` with stdin or an
 unrecognized extension. `--find` and `--lines` work on any eligible text without a
-parser or an initialized ledger. Output includes whole numbered lines. A selection
+parser or an initialized ledger. Output includes whole source lines. A selection
 over budget returns an error with the required count and no partial text.
 
 `--stats` reports a SHA-256 of the displayed selection and token counts on stderr.
@@ -171,9 +172,11 @@ on a match. `delta_tokens` compares the whole source to stdout. For a repeat rea
 `repeat_delta_tokens` compares the selected text to the acknowledgment. These are
 alternative baselines. Do not sum them or treat them as measured API savings.
 
-For long selections, `--compact` emits one `FIRST:LAST` header and the same
-source lines without a number on each one. The header counts toward the
-budget and the digest. The default format stays unchanged.
+Selections default to compact output, one `FIRST:LAST` header followed by
+the source lines. The explicit `--compact` flag remains accepted. Pass
+`--numbered` for the previous `N|source` format. The header or labels count
+toward the budget and digest. A digest from the other format causes one
+fresh read. Declaration lists and MCP envelopes keep their existing formats.
 
 The global `--tokenizer` flag before `pack`, `context`, `boot`, `outline`, `impact`,
 `handoff` or `mcp` opts into BPE. Existing clients retain the v1 byte estimate by
