@@ -201,9 +201,13 @@ Auto skips prose, a single strong target, a single explicit file and
 prompts containing a source block or code fence before scanning. It then
 requires independent, unambiguous declarations in at least two files
 among the bounded candidates. Matching references, class headers and
-related examples alone do not qualify. Only primary definitions are
-offered. Verified, unchanged ranges already covered by this session are
-excluded. If fewer than two files fit the budget or remain after filtering,
+related examples alone do not qualify. By default only primary definitions
+are offered. Add `--follow-up` for short local helpers on selected files.
+They can use at most half the size of the primary packet or 320 additional
+tokens, whichever is smaller, and must fit inside the original budget.
+Helpers cannot trigger selection or displace a primary definition. Verified,
+unchanged ranges already covered by this session are excluded. If fewer
+than two files fit the budget or remain after filtering,
 the response is empty with exit code zero. No empty result earns a receipt.
 `--stats` adds `decision` (emit or skip) and a reason on stderr without task
 text. No project names, model identities, harness names or inferred costs
@@ -227,10 +231,11 @@ heuristic, and relevant code can be absent. `--stats` reports scan counters
 and the actual tokenizer on stderr. A limited scan is not an exhaustive
 search.
 
-An explicit `--session` records only emitted windows after a successful write,
-using the same local receipt ledger as `gather`. The selection itself is
-always printed. Subsequent `gather` calls with the same scope revalidate
-those windows and suppress overlap. Use `--fresh` on `gather` if earlier
+`--session ID` or `--session-env` records only emitted windows after a successful write,
+using the same local receipt ledger as `gather`. In auto mode only uncovered
+portions of the selected windows are eligible. Explicit `--policy always`
+prints the selection again. Subsequent `gather` calls with the same scope
+revalidate those windows and suppress overlap. Use `--fresh` on `gather` if earlier
 output never reached the reader.
 
 #### Related reads in one request
@@ -243,14 +248,20 @@ the commands saved.
 myelum --offline gather src/Panel.kt:Panel::draw src/Panel.kt:12-24 src/model.py:load
 myelum --offline gather --session local-1 'README.md:?Quick start' --context 2
 myelum --offline gather --session local-1 README.md:10-30 --fresh --stats
+myelum --offline gather --session work-1 --batch src/io.rs:read src/io.rs:write docs/spec.md:8-22
 ```
 
 Selectors take a relative path followed by a symbol, a closed 1-based
 `START-END` range, or `?literal` for all matching lines. Literal and range
 queries work without a language parser. Use `Parent::symbol@20` to distinguish
 overloads by declaration line. Overlaps merge per path. An upper bound past
-EOF is clipped if the start exists. A missing declaration, ambiguous match,
-invalid range or over-budget response fails the whole request. At most 48
+EOF is clipped if the start exists. A missing declaration, ambiguous match
+or invalid range fails the whole request by default. With `--batch`, lookup
+failures in readable files produce `! ID: reason` in the packet, with the
+one-based selector number. Retry just those selectors. Use strict mode
+when every match is required. A request with no successful lookups, an
+invalid path, an unreadable file or an over-budget packet still fails
+without recording delivery. At most 48
 selectors, 1 MiB per file, 8 MiB total and 4096 output tokens by default.
 Use `--budget` to set the output limit. `--stats` reports counts separately
 on stderr.
@@ -263,10 +274,18 @@ Use `--fresh` after context compaction or if earlier output was unavailable.
 
 Reuse is scoped to the working directory and `--session`, or the first available
 variable among `MYELUM_READ_SESSION`, `CODEX_THREAD_ID`, `AGY_CONVERSATION_ID`
-and `ANTIGRAVITY_CONVERSATION_ID`. With no scope, only within-call merging
-applies. Use a distinct identifier for each conversation. Up to 128 receipts
+and `ANTIGRAVITY_CONVERSATION_ID`. For `brief`, pass `--session-env` to opt
+into this same lookup. An explicit `--session` wins. It and
+`MYELUM_READ_SESSION` use the supplied value. Harness IDs use the first 16
+hex digits of their SHA-256 digest to match the adapters. Older receipts
+based on raw harness IDs may require one fresh read.
+With no scope, only within-call merging applies. Use a distinct identifier
+for each conversation. Up to 128 receipts
 per scope are stored under the local state directory in `myelum/reads-v1`
-with hashes, offsets and timestamps only. Entries older than 30 minutes are
+with hashes, offsets and timestamps only. Each new range uses up to 16
+blocks of at least eight lines except for a shorter final block. A change
+invalidates only affected blocks at their original offsets. Insertions can
+invalidate all following blocks. Entries older than 30 minutes are
 ignored. The ledger updates only after writing the response. A missing or
 unreadable ledger falls back to returning source.
 

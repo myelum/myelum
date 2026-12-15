@@ -237,3 +237,49 @@ fn automatic_policy_is_cross_language_bounded_and_session_aware() {
     assert!(next.contains("false") && next.contains("new"));
     assert!(checked(&invoke(r, &["--task-stdin", "--budget", "32"], prompt)).is_empty());
 }
+
+#[test]
+fn opt_in_related_context_never_displaces_primary_or_unrelated_sources() {
+    let dir = tempfile::tempdir().expect("dir");
+    let r = dir.path();
+    fs::write(r.join("a.py"),"def open_item():\n    a = helper_item()\n    return a * 2 + 11\ndef helper_item():\n    return 17\ndef ignored_item():\n    return 45\n").expect("write");
+    fs::write(r.join("b.py"), "def close_item():\n    return True\n").expect("write");
+    let prompt = "open_item close_item";
+    let first = checked(&invoke(r, &["--task-stdin"], prompt));
+    let next = checked(&invoke(r, &["--task-stdin", "--follow-up"], prompt));
+    assert!(!first.contains("def helper_item"));
+    assert!(next.contains("def helper_item") && !next.contains("ignored_item"));
+    let limit = Tokenizer::O200kBase.count(&first).to_string();
+    assert_eq!(
+        checked(&invoke(
+            r,
+            &["--task-stdin", "--follow-up", "--budget", &limit],
+            prompt
+        )),
+        first
+    );
+}
+
+#[test]
+fn receipt_revalidation_only_emits_changed_parts_of_auto_definitions() {
+    let dir = tempfile::tempdir().expect("dir");
+    let r = dir.path();
+    let args = ["--task-stdin", "--session", "delta", "--follow-up"];
+    let task = "get_events send_events";
+    for n in ["get_events", "send_events"] {
+        let body = (0..23)
+            .map(|i| format!("    x = {i}\n"))
+            .collect::<String>();
+        fs::write(r.join(format!("{n}.py")), format!("def {n}():\n{body}")).expect("write");
+    }
+    assert!(checked(&invoke(r, &args, task)).contains("x = 21"));
+    for n in ["get_events", "send_events"] {
+        let path = r.join(format!("{n}.py"));
+        let src = fs::read_to_string(&path).expect("read");
+        fs::write(path, src.replace("x = 12", "x = 42")).expect("edit");
+    }
+    let result = checked(&invoke(r, &args, task));
+    assert_eq!(result.matches("x = 42").count(), 2);
+    assert!(!result.contains("x = 21"));
+    assert!(checked(&invoke(r, &args, task)).is_empty());
+}

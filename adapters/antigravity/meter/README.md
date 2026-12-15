@@ -98,7 +98,10 @@ groups of known selectors and supplies a conversation-specific hash for
 `--fresh` after compaction. The meter recognizes compact source ranges across
 `@ file` and `= FIRST:LAST` boundaries. Neither the file header nor the
 acknowledgment is counted as a repeated source line. This feature requires
-a Myelum build with `gather`. The user chooses which reads to group.
+a Myelum build with `gather --batch`. The bridge does not add helper
+excerpts automatically. Request them with `brief --policy auto --follow-up`. Group
+independent lookups and retry only the numbered misses. Strict mode is
+still the CLI default.
 
 For each GENERIC model packet with complete string content, compare exact
 windows of six consecutively numbered lines (colon or pipe, at least 150

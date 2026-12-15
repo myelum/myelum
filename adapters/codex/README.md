@@ -22,7 +22,9 @@ malformed payload or a skipped selection returns an empty object. Set
 `MYELUM_BRIEF_DISABLE=1` to disable automatic injection in both adapters.
 The prompt and raw session ID are never written to a log by this bridge.
 When source is delivered, pass the suggested session scope to gather to
-recheck unchanged ranges. After compaction request fresh source if needed.
+recheck unchanged ranges. Use `--batch` for independent lookups and retry
+only the numbered misses. Both adapters leave extra helper selection
+(`--follow-up`) opt-in. After compaction request fresh source if needed.
 
 For another client, run `myelum --offline brief --policy auto --task-stdin`
 at the registered workspace root. Pass an opaque scope via `--session` for

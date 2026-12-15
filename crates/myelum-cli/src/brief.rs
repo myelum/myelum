@@ -40,9 +40,15 @@ struct Args {
     /// Record the delivered lines for subsequent gather calls in this conversation.
     #[arg(long)]
     session: Option<String>,
+    /// Use the same environment session as gather when no explicit --session is given.
+    #[arg(long)]
+    session_env: bool,
     /// Defaults to auto for --task-stdin and always for explicit requests.
     #[arg(long, value_enum)]
     policy: Option<Policy>,
+    /// In auto mode, include short local dependencies of the selected declarations.
+    #[arg(long)]
+    follow_up: bool,
     /// Report counts only on stderr.
     #[arg(long)]
     stats: bool,
@@ -179,19 +185,27 @@ fn print_windows(sources: &[Source], lines: &[Vec<&str>], windows: &Windows) -> 
     out
 }
 
-fn pack(
+fn select(
     sources: &[Source],
     q: &Query,
     codec: Tokenizer,
-    budget: usize,
+    args: &Args,
     auto: bool,
-    session: Option<&str>,
 ) -> (String, Windows, &'static str) {
+    let mut related = Vec::new();
+    let mut known = Windows::new();
     let mut evidence = Vec::new();
     let mut hits = Vec::new();
     let mut lines = Vec::new();
     for (i, s) in sources.iter().enumerate() {
-        hits.extend(brief_rank::rank(i, &s.path, &s.text, q, &mut evidence));
+        hits.extend(brief_rank::rank(
+            i,
+            &s.path,
+            &s.text,
+            q,
+            &mut evidence,
+            &mut related,
+        ));
         lines.push(s.text.lines().collect::<Vec<_>>());
     }
     if auto {
@@ -202,9 +216,8 @@ fn pack(
         if brief_policy::distinct(&anchors) < 2 {
             return (String::new(), Windows::new(), "insufficient_definitions");
         }
-        if session.is_some() {
-            let mut ledger = Ledger::open(session);
-            let mut known = BTreeMap::new();
+        if args.session.is_some() {
+            let mut ledger = Ledger::open(args.session.as_deref());
             anchors.retain(|h| {
                 let ranges = known
                     .entry(h.file)
@@ -215,12 +228,72 @@ fn pack(
                 return (String::new(), Windows::new(), "already_covered");
             }
         }
-        hits = anchors;
+        hits = gaps(anchors, &known);
     }
+    let (mut text, mut chosen) = pack(sources, &lines, hits, args.budget, codec, Windows::new());
+    if auto && chosen.len() < 2 {
+        return (String::new(), Windows::new(), "budget_or_layout");
+    }
+    if auto && args.follow_up && !related.is_empty() {
+        related.retain(|h| chosen.contains_key(&h.file));
+        let extra = gaps(related, &known);
+        if !extra.is_empty() {
+            let size = codec.count(&text);
+            let budget = args.budget.min(size + (size / 2).min(320));
+            let (extended, windows) = pack(sources, &lines, extra, budget, codec, chosen.clone());
+            if !extended.is_empty() {
+                text = extended;
+                chosen = windows;
+            }
+        }
+    }
+    let reason = if text.is_empty() {
+        "empty"
+    } else if auto {
+        "cross_file"
+    } else {
+        "explicit"
+    };
+    (text, chosen, reason)
+}
+
+// Subtract verified half-open intervals before packing. One changed
+// block must not cause the other blocks of the same symbol to be resent.
+fn gaps(hits: Vec<Hit>, known: &Windows) -> Vec<Hit> {
+    if known.is_empty() {
+        return hits;
+    }
+    let mut out = Vec::new();
+    for h in hits {
+        let mut start = h.start;
+        for &(a, b) in known.get(&h.file).into_iter().flatten() {
+            if start >= h.end || a >= h.end {
+                break;
+            }
+            if start < a {
+                out.push(Hit { start, end: a, ..h });
+            }
+            start = start.max(b);
+        }
+        if start < h.end {
+            out.push(Hit { start, ..h });
+        }
+    }
+    out
+}
+
+fn pack(
+    sources: &[Source],
+    lines: &[Vec<&str>],
+    mut hits: Vec<Hit>,
+    budget: usize,
+    codec: Tokenizer,
+    mut chosen: Windows,
+) -> (String, Windows) {
+    let mut text = String::new();
     hits.sort_by_key(|h| (Reverse(h.score), h.file, h.start));
     let resolved = hits.iter().any(|h| h.score >= 185);
-    let mut chosen = Windows::new();
-    let mut text = String::new();
+
     let mut accepted = 0;
     for h in hits.into_iter().take(128) {
         if accepted >= 22 || (chosen.len() >= 8 && !chosen.contains_key(&h.file)) {
@@ -236,7 +309,7 @@ fn pack(
         if !insert(&mut next, h) {
             continue;
         }
-        let next_text = print_windows(sources, &lines, &next);
+        let next_text = print_windows(sources, lines, &next);
         if next_text.len() > budget * 14 || codec.count(&next_text) > budget {
             continue;
         }
@@ -244,17 +317,7 @@ fn pack(
         chosen = next;
         accepted += 1;
     }
-    if auto && chosen.len() < 2 {
-        return (String::new(), Windows::new(), "budget_or_layout");
-    }
-    let reason = if text.is_empty() {
-        "empty"
-    } else if auto {
-        "cross_file"
-    } else {
-        "explicit"
-    };
-    (text, chosen, reason)
+    (text, chosen)
 }
 
 fn remember(scope: Option<&str>, sources: &[Source], windows: &Windows) -> bool {
@@ -272,7 +335,10 @@ fn remember(scope: Option<&str>, sources: &[Source], windows: &Windows) -> bool 
     ledger.save().is_some()
 }
 
-fn execute(args: Args, codec: Tokenizer) -> Result<()> {
+fn execute(mut args: Args, codec: Tokenizer) -> Result<()> {
+    if args.session_env && args.session.is_none() {
+        args.session = crate::gather_cache::environment_scope();
+    }
     if !(32..=8192).contains(&args.budget) {
         return Err("budget must be 32..8192".into());
     }
@@ -305,14 +371,7 @@ fn execute(args: Args, codec: Tokenizer) -> Result<()> {
     let (text, windows, reason) = if let Some(reason) = skipped {
         (String::new(), Windows::new(), reason)
     } else {
-        pack(
-            &scan.sources,
-            &q,
-            codec,
-            args.budget,
-            policy == Policy::Auto,
-            args.session.as_deref(),
-        )
+        select(&scan.sources, &q, codec, &args, policy == Policy::Auto)
     };
     if detect_secret(&text).is_some() || (args.task_stdin && text.contains("</source>")) {
         return Err("selection blocked by secret screening".into());

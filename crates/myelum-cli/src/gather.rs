@@ -30,6 +30,9 @@ struct Args {
     /// Neither consult nor change saved receipts.
     #[arg(long, conflicts_with = "session")]
     no_cache: bool,
+    /// Keep resolvable queries on lookup misses. Strict errors still apply to files and budgets.
+    #[arg(long)]
+    batch: bool,
     /// Include N lines on each side.
     #[arg(long, default_value_t = 0)]
     context: usize,
@@ -93,73 +96,100 @@ fn parse_range(s: &str) -> Option<Span> {
     Some((a.parse().ok()?, b.parse().ok()?))
 }
 
-fn resolve(group: &Group<'_>, src: &str, lines: &[&str], context: usize) -> Result<Vec<Span>> {
+type Index = std::result::Result<Vec<engram::source::parser::ExtractedSymbol>, &'static str>;
+
+fn resolve_one(
+    path: &str,
+    src: &str,
+    lines: &[&str],
+    context: usize,
+    index: &mut Option<Index>,
+    (id, spec): (usize, &str),
+) -> Result<Vec<Span>> {
+    let mut ranges = Vec::new();
+    let mut add = |a: usize, b: usize| -> Result<()> {
+        if a == 0 || b < a || b > lines.len() {
+            return Err(format!("invalid range in selection {id}"));
+        }
+        if ranges.len() >= 4096 {
+            return Err("too many matches, narrow your selectors".into());
+        }
+        ranges.push((
+            (a - 1).saturating_sub(context),
+            b.saturating_add(context).min(lines.len()),
+        ));
+        Ok(())
+    };
+    if let Some((a, b)) = parse_range(spec) {
+        // If a window extends past EOF, return its valid part and the actual bounds.
+        add(a, b.min(lines.len()))?;
+    } else if let Some(needle) = spec.strip_prefix('?') {
+        if needle.is_empty() {
+            return Err("empty literal".into());
+        }
+        let mut found = false;
+        for (i, _) in lines.iter().enumerate().filter(|(_, l)| l.contains(needle)) {
+            add(i + 1, i + 1)?;
+            found = true;
+        }
+        if !found {
+            return Err(format!("no match in selection {id}"));
+        }
+    } else {
+        let symbols = index
+            .get_or_insert_with(|| {
+                let lang =
+                    supported_language_for_path(path).ok_or("no parser, use lines or ?literal")?;
+                extract_symbols(lang, src).map_err(|_| "parser unavailable, use lines or ?literal")
+            })
+            .as_ref()
+            .map_err(|msg| (*msg).to_string())?;
+        let (query, at) = spec
+            .rsplit_once('@')
+            .and_then(|(q, n)| Some((q, Some(n.parse::<u32>().ok()?))))
+            .unwrap_or((spec, None));
+        let (scope, name) = query
+            .rsplit_once("::")
+            .map_or((None, query), |(p, n)| (Some(p), n));
+        let mut matches = symbols.iter().filter(|s| {
+            !s.is_call
+                && s.name == name
+                && scope.is_none_or(|p| s.enclosing_symbol.as_deref() == Some(p))
+                && at.is_none_or(|n| s.first_line == n)
+        });
+        let sym = matches
+            .next()
+            .ok_or_else(|| format!("no declaration in selection {id}, use ?literal or lines"))?;
+        if let Some(other) = matches.next() {
+            return Err(format!(
+                "selection {id} ambiguous, use @{} or @{}",
+                sym.first_line, other.first_line
+            ));
+        }
+        add(sym.first_line as usize, sym.last_line as usize)?;
+    }
+    Ok(ranges)
+}
+
+fn resolve(
+    group: &Group<'_>,
+    src: &str,
+    lines: &[&str],
+    args: &Args,
+    misses: &mut Vec<String>,
+) -> Result<Vec<Span>> {
     let mut index = None;
     let mut ranges = Vec::new();
     for &(id, spec) in &group.queries {
-        let mut add = |a: usize, b: usize| -> Result<()> {
-            if a == 0 || b < a || b > lines.len() {
-                return Err(format!("invalid range in selection {id}"));
-            }
-            if ranges.len() >= 4096 {
-                return Err("too many matches, narrow your selectors".into());
-            }
-            ranges.push((
-                (a - 1).saturating_sub(context),
-                b.saturating_add(context).min(lines.len()),
-            ));
-            Ok(())
-        };
-        if let Some((a, b)) = parse_range(spec) {
-            // If a window extends past EOF, return its valid part and the actual bounds.
-            add(a, b.min(lines.len()))?;
-        } else if let Some(needle) = spec.strip_prefix('?') {
-            if needle.is_empty() {
-                return Err("empty literal".into());
-            }
-            let mut found = false;
-            for (i, _) in lines.iter().enumerate().filter(|(_, l)| l.contains(needle)) {
-                add(i + 1, i + 1)?;
-                found = true;
-            }
-            if !found {
-                return Err(format!("no match in selection {id}"));
-            }
-        } else {
-            let symbols = match &index {
-                Some(index) => index,
-                None => {
-                    let lang = supported_language_for_path(group.path)
-                        .ok_or("no parser, use lines or ?literal")?;
-                    index.insert(
-                        extract_symbols(lang, src)
-                            .map_err(|_| "parser unavailable, use lines or ?literal")?,
-                    )
+        match resolve_one(group.path, src, lines, args.context, &mut index, (id, spec)) {
+            Ok(selected) => {
+                if ranges.len() + selected.len() > 4096 {
+                    return Err("too many matches, narrow your selectors".into());
                 }
-            };
-            let (query, at) = spec
-                .rsplit_once('@')
-                .and_then(|(q, n)| Some((q, Some(n.parse::<u32>().ok()?))))
-                .unwrap_or((spec, None));
-            let (scope, name) = query
-                .rsplit_once("::")
-                .map_or((None, query), |(p, n)| (Some(p), n));
-            let mut matches = symbols.iter().filter(|s| {
-                !s.is_call
-                    && s.name == name
-                    && scope.is_none_or(|p| s.enclosing_symbol.as_deref() == Some(p))
-                    && at.is_none_or(|n| s.first_line == n)
-            });
-            let sym = matches.next().ok_or_else(|| {
-                format!("no declaration in selection {id}, use ?literal or lines")
-            })?;
-            if let Some(other) = matches.next() {
-                return Err(format!(
-                    "selection {id} ambiguous, use @{} or @{}",
-                    sym.first_line, other.first_line
-                ));
+                ranges.extend(selected);
             }
-            add(sym.first_line as usize, sym.last_line as usize)?;
+            Err(msg) if args.batch => misses.push(format!("! {id}: {msg}")),
+            Err(msg) => return Err(msg),
         }
     }
     ranges.sort_unstable();
@@ -179,6 +209,7 @@ struct Packet {
     text: String,
     sent: usize,
     reused: usize,
+    misses: Vec<String>,
     bytes: usize,
 }
 
@@ -232,7 +263,10 @@ impl Packet {
             return Err("combined sources exceed 8 MiB".into());
         }
         let lines = src.lines().collect::<Vec<_>>();
-        let spans = resolve(group, &src, &lines, args.context)?;
+        let spans = resolve(group, &src, &lines, args, &mut self.misses)?;
+        if spans.is_empty() {
+            return Ok(());
+        }
         let known = if args.fresh {
             Vec::new()
         } else {
@@ -247,29 +281,26 @@ impl Packet {
     }
 }
 
-fn environment_scope() -> Option<String> {
-    [
-        "MYELUM_READ_SESSION",
-        "CODEX_THREAD_ID",
-        "AGY_CONVERSATION_ID",
-        "ANTIGRAVITY_CONVERSATION_ID",
-    ]
-    .iter()
-    .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
-}
-
 fn execute(args: Args, global: Option<Tokenizer>) -> Result<()> {
     let codec = focus::choose(args.tokenizer, global)?;
     let scope = if args.no_cache {
         None
     } else {
-        args.session.clone().or_else(environment_scope)
+        args.session
+            .clone()
+            .or_else(crate::gather_cache::environment_scope)
     };
     let mut ledger = Ledger::open(scope.as_deref());
     let groups = groups(&args.selectors)?;
     let mut packet = Packet::default();
     for group in &groups {
         packet.append(group, label(group.path, &groups), &args, &mut ledger)?;
+    }
+    if packet.text.is_empty() {
+        return Err(packet.misses.join("\n"));
+    }
+    for miss in &packet.misses {
+        let _ = writeln!(packet.text, "{miss}");
     }
     if detect_secret(&packet.text).is_some() {
         return Err("selection blocked by secret screening".into());
@@ -287,7 +318,7 @@ fn execute(args: Args, global: Option<Tokenizer>) -> Result<()> {
         .map_err(|_| "cannot write response")?;
     let saved = ledger.save().is_some();
     if args.stats {
-        let meta = json!({"files":groups.len(),"selectors":args.selectors.len(),"emitted_tokens":tokens,
+        let meta = json!({"misses":packet.misses.len(),"files":groups.len(),"selectors":args.selectors.len(),"emitted_tokens":tokens,
             "tokenizer":codec.name(),"sent_lines":packet.sent,"reused_lines":packet.reused,
             "cache":ledger.enabled(),"saved":saved});
         let _ = writeln!(io::stderr(), "{meta}");

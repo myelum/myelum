@@ -25,6 +25,22 @@ pub(super) struct Ledger {
     now: u64,
 }
 
+// Explicit scopes are opaque. The two prompt adapters expose only a short
+// digest of the harness id, so implicit shell reads must use the same key.
+pub(super) fn environment_scope() -> Option<String> {
+    let value = |key| std::env::var(key).ok().filter(|v| !v.is_empty());
+    value("MYELUM_READ_SESSION").or_else(|| {
+        [
+            "CODEX_THREAD_ID",
+            "AGY_CONVERSATION_ID",
+            "ANTIGRAVITY_CONVERSATION_ID",
+        ]
+        .into_iter()
+        .find_map(value)
+        .map(|id| sha256_hex(id.as_bytes())[..16].to_owned())
+    })
+}
+
 fn path_for(session: &str) -> Option<PathBuf> {
     let dir = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
@@ -108,16 +124,21 @@ impl Ledger {
         let path = sha256_hex(file.as_bytes());
         self.seen
             .retain(|e| e.path != path || from > e.from || to < e.to);
-        self.seen.push(Seen {
-            path,
-            from,
-            to,
-            digest: sha256_hex(lines[from..to].join("\n").as_bytes()),
-            at: self.now,
-        });
-        if self.seen.len() > LIMIT {
-            self.seen.remove(0);
+        // Keep a small edit from invalidating the entire read. Cap a single
+        // window at 16 receipts so large files cannot evict the whole session.
+        let stride = (to - from).div_ceil(16).max(8);
+        for start in (from..to).step_by(stride) {
+            let end = (start + stride).min(to);
+            self.seen.push(Seen {
+                path: path.clone(),
+                from: start,
+                to: end,
+                digest: sha256_hex(lines[start..end].join("\n").as_bytes()),
+                at: self.now,
+            });
         }
+        let excess = self.seen.len().saturating_sub(LIMIT);
+        self.seen.drain(..excess);
     }
 
     // Commit only after the actual response was written. Concurrent writers can

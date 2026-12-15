@@ -224,6 +224,7 @@ pub(super) fn rank(
     text: &str,
     q: &Query,
     evidence: &mut Vec<(String, Hit)>,
+    related: &mut Vec<Hit>,
 ) -> Vec<Hit> {
     let lines: Vec<_> = text.lines().collect();
     let mut hits = Vec::new();
@@ -287,7 +288,11 @@ pub(super) fn rank(
             && !q.names.contains_key(&sym.name)
             && end - start <= 28
         {
-            hits.push(hit(file, 185 + affinity, start, end));
+            let helper = hit(file, 185 + affinity, start, end);
+            hits.push(helper);
+            if related.len() < 4096 {
+                related.push(helper);
+            }
         }
     }
     if affinity >= 60 {

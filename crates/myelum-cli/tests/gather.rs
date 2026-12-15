@@ -186,3 +186,119 @@ fn short_headers_are_unambiguous_and_never_used_as_cache_keys() {
     );
     assert_eq!(ok(root, &["two/item.data:1-1"]), "@ item.data\n= 1:1\n");
 }
+
+#[test]
+fn batch_keeps_independent_successes_and_reports_unresolved_selectors() {
+    let dir = fixture();
+    let root = dir.path();
+    let args = [
+        "--batch",
+        "Screen.kt:absent",
+        "Screen.kt:draw",
+        "words.data:1-1",
+        "words.data:42-99",
+        "--stats",
+    ];
+    let result = read(root, &args);
+    assert!(result.status.success());
+    let text = String::from_utf8(result.stdout).expect("utf-8");
+    assert!(text.contains("fun draw()") && text.contains("zero"));
+    assert!(text.contains("! 1:") && text.contains("! 4:") && !text.contains("absent"));
+    let stats: serde_json::Value = serde_json::from_slice(&result.stderr).expect("json");
+    assert_eq!(stats["misses"], 2);
+    assert!(ok(root, &["Screen.kt:draw"]).contains("= 2:2"));
+    assert!(ok(root, &["Screen.kt:show"]).contains("fun show"));
+    let none = read(root, &["--batch", "Screen.kt:missing"]);
+    assert!(!none.status.success() && none.stdout.is_empty());
+}
+
+#[test]
+fn batch_paths_and_token_limits_remain_atomic() {
+    let dir = fixture();
+    let root = dir.path();
+    for argv in [
+        &["--batch", "Screen.kt:draw", "../outside:2-4"][..],
+        &[
+            "--batch",
+            "Screen.kt:draw",
+            "Screen.kt:absent",
+            "--budget",
+            "4",
+        ],
+        &["--batch", "Screen.kt:draw", "missing.kt:1-2"],
+    ] {
+        let r = read(root, argv);
+        assert!(!r.status.success() && r.stdout.is_empty());
+    }
+    assert!(ok(root, &["Screen.kt:draw"]).contains("fun draw"));
+}
+
+#[test]
+fn sparse_edits_do_not_invalidate_other_blocks() {
+    let dir = fixture();
+    let root = dir.path();
+    let file = root.join("long.txt");
+    let values = (1..=64)
+        .map(|k| format!("item {k}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&file, &values).expect("write");
+    let q = ["long.txt:1-64"];
+    assert!(ok(root, &q).contains("item 50"));
+    assert_eq!(ok(root, &q), "@ long.txt\n= 1:64\n");
+    fs::write(&file, values.replace("item 20", "edited")).expect("edit");
+    let after = ok(root, &q);
+    assert!(
+        after.contains("= 1:16\n17:24\n") && after.contains("edited") && after.contains("= 25:64")
+    );
+    assert!(!after.contains("item 50"));
+    assert!(ok(root, &["long.txt:1-64", "--fresh"]).contains("item 50"));
+}
+
+#[test]
+fn adapter_scope_reaches_implicit_shell_reads_and_respects_overrides() {
+    for key in [
+        "CODEX_THREAD_ID",
+        "AGY_CONVERSATION_ID",
+        "ANTIGRAVITY_CONVERSATION_ID",
+        "MYELUM_READ_SESSION",
+    ] {
+        let dir = fixture();
+        let root = dir.path();
+        let command = |args: &[&str]| {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_myelum"));
+            for name in [
+                "CODEX_THREAD_ID",
+                "AGY_CONVERSATION_ID",
+                "ANTIGRAVITY_CONVERSATION_ID",
+                "MYELUM_READ_SESSION",
+            ] {
+                cmd.env_remove(name);
+            }
+            if key == "MYELUM_READ_SESSION" {
+                cmd.env("CODEX_THREAD_ID", "ignore-this-id");
+            }
+            let result = cmd
+                .current_dir(root)
+                .env("XDG_STATE_HOME", root.join("state"))
+                .env(key, "fixture")
+                .arg("--offline")
+                .args(args)
+                .output()
+                .expect("cli");
+            assert!(result.status.success());
+            String::from_utf8(result.stdout).expect("text")
+        };
+        let hash = myelum_core::sha256_hex(b"fixture");
+        let scope = if key == "MYELUM_READ_SESSION" {
+            "fixture"
+        } else {
+            &hash[..16]
+        };
+        assert!(command(&["brief", "--session", scope, "Screen.draw"]).contains("fun draw"));
+        assert!(command(&["gather", "Screen.kt:draw"]).contains("= 2:2"));
+        assert!(command(&["gather", "--session", "other", "Screen.kt:draw"]).contains("fun draw"));
+        assert!(command(&["brief", "--session-env", "Screen.show"]).contains("fun show"));
+        assert!(command(&["gather", "--session", scope, "Screen.kt:show"]).contains("= 3:3"));
+    }
+}

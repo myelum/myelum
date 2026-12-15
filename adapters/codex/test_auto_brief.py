@@ -33,6 +33,8 @@ class Adapter(unittest.TestCase):
         self.assertIn("@ file", result["hookSpecificOutput"]["additionalContext"])
         self.assertNotIn("scope-private", str(run.call_args.args))
         self.assertIn("auto", run.call_args.args[0])
+        self.assertNotIn("--follow-up", run.call_args.args[0])
+        self.assertIn("--batch", result["hookSpecificOutput"]["additionalContext"])
         self.assertEqual(run.call_args.kwargs["input"], self.event["prompt"].encode())
         self.assertEqual(run.call_args.kwargs["env"]["DECIDE_OFFLINE"], "1")
 

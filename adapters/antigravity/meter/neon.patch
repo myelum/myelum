@@ -259,9 +259,9 @@
          "symbols, and specific test names in source (`engram outline`/`rg`) before citing; never "
          "substitute a generic test command from a memory when specific tests are needed. "
          "Keep `engram-lens` opt-in for large files, noisy build/test logs, PDFs, or HTTP probes.\n"
-+        f"Group missing reads with myelum --offline gather{reuse} FILE:symbol FILE:10-24. "
++        f"Group missing reads with myelum --offline gather{reuse} --batch PATH:symbol OTHER:10-24. "
 +        f"For cross-file work with known identifiers and no excerpts, use one myelum --offline brief --policy auto{session_flag} Owner.method Symbol. "
-+        "Check only missing ranges and combine independent checks. "
++        "Retry only ! misses. Pair related edits with their check in one tool call when practical. "
 +        "= means verified unchanged. Use --fresh after compaction. Avoid repeating grep output.\n"
          f"{boot_stdout}"
 +        f"{source_brief(root, hook_input, scope)}"
@@ -568,10 +568,12 @@
              out, meta = session_start.maybe_rerank_boot(
                  raw, raw_obj, "Fix WAL sidecar", "/usr/bin/decide", tiny_diff=True
              )
-@@ -173,6 +179,10 @@
+@@ -173,6 +179,12 @@
              payload = {"cwd": str(tmp), "conversationId": "conv-1234", "prompt": "Audit sidecars"}
 
              def fake_run(cmd, **_kwargs):
++                if "brief" in cmd:
++                    return subprocess.CompletedProcess(cmd, 0, stdout=b"")
 +                if "tokens" in cmd:
 +                    size = len(_kwargs["input"])
 +                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(
@@ -579,12 +581,12 @@
                  if "boot" in cmd:
                      return subprocess.CompletedProcess(cmd, 0, stdout=raw, stderr="")
                  if "rerank-engram" in cmd:
-@@ -193,12 +203,66 @@
+@@ -193,12 +205,67 @@
 
              emitted = json.loads(out.getvalue())
              msg = emitted["injectSteps"][0]["systemMessage"]["systemMessage"]
 +            scope = hashlib.sha256(payload["conversationId"].encode()).hexdigest()[:16]
-+            self.assertIn(f"myelum --offline gather --session {scope} ", msg)
++            self.assertIn(f"myelum --offline gather --session {scope} --batch ", msg)
 +            self.assertNotIn(payload["conversationId"], msg)
 +            self.assertIn("--fresh", msg)
              self.assertIn("Verification rule: memories are leads, not live truth", msg)
@@ -607,6 +609,7 @@
 +            run.return_value = subprocess.CompletedProcess([], 0, stdout=b"")
 +            self.assertFalse(session_start.source_brief(tmp, hook, "scope"))
 +            args = run.call_args.args[0]
++            self.assertNotIn("--follow-up", args)
 +            self.assertEqual(args[args.index("--policy") + 1], "auto")
 +            self.assertEqual(run.call_args.kwargs["env"]["DECIDE_OFFLINE"], "1")
 +            with mock.patch.dict(os.environ, {"MYELUM_BRIEF_DISABLE":"1"}):
@@ -646,7 +649,7 @@
 
 
  class FreeHandMeterTest(unittest.TestCase):
-@@ -235,12 +299,12 @@
+@@ -235,12 +302,12 @@
              }
          ]
          summary = stats.summarize(recs)
@@ -1048,3 +1051,29 @@
 +    expect(snap.telemetry).toMatchObject({ repeatedNumberedTokens: null, observedSessions: 0, pricedSubtotalUsd: null, pricedSessions: 0, estimatedCostUsd: null });
    });
  });
+--- a/scripts/test_audit_properties.py
++++ b/scripts/test_audit_properties.py
+@@ -41,5 +41,6 @@
+     small_obj = _make_boot(11, pad=20)
+     small_raw = json.dumps(small_obj)
+-    with mock.patch.object(subprocess, "run") as run_mock:
++    # Simulate the policy only inside the mock. The process stays offline.
++    with mock.patch.object(subprocess, "run") as run_mock, mock.patch.object(session_start, "os", environ={}):
+         out, meta = session_start.maybe_rerank_boot(
+             small_raw, small_obj, "Fix bug", "/usr/bin/decide", raw_boot_tokens=1500
+@@ -59,5 +60,5 @@
+     )
+     fake_proc = subprocess.CompletedProcess(["decide"], 0, stdout=rr_resp, stderr="")
+-    with mock.patch.object(subprocess, "run", return_value=fake_proc) as run_mock:
++    with mock.patch.object(subprocess, "run", return_value=fake_proc) as run_mock, mock.patch.object(session_start, "os", environ={}):
+         out, meta = session_start.maybe_rerank_boot(
+             small_raw, small_obj, "Fix bug", "/usr/bin/decide", raw_boot_tokens=3600
+@@ -82,6 +83,7 @@
+     raw = json.dumps(raw_obj)
+     fake_proc = subprocess.CompletedProcess(["decide"], 0, stdout=json.dumps(bad_resp), stderr="")
+-    with mock.patch.object(subprocess, "run", return_value=fake_proc):
++    with mock.patch.object(subprocess, "run", return_value=fake_proc) as run_mock, mock.patch.object(session_start, "os", environ={}):
+         out, meta = session_start.maybe_rerank_boot(raw, raw_obj, "Fix bug", "/usr/bin/decide")
++    run_mock.assert_called_once()
+     assert out == raw
+     assert meta["reranked"] is False
