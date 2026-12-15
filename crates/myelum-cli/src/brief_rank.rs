@@ -1,5 +1,5 @@
 //! Exact identifiers first, one hop of local references second. No model or repository writes.
-use engram::source::parser::extract_symbols;
+
 use myelum_core::supported_language_for_path;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -200,39 +200,41 @@ fn window_end(lines: &[&str], start: usize, end: usize, is_type: bool) -> usize 
 }
 
 fn declarations(
+    file: usize,
     path: &str,
     text: &str,
-    count: usize,
-) -> Vec<engram::source::parser::ExtractedSymbol> {
-    supported_language_for_path(path)
-        .and_then(|l| extract_symbols(l, text).ok())
-        .unwrap_or_default()
+    lines: usize,
+    predictions: &mut crate::predict::Signals,
+) -> Vec<crate::compute::Decl> {
+    let index = crate::compute::declarations(path, text, true).unwrap_or_default();
+    predictions.observe(file, &index, lines);
+    index
         .into_iter()
         .filter(|s| {
             !s.is_call
                 && s.first_line > 0
                 && s.first_line <= s.last_line
-                && s.last_line as usize <= count
+                && s.last_line as usize <= lines
         })
         .take(2048)
         .collect()
 }
 
 pub(super) fn rank(
-    file: usize,
-    path: &str,
-    text: &str,
+    source: (usize, &str, &str),
     q: &Query,
     evidence: &mut Vec<(String, Hit)>,
     related: &mut Vec<Hit>,
+    predictions: &mut crate::predict::Signals,
 ) -> Vec<Hit> {
+    let (file, path, text) = source;
     let lines: Vec<_> = text.lines().collect();
     let mut hits = Vec::new();
     if lines.is_empty() {
         return hits;
     }
     let affinity = q.affinity(path);
-    let declarations = declarations(path, text, lines.len());
+    let declarations = declarations(file, path, text, lines.len(), predictions);
     let mut linked = BTreeSet::new();
     for sym in &declarations {
         let Some(&weight) = q.names.get(&sym.name) else {
@@ -299,12 +301,11 @@ pub(super) fn rank(
         hits.push(hit(file, 145, 0, lines.len().min(5)));
     }
     let defined = hits.iter().any(|h| h.score >= 185);
-    for h in references(file, affinity, &lines, q) {
-        if defined && h.score < 185 {
-            continue;
-        }
-        hits.push(h);
-    }
+    hits.extend(
+        references(file, affinity, &lines, q)
+            .into_iter()
+            .filter(|h| !defined || h.score >= 185),
+    );
     hits
 }
 

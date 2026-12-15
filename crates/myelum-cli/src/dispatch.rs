@@ -85,6 +85,28 @@ impl RuntimeContext {
     }
 }
 
+fn read_command(
+    subcmd: &str,
+    subargs: &[OsString],
+    tokenizer: Option<myelum_core::tokens::Tokenizer>,
+    offline: bool,
+) -> Option<ExitCode> {
+    if subcmd == "compute-worker" && offline && subargs.is_empty() {
+        return Some(crate::accelerator::serve());
+    }
+    if matches!(subcmd, "brief" | "gather" | "focus" | "tokens" | "verify") {
+        crate::compute::enable(offline);
+    }
+    match subcmd {
+        "brief" => return Some(crate::brief::run(subargs, tokenizer)),
+        "gather" => return Some(crate::gather::run(subargs, tokenizer)),
+        "verify" if tokenizer.is_none() => return Some(crate::verify::run(subargs)),
+        "tokens" | "focus" => return Some(crate::focus::run(subcmd, subargs, tokenizer)),
+        _ => {}
+    }
+    None
+}
+
 /// Entrypoint for unified `myelum` invocation (after `argv[0]` multi-call check).
 pub fn run(args: Vec<OsString>) -> ExitCode {
     let (flags, rest) = match parse_top_flags(args.get(1..).unwrap_or(&[])) {
@@ -105,11 +127,8 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
         return emit_cli_error("subcommand must be valid UTF-8");
     };
     let subargs = &rest[1..];
-    match subcmd {
-        "brief" => return crate::brief::run(subargs, flags.tokenizer),
-        "gather" => return crate::gather::run(subargs, flags.tokenizer),
-        "tokens" | "focus" => return crate::focus::run(subcmd, subargs, flags.tokenizer),
-        _ => {}
+    if let Some(code) = read_command(subcmd, subargs, flags.tokenizer, flags.offline) {
+        return code;
     }
     if flags.tokenizer.is_some()
         && !matches!(
@@ -389,6 +408,7 @@ UNIFIED COMMANDS:
   focus PATH          Select a symbol, line range or literal with an exact token budget
   brief [SYMBOL…]     Select definitions, adjacent dependencies and usage within a token cap
   gather PATH:QUERY…  Merge selections across files, optionally reuse verified source spans
+  verify [--run]      Assess the tracked diff with NOCI and select affected local tests
   context             Byte-stable prelude + blast callers + AST-packed target context
   hook <event>        Native in-process Claude Code / Antigravity hook handler
   preflight           Concurrent in-process boot + impact --blast + reflex rerank [--pack]
@@ -396,6 +416,7 @@ UNIFIED COMMANDS:
   consent [set|revoke] Inspect or set explicit reflex consent (separate from config.toml)
   meter               Account for measured tokens, cached input and priced A/B comparisons
   guard               Offline safety antibodies and edit doom-loop governor
+  verify             NOCI plus impacted test plan. Use --run to execute offline.
   noci                Offline pure-integer diff defect risk & exact BnB triage (--triage)
   map                 Offline Poincare D^2 x altitude 3D repository map (--html)
   trust               Pin, inspect (--status), or revoke (--revoke) project myelum.toml trust

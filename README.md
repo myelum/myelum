@@ -213,6 +213,14 @@ the response is empty with exit code zero. No empty result earns a receipt.
 text. No project names, model identities, harness names or inferred costs
 are used in this decision.
 
+For a smaller experiment, use `--predict` in auto mode instead of
+`--follow-up`. It can add one unambiguous local declaration with at most
+12 lines, called from at least two distinct selected lines. The extra
+budget is the smaller of 96 tokens and a quarter of the primary packet,
+inside the overall cap. Results depend on parser call coverage. The
+default stays primary-only. Compare complete session cost and correctness
+before enabling this in an adapter.
+
 Use `always` to request the original broader selection, including short
 dependencies and references, or `never` to disable discovery. An unknown
 format can still be selected explicitly with `--file` using lexical matching.
@@ -237,6 +245,58 @@ portions of the selected windows are eligible. Explicit `--policy always`
 prints the selection again. Subsequent `gather` calls with the same scope
 revalidate those windows and suppress overlap. Use `--fresh` on `gather` if earlier
 output never reached the reader.
+
+#### Persistent offline reads
+
+```bash
+MYELUM_ACCELERATE=1 myelum --offline gather src/lib.rs:render --stats --fresh
+MYELUM_ACCELERATE=1 myelum --offline gather src/lib.rs:render --stats --fresh
+```
+
+Unix users can opt in for their account by creating the empty file
+`~/.config/myelum/accelerate-v1`. Set `MYELUM_ACCELERATE=0` to override.
+The worker starts on demand for offline CLI operations only, including
+`brief`, `gather`, `focus`, `tokens` and test selection. A private canonical
+runtime directory and a short enough Unix socket path are required.
+Otherwise the caller computes locally. The first call loads the tokenizer.
+
+Each executable and working directory has an independent worker with a
+180-second idle timeout. Callers still read files under the usual path
+constraints. The worker receives UTF-8 input locally and retains only
+declaration and call metadata, bounded to 64 entries and an estimated
+8 MiB beyond the tokenizer. Changed file contents invalidate that file's
+entire symbol index. No source or task text is written to the cache.
+The index can be shared across conversations, while delivery receipts are
+scoped separately. With `gather --no-cache`, receipts and symbol reuse are
+disabled. `--fresh` forces delivery and allows metadata reuse. See
+`compute.worker`, `compute.index_hits` and `compute.parses` under `--stats`.
+The original framed `tokens --worker` interface remains available.
+
+#### Risk and targeted checks
+
+```bash
+myelum --offline verify --json
+myelum --offline verify --file src/lib.rs
+myelum --offline verify --file src/lib.rs --run
+```
+
+Run at the Git root. NOCI assesses the bounded tracked diff against HEAD.
+The test plan includes untracked paths unless narrowed with repeatable
+`--file`. This filter has no effect on NOCI. The preview does not execute
+tests. Commands include project-relative paths and can contain test names.
+Plans use filename conventions, local definitions and lexical references.
+They can miss indirect dependencies or select unrelated tests. Limits are
+64 inputs, 512 candidates, 8 MiB of source and 24 distinct test selections.
+
+Use `--run` only in trusted projects. It executes project code with normal
+local file access in a separate Linux network namespace using `bwrap` and
+`timeout` (180 seconds per command). Supported suggestions include Cargo,
+Python unittest and pytest, Go, Node's built-in runner and conventional
+Gradle JVM or Android unit tests with a wrapper supporting `--rerun`.
+Run the listed commands separately for detailed logs. A test failure returns
+1. Partial selection or missing test evidence returns 3. A targeted pass
+returns 0. Review NOCI separately, especially when HEAD or a tracked diff
+is absent. Run the full suite before release.
 
 #### Related reads in one request
 

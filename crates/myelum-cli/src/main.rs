@@ -8,7 +8,9 @@
 //! - `decide` -> `myelum-reflex` (fails closed in air-gapped `--no-default-features` builds)
 //! - anything else -> unified `myelum` CLI router
 
+mod accelerator;
 mod cli_args;
+mod compute;
 mod commands {
     pub mod init;
 }
@@ -55,11 +57,14 @@ mod map_scan_git;
 mod map_topo;
 mod map_webgl_js;
 mod meter;
+mod predict;
 mod preflight;
 mod preflight_reflex;
 mod reflex_bridge;
 mod token_worker;
 mod trust;
+mod verify;
+mod verify_plan;
 
 use std::ffi::OsString;
 use std::path::Path;

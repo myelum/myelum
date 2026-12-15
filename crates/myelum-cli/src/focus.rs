@@ -1,10 +1,7 @@
 //! Ledger-free local reads. AST declarations come from the same extractor as outline.
 //! All languages and data formats can use explicit lines or a literal match.
 use clap::Parser;
-use engram::source::{
-    parser::extract_symbols,
-    paths::{MAX_SOURCE_FILE_BYTES, RootHandle, read_confined_file},
-};
+use engram::source::paths::{MAX_SOURCE_FILE_BYTES, RootHandle, read_confined_file};
 use myelum_core::{detect_secret, sha256_hex, supported_language_for_path, tokens::Tokenizer};
 use serde_json::json;
 use std::{
@@ -158,7 +155,7 @@ fn count(opt: Count, global: Option<Tokenizer>) -> Result<String, String> {
         return Ok(String::new());
     }
     let source = read_text(&opt.path)?;
-    let tokens = tokenizer.count(&source);
+    let tokens = crate::compute::count(tokenizer, &source);
     Ok(if opt.json {
         format!(
             "{}\n",
@@ -183,16 +180,16 @@ fn focus(opt: Focus, global: Option<Tokenizer>) -> Result<String, String> {
     } else {
         text.as_str()
     };
-    let used = tokenizer.count(output);
+    let used = crate::compute::count(tokenizer, output);
     if used > opt.budget {
         return Err(format!(
             "need {used} tokens, narrow selection or raise --budget"
         ));
     }
     if opt.stats {
-        let raw = tokenizer.count(&source);
+        let raw = crate::compute::count(tokenizer, &source);
         let selected = if unchanged {
-            tokenizer.count(&text)
+            crate::compute::count(tokenizer, &text)
         } else {
             used
         };
@@ -200,7 +197,7 @@ fn focus(opt: Focus, global: Option<Tokenizer>) -> Result<String, String> {
             "tokenizer":tokenizer.name(), "source_tokens":raw, "selection_tokens":selected,
             "emitted_tokens":used, "delta_tokens":raw as i64-used as i64,
             "repeat_delta_tokens":selected as i64-used as i64,
-            "sha256":fingerprint, "unchanged":unchanged
+            "sha256":fingerprint, "unchanged":unchanged, "compute":crate::compute::stats()
         });
         let _ = writeln!(io::stderr(), "{stats}");
     }
@@ -240,8 +237,12 @@ fn select(src: &str, opt: &Focus) -> Result<String, String> {
             None => supported_language_for_path(&opt.path),
         }
         .ok_or("no registered parser, use --find or --lines")?;
-        let symbols = extract_symbols(lang, src)
-            .map_err(|why| format!("outline unavailable ({why:?}), use --find or --lines"))?;
+        let symbols = if opt.language.is_some() {
+            crate::compute::parse_lang(lang, src)
+        } else {
+            crate::compute::declarations(&opt.path, src, true)
+        }
+        .map_err(|why| format!("outline unavailable ({why:?}), use --find or --lines"))?;
         let decls = symbols.iter().filter(|s| !s.is_call);
         let Some(symbol) = &opt.symbol else {
             let mut list = String::new();

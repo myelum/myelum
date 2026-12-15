@@ -1,8 +1,7 @@
 //! Gather multiple focused source intervals in a single bounded local call.
 use crate::{focus, gather_cache::Ledger};
 use clap::Parser;
-use engram::source::parser::extract_symbols;
-use myelum_core::{detect_secret, supported_language_for_path, tokens::Tokenizer};
+use myelum_core::{detect_secret, tokens::Tokenizer};
 use serde_json::json;
 use std::ffi::OsString;
 use std::fmt::Write as _;
@@ -96,16 +95,17 @@ fn parse_range(s: &str) -> Option<Span> {
     Some((a.parse().ok()?, b.parse().ok()?))
 }
 
-type Index = std::result::Result<Vec<engram::source::parser::ExtractedSymbol>, &'static str>;
+type Index = std::result::Result<Vec<crate::compute::Decl>, &'static str>;
 
 fn resolve_one(
     path: &str,
     src: &str,
     lines: &[&str],
-    context: usize,
+    args: &Args,
     index: &mut Option<Index>,
     (id, spec): (usize, &str),
 ) -> Result<Vec<Span>> {
+    let context = args.context;
     let mut ranges = Vec::new();
     let mut add = |a: usize, b: usize| -> Result<()> {
         if a == 0 || b < a || b > lines.len() {
@@ -137,11 +137,7 @@ fn resolve_one(
         }
     } else {
         let symbols = index
-            .get_or_insert_with(|| {
-                let lang =
-                    supported_language_for_path(path).ok_or("no parser, use lines or ?literal")?;
-                extract_symbols(lang, src).map_err(|_| "parser unavailable, use lines or ?literal")
-            })
+            .get_or_insert_with(|| crate::compute::declarations(path, src, !args.no_cache))
             .as_ref()
             .map_err(|msg| (*msg).to_string())?;
         let (query, at) = spec
@@ -181,7 +177,7 @@ fn resolve(
     let mut index = None;
     let mut ranges = Vec::new();
     for &(id, spec) in &group.queries {
-        match resolve_one(group.path, src, lines, args.context, &mut index, (id, spec)) {
+        match resolve_one(group.path, src, lines, args, &mut index, (id, spec)) {
             Ok(selected) => {
                 if ranges.len() + selected.len() > 4096 {
                     return Err("too many matches, narrow your selectors".into());
@@ -305,7 +301,7 @@ fn execute(args: Args, global: Option<Tokenizer>) -> Result<()> {
     if detect_secret(&packet.text).is_some() {
         return Err("selection blocked by secret screening".into());
     }
-    let tokens = codec.count(&packet.text);
+    let tokens = crate::compute::count(codec, &packet.text);
     if tokens > args.budget {
         return Err(format!(
             "need {tokens} tokens, narrow selection or raise --budget"
@@ -320,7 +316,7 @@ fn execute(args: Args, global: Option<Tokenizer>) -> Result<()> {
     if args.stats {
         let meta = json!({"misses":packet.misses.len(),"files":groups.len(),"selectors":args.selectors.len(),"emitted_tokens":tokens,
             "tokenizer":codec.name(),"sent_lines":packet.sent,"reused_lines":packet.reused,
-            "cache":ledger.enabled(),"saved":saved});
+            "compute":crate::compute::stats(),"cache":ledger.enabled(),"saved":saved});
         let _ = writeln!(io::stderr(), "{meta}");
     }
     Ok(())

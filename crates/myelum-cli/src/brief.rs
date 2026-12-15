@@ -49,6 +49,9 @@ struct Args {
     /// In auto mode, include short local dependencies of the selected declarations.
     #[arg(long)]
     follow_up: bool,
+    /// Add at most one short, unambiguous helper called from multiple selected lines.
+    #[arg(long, conflicts_with = "follow_up")]
+    predict: bool,
     /// Report counts only on stderr.
     #[arg(long)]
     stats: bool,
@@ -150,7 +153,7 @@ fn discover(q: &Query, files: &[String]) -> Result<Scan> {
     Ok(scan)
 }
 
-type Windows = BTreeMap<usize, Vec<(usize, usize)>>;
+pub(crate) type Windows = BTreeMap<usize, Vec<(usize, usize)>>;
 fn insert(windows: &mut Windows, h: Hit) -> bool {
     let spans = windows.entry(h.file).or_default();
     if spans.iter().any(|&(a, b)| a <= h.start && b >= h.end) {
@@ -192,6 +195,7 @@ fn select(
     args: &Args,
     auto: bool,
 ) -> (String, Windows, &'static str) {
+    let mut predictions = crate::predict::Signals::new(auto && args.predict);
     let mut related = Vec::new();
     let mut known = Windows::new();
     let mut evidence = Vec::new();
@@ -199,12 +203,11 @@ fn select(
     let mut lines = Vec::new();
     for (i, s) in sources.iter().enumerate() {
         hits.extend(brief_rank::rank(
-            i,
-            &s.path,
-            &s.text,
+            (i, &s.path, &s.text),
             q,
             &mut evidence,
             &mut related,
+            &mut predictions,
         ));
         lines.push(s.text.lines().collect::<Vec<_>>());
     }
@@ -234,14 +237,24 @@ fn select(
     if auto && chosen.len() < 2 {
         return (String::new(), Windows::new(), "budget_or_layout");
     }
-    if auto && args.follow_up && !related.is_empty() {
+    if auto && args.predict {
+        related = predictions.pick(&chosen).into_iter().collect();
+    }
+    let mut expanded = false;
+    if auto && (args.follow_up || args.predict) && !related.is_empty() {
         related.retain(|h| chosen.contains_key(&h.file));
         let extra = gaps(related, &known);
         if !extra.is_empty() {
-            let size = codec.count(&text);
-            let budget = args.budget.min(size + (size / 2).min(320));
+            let size = crate::compute::count(codec, &text);
+            let cap = if args.predict {
+                (size / 4).min(96)
+            } else {
+                (size / 2).min(320)
+            };
+            let budget = args.budget.min(size + cap);
             let (extended, windows) = pack(sources, &lines, extra, budget, codec, chosen.clone());
             if !extended.is_empty() {
+                expanded = args.predict;
                 text = extended;
                 chosen = windows;
             }
@@ -249,6 +262,8 @@ fn select(
     }
     let reason = if text.is_empty() {
         "empty"
+    } else if expanded {
+        "predicted_helper"
     } else if auto {
         "cross_file"
     } else {
@@ -310,7 +325,7 @@ fn pack(
             continue;
         }
         let next_text = print_windows(sources, lines, &next);
-        if next_text.len() > budget * 14 || codec.count(&next_text) > budget {
+        if next_text.len() > budget * 14 || crate::compute::count(codec, &next_text) > budget {
             continue;
         }
         text = next_text;
@@ -387,7 +402,7 @@ fn execute(mut args: Args, codec: Tokenizer) -> Result<()> {
     let saved = remember(args.session.as_deref(), &scan.sources, &windows);
     if args.stats {
         let stats = json!({"decision":if text.is_empty(){"skip"}else{"emit"},"reason":reason,"scanned":scan.visited,"limited":scan.limited,"scored":scan.sources.len(),
-        "selected":windows.len(),"saved":saved,"emitted_tokens":codec.count(&text),"tokenizer":codec.name()});
+        "compute":crate::compute::stats(),"selected":windows.len(),"saved":saved,"emitted_tokens":crate::compute::count(codec,&text),"tokenizer":codec.name()});
         let _ = writeln!(io::stderr(), "{stats}");
     }
     Ok(())
