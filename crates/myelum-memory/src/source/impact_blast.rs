@@ -372,6 +372,81 @@ mod tests {
     };
 
     #[test]
+    fn same_length_edit_is_distinct_from_expired_caller_verification() {
+        use crate::contract::SkippedCounts;
+        use crate::source::discovery::{RefreshTarget, refresh_single_file};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("repo");
+        fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let file = "same_size.rs";
+        let before = "pub fn alpha() -> u32 { 100 }\n";
+        let after = "pub fn bravo() -> u32 { 200 }\n";
+        assert_eq!(before.len(), after.len());
+        fs::write(root.join(file), before).unwrap();
+        let paths = build_project_paths(
+            tmp.path().join("data"),
+            compute_project_key(None, &root),
+            compute_root_id(&root),
+            root.clone(),
+        );
+        let now = 1_795_700_000;
+        let (project_id, _, _) = LedgerStore::init_or_register_root(&paths, now).unwrap();
+        let engine = SourceEngine::new(
+            root.clone(),
+            paths.cache_db.clone(),
+            project_id.clone(),
+            paths.root_id.clone(),
+            path_fs_identity(&root).unwrap(),
+        )
+        .unwrap();
+        let CacheOpenResult::Ready(mut cache) =
+            WorktreeCache::open_or_rebuild_quiesced(&paths.cache_db, &project_id, &paths.root_id)
+                .unwrap()
+        else {
+            panic!("expected ready cache")
+        };
+        refresh_single_file(
+            &engine.root,
+            &engine.git,
+            &mut cache,
+            RefreshTarget {
+                rel_path: file,
+                index_oid: None,
+                now_secs: now,
+            },
+            &mut SkippedCounts::default(),
+        )
+        .unwrap();
+        // Pin the cache handle. Exercise the caller deadline without sleeping,
+        // lock contention, a Git process, or depending on scheduler timing.
+        let inspect = |deadline| {
+            let live = engine.read_live_blast_file(file).unwrap();
+            let targets = [(file.to_string(), Some(&live))];
+            let mut validator = CallerValidator::new(&targets);
+            engine.collect_one_file_blast(&cache, Some(&live), None, &mut validator, deadline)
+        };
+        let (fresh, incomplete) = inspect(Instant::now() + Duration::from_secs(30));
+        assert!(!incomplete);
+        assert_eq!(fresh.target_freshness, TargetFreshness::Fresh);
+        assert_eq!(fresh.caller_coverage, Some(CallerCoverage::Complete));
+        assert_eq!(fresh.cache_status, ImpactCacheStatus::Fresh);
+
+        let (late, incomplete) = inspect(Instant::now());
+        assert!(incomplete);
+        assert_eq!(late.target_freshness, TargetFreshness::Fresh);
+        assert_eq!(late.caller_coverage, Some(CallerCoverage::DeadlineReached));
+        assert_eq!(late.cache_status, ImpactCacheStatus::Stale);
+
+        fs::write(root.join(file), after).unwrap();
+        let (stale, _) = inspect(Instant::now() + Duration::from_secs(30));
+        assert_eq!(stale.target_freshness, TargetFreshness::Stale);
+        assert_eq!(stale.cache_status, ImpactCacheStatus::Stale);
+        assert_eq!(stale.caller_coverage, None);
+    }
+
+    #[test]
     fn collect_cache_blast_degrades_within_deadline_when_close_lock_contended() {
         let tmp = tempfile::TempDir::new().unwrap();
         let root = tmp.path().join("repo");

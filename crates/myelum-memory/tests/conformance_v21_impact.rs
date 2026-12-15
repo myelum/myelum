@@ -231,9 +231,14 @@ fn different_blob_same_size_is_stale() -> TestResult {
 
     let (fresh, code) = run_json(&root, &data, &["impact", "--blast", "src/same_size.rs"])?;
     assert_eq!(code, 0, "fresh failed: {fresh}");
-    assert_eq!(fresh["data"]["items"][0]["cacheStatus"], "fresh");
-    assert_eq!(fresh["data"]["items"][0]["targetFreshness"], "fresh");
-    assert_eq!(fresh["data"]["items"][0]["callerCoverage"], "complete");
+    let item = &fresh["data"]["items"][0];
+    assert_eq!(
+        item["cacheStatus"], "fresh",
+        "targetFreshness={}, callerCoverage={}, truncated={}",
+        item["targetFreshness"], item["callerCoverage"], fresh["truncated"]
+    );
+    assert_eq!(item["targetFreshness"], "fresh", "item={item}");
+    assert_eq!(item["callerCoverage"], "complete", "item={item}");
 
     // Same byte length, different content digest -> must be detected as stale.
     write_file(&root, "src/same_size.rs", v2)?;
