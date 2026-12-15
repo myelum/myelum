@@ -140,7 +140,7 @@ printf 'Bună lume' | myelum tokens --tokenizer cl100k_base
 myelum focus src/Panel.kt
 myelum focus src/Panel.kt --symbol Panel::draw --stats --budget 400
 myelum focus README.md --find 'Quick start' --context 3
-myelum focus input.custom --lines 17:26
+myelum focus input.custom --lines 17:26 --compact
 myelum --tokenizer o200k_base pack --target src/Panel.kt:draw --budget-tokens 400
 myelum --tokenizer o200k_base outline src/Panel.kt --budget 512
 myelum --tokenizer o200k_base mcp --read-only
@@ -171,6 +171,10 @@ on a match. `delta_tokens` compares the whole source to stdout. For a repeat rea
 `repeat_delta_tokens` compares the selected text to the acknowledgment. These are
 alternative baselines. Do not sum them or treat them as measured API savings.
 
+For long selections, `--compact` emits one `FIRST:LAST` header and the same
+source lines without a number on each one. The header counts toward the
+budget and the digest. The default format stays unchanged.
+
 The global `--tokenizer` flag before `pack`, `context`, `boot`, `outline`, `impact`,
 `handoff` or `mcp` opts into BPE. Existing clients retain the v1 byte estimate by
 default. MCP reads can override the server setting per call using
@@ -186,6 +190,14 @@ adapters do not resolve imports, types or overload dispatch. Headers ending in `
 default to C. Use `focus --language cpp` for C++ headers with that extension.
 After upgrading, run `myelum admin index --all` in a registered project to refresh
 the versioned outline cache. Unparseable files can still be read by line or literal.
+
+### Offline usage meter
+
+Use [the shared meter](adapters/meter/README.md) to compare a pair of observed
+runs, or to price per-model usage without rounding away tiny differences.
+The [Codex](adapters/codex/meter/README.md) and
+[Antigravity](adapters/antigravity/meter/README.md) adapters use the same binary. Unknown tariffs stay unpriced. Signed packet differences remain
+separate from API-equivalent run costs.
 
 ### Guard: offline safety antibodies and doom-loop barrier
 

@@ -120,12 +120,8 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
     }
     let tokenizer = flags.tokenizer.unwrap_or_default();
 
-    match subcmd {
-        "trust" => return trust::run(subargs),
-        "guard" => return guard::run(subargs),
-        "noci" => return guard_risk::run_noci(subargs),
-        "map" => return map::run(subargs),
-        _ => {}
+    if let Some(exit) = local_command(subcmd, subargs) {
+        return exit;
     }
     if subcmd == "init" && is_help_or_version_only(subargs) {
         return commands::init::run(subargs);
@@ -173,6 +169,17 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
     };
 
     tokenizer.scope(|| dispatch_subcommand(subcmd, subargs, &ctx))
+}
+
+fn local_command(subcmd: &str, subargs: &[OsString]) -> Option<ExitCode> {
+    Some(match subcmd {
+        "meter" => crate::meter::run(subargs),
+        "trust" => trust::run(subargs),
+        "guard" => guard::run(subargs),
+        "noci" => guard_risk::run_noci(subargs),
+        "map" => map::run(subargs),
+        _ => return None,
+    })
 }
 
 /// Compat entrypoint for `argv[0] = engram` routed through `MyelumConfig` validation.
@@ -382,6 +389,7 @@ UNIFIED COMMANDS:
   preflight           Concurrent in-process boot + impact --blast + reflex rerank [--pack]
   config <show|init>  Inspect effective config or write starter myelum.toml
   consent [set|revoke] Inspect or set explicit reflex consent (separate from config.toml)
+  meter               Account for measured tokens, cached input and priced A/B comparisons
   guard               Offline safety antibodies and edit doom-loop governor
   noci                Offline pure-integer diff defect risk & exact BnB triage (--triage)
   map                 Offline Poincare D^2 x altitude 3D repository map (--html)

@@ -66,6 +66,9 @@ struct Focus {
     /// Suppress previously seen output when its SHA-256 is unchanged.
     #[arg(long)]
     known: Option<String>,
+    /// Emit one FIRST:LAST header instead of a line label on every source line.
+    #[arg(long)]
+    compact: bool,
     /// Report counts and the selection SHA-256 on stderr.
     #[arg(long)]
     stats: bool,
@@ -260,17 +263,25 @@ fn select(src: &str, opt: &Focus) -> Result<String, String> {
             opt.at,
         )?
     };
-    let mut result = String::new();
+    Ok(render(&lines, start, end, opt))
+}
+
+fn render(lines: &[&str], start: usize, end: usize, opt: &Focus) -> String {
+    use std::fmt::Write as _;
     let from = start.saturating_sub(1).saturating_sub(opt.context);
-    for (i, line) in lines
-        .iter()
-        .enumerate()
-        .take(end.saturating_add(opt.context))
-        .skip(from)
-    {
-        let _ = writeln!(result, "{}|{line}", i + 1);
+    let to = end.saturating_add(opt.context).min(lines.len());
+    let mut result = String::new();
+    if opt.compact {
+        let _ = writeln!(result, "{}:{to}", from + 1);
     }
-    Ok(result)
+    for (i, line) in lines.iter().enumerate().take(to).skip(from) {
+        if opt.compact {
+            let _ = writeln!(result, "{line}");
+        } else {
+            let _ = writeln!(result, "{}|{line}", i + 1);
+        }
+    }
+    result
 }
 
 fn single(

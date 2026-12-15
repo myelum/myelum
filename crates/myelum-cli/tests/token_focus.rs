@@ -281,3 +281,93 @@ fn persistent_counter_uses_the_same_ordinary_tokenizer_for_independent_frames() 
         assert_eq!(got.stdout, want);
     }
 }
+
+#[test]
+fn compact_preserves_body_bounds_budget_and_receipt() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+    let src = "pre\r\nα β\r\n\r\n  padded   \r\nend";
+    fs::write(root.join("note.custom"), src).expect("fixture");
+    let params = [
+        "focus",
+        "note.custom",
+        "--lines",
+        "3:3",
+        "--context",
+        "1",
+        "--compact",
+    ];
+    let mut cmd = params.to_vec();
+    cmd.push("--stats");
+    let out = run(root, &cmd);
+    assert_eq!(out.stdout, "2:4\nα β\n\n  padded   \n".as_bytes());
+    let stats: Value = serde_json::from_slice(&out.stderr).expect("stats");
+    let hash = stats["sha256"].as_str().expect("hash");
+    let mut cmd = params.to_vec();
+    cmd.extend(["--known", hash]);
+    assert_eq!(run(root, &cmd).stdout, b"unchanged\n");
+    let mut cmd = params.to_vec();
+    cmd.extend(["--budget", "2"]);
+    assert!(!run(root, &cmd).status.success());
+}
+
+fn meter(root: &Path, args: &[&str], input: &[u8]) -> Output {
+    use std::io::Write;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_myelum"))
+        .current_dir(root)
+        .env("HOME", root)
+        .args(["--offline", "meter", "--stdin"])
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("meter");
+    child
+        .stdin
+        .take()
+        .expect("pipe")
+        .write_all(input)
+        .expect("stdin");
+    child.wait_with_output().expect("meter result")
+}
+
+#[test]
+fn meter_only_uses_exact_explicit_rates_and_rejects_bad_packets() {
+    let dir = TempDir::new().expect("temporary home");
+    let root = dir.path();
+    let input = br#"{"model":"gemini-4-neon-high","input_tokens":3000,"cached_input_tokens":2000,"output_tokens":300}"#;
+    let missing = json(&meter(root, &[], input));
+    assert!(missing["cost_usd"].is_null());
+    let path = root.join(".config/myelum");
+    fs::create_dir_all(&path).expect("private config");
+    fs::write(
+        path.join("pricing.json"),
+        include_bytes!("../../../adapters/meter/pricing.json"),
+    )
+    .expect("test rates");
+    let priced = json(&meter(root, &[], input));
+    assert_eq!(priced["cost_usd"], 0.0078);
+    assert_eq!(priced["uncached_input_tokens"], 1000);
+    let absent = meter(root, &["--prices", "absent.json"], input);
+    assert!(!absent.status.success());
+    let invalid = meter(root, &[], b"not-a-usage-record");
+    assert!(!invalid.status.success());
+    assert!(invalid.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&invalid.stderr).contains("not-a-usage-record"));
+}
+
+#[test]
+fn meter_preserves_small_negative_price_deltas_in_compare_mode() {
+    let dir = TempDir::new().expect("temporary home");
+    let root = dir.path();
+    fs::write(root.join("rates.json"),br#"{"models":{"sample":{"input":0.8,"cached":0.04,"output":4,"as_of":"test","source":"fixture"}}}"#).expect("write fixture");
+    let input=br#"{"a":{"model":"sample","input_tokens":1,"cached_input_tokens":1,"output_tokens":0},"b":{"model":"sample","input_tokens":1,"cached_input_tokens":0,"output_tokens":0}}"#;
+    let result = json(&meter(
+        root,
+        &["--compare", "--prices", "rates.json"],
+        input,
+    ));
+    assert_eq!(result["delta_tokens"], 0);
+    assert_eq!(result["delta_usd"], -0.00000076);
+}

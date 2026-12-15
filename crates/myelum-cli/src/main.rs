@@ -49,6 +49,7 @@ mod map_scan;
 mod map_scan_git;
 mod map_topo;
 mod map_webgl_js;
+mod meter;
 mod preflight;
 mod preflight_reflex;
 mod reflex_bridge;
