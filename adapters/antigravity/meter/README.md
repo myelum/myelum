@@ -73,6 +73,14 @@ for matching a previous `N|source` read. Only the repeated source body in
 the current format is tokenized. The field name `repeatedNumberedTokens`
 is retained for compatibility with existing ledgers.
 
+On the next SessionStart the adapter suggests `myelum gather` for small
+groups of known selectors and supplies a conversation-specific hash for
+`--session`. Without a conversation ID it supplies `--no-cache`. Recheck with
+`--fresh` after compaction. The meter recognizes compact source ranges across
+`@ file` and `= FIRST:LAST` boundaries. Neither the file header nor the
+acknowledgment is counted as a repeated source line. This feature requires
+a Myelum build with `gather`. The user chooses which reads to group.
+
 For each GENERIC model packet with complete string content, compare exact
 windows of six consecutively numbered lines (colon or pipe, at least 150
 characters including numbering and line endings) against earlier packets.

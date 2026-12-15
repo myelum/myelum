@@ -1,0 +1,188 @@
+#![allow(clippy::expect_used, reason = "isolated local CLI fixtures")]
+use serde_json::Value;
+use std::{
+    fs,
+    path::Path,
+    process::{Command, Output},
+};
+use tempfile::TempDir;
+
+fn fixture() -> TempDir {
+    let dir = TempDir::new().expect("private temporary root");
+    let root = dir.path();
+    fs::write(
+        root.join("words.data"),
+        "zero\r\nα β\r\nline3\nline4\nline5\nlast",
+    )
+    .expect("text");
+    fs::write(
+        root.join("Screen.kt"),
+        "object Screen {\n    fun draw() = 3\n    fun show() = 42\n}\n",
+    )
+    .expect("Kotlin");
+    dir
+}
+
+fn read(root: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_myelum"))
+        .current_dir(root)
+        .env("XDG_STATE_HOME", root.join("state"))
+        .env("HOME", root)
+        .env_remove("MYELUM_READ_SESSION")
+        .env("CODEX_THREAD_ID", "fixture")
+        .args(["--offline", "gather"])
+        .args(args)
+        .output()
+        .expect("gather")
+}
+fn ok(root: &Path, args: &[&str]) -> String {
+    let result = read(root, args);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    String::from_utf8(result.stdout).expect("utf-8")
+}
+
+#[test]
+fn batch_merges_non_adjacent_requests_once_and_uses_qualified_symbols() {
+    let dir = fixture();
+    let root = dir.path();
+    let data = ok(
+        root,
+        &[
+            "words.data:1-2",
+            "Screen.kt:Screen::show",
+            "words.data:2-3",
+            "Screen.kt:draw",
+            "words.data:1-2",
+        ],
+    );
+    assert_eq!(
+        data,
+        "@ words.data\n1:3\nzero\nα β\nline3\n@ Screen.kt\n2:3\n    fun draw() = 3\n    fun show() = 42\n"
+    );
+    assert_eq!(
+        ok(root, &["words.data:2-5"]),
+        "@ words.data\n= 2:3\n4:5\nline4\nline5\n"
+    );
+    assert_eq!(ok(root, &["words.data:2-5"]), "@ words.data\n= 2:5\n");
+    assert!(ok(root, &["words.data:3-3", "--fresh"]).contains("line3"));
+}
+
+#[test]
+fn no_cache_and_isolated_sessions() {
+    let dir = fixture();
+    let root = dir.path();
+    assert!(ok(root, &["words.data:1-1", "--no-cache"]).contains("zero"));
+    assert!(ok(root, &["words.data:1-1"]).contains("zero"));
+    assert!(ok(root, &["words.data:1-1", "--session", "other"]).contains("zero"));
+    assert!(ok(root, &["words.data:1-1", "--session", "other"]).contains("= 1:1"));
+    assert!(ok(root, &["words.data:1-1", "--no-cache"]).contains("zero"));
+    let file = fs::read_dir(root.join("state/myelum/reads-v1"))
+        .expect("cache")
+        .next()
+        .expect("file")
+        .expect("entry");
+    let data = fs::read_to_string(file.path()).expect("metadata");
+    for forbidden in ["fixture", "other", "words.data", "zero"] {
+        assert!(!data.contains(forbidden));
+    }
+}
+
+#[test]
+fn never_mark_failed_or_over_budget_reads_as_seen() {
+    let dir = fixture();
+    let root = dir.path();
+    for sel in [
+        &["Screen.kt:draw", "words.data:100-101"][..],
+        &["Screen.kt:draw", "--budget", "2"],
+        &["Screen.kt:draw", "../outside:1-2"],
+        &["Screen.kt:draw", "Screen.kt:missing"],
+    ] {
+        let output = read(root, sel);
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+    }
+    assert!(ok(root, &["Screen.kt:draw"]).contains("fun draw"));
+}
+
+#[test]
+fn changed_body_forces_reread_but_unrelated_changes_do_not() {
+    let dir = fixture();
+    let root = dir.path();
+    let p = root.join("words.data");
+    let query = ["words.data:2-3"];
+    assert!(ok(root, &query).contains("α β"));
+    fs::write(&p, "changed\nα β\nline3\n").expect("unrelated");
+    assert!(ok(root, &query).contains("= 2:3"));
+    fs::write(&p, "changed\nnew text\nline3\n").expect("changed source");
+    assert!(ok(root, &query).contains("new text"));
+}
+
+#[test]
+fn lookup_literal_context_and_actual_budget() {
+    let dir = fixture();
+    let root = dir.path();
+    let output = read(root, &["words.data:?line", "--context", "1", "--stats"]);
+    assert!(output.status.success());
+    let stats: Value = serde_json::from_slice(&output.stderr).expect("numeric totals");
+    let text = String::from_utf8(output.stdout).expect("text");
+    assert_eq!(text, "@ words.data\n2:6\nα β\nline3\nline4\nline5\nlast\n");
+    assert_eq!(
+        stats["emitted_tokens"],
+        myelum_core::tokens::Tokenizer::O200kBase.count(&text)
+    );
+    assert_eq!(stats["sent_lines"], 5);
+    assert_eq!(stats["reused_lines"], 0);
+}
+
+#[test]
+fn safe_recovery_from_invalid_or_expired_receipts() {
+    let dir = fixture();
+    let root = dir.path();
+    let query = ["words.data:1-1"];
+    assert!(ok(root, &query).contains("zero"));
+    let file = fs::read_dir(root.join("state/myelum/reads-v1"))
+        .expect("cache")
+        .next()
+        .expect("file")
+        .expect("entry")
+        .path();
+    let mut row: Value = serde_json::from_slice(&fs::read(&file).expect("entry")).expect("json");
+    row[0]["at"] = Value::from(1u64);
+    fs::write(&file, row.to_string()).expect("expire");
+    assert!(ok(root, &query).contains("zero"));
+    fs::write(&file, b"{").expect("corrupt");
+    assert!(ok(root, &query).contains("zero"));
+}
+
+#[test]
+fn overshooting_end_keeps_other_files_and_reports_real_bounds() {
+    let dir = fixture();
+    let root = dir.path();
+    let result = ok(root, &["words.data:5-1000", "Screen.kt:draw"]);
+    assert_eq!(
+        result,
+        "@ words.data\n5:6\nline5\nlast\n@ Screen.kt\n2:2\n    fun draw() = 3\n"
+    );
+    assert_eq!(ok(root, &["words.data:5-1000"]), "@ words.data\n= 5:6\n");
+    assert!(!read(root, &["words.data:9-1000"]).status.success());
+}
+
+#[test]
+fn short_headers_are_unambiguous_and_never_used_as_cache_keys() {
+    let dir = fixture();
+    let root = dir.path();
+    for folder in ["one", "two"] {
+        fs::create_dir(root.join(folder)).expect("mkdir");
+        fs::write(root.join(folder).join("item.data"), "same\n").expect("data");
+    }
+    assert_eq!(ok(root, &["one/item.data:1-1"]), "@ item.data\n1:1\nsame\n");
+    assert_eq!(
+        ok(root, &["one/item.data:1-1", "two/item.data:1-1"]),
+        "@ one/item.data\n= 1:1\n@ two/item.data\n1:1\nsame\n"
+    );
+    assert_eq!(ok(root, &["two/item.data:1-1"]), "@ item.data\n= 1:1\n");
+}

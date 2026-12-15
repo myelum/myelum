@@ -172,6 +172,43 @@ on a match. `delta_tokens` compares the whole source to stdout. For a repeat rea
 `repeat_delta_tokens` compares the selected text to the acknowledgment. These are
 alternative baselines. Do not sum them or treat them as measured API savings.
 
+#### Related reads in one request
+
+Use `gather` when you already know which declarations or ranges you need.
+Keep `focus` for one-off lookups. Asking for extra code can cost more than
+the commands saved.
+
+```bash
+myelum --offline gather src/Panel.kt:Panel::draw src/Panel.kt:12-24 src/model.py:load
+myelum --offline gather --session local-1 'README.md:?Quick start' --context 2
+myelum --offline gather --session local-1 README.md:10-30 --fresh --stats
+```
+
+Selectors take a relative path followed by a symbol, a closed 1-based
+`START-END` range, or `?literal` for all matching lines. Literal and range
+queries work without a language parser. Use `Parent::symbol@20` to distinguish
+overloads by declaration line. Overlaps merge per path. An upper bound past
+EOF is clipped if the start exists. A missing declaration, ambiguous match,
+invalid range or over-budget response fails the whole request. At most 48
+selectors, 1 MiB per file, 8 MiB total and 4096 output tokens by default.
+Use `--budget` to set the output limit. `--stats` reports counts separately
+on stderr.
+
+Within a packet, `@ name` identifies the file. Equal basenames retain their
+paths. `FIRST:LAST` precedes source and `= FIRST:LAST` acknowledges lines
+previously returned at the same positions and verified against disk again.
+Use `--fresh` after context compaction or if earlier output was unavailable.
+`--no-cache` bypasses both reads and writes to the receipt ledger.
+
+Reuse is scoped to the working directory and `--session`, or the first available
+variable among `MYELUM_READ_SESSION`, `CODEX_THREAD_ID`, `AGY_CONVERSATION_ID`
+and `ANTIGRAVITY_CONVERSATION_ID`. With no scope, only within-call merging
+applies. Use a distinct identifier for each conversation. Up to 128 receipts
+per scope are stored under the local state directory in `myelum/reads-v1`
+with hashes, offsets and timestamps only. Entries older than 30 minutes are
+ignored. The ledger updates only after writing the response. A missing or
+unreadable ledger falls back to returning source.
+
 Selections default to compact output, one `FIRST:LAST` header followed by
 the source lines. The explicit `--compact` flag remains accepted. Pass
 `--numbered` for the previous `N|source` format. The header or labels count

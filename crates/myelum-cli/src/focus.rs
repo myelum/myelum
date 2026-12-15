@@ -103,7 +103,7 @@ pub(crate) fn run(command: &str, args: &[OsString], global: Option<Tokenizer>) -
     }
 }
 
-fn read_text(path: &str) -> Result<String, String> {
+pub(crate) fn read_text(path: &str) -> Result<String, String> {
     let bytes = if path == "-" {
         let mut data = Vec::new();
         io::stdin()
@@ -138,7 +138,10 @@ fn read_text(path: &str) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| "expected UTF-8 text".into())
 }
 
-fn choose(local: Option<Tokenizer>, global: Option<Tokenizer>) -> Result<Tokenizer, String> {
+pub(crate) fn choose(
+    local: Option<Tokenizer>,
+    global: Option<Tokenizer>,
+) -> Result<Tokenizer, String> {
     if local.is_some() && global.is_some() {
         return Err("specify --tokenizer only once".into());
     }

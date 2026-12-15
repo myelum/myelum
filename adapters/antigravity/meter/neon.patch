@@ -1,6 +1,6 @@
 --- /dev/null
 +++ b/scripts/myelum_meter.py
-@@ -0,0 +1,147 @@
+@@ -0,0 +1,153 @@
 +"""Offline measurements. Only aggregated counts and model identifiers reach meter."""
 +import hashlib
 +import json
@@ -96,6 +96,12 @@
 +        # after another complete selection. Skip its header when counting repeats.
 +        first = stop = base = 0
 +        for i, line in enumerate(lines):
++            if i == stop and (line.startswith("@ ") or re.fullmatch(r"= [0-9]+:[0-9]+\n?", line)):
++                # Gather headers and reuse markers are metadata, never source.
++                first = stop = i + 1
++                previous = None
++                run = 0
++                continue
 +            header = self.COMPACT.fullmatch(line.rstrip("\r\n")) if i == stop else None
 +            if header:
 +                base, last = map(int, header.groups())
@@ -150,7 +156,14 @@
 +            self.stats["read_tokens"] += count
 --- a/scripts/session_start.py
 +++ b/scripts/session_start.py
-@@ -9,6 +9,8 @@
+@@ -3,12 +3,15 @@
+
+ from __future__ import annotations
+
++import hashlib
+ import json
+ import os
+ import pathlib
  import shutil
  import subprocess
  import sys
@@ -159,7 +172,7 @@
 
  DEFAULT_RERANK_MIN_HOT = 12
  DEFAULT_RERANK_MIN_TOKENS = 3500
-@@ -366,7 +368,8 @@
+@@ -366,7 +369,8 @@
          tiny_diff=tiny_diff,
          raw_boot_tokens=raw_boot_tokens,
      )
@@ -169,7 +182,7 @@
 
      conv_id = str(hook_input.get("conversationId", "")).strip()
      if conv_id:
-@@ -381,6 +384,7 @@
+@@ -381,6 +385,7 @@
                  {
                      "repo": repo_name,
                      "boot_tokens": boot_tokens,
@@ -177,7 +190,7 @@
                      "raw_boot_tokens": raw_boot_tokens,
                      "reranked": rr_meta["reranked"],
                      "rerank_ms": rr_meta["rerank_ms"],
-@@ -395,7 +399,7 @@
+@@ -395,17 +400,22 @@
      if rr_meta["reranked"]:
          mode_note = (
              f"reranked via `decide rerank-engram`: {rr_meta['hot_kept']}/{rr_meta['hot_total']} hot "
@@ -186,6 +199,21 @@
          )
      else:
          mode_note = f"generated via `engram --root {root} --read-only boot --max-tokens {budget}`"
+
++    # Isolate receipts even when the host does not export a conversation id.
++    scope = hashlib.sha256(conv_id.encode()).hexdigest()[:16] if conv_id else ""
++    reuse = f" --session {scope}" if scope else " --no-cache"
+     sys_msg = (
+         f"Engram Autopilot SessionStart boot packet for `{root}` ({mode_note}).\n"
+         "Verification rule: memories are leads, not live truth - verify exact file paths, line numbers, "
+         "symbols, and specific test names in source (`engram outline`/`rg`) before citing; never "
+         "substitute a generic test command from a memory when specific tests are needed. "
+         "Keep `engram-lens` opt-in for large files, noisy build/test logs, PDFs, or HTTP probes.\n"
++        f"Batch only needed reads: myelum gather{reuse} FILE:symbol FILE:10-24. "
++        "= means verified unchanged. Use --fresh after compaction. Avoid repeating grep output.\n"
+         f"{boot_stdout}"
+     )
+     # No `metadata`: Antigravity 1.5.20 panics on `metadata.user_markdown` ("cannot convert
 --- a/scripts/session_telemetry.py
 +++ b/scripts/session_telemetry.py
 @@ -13,9 +13,9 @@
@@ -464,7 +492,29 @@
 
 --- a/scripts/test_session_start.py
 +++ b/scripts/test_session_start.py
-@@ -173,6 +173,10 @@
+@@ -2,6 +2,7 @@
+
+ from __future__ import annotations
+
++import hashlib
+ import io
+ import json
+ import os
+@@ -59,7 +60,12 @@
+             }
+         )
+         fake_proc = subprocess.CompletedProcess(["decide"], 0, stdout=rr_resp, stderr="")
+-        with mock.patch.object(subprocess, "run", return_value=fake_proc) as run_mock:
++        # Exercise the synthetic online response even on offline hosts.
++        # Only the module's mocked environment changes. No real process runs.
++        with (
++            mock.patch.object(subprocess, "run", return_value=fake_proc) as run_mock,
++            mock.patch.object(session_start, "os", mock.Mock(environ={})),
++        ):
+             out, meta = session_start.maybe_rerank_boot(
+                 raw, raw_obj, "Fix WAL sidecar", "/usr/bin/decide", tiny_diff=True
+             )
+@@ -173,6 +179,10 @@
              payload = {"cwd": str(tmp), "conversationId": "conv-1234", "prompt": "Audit sidecars"}
 
              def fake_run(cmd, **_kwargs):
@@ -475,7 +525,18 @@
                  if "boot" in cmd:
                      return subprocess.CompletedProcess(cmd, 0, stdout=raw, stderr="")
                  if "rerank-engram" in cmd:
-@@ -235,12 +239,12 @@
+@@ -193,6 +203,10 @@
+
+             emitted = json.loads(out.getvalue())
+             msg = emitted["injectSteps"][0]["systemMessage"]["systemMessage"]
++            scope = hashlib.sha256(payload["conversationId"].encode()).hexdigest()[:16]
++            self.assertIn(f"myelum gather --session {scope} ", msg)
++            self.assertNotIn(payload["conversationId"], msg)
++            self.assertIn("--fresh", msg)
+             self.assertIn("Verification rule: memories are leads, not live truth", msg)
+             self.assertIn("reranked via `decide rerank-engram`: 2/12 hot in 310ms", msg)
+             boot_meta = json.loads((tmp / "pdata" / "state" / "conv-1234.boot.json").read_text(encoding="utf-8"))
+@@ -235,12 +249,12 @@
              }
          ]
          summary = stats.summarize(recs)
@@ -492,7 +553,7 @@
 
 --- /dev/null
 +++ b/scripts/test_myelum_meter.py
-@@ -0,0 +1,183 @@
+@@ -0,0 +1,195 @@
 +import json
 +import pathlib
 +import tempfile
@@ -640,6 +701,18 @@
 +            reads.observe(packet("3:10\n" + "".join(body[2:])))
 +            self.assertEqual(tokenizer.call_args.args[0], "".join(body[2:9]))
 +            self.assertEqual(state["read_tokens"], 51)
++
++    def test_gather_does_not_count_headers_or_confirmations(self):
++        state = telemetry._empty_stats()
++        reads = meter.NumberedReads(state)
++        body = "".join(f"    fun partial{i}() = value + other\n" for i in range(10))
++        with patch.object(meter, "tokens", return_value=31) as counter:
++            reads.observe(packet("@ File.kt\n1:10\n" + body))
++            reads.observe(packet("@ File.kt\n= 1:10\n"))
++            counter.assert_not_called()
++            reads.observe(packet("@ Other.kt\n= 1:2\n@ File.kt\n1:10\n" + body))
++            self.assertEqual(counter.call_args.args[0], body)
++            self.assertEqual(state["read_tokens"],31)
 +
 +    def test_skip_truncated_broken_and_short(self):
 +        state = telemetry._empty_stats()
