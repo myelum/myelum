@@ -238,7 +238,7 @@
                      "raw_boot_tokens": raw_boot_tokens,
                      "reranked": rr_meta["reranked"],
                      "rerank_ms": rr_meta["rerank_ms"],
-@@ -395,18 +441,25 @@
+@@ -395,18 +441,27 @@
      if rr_meta["reranked"]:
          mode_note = (
              f"reranked via `decide rerank-engram`: {rr_meta['hot_kept']}/{rr_meta['hot_total']} hot "
@@ -250,7 +250,8 @@
 
 +    # Isolate receipts even when the host does not export a conversation id.
 +    scope = hashlib.sha256(conv_id.encode()).hexdigest()[:16] if conv_id else ""
-+    reuse = f" --session {scope}" if scope else " --no-cache"
++    session_flag = f" --session {scope}" if scope else ""
++    reuse = session_flag or " --no-cache"
      sys_msg = (
          f"Engram Autopilot SessionStart boot packet for `{root}` ({mode_note}).\n"
          "Verification rule: memories are leads, not live truth - verify exact file paths, line numbers, "
@@ -258,7 +259,8 @@
          "substitute a generic test command from a memory when specific tests are needed. "
          "Keep `engram-lens` opt-in for large files, noisy build/test logs, PDFs, or HTTP probes.\n"
 +        f"Group missing reads with myelum --offline gather{reuse} FILE:symbol FILE:10-24. "
-+        "For unlocated work without excerpts, try myelum --offline brief Owner.method Symbol. "
++        f"For cross-file work with known identifiers and no excerpts, use one myelum --offline brief{session_flag} Owner.method Symbol. "
++        "Check only missing ranges and combine independent checks. "
 +        "= means verified unchanged. Use --fresh after compaction. Avoid repeating grep output.\n"
          f"{boot_stdout}"
 +        f"{source_brief(root, hook_input, scope)}"
