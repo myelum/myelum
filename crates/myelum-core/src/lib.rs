@@ -22,6 +22,7 @@ pub mod redact;
 pub mod rule_types;
 pub mod secrets;
 pub mod sha256;
+pub mod tokens;
 pub mod trust;
 mod trust_json;
 

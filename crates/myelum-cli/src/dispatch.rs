@@ -105,19 +105,27 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
         return emit_cli_error("subcommand must be valid UTF-8");
     };
     let subargs = &rest[1..];
+    if matches!(subcmd, "tokens" | "focus") {
+        return crate::focus::run(subcmd, subargs, flags.tokenizer);
+    }
+    if flags.tokenizer.is_some()
+        && !matches!(
+            subcmd,
+            "pack" | "context" | "boot" | "outline" | "impact" | "handoff" | "mcp"
+        )
+    {
+        return emit_cli_error(
+            "--tokenizer applies to tokens, focus, pack, context, boot, outline, impact, handoff or mcp",
+        );
+    }
+    let tokenizer = flags.tokenizer.unwrap_or_default();
 
-    // `myelum trust`, `myelum guard`, `myelum noci`, and `myelum map` operate directly without requiring a trusted target myelum.toml.
-    if subcmd == "trust" {
-        return trust::run(subargs);
-    }
-    if subcmd == "guard" {
-        return guard::run(subargs);
-    }
-    if subcmd == "noci" {
-        return guard_risk::run_noci(subargs);
-    }
-    if subcmd == "map" {
-        return map::run(subargs);
+    match subcmd {
+        "trust" => return trust::run(subargs),
+        "guard" => return guard::run(subargs),
+        "noci" => return guard_risk::run_noci(subargs),
+        "map" => return map::run(subargs),
+        _ => {}
     }
     if subcmd == "init" && is_help_or_version_only(subargs) {
         return commands::init::run(subargs);
@@ -164,7 +172,7 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
         cli_reflex_mode: flags.reflex_mode,
     };
 
-    dispatch_subcommand(subcmd, subargs, &ctx)
+    tokenizer.scope(|| dispatch_subcommand(subcmd, subargs, &ctx))
 }
 
 /// Compat entrypoint for `argv[0] = engram` routed through `MyelumConfig` validation.
@@ -358,6 +366,7 @@ USAGE:
 
 TOP-LEVEL FLAGS:
   --config <PATH>     Load configuration from explicit myelum.toml path
+  --tokenizer <NAME>  Read budgets in o200k_base or cl100k_base (before command)
   --offline           Enforce zero-egress offline mode (no outbound HTTP)
   --no-reflex         Disable System-1 reflex commands (fail closed)
   --reflex=<MODE>     Per-invocation reflex consent: off, local (127.0.0.1), or remote
@@ -366,6 +375,8 @@ TOP-LEVEL FLAGS:
 
 UNIFIED COMMANDS:
   init                Initialize project ledger and build the initial L2 code index
+  tokens [PATH|-]     Count literal UTF-8 tokens offline (default o200k_base)
+  focus PATH          Select a symbol, line range or literal with an exact token budget
   context             Byte-stable prelude + blast callers + AST-packed target context
   hook <event>        Native in-process Claude Code / Antigravity hook handler
   preflight           Concurrent in-process boot + impact --blast + reflex rerank [--pack]

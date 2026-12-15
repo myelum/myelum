@@ -20,7 +20,7 @@ pub(super) struct Cli {
     #[arg(long, global = true)]
     pub(super) root: Option<PathBuf>,
 
-    /// Reference-token response budget (`bytes/4` ceiling; alias `--max-tokens`).
+    /// Response budget (v1 bytes/4 by default, alias `--max-tokens`).
     #[arg(long, alias = "max-tokens", global = true)]
     pub(super) budget: Option<usize>,
 

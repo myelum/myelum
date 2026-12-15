@@ -369,6 +369,27 @@ fn handle_tools_call(
         None
     };
 
+    // A read-only MCP option, stripped before decoding the persisted v1 contract.
+    use myelum_core::tokens::Tokenizer;
+    let read = !matches!(op_name, "commit" | "rollback" | "handoff_save" | "index");
+    let mut tokenizer = if read {
+        Tokenizer::current()
+    } else {
+        Tokenizer::Reference
+    };
+    if read
+        && let CanonicalValue::Object(map) = &mut arguments
+        && let Some(CanonicalValue::Object(budget)) = map.get_mut("budget")
+        && let Some(value) = budget.remove("tokenizer")
+    {
+        let CanonicalValue::String(name) = value else {
+            return rpc_error(id, -32602, "expected a tokenizer name");
+        };
+        tokenizer = match name.parse() {
+            Ok(choice) => choice,
+            Err(msg) => return rpc_error(id, -32602, msg),
+        };
+    }
     let req = match decode_mcp_tool_call(op_name, arguments) {
         Ok(r) => r,
         Err(err) => {
@@ -401,7 +422,7 @@ fn handle_tools_call(
         }
     };
 
-    let dispatched = dispatcher.dispatch(req);
+    let dispatched = tokenizer.scope(|| dispatcher.dispatch(req));
     let text_no_lf = dispatched.json_with_lf.trim_end_matches('\n');
     tool_result(id, text_no_lf, !dispatched.ok)
 }

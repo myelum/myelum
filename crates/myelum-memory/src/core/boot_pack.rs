@@ -21,7 +21,10 @@ const MIN_HOT_ITEM_BYTES: usize = 42;
 /// Exact effective byte ceiling enforcing both `bytes <= budget.bytes` and
 /// `bytes.div_ceil(4) <= budget.tokens` simultaneously.
 #[inline]
-const fn effective_byte_cap(budget: EffectiveBudget) -> usize {
+fn effective_byte_cap(budget: EffectiveBudget) -> usize {
+    if myelum_core::tokens::Tokenizer::current() != myelum_core::tokens::Tokenizer::Reference {
+        return budget.bytes;
+    }
     let tok_bytes = budget.tokens.saturating_mul(4);
     if budget.bytes < tok_bytes {
         budget.bytes
@@ -210,6 +213,10 @@ pub(crate) fn pack_ordinary_hot(
 ) -> Result<(), DomainError> {
     if ordinary.is_empty() {
         return Ok(());
+    }
+    // A BPE token can cross a JSON item boundary. Measure complete envelopes.
+    if myelum_core::tokens::Tokenizer::current() != myelum_core::tokens::Tokenizer::Reference {
+        return pack_ordinary_fallback(st, ordinary, early_exit_on_truncate);
     }
     let Some(shell) = prepare_shell(&mut st.data, st.truncated)? else {
         return pack_ordinary_fallback(st, ordinary, early_exit_on_truncate);

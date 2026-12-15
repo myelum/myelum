@@ -18,6 +18,15 @@ pub(crate) fn is_ident_kind(lang: Lang, kind: &str) -> bool {
                 | "shorthand_property_identifier_pattern"
         ),
         Lang::Python => kind == "identifier",
+        Lang::Extended(_) => matches!(
+            kind,
+            "simple_identifier"
+                | "identifier"
+                | "field_identifier"
+                | "type_identifier"
+                | "name"
+                | "constant"
+        ),
         Lang::Unsupported => false,
     }
 }

@@ -175,27 +175,22 @@ fn render_blast_layout(
 }
 
 pub(super) fn try_push_line(section: &mut Section, line: &str, budget_tokens: usize) -> bool {
-    let sep = usize::from(!section.text.is_empty());
-    if section
-        .text
-        .len()
-        .saturating_add(sep + line.len())
-        .div_ceil(4)
-        > budget_tokens
-    {
-        return false;
-    }
-    if !section.text.is_empty() {
+    let old_len = section.text.len();
+    if old_len > 0 {
         section.text.push('\n');
     }
     section.text.push_str(line);
+    if engram_lens::estimate_tokens(&section.text) > budget_tokens {
+        section.text.truncate(old_len);
+        return false;
+    }
     true
 }
 
 pub(super) fn boot_error_note(code: &str, msg: &str, budget_tokens: usize) -> String {
     let short_msg = truncate_bytes(&safe_diag_text(msg), MAX_DIAG_MSG_BYTES);
     let full = format!("- note: memory boot unavailable ({code}): {short_msg}");
-    if full.len().div_ceil(4) <= budget_tokens {
+    if engram_lens::estimate_tokens(&full) <= budget_tokens {
         full
     } else {
         format!("- note: memory boot unavailable ({code})")

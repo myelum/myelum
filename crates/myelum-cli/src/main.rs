@@ -23,6 +23,7 @@ mod context_ledger;
 mod context_pack;
 mod dispatch;
 mod doctor;
+mod focus;
 mod guard;
 mod guard_antibodies;
 mod guard_lexer;

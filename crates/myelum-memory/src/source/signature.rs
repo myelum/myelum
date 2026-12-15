@@ -38,6 +38,8 @@ pub(super) fn extract_signature_slice<'a>(
             Some(end_byte) => end_byte.min(start + 256),
             None => node.end_byte().min(start + 128),
         }
+    } else if let Some(end) = callee_end {
+        end.min(start + 1024)
     } else if node.kind() == "variable_declarator" {
         // Strip arrow/function initializer bodies so expression-bodied arrows never leak values.
         if let Some(val) = node.child_by_field_name("value") {

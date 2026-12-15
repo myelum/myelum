@@ -8,6 +8,7 @@ publish.workspace = true
 description = "Pure shared core for myelum: config, zero-egress sentinel guards, and path redaction"
 
 [dependencies]
+tiktoken-rs = "=0.12.1"
 serde = { version = "1.0.229", features = ["derive"] }
 sha2 = "0.11.2"
 

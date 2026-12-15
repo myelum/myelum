@@ -173,21 +173,21 @@ fn m19_unified_init_registers_ledger_and_builds_l2_index_in_one_command() {
     assert_eq!(no_idx_env["data"]["created"], true);
     assert!(no_idx_env["data"].get("index").is_none(), "{no_idx_env}");
 
-    // Docs/Go-only repo still succeeds (exit 0) with diagnostic metadata.
-    let go_repo = tmp.path().join("go-only");
-    fs::create_dir_all(&go_repo).expect("mkdir go_repo");
-    fs::write(go_repo.join("main.go"), "package main\nfunc main() {}\n").expect("write main.go");
-    let go_init = run_bin(
+    // Docs/Dart-only repo still succeeds (exit 0) with diagnostic metadata.
+    let dart_repo = tmp.path().join("dart-only");
+    fs::create_dir_all(&dart_repo).expect("mkdir dart_repo");
+    fs::write(dart_repo.join("main.dart"), "void main() {}\n").expect("write main.dart");
+    let dart_init = run_bin(
         &myelum_bin(),
         tmp.path(),
         &data,
-        &["init", "--root", &go_repo.to_string_lossy()],
+        &["init", "--root", &dart_repo.to_string_lossy()],
     );
-    assert!(go_init.status.success(), "{go_init:?}");
-    let go_env = parse_json(&go_init.stdout, "go init stdout");
-    assert_eq!(go_env["ok"], true);
-    assert_eq!(go_env["data"]["index"]["indexedFiles"], 0);
-    assert_eq!(go_env["data"]["index"]["unsupportedLanguages"]["go"], 1);
+    assert!(dart_init.status.success(), "{dart_init:?}");
+    let dart_env = parse_json(&dart_init.stdout, "dart init stdout");
+    assert_eq!(dart_env["ok"], true);
+    assert_eq!(dart_env["data"]["index"]["indexedFiles"], 0);
+    assert_eq!(dart_env["data"]["index"]["unsupportedLanguages"]["dart"], 1);
 
     // `--auto` delegates to auto-init eligibility checks cleanly.
     let auto = run_bin(

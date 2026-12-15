@@ -130,6 +130,56 @@ myelum --offline preflight --path src/lib.rs --pack --compact
 cargo test 2>&1 | myelum ci-slice --format ir
 ```
 
+### Exact offline token counts and focused reads
+
+Build this checkout to use these commands. The v2.2.2 release predates them.
+
+```sh
+myelum tokens src/Panel.kt --json
+printf 'Bună lume' | myelum tokens --tokenizer cl100k_base
+myelum focus src/Panel.kt
+myelum focus src/Panel.kt --symbol Panel::draw --stats --budget 400
+myelum focus README.md --find 'Quick start' --context 3
+myelum focus input.custom --lines 17:26
+myelum --tokenizer o200k_base pack --target src/Panel.kt:draw --budget-tokens 400
+myelum --tokenizer o200k_base outline src/Panel.kt --budget 512
+myelum --tokenizer o200k_base mcp --read-only
+```
+
+`tokens` and `focus` default to `o200k_base`. Both vocabularies ship in the binary.
+The counts cover ordinary UTF-8 including whitespace. They exclude provider chat framing,
+special-token inference, cache discounts and billing. Files must be under the working
+directory and pass the source path and ignore checks. Both commands also accept `-`
+for stdin. Input is limited to 1 MiB. Binary and invalid UTF-8 inputs fail closed.
+
+With no selector, `focus` lists declaration ranges and names. Use `--at LINE` to
+resolve overloads or repeated matches. Use `--language kotlin` with stdin or an
+unrecognized extension. `--find` and `--lines` work on any eligible text without a
+parser or an initialized ledger. Output includes whole numbered lines. A selection
+over budget returns an error with the required count and no partial text.
+
+`--stats` reports a SHA-256 of the displayed selection and token counts on stderr.
+Pass the digest back with `--known HEX` to revalidate and return only `unchanged`
+on a match. `delta_tokens` compares the whole source to stdout. For a repeat read,
+`repeat_delta_tokens` compares the selected text to the acknowledgment. These are
+alternative baselines. Do not sum them or treat them as measured API savings.
+
+The global `--tokenizer` flag before `pack`, `context`, `boot`, `outline`, `impact`,
+`handoff` or `mcp` opts into BPE. Existing clients retain the v1 byte estimate by
+default. MCP reads can override the server setting per call using
+`"budget":{"tokens":512,"tokenizer":"o200k_base"}`. Writes and pin admission keep v1
+accounting. Memory budgets cover the compact envelope including LF before MCP framing.
+For `pack` and `context` the budget covers the final prompt, including any footer.
+Their optional JSON reports contain a copy in `text` plus extra metadata outside that
+budget. To measure a complete JSON report, pipe it into `myelum tokens`.
+
+Kotlin (`.kt`, `.kts`), Java, Go, C, C++, C#, Ruby, PHP and Swift share declaration
+adapters between the index and symbol packer. These are syntactic matches. The new
+adapters do not resolve imports, types or overload dispatch. Headers ending in `.h`
+default to C. Use `focus --language cpp` for C++ headers with that extension.
+After upgrading, run `myelum admin index --all` in a registered project to refresh
+the versioned outline cache. Unparseable files can still be read by line or literal.
+
 ### Guard: offline safety antibodies and doom-loop barrier
 
 `myelum guard antibodies` runs a Rust lexical state machine (`#[cfg(test)]` aware, rejecting `cfg(any(test, ...))`), tracks `@@` hunk line counts against spoofed `+++` diff headers, detects renamed Cargo dependency firewall bypasses (`package = "reqwest"`), and walks repositories with canonical-directory + `(dev, ino)` TOCTOU checks.

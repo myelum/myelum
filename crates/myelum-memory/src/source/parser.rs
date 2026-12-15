@@ -1,5 +1,4 @@
-//! Compiled-in versioned tree-sitter symbol & call-site extractor for Rust, TypeScript/TSX,
-//! JavaScript/JSX, Python, and SQL (`ARCHITECTURE.md:156`).
+//! Versioned symbol and call-site extraction for the shared Myelum language registry.
 //!
 //! Uses bounded iterative traversal (depth <= 256), rejects error recovery trees, strips
 //! bodies/expression initializers/comments/string literals, and screens all extracted text.
@@ -17,7 +16,7 @@ use crate::source::signature::{extract_signature_slice, sanitize_signature};
 use crate::source::sql_parser::extract_sql_symbols;
 
 /// Extractor grammar/query version stored alongside cached outlines.
-pub const PARSER_VERSION: i64 = 11;
+pub const PARSER_VERSION: i64 = 12;
 
 /// Hard AST nesting limit for iterative traversal so adversarial inputs cannot stack-overflow.
 const MAX_AST_DEPTH: usize = 256;
@@ -60,7 +59,12 @@ pub fn extract_symbols_with_deadline(
     if lang == SourceLanguage::Sql {
         return extract_sql_symbols(source, deadline);
     }
-    let tree = parse_tree_sitter_with_deadline(lang, source, deadline)?;
+    let mut tree = parse_tree_sitter_with_deadline(lang, source, deadline)?;
+    if lang == SourceLanguage::Kotlin
+        && let Some(retry) = myelum_syntax::kotlin::retry_source(tree.root_node(), source)
+    {
+        tree = parse_tree_sitter_with_deadline(lang, &retry, deadline)?;
+    }
     if deadline.is_some_and(|d| Instant::now() >= d) {
         return Err(FileSkipReason::Raced);
     }
@@ -146,7 +150,7 @@ fn tree_sitter_language(lang: SourceLanguage) -> Option<Language> {
             Some(tree_sitter_javascript::LANGUAGE.into())
         }
         SourceLanguage::Python => Some(tree_sitter_python::LANGUAGE.into()),
-        SourceLanguage::Sql => None,
+        other => myelum_syntax::grammar(other),
     }
 }
 
@@ -268,7 +272,19 @@ fn classify_node<'a>(
         | SourceLanguage::JavaScript
         | SourceLanguage::Jsx => classify_js_ts(node, src),
         SourceLanguage::Python => classify_python(node, src),
-        SourceLanguage::Sql => None,
+        _ => {
+            if let Some(decl) = myelum_syntax::declaration(node, src) {
+                Some((decl.kind, false, decl.name, Some(decl.end)))
+            } else {
+                let func = myelum_syntax::callee(node)?;
+                Some((
+                    "call",
+                    true,
+                    clean_callee(node_text(func, src)?)?,
+                    Some(func.end_byte()),
+                ))
+            }
+        }
     }
 }
 

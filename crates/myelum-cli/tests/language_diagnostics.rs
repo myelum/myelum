@@ -63,12 +63,22 @@ fn init_memory_root(repo: &Path, data_dir: &Path) {
 }
 
 #[test]
-fn language_registry_covers_mjs_cjs_mts_cts_pyi_sql() {
+fn map_covers_compiled_languages_and_extension_aliases() {
     let tmp = TempDir::new().expect("tempdir");
     let repo = tmp.path().join("polyglot");
     let data_dir = make_data_dir(&tmp);
 
     let files = [
+        ("src/Panel.kt", "class Panel { fun draw() {} }\n"),
+        ("src/build.gradle.kts", "fun buildAll() {}\n"),
+        ("src/App.java", "class App {}\n"),
+        ("src/app.go", "package main\nfunc main() {}\n"),
+        ("src/app.c", "int main(void) {return 1;}\n"),
+        ("src/app.cpp", "class App {};\n"),
+        ("src/App.cs", "class App {}\n"),
+        ("src/app.rb", "def draw\nend\n"),
+        ("src/app.php", "<?php function draw() {}\n"),
+        ("src/App.swift", "func draw() {}\n"),
         ("src/esm.mjs", "export function esmFn() { return 1; }\n"),
         ("src/cjs.cjs", "function cjsFn() { return 2; }\n"),
         (
@@ -102,12 +112,12 @@ fn language_registry_covers_mjs_cjs_mts_cts_pyi_sql() {
     assert_eq!(
         out.status.code(),
         Some(0),
-        "map must succeed on mjs/cjs/mts/cts/pyi/sql repo: stderr={}",
+        "map must succeed on polyglot repo: stderr={}",
         String::from_utf8_lossy(&out.stderr)
     );
     let val = parse_stdout_json(&out);
     assert_eq!(val["ok"], true, "{val}");
-    assert_eq!(val["data"]["fileCount"], 6, "{val}");
+    assert_eq!(val["data"]["fileCount"], files.len(), "{val}");
     let paths: Vec<&str> = val["data"]["nodes"]
         .as_array()
         .expect("nodes array")
@@ -123,16 +133,16 @@ fn language_registry_covers_mjs_cjs_mts_cts_pyi_sql() {
 }
 
 #[test]
-fn go_only_map_exits_3_and_writes_no_html() {
+fn dart_only_map_exits_3_and_writes_no_html() {
     let tmp = TempDir::new().expect("tempdir");
     let repo = tmp.path().join("gin-mini");
     let data_dir = make_data_dir(&tmp);
 
-    write_rel(&repo, "go.mod", "module example.com/gin-mini\n\ngo 1.22\n");
-    write_rel(&repo, "main.go", "package main\n\nfunc main() {}\n");
-    write_rel(&repo, "router.go", "package main\n\nfunc route() {}\n");
-    write_rel(&repo, "pkg/handler.go", "package pkg\n\nfunc Handle() {}\n");
-    write_rel(&repo, "README.md", "# Go Repo\n");
+    write_rel(&repo, "pubspec.yaml", "name: sample\n");
+    write_rel(&repo, "main.dart", "void main() {}\n");
+    write_rel(&repo, "router.dart", "void route() {}\n");
+    write_rel(&repo, "pkg/handler.dart", "void handle() {}\n");
+    write_rel(&repo, "README.md", "# Dart Repo\n");
 
     let html_out = tmp.path().join("should_not_exist.html");
     let repo_str = repo.to_str().expect("repo utf8");
@@ -155,13 +165,13 @@ fn go_only_map_exits_3_and_writes_no_html() {
     assert_eq!(
         out.status.code(),
         Some(3),
-        "go-only map must exit with code 3; stdout={} stderr={}",
+        "dart-only map must exit with code 3; stdout={} stderr={}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(
         !html_out.exists(),
-        "go-only map must NOT create --html output file"
+        "dart-only map must NOT create --html output file"
     );
 
     let val = parse_stdout_json(&out);
@@ -171,7 +181,7 @@ fn go_only_map_exits_3_and_writes_no_html() {
     assert_eq!(val["error"]["details"]["supported_files"], 0, "{val}");
     assert_eq!(val["error"]["details"]["html_written"], false, "{val}");
     assert_eq!(
-        val["error"]["details"]["unsupported_languages"]["go"], 3,
+        val["error"]["details"]["unsupported_languages"]["dart"], 3,
         "{val}"
     );
     let supported_langs = val["error"]["details"]["supported_languages"]
@@ -184,8 +194,8 @@ fn go_only_map_exits_3_and_writes_no_html() {
 
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("go") && stderr.contains('3'),
-        "human stderr diagnostic must mention go and count 3; got:\n{stderr}"
+        stderr.contains("dart") && stderr.contains('3'),
+        "human stderr diagnostic must mention dart and count 3; got:\n{stderr}"
     );
 }
 
@@ -274,23 +284,23 @@ fn docs_only_index_succeeds_with_explicit_diagnostics() {
 }
 
 #[test]
-fn go_only_index_succeeds_with_unsupported_language_counts() {
+fn dart_only_index_succeeds_with_unsupported_language_counts() {
     let tmp = TempDir::new().expect("tempdir");
-    let repo = tmp.path().join("go-repo");
+    let repo = tmp.path().join("dart-repo");
     let data_dir = make_data_dir(&tmp);
 
-    write_rel(&repo, ".gitignore", "ignored.go\n");
-    write_rel(&repo, "main.go", "package main\nfunc main() {}\n");
-    write_rel(&repo, "pkg/server.go", "package pkg\nfunc Serve() {}\n");
-    write_rel(&repo, "ignored.go", "package main\n// gitignored\n");
-    write_rel(&repo, "vendor/dep.go", "package dep\n// excluded dir\n");
+    write_rel(&repo, ".gitignore", "ignored.dart\n");
+    write_rel(&repo, "main.dart", "void main() {}\n");
+    write_rel(&repo, "pkg/server.dart", "void serve() {}\n");
+    write_rel(&repo, "ignored.dart", "package main\n// gitignored\n");
+    write_rel(&repo, "vendor/dep.dart", "package dep\n// excluded dir\n");
     init_memory_root(&repo, &data_dir);
 
     let out = run_myelum(&repo, &data_dir, &["admin", "index", "--all"]);
     assert_eq!(
         out.status.code(),
         Some(0),
-        "go-only index MUST exit 0 (Opus P0 override); stderr={}",
+        "dart-only index MUST exit 0 (Opus P0 override); stderr={}",
         String::from_utf8_lossy(&out.stderr)
     );
     let val = parse_stdout_json(&out);
@@ -299,15 +309,15 @@ fn go_only_index_succeeds_with_unsupported_language_counts() {
     assert_eq!(val["data"]["indexed"], 0, "{val}");
     assert_eq!(val["data"]["indexedFiles"], 0, "{val}");
     assert_eq!(
-        val["data"]["unsupportedLanguages"]["go"], 2,
-        "must count only non-ignored, non-vendor Go files: {val}"
+        val["data"]["unsupportedLanguages"]["dart"], 2,
+        "must count only non-ignored, non-vendor Dart files: {val}"
     );
     let diag = val["data"]["diagnostic"]
         .as_str()
-        .expect("explicit diagnostic on Go-only index");
+        .expect("explicit diagnostic on Dart-only index");
     assert!(
-        diag.contains("go (2)"),
-        "diagnostic should mention go (2): {diag}"
+        diag.contains("dart (2)"),
+        "diagnostic should mention dart (2): {diag}"
     );
 }
 
@@ -318,8 +328,8 @@ fn mixed_repo_map_and_index_succeed_with_unsupported_warnings() {
     let data_dir = make_data_dir(&tmp);
 
     write_rel(&repo, "src/lib.rs", "pub fn answer() -> u32 { 42 }\n");
-    write_rel(&repo, "cmd/helper.go", "package main\nfunc main() {}\n");
-    write_rel(&repo, "cmd/extra.go", "package main\nfunc extra() {}\n");
+    write_rel(&repo, "cmd/helper.dart", "void main() {}\n");
+    write_rel(&repo, "cmd/extra.dart", "void extra() {}\n");
     init_memory_root(&repo, &data_dir);
 
     let idx_out = run_myelum(&repo, &data_dir, &["admin", "index", "--all"]);
@@ -329,7 +339,7 @@ fn mixed_repo_map_and_index_succeed_with_unsupported_warnings() {
     assert_eq!(idx_val["data"]["indexed"], 1, "{idx_val}");
     assert_eq!(idx_val["data"]["indexedFiles"], 1, "{idx_val}");
     assert_eq!(
-        idx_val["data"]["unsupportedLanguages"]["go"], 2,
+        idx_val["data"]["unsupportedLanguages"]["dart"], 2,
         "{idx_val}"
     );
 
@@ -356,12 +366,12 @@ fn mixed_repo_map_and_index_succeed_with_unsupported_warnings() {
     assert_eq!(map_val["ok"], true, "{map_val}");
     assert_eq!(map_val["data"]["fileCount"], 1, "{map_val}");
     assert_eq!(
-        map_val["data"]["unsupportedLanguages"]["go"], 2,
+        map_val["data"]["unsupportedLanguages"]["dart"], 2,
         "{map_val}"
     );
     let stderr = String::from_utf8_lossy(&map_out.stderr);
     assert!(
-        stderr.contains("go (2)"),
+        stderr.contains("dart (2)"),
         "mixed repo map should warn on stderr about skipped unsupported languages: {stderr}"
     );
 }
@@ -372,12 +382,12 @@ fn paged_and_single_path_index_report_unsupported_languages_and_ignore_excluded_
     let repo = tmp.path().join("poly-unsupported");
     let data_dir = make_data_dir(&tmp);
 
-    write_rel(&repo, "main.go", "package main\nfunc main() {}\n");
-    write_rel(&repo, "App.java", "class App {}\n");
+    write_rel(&repo, "main.dart", "void main() {}\n");
+    write_rel(&repo, "App.scala", "class App {}\n");
     write_rel(&repo, "build.zig", "pub fn main() void {}\n");
-    write_rel(&repo, ".env.go", "SECRET=1\n");
-    write_rel(&repo, ".go", "dotfile\n");
-    write_rel(&repo, "VENDOR/third_party.go", "package tp\n");
+    write_rel(&repo, ".env.dart", "SECRET=1\n");
+    write_rel(&repo, ".dart", "dotfile\n");
+    write_rel(&repo, "VENDOR/third_party.dart", "package tp\n");
     init_memory_root(&repo, &data_dir);
 
     // Paged index (no --all) must also succeed (exit 0) and report sorted unsupported counts.
@@ -387,11 +397,11 @@ fn paged_and_single_path_index_report_unsupported_languages_and_ignore_excluded_
     assert_eq!(paged_val["ok"], true, "{paged_val}");
     assert_eq!(paged_val["data"]["indexedFiles"], 0, "{paged_val}");
     assert_eq!(
-        paged_val["data"]["unsupportedLanguages"]["go"], 1,
+        paged_val["data"]["unsupportedLanguages"]["dart"], 1,
         "{paged_val}"
     );
     assert_eq!(
-        paged_val["data"]["unsupportedLanguages"]["java"], 1,
+        paged_val["data"]["unsupportedLanguages"]["scala"], 1,
         "{paged_val}"
     );
     assert_eq!(
@@ -400,17 +410,17 @@ fn paged_and_single_path_index_report_unsupported_languages_and_ignore_excluded_
     );
 
     // Explicit --path on an unsupported language file succeeds with diagnostic and count=1.
-    let path_out = run_myelum(&repo, &data_dir, &["admin", "index", "--path", "main.go"]);
+    let path_out = run_myelum(&repo, &data_dir, &["admin", "index", "--path", "main.dart"]);
     assert_eq!(path_out.status.code(), Some(0));
     let path_val = parse_stdout_json(&path_out);
     assert_eq!(path_val["ok"], true, "{path_val}");
     assert_eq!(path_val["data"]["indexed"], 0, "{path_val}");
     assert_eq!(
-        path_val["data"]["unsupportedLanguages"]["go"], 1,
+        path_val["data"]["unsupportedLanguages"]["dart"], 1,
         "{path_val}"
     );
 
-    // `myelum map` on the same repo must exit 3, exclude VENDOR/.env.go/.go, and list all 3 languages.
+    // `myelum map` on the same repo must exit 3, exclude VENDOR/.env.dart/.dart, and list all 3 languages.
     let html_out = tmp.path().join("poly.html");
     let repo_str = repo.to_str().expect("repo utf8");
     let html_str = html_out.to_str().expect("html utf8");
@@ -432,11 +442,11 @@ fn paged_and_single_path_index_report_unsupported_languages_and_ignore_excluded_
     assert!(!html_out.exists());
     let map_val = parse_stdout_json(&map_out);
     assert_eq!(
-        map_val["error"]["details"]["unsupported_languages"]["go"],
+        map_val["error"]["details"]["unsupported_languages"]["dart"],
         1
     );
     assert_eq!(
-        map_val["error"]["details"]["unsupported_languages"]["java"],
+        map_val["error"]["details"]["unsupported_languages"]["scala"],
         1
     );
     assert_eq!(

@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/myelum-core",
+    "crates/myelum-syntax",
     "crates/myelum-memory",
     "crates/myelum-lens",
     "crates/myelum-reflex",

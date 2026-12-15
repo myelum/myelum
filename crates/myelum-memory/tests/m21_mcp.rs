@@ -823,3 +823,39 @@ fn m21_invalid_advertised_root_uris_forbid_startup_cwd_fallback() {
     );
     mcp.close();
 }
+
+#[test]
+fn mcp_read_budget_tokenizer_is_scoped_and_rejects_unknown_names() {
+    use myelum_core::tokens::Tokenizer;
+    let tmp = TempDir::new().expect("tempdir");
+    let data = tmp.path().join("data");
+    let repo = tmp.path().join("repo");
+    init_rust_repo(
+        &repo,
+        &data,
+        "DEC-000000cc",
+        "memorie cu diacritice",
+        "compute_score",
+    );
+    let mut cmd = engram_cmd(&data);
+    cmd.args(["--root", &repo.to_string_lossy(), "mcp"]);
+    let mut mcp = McpProc::spawn(cmd);
+    let _ = mcp.init(json!({}));
+    mcp.write_raw(INITIALIZED);
+    let mut call = json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{
+        "name":"engram_outline","arguments":{"args":{"path":"src/lib.rs"},"budget":{"tokens":240,"tokenizer":"o200k_base"}}
+    }});
+    let reply = mcp.send(&call);
+    let env = parse_tool_envelope(&reply);
+    assert_eq!(env["ok"], true, "{env}");
+    let text = reply["result"]["content"][0]["text"]
+        .as_str()
+        .expect("envelope");
+    assert!(Tokenizer::O200kBase.count(&format!("{text}\n")) <= 240);
+    call["params"]["arguments"]["budget"]["tokenizer"] = json!("unsupported");
+    assert_eq!(mcp.send(&call)["error"]["code"], -32602);
+    call["params"]["arguments"]["budget"] = json!({"tokens":240});
+    let after = mcp.send(&call);
+    assert_eq!(parse_tool_envelope(&after)["ok"], true);
+    mcp.close();
+}

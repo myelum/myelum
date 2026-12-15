@@ -30,22 +30,22 @@ pub(crate) enum Lang {
     JavaScript,
     Jsx,
     Python,
+    Extended(myelum_core::SourceLanguage),
     Unsupported,
 }
 
 impl Lang {
     pub(crate) fn from_path(path: &Path) -> Self {
-        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-            return Self::Unsupported;
-        };
-        match ext.to_ascii_lowercase().as_str() {
-            "rs" => Self::Rust,
-            "ts" | "mts" | "cts" => Self::TypeScript,
-            "tsx" => Self::Tsx,
-            "js" | "mjs" | "cjs" => Self::JavaScript,
-            "jsx" => Self::Jsx,
-            "py" | "pyi" => Self::Python,
-            _ => Self::Unsupported,
+        use myelum_core::SourceLanguage as L;
+        match myelum_core::supported_language_for_path(&path.to_string_lossy()) {
+            Some(L::Rust) => Self::Rust,
+            Some(L::TypeScript) => Self::TypeScript,
+            Some(L::JavaScript) => Self::JavaScript,
+            Some(L::Tsx) => Self::Tsx,
+            Some(L::Jsx) => Self::Jsx,
+            Some(L::Python) => Self::Python,
+            Some(L::Sql) | None => Self::Unsupported,
+            Some(other) => Self::Extended(other),
         }
     }
 
@@ -57,6 +57,7 @@ impl Lang {
             Self::JavaScript => "javascript",
             Self::Jsx => "jsx",
             Self::Python => "python",
+            Self::Extended(lang) => lang.id(),
             Self::Unsupported => "text",
         }
     }
@@ -72,6 +73,7 @@ impl Lang {
             Self::Tsx => Some(tree_sitter_typescript::LANGUAGE_TSX.into()),
             Self::JavaScript | Self::Jsx => Some(tree_sitter_javascript::LANGUAGE.into()),
             Self::Python => Some(tree_sitter_python::LANGUAGE.into()),
+            Self::Extended(lang) => myelum_syntax::grammar(lang),
             Self::Unsupported => None,
         }
     }
@@ -158,12 +160,18 @@ pub(crate) fn parse_source_for_lang(
 ) -> io::Result<Parsed> {
     check_deadline(deadline)?;
     let tree = match language.ts_language() {
-        Some(ts_lang) => Some(parse_with_deadline(
-            display_path,
-            source,
-            &ts_lang,
-            deadline,
-        )?),
+        Some(ts_lang) => {
+            let mut parsed = parse_with_deadline(display_path, source, &ts_lang, deadline)?;
+            if matches!(
+                language,
+                Lang::Extended(myelum_core::SourceLanguage::Kotlin)
+            ) && let Some(retry) =
+                myelum_syntax::kotlin::retry_source(parsed.root_node(), source)
+            {
+                parsed = parse_with_deadline(display_path, &retry, &ts_lang, deadline)?;
+            }
+            Some(parsed)
+        }
         None => None,
     };
     Ok(Parsed { language, tree })
@@ -217,6 +225,9 @@ pub(crate) fn render_parsed(parsed: &Parsed, ctx: FoldCtx<'_>) -> io::Result<Fol
             fold_js::fold_tree(tree.root_node(), ctx, &mut blocks, &mut found_symbols)?
         }
         Lang::Python => fold_py::fold_tree(tree.root_node(), ctx, &mut blocks, &mut found_symbols)?,
+        Lang::Extended(_) => {
+            super::fold_extended::fold_tree(tree.root_node(), ctx, &mut blocks, &mut found_symbols)?
+        }
         Lang::Unsupported => {}
     }
 
