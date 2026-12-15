@@ -14,6 +14,9 @@ use std::process::{Command, Output, Stdio};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+#[cfg(feature = "reflex")]
+mod common;
+
 fn make_data_dir(tmp: &TempDir) -> PathBuf {
     let data_dir = tmp.path().join("data");
     fs::create_dir_all(&data_dir).expect("mkdir data");
@@ -617,7 +620,7 @@ fn hook_preflight_detects_nested_target_no_egress_sentinel_from_external_cwd() {
 #[cfg(feature = "reflex")]
 #[test]
 fn hook_preflight_screens_secret_prompt_and_file_path_before_outbound_http() {
-    use std::io::Read as _;
+    use std::io::BufReader;
     use std::net::TcpListener;
     use std::sync::{
         Arc, Mutex,
@@ -662,12 +665,14 @@ fn hook_preflight_screens_secret_prompt_and_file_path_before_outbound_http() {
                 std::thread::sleep(std::time::Duration::from_millis(5));
                 continue;
             };
+            stream.set_nonblocking(false).expect("blocking stream");
+            let timeout = Some(std::time::Duration::from_secs(2));
+            stream.set_read_timeout(timeout).expect("read timeout");
+            stream.set_write_timeout(timeout).expect("write timeout");
             hits_srv.fetch_add(1, Ordering::SeqCst);
-            let mut buf = [0u8; 8192];
-            let n = stream.read(&mut buf).unwrap_or(0);
-            if let Ok(mut guard) = bodies_srv.lock() {
-                guard.push(String::from_utf8_lossy(&buf[..n]).into_owned());
-            }
+            let mut request = BufReader::new(&mut stream);
+            let req = common::read_http_request(&mut request);
+            bodies_srv.lock().expect("bodies").push(req.raw_lossy());
             let body = r#"{"choices":[{"message":{"content":"{}"}}]}"#;
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -734,7 +739,7 @@ fn hook_preflight_screens_secret_prompt_and_file_path_before_outbound_http() {
     assert!(out2.status.success());
 
     stop.store(true, Ordering::Relaxed);
-    let _ = srv.join();
+    srv.join().expect("secret screen HTTP fixture");
 
     let all_bodies = seen_bodies.lock().expect("bodies").join("\n");
     assert_eq!(
@@ -906,8 +911,41 @@ fn hook_preflight_loads_target_repo_config_and_trust_from_external_cwd() {
 
 #[cfg(feature = "reflex")]
 #[test]
+fn min_score_fixture_reads_fragmented_request_in_either_candidate_order() {
+    for (first, second, first_score, second_score) in [
+        ("HOOK_KEEP_SCORE_ONE", "HOOK_DROP_SCORE_ZERO", 1.0, 0.0),
+        ("HOOK_DROP_SCORE_ZERO", "HOOK_KEEP_SCORE_ONE", 0.0, 1.0),
+    ] {
+        let body = json!({"messages": [
+            {"role": "system", "content": "not the input"},
+            {"role": "user", "content": format!(
+                "Input:\nCandidate project memories:\n[m_0] id=first | {first}\n[m_1] id=second | {second}\n\nQuestions:\nm_0 is mentioned here too"
+            )}
+        ]})
+        .to_string();
+        let request = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let mut reader = std::io::BufReader::new(common::ShortReads(request.as_bytes()));
+        assert_eq!(
+            common::read_min_score_fixture_answers(
+                &mut reader,
+                "HOOK_KEEP_SCORE_ONE",
+                "HOOK_DROP_SCORE_ZERO",
+            ),
+            json!({"answers": [
+                {"id": "m_0", "score": first_score},
+                {"id": "m_1", "score": second_score}
+            ]})
+        );
+    }
+}
+
+#[cfg(feature = "reflex")]
+#[test]
 fn hook_preflight_retains_score_one_memories_and_drops_below_one() {
-    use std::io::{Read as _, Write as _};
+    use std::io::BufReader;
     use std::net::TcpListener;
     use std::sync::{
         Arc,
@@ -930,23 +968,17 @@ fn hook_preflight_retains_score_one_memories_and_drops_below_one() {
                 std::thread::sleep(std::time::Duration::from_millis(5));
                 continue;
             };
+            stream.set_nonblocking(false).expect("blocking stream");
+            let timeout = Some(std::time::Duration::from_secs(2));
+            stream.set_read_timeout(timeout).expect("read timeout");
+            stream.set_write_timeout(timeout).expect("write timeout");
             hits_bg.fetch_add(1, Ordering::SeqCst);
-            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-            let mut buf = [0u8; 32768];
-            let n = stream.read(&mut buf).unwrap_or(0);
-            let req_text = String::from_utf8_lossy(&buf[..n]);
-            let m0_is_keep = req_text
-                .find("m_0")
-                .zip(req_text.find("HOOK_KEEP_SCORE_ONE"))
-                .zip(req_text.find("m_1"))
-                .is_some_and(|((m0, keep), m1)| keep > m0 && keep < m1);
-            let (s0, s1) = if m0_is_keep { (1.0, 0.0) } else { (0.0, 1.0) };
-            let inner = json!({
-                "answers": [
-                    { "id": "m_0", "score": s0 },
-                    { "id": "m_1", "score": s1 }
-                ]
-            })
+            let mut request = BufReader::new(&mut stream);
+            let inner = common::read_min_score_fixture_answers(
+                &mut request,
+                "HOOK_KEEP_SCORE_ONE",
+                "HOOK_DROP_SCORE_ZERO",
+            )
             .to_string();
             let body = json!({
                 "id": "chatcmpl-hook-min-score",
@@ -965,7 +997,9 @@ fn hook_preflight_retains_score_one_memories_and_drops_below_one() {
                 body.len(),
                 body
             );
-            let _ = stream.write_all(resp.as_bytes());
+            stream
+                .write_all(resp.as_bytes())
+                .expect("write HTTP response");
         }
     });
 
@@ -1020,7 +1054,7 @@ fn hook_preflight_retains_score_one_memories_and_drops_below_one() {
     );
 
     stop.store(true, Ordering::Relaxed);
-    let _ = srv.join();
+    srv.join().expect("min-score HTTP fixture");
 
     assert!(
         out.status.success(),

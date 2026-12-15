@@ -22,6 +22,9 @@ use proptest::prelude::*;
 use serde_json::Value;
 use tempfile::TempDir;
 
+#[cfg(feature = "reflex")]
+mod common;
+
 fn myelum_bin() -> &'static str {
     env!("CARGO_BIN_EXE_myelum")
 }
@@ -237,7 +240,7 @@ fn prop_context_never_leaks_secret_target_paths() {
 #[cfg(feature = "reflex")]
 #[test]
 fn prop_preflight_and_hook_preflight_never_egress_secrets() {
-    use std::io::{Read as _, Write as _};
+    use std::io::{BufReader, Write as _};
     use std::net::TcpListener;
     use std::process::Stdio;
     use std::sync::{
@@ -259,12 +262,14 @@ fn prop_preflight_and_hook_preflight_never_egress_secrets() {
                 std::thread::sleep(std::time::Duration::from_millis(5));
                 continue;
             };
+            stream.set_nonblocking(false).expect("blocking stream");
+            let timeout = Some(std::time::Duration::from_secs(2));
+            stream.set_read_timeout(timeout).expect("read timeout");
+            stream.set_write_timeout(timeout).expect("write timeout");
             hits_srv.fetch_add(1, Ordering::SeqCst);
-            let mut buf = [0u8; 8192];
-            let n = stream.read(&mut buf).unwrap_or(0);
-            if let Ok(mut guard) = bodies_srv.lock() {
-                guard.push(String::from_utf8_lossy(&buf[..n]).into_owned());
-            }
+            let mut request = BufReader::new(&mut stream);
+            let req = common::read_http_request(&mut request);
+            bodies_srv.lock().expect("bodies").push(req.raw_lossy());
             let body = r#"{"choices":[{"message":{"content":"{}"}}]}"#;
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -371,7 +376,7 @@ fn prop_preflight_and_hook_preflight_never_egress_secrets() {
     });
 
     stop.store(true, Ordering::Relaxed);
-    let _ = srv.join();
+    srv.join().expect("secret screening HTTP fixture");
     res.expect("secret screening proptest failed");
     let seen = bodies.lock().expect("bodies").join("\n");
     assert_eq!(

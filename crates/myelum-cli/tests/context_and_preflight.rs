@@ -14,6 +14,9 @@ use std::process::{Command, Output, Stdio};
 use serde_json::Value;
 use tempfile::TempDir;
 
+#[cfg(feature = "reflex")]
+mod common;
+
 fn make_data_dir(tmp: &TempDir) -> PathBuf {
     let data_dir = tmp.path().join("data");
     fs::create_dir_all(&data_dir).expect("mkdir data");
@@ -1918,32 +1921,36 @@ fn context_rejects_secret_target_paths_and_preserves_explicit_root_in_all_hints(
 #[cfg(feature = "reflex")]
 #[test]
 fn preflight_pack_screens_secret_targets_before_routing_and_fails_top_level_ok() {
-    use std::io::{Read as _, Write as _};
+    use std::io::{BufReader, Write as _};
     use std::net::TcpListener;
     use std::sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     };
     use std::thread;
 
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
     let port = listener.local_addr().expect("addr").port();
+    listener.set_nonblocking(true).expect("nonblocking");
     let hits = Arc::new(AtomicUsize::new(0));
     let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
-    let hits_bg = Arc::clone(&hits);
-    let bodies_bg = Arc::clone(&bodies);
+    let stop = Arc::new(AtomicBool::new(false));
+    let (hits_bg, bodies_bg, stop_bg) = (Arc::clone(&hits), Arc::clone(&bodies), Arc::clone(&stop));
 
-    let _srv = thread::spawn(move || {
-        for _ in 0..4 {
+    let srv = thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
             let Ok((mut stream, _)) = listener.accept() else {
-                break;
+                thread::sleep(std::time::Duration::from_millis(5));
+                continue;
             };
+            stream.set_nonblocking(false).expect("blocking stream");
+            let timeout = Some(std::time::Duration::from_secs(2));
+            stream.set_read_timeout(timeout).expect("read timeout");
+            stream.set_write_timeout(timeout).expect("write timeout");
             hits_bg.fetch_add(1, Ordering::SeqCst);
-            let mut buf = [0u8; 8192];
-            let n = stream.read(&mut buf).unwrap_or(0);
-            if let Ok(mut guard) = bodies_bg.lock() {
-                guard.push(String::from_utf8_lossy(&buf[..n]).into_owned());
-            }
+            let mut request = BufReader::new(&mut stream);
+            let req = common::read_http_request(&mut request);
+            bodies_bg.lock().expect("lock bodies").push(req.raw_lossy());
             let body = r#"{"choices":[{"message":{"content":"{\"selected\":[]}"}}]}"#;
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -2127,6 +2134,8 @@ timeout_ms = 2000
     let no_pack = run_online(&["preflight", "--path", &secret_rel, "--path", "src/ok.rs"]);
     let no_pack_out = String::from_utf8_lossy(&no_pack.stdout);
     assert!(!no_pack_out.contains(secret), "{no_pack_out}");
+    stop.store(true, Ordering::Relaxed);
+    srv.join().expect("secret target HTTP fixture");
     let seen_bodies = bodies.lock().expect("lock bodies").join("\n");
     assert!(
         !seen_bodies.contains(secret),
@@ -2375,7 +2384,7 @@ fn context_line_numbers_size_reruns_for_prefixes_and_keep_the_flag_in_lens_hints
 #[cfg(feature = "reflex")]
 #[test]
 fn preflight_screens_secret_brief_before_dialing_reflex() {
-    use std::io::{Read as _, Write as _};
+    use std::io::{BufReader, Write as _};
     use std::net::TcpListener;
     use std::sync::{
         Arc, Mutex,
@@ -2397,12 +2406,14 @@ fn preflight_screens_secret_brief_before_dialing_reflex() {
                 thread::sleep(std::time::Duration::from_millis(5));
                 continue;
             };
+            stream.set_nonblocking(false).expect("blocking stream");
+            let timeout = Some(std::time::Duration::from_secs(2));
+            stream.set_read_timeout(timeout).expect("read timeout");
+            stream.set_write_timeout(timeout).expect("write timeout");
             hits_bg.fetch_add(1, Ordering::SeqCst);
-            let mut buf = [0u8; 8192];
-            let n = stream.read(&mut buf).unwrap_or(0);
-            if let Ok(mut guard) = bodies_bg.lock() {
-                guard.push(String::from_utf8_lossy(&buf[..n]).into_owned());
-            }
+            let mut request = BufReader::new(&mut stream);
+            let req = common::read_http_request(&mut request);
+            bodies_bg.lock().expect("lock bodies").push(req.raw_lossy());
             let body = r#"{"choices":[{"message":{"content":"{\"selected\":[]}"}}]}"#;
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -2494,7 +2505,7 @@ fn preflight_screens_secret_brief_before_dialing_reflex() {
     }
 
     stop.store(true, Ordering::Relaxed);
-    let _ = srv.join();
+    srv.join().expect("secret brief HTTP fixture");
 
     let seen = bodies.lock().expect("lock bodies").join("\n");
     assert_eq!(
@@ -2579,8 +2590,54 @@ fn context_embeds_cfg_gates_and_targeted_tests_in_blast_radius() {
 
 #[cfg(feature = "reflex")]
 #[test]
+fn preflight_min_score_fixture_reads_fragmented_request_in_either_candidate_order() {
+    for (first, second, first_score, second_score) in [
+        ("KEEP_SCORE_ONE_MARKER", "DROP_SCORE_ZERO_MARKER", 1.0, 0.0),
+        ("DROP_SCORE_ZERO_MARKER", "KEEP_SCORE_ONE_MARKER", 0.0, 1.0),
+    ] {
+        let body = serde_json::json!({"messages": [
+            {"role": "system", "content": "not the input"},
+            {"role": "user", "content": format!(
+                "Input:\nCandidate project memories:\n[m_0] id=first | {first}\n[m_1] id=second | {second}\n\nQuestions:\nm_0 is mentioned here too"
+            )}
+        ]})
+        .to_string();
+        let request = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let mut reader = std::io::BufReader::new(common::ShortReads(request.as_bytes()));
+        assert_eq!(
+            common::read_min_score_fixture_answers(
+                &mut reader,
+                "KEEP_SCORE_ONE_MARKER",
+                "DROP_SCORE_ZERO_MARKER",
+            ),
+            serde_json::json!({"answers": [
+                {"id": "m_0", "score": first_score},
+                {"id": "m_1", "score": second_score}
+            ]})
+        );
+    }
+
+    // Verify full header + Content-Length body capture across fragmented reads for negative checks.
+    let raw_body = r#"{"payload":"SECRET_TAIL_MARKER"}"#;
+    let raw_request = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{raw_body}",
+        raw_body.len()
+    );
+    let mut reader = std::io::BufReader::new(common::ShortReads(raw_request.as_bytes()));
+    let captured = common::read_http_request(&mut reader).raw_lossy();
+    assert!(
+        captured.contains("SECRET_TAIL_MARKER"),
+        "fragmented HTTP read must capture full body: {captured}"
+    );
+}
+
+#[cfg(feature = "reflex")]
+#[test]
 fn preflight_retains_score_one_memories_and_drops_below_one() {
-    use std::io::{Read as _, Write as _};
+    use std::io::{BufReader, Write as _};
     use std::net::TcpListener;
     use std::sync::{
         Arc,
@@ -2601,23 +2658,17 @@ fn preflight_retains_score_one_memories_and_drops_below_one() {
                 thread::sleep(std::time::Duration::from_millis(5));
                 continue;
             };
+            stream.set_nonblocking(false).expect("blocking stream");
+            let timeout = Some(std::time::Duration::from_secs(2));
+            stream.set_read_timeout(timeout).expect("read timeout");
+            stream.set_write_timeout(timeout).expect("write timeout");
             hits_bg.fetch_add(1, Ordering::SeqCst);
-            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-            let mut buf = [0u8; 32768];
-            let n = stream.read(&mut buf).unwrap_or(0);
-            let req_text = String::from_utf8_lossy(&buf[..n]);
-            let m0_is_keep = req_text
-                .find("m_0")
-                .zip(req_text.find("KEEP_SCORE_ONE_MARKER"))
-                .zip(req_text.find("m_1"))
-                .is_some_and(|((m0, keep), m1)| keep > m0 && keep < m1);
-            let (s0, s1) = if m0_is_keep { (1.0, 0.0) } else { (0.0, 1.0) };
-            let inner = serde_json::json!({
-                "answers": [
-                    { "id": "m_0", "score": s0 },
-                    { "id": "m_1", "score": s1 }
-                ]
-            })
+            let mut request = BufReader::new(&mut stream);
+            let inner = common::read_min_score_fixture_answers(
+                &mut request,
+                "KEEP_SCORE_ONE_MARKER",
+                "DROP_SCORE_ZERO_MARKER",
+            )
             .to_string();
             let body = serde_json::json!({
                 "id": "chatcmpl-min-score",
@@ -2636,7 +2687,9 @@ fn preflight_retains_score_one_memories_and_drops_below_one() {
                 body.len(),
                 body
             );
-            let _ = stream.write_all(resp.as_bytes());
+            stream
+                .write_all(resp.as_bytes())
+                .expect("write HTTP response");
         }
     });
 
@@ -2690,7 +2743,7 @@ fn preflight_retains_score_one_memories_and_drops_below_one() {
     );
 
     stop.store(true, Ordering::Relaxed);
-    let _ = srv.join();
+    srv.join().expect("min-score HTTP fixture");
 
     assert!(
         out.status.success(),
