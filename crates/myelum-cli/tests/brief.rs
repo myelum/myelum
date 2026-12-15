@@ -1,0 +1,164 @@
+#![allow(clippy::expect_used, reason = "Temporary, isolated CLI fixtures")]
+use myelum_core::tokens::Tokenizer;
+use serde_json::Value;
+use std::{
+    fs,
+    io::Write,
+    path::Path,
+    process::{Command, Output, Stdio},
+};
+
+fn invoke(root: &Path, args: &[&str], input: &str) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_myelum"))
+        .current_dir(root)
+        .env("HOME", root)
+        .env("XDG_STATE_HOME", root.join("cache"))
+        .env("DECIDE_OFFLINE", "1")
+        .args(["--offline", "brief", "--stats"])
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("launch");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(input.as_bytes())
+        .expect("write task");
+    child.wait_with_output().expect("wait")
+}
+
+fn checked(out: &Output) -> String {
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout.clone()).expect("output");
+    let stats: Value = serde_json::from_slice(&out.stderr).expect("counts");
+    assert_eq!(stats["tokenizer"], "o200k_base");
+    assert_eq!(stats["emitted_tokens"], Tokenizer::O200kBase.count(&text));
+    text
+}
+
+#[test]
+fn prefer_qualified_definition_and_its_local_dependency() {
+    let tmp = tempfile::tempdir().expect("dir");
+    let r = tmp.path();
+    fs::write(r.join("Player.kt"),"class Player {\n    fun syncTrack() {\n        redraw()\n    }\n    private fun redraw() { println(41) }\n    fun unrelated() = 25\n}\n").expect("player");
+    fs::write(
+        r.join("Remote.kt"),
+        "class Remote {\n    fun syncTrack() = 98989\n}\n",
+    )
+    .expect("other");
+    let prompt = "Corectează Player.syncTrack din Player.kt";
+    let x = checked(&invoke(r, &["--task-stdin"], prompt));
+    assert!(x.contains("fun syncTrack()") && x.contains("fun redraw()"));
+    assert!(!x.contains("98989") && !x.contains("unrelated"));
+    assert_eq!(x.matches("fun syncTrack()").count(), 1);
+    assert_eq!(x, checked(&invoke(r, &["--task-stdin"], prompt)));
+    assert_eq!(fs::read_dir(r).expect("root").count(), 2);
+}
+
+#[test]
+fn task_without_specific_identifiers_is_silent() {
+    let tmp = tempfile::tempdir().expect("dir");
+    fs::write(tmp.path().join("Status.kt"), "class Status\n").expect("fixture");
+    let r = invoke(
+        tmp.path(),
+        &["--task-stdin"],
+        "Status acum la KINO și TV? 12:31",
+    );
+    assert!(checked(&r).is_empty());
+    let counts: Value = serde_json::from_slice(&r.stderr).expect("stats");
+    assert_eq!(counts["scanned"], 0);
+}
+
+#[test]
+fn exact_budget_and_live_reads_for_other_languages() {
+    let tmp = tempfile::tempdir().expect("dir");
+    let r = tmp.path();
+    fs::write(
+        r.join("data.py"),
+        "def rebuild_index():\n    return 'actual'\n",
+    )
+    .expect("test");
+    fs::write(r.join("other.rs"), "pub fn route_test() -> bool { true }\n").expect("test");
+    let args = ["rebuild_index", "route_test", "--budget", "90"];
+    let result = checked(&invoke(r, &args, ""));
+    assert!(result.contains("actual") && result.contains("route_test"));
+    assert!(Tokenizer::O200kBase.count(&result) <= 90);
+    fs::write(
+        r.join("data.py"),
+        "def rebuild_index():\n    return 'nou'\n",
+    )
+    .expect("edit");
+    let next = checked(&invoke(r, &args, ""));
+    assert!(!next.contains("actual") && next.contains("nou"));
+    assert!(
+        invoke(r, &["--budget", "10", "route_test"], "")
+            .stdout
+            .is_empty()
+    );
+}
+
+#[test]
+fn ignored_nested_private_and_symlink_paths_cannot_be_read() {
+    let tmp = tempfile::tempdir().expect("dir");
+    let r = tmp.path();
+    fs::write(r.join(".gitignore"), "blocked.py\n").expect("ignore");
+    for path in [
+        "blocked.py",
+        "private/a.py",
+        "target/b.py",
+        "nested/hidden.py",
+    ] {
+        let p = r.join(path);
+        fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+        fs::write(p, "def forbidden_marker():\n    return 17\n").expect("fixture");
+    }
+    fs::create_dir(r.join("nested/.git")).expect("boundary");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(r.join("blocked.py"), r.join("link.py")).expect("link");
+    assert!(checked(&invoke(r, &["--task-stdin"], "Test forbidden_marker")).is_empty());
+    assert!(
+        !invoke(r, &["forbidden_marker", "--file", "../file.py"], "")
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn explicit_unknown_text_fallback_rejects_shortcuts_and_never_echoes_the_task() {
+    let tmp = tempfile::tempdir().expect("dir");
+    let r = tmp.path();
+    fs::write(r.join("palette.custom"), "tone = warm\nactive_index = 43\n").expect("custom");
+    let x = invoke(r, &["active_index", "--file", "palette.custom"], "");
+    assert!(checked(&x).contains("active_index = 43"));
+    let invalid = "z".repeat(16500);
+    let r = invoke(r, &["--task-stdin"], &invalid);
+    assert!(!r.status.success() && r.stdout.is_empty() && r.stderr.len() < 500);
+}
+
+#[test]
+fn scoped_brief_receipts_skip_only_delivered_and_unchanged_lines() {
+    let tmp = tempfile::tempdir().expect("dir");
+    let r = tmp.path();
+    let source = r.join("utils.py");
+    fs::write(&source, "def repaint_panel():\n    return 17\n").expect("write");
+    let read = |scope: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_myelum"))
+            .current_dir(r)
+            .env("XDG_STATE_HOME", r.join("cache"))
+            .env("HOME", r)
+            .args(["--offline", "gather", "--session", scope, "utils.py:1-2"])
+            .output()
+            .expect("run");
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).expect("text")
+    };
+    let packet = checked(&invoke(r, &["--session", "demo", "repaint_panel"], ""));
+    assert!(packet.contains("return 17"));
+    assert_eq!(read("demo"), "@ utils.py\n= 1:2\n");
+    assert!(read("another").contains("return 17"));
+    fs::write(&source, "def repaint_panel():\n    return 18\n").expect("edit");
+    assert!(read("demo").contains("return 18"));
+}

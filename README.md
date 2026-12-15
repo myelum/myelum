@@ -172,6 +172,43 @@ on a match. `delta_tokens` compares the whole source to stdout. For a repeat rea
 `repeat_delta_tokens` compares the selected text to the acknowledgment. These are
 alternative baselines. Do not sum them or treat them as measured API savings.
 
+#### Finding the first source ranges locally
+
+Use `brief` when you have exact names from a task but have yet to locate
+their definitions and related code. It reads eligible files under the working
+directory, without an index, network request, model call or stored task text.
+If you already have the exact locations, use `focus` or `gather` directly.
+
+```bash
+myelum --offline brief Panel.refresh State --session work-1 --stats
+myelum --offline gather src/Panel.kt:refresh src/Panel.kt:35-45 --session work-1
+printf '%s' 'Fix Panel.refresh in Panel.kt' | myelum --offline brief --task-stdin
+myelum --offline brief active_index --file palette.custom --budget 400
+```
+
+With `--task-stdin`, at most 16 KiB of input is accepted. Automatic mode
+returns no source for low-signal prose. Identifiers, syntactic owner names and
+file mentions prioritize declarations. Short local dependencies and a limited
+set of matching lines can also be selected. A range can be a header or an
+excerpt. Check the indicated file before editing. A repeated word on a line
+adds weight only once. Unrecognized formats can be selected by explicit
+`--file` using lexical matching. Separate files with the same name retain
+their paths.
+
+After path enumeration the scan considers up to 384 files, stopping at
+12 MiB of input (plus the final bounded file). It ranks up to 24 candidates
+for detailed inspection and emits excerpts from at most eight files. The
+default cap of 1800 `o200k_base` tokens includes headers. This is a bounded
+heuristic, and relevant code can be absent. `--stats` reports scan counters
+and the actual tokenizer on stderr. A limited scan is not an exhaustive
+search.
+
+An explicit `--session` records only emitted windows after a successful write,
+using the same local receipt ledger as `gather`. The selection itself is
+always printed. Subsequent `gather` calls with the same scope revalidate
+those windows and suppress overlap. Use `--fresh` on `gather` if earlier
+output never reached the reader.
+
 #### Related reads in one request
 
 Use `gather` when you already know which declarations or ranges you need.

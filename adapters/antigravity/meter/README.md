@@ -58,6 +58,23 @@ The reverse check is `git apply -R --check "$patch_file"` from the plugin root.
 * Rollover retains previous context size only. Historical estimates remain
   separate under legacyEstimates in the stats summary. No history is rewritten.
 
+## Source selection at session start
+
+For an already registered project, put its absolute, canonical root on a
+line in `~/.config/myelum/brief-roots` to opt in. The adapter uses the
+installed `~/.local/bin/myelum`. When the hook provides both the initial
+prompt and a conversation ID, the first packet may include up to 1800
+tokens of local source plus framing. The prompt travels to the local
+selector on stdin only. There is no model request to rank the files.
+A missing prompt, unavailable command, timeout, no-egress sentinel or
+`MYELUM_BRIEF_DISABLE=1` leaves source injection off. The hook passes a
+hashed conversation ID to `brief` and supplies the same scope in its
+`gather` instructions. After compaction, use `gather --fresh`.
+
+Provider totals include any injected context delivered to the model.
+The memory boot counter measures only the memory payload. Neither selected
+lines nor omitted lines earn an assumed monetary credit.
+
 ## Repeated source text
 
 The readDiagnostics summary and HUD report observed repeated source

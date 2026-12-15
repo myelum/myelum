@@ -105,11 +105,11 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
         return emit_cli_error("subcommand must be valid UTF-8");
     };
     let subargs = &rest[1..];
-    if subcmd == "gather" {
-        return crate::gather::run(subargs, flags.tokenizer);
-    }
-    if matches!(subcmd, "tokens" | "focus") {
-        return crate::focus::run(subcmd, subargs, flags.tokenizer);
+    match subcmd {
+        "brief" => return crate::brief::run(subargs, flags.tokenizer),
+        "gather" => return crate::gather::run(subargs, flags.tokenizer),
+        "tokens" | "focus" => return crate::focus::run(subcmd, subargs, flags.tokenizer),
+        _ => {}
     }
     if flags.tokenizer.is_some()
         && !matches!(
@@ -118,7 +118,7 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
         )
     {
         return emit_cli_error(
-            "--tokenizer applies to tokens, focus, gather, pack, context, boot, outline, impact, handoff or mcp",
+            "--tokenizer applies to tokens, focus, gather, brief, pack, context, boot, outline, impact, handoff or mcp",
         );
     }
     let tokenizer = flags.tokenizer.unwrap_or_default();
@@ -387,6 +387,7 @@ UNIFIED COMMANDS:
   init                Initialize project ledger and build the initial L2 code index
   tokens [PATH|-]     Count literal UTF-8 tokens offline (default o200k_base)
   focus PATH          Select a symbol, line range or literal with an exact token budget
+  brief [SYMBOL…]     Select definitions, adjacent dependencies and usage within a token cap
   gather PATH:QUERY…  Merge selections across files, optionally reuse verified source spans
   context             Byte-stable prelude + blast callers + AST-packed target context
   hook <event>        Native in-process Claude Code / Antigravity hook handler

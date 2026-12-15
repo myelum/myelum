@@ -12,6 +12,8 @@ mod cli_args;
 mod commands {
     pub mod init;
 }
+mod brief;
+mod brief_rank;
 mod consent;
 mod context;
 mod context_build;
