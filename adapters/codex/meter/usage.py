@@ -44,6 +44,8 @@ class Usage:
     def __init__(self):
         self.model = UNKNOWN
         self.previous = ZERO
+        self.previous_reasoning = 0
+        self.reasoning = {}
         self.models = {}
         self.max_request = {}
         self.cache = {}
@@ -80,7 +82,12 @@ class Usage:
         ):
             self.partial = True
             return
+        reasoning = totals.get("reasoning_output_tokens")
+        if type(reasoning) is not int or not 0 <= reasoning <= current[2]:
+            reasoning = None
         if current == self.previous:
+            if self.previous_reasoning is None:
+                self.previous_reasoning = reasoning
             return
         # The cursor spans model switches and compactions. A reset begins a new
         # series, while repeated rate-limit updates contribute nothing.
@@ -88,11 +95,13 @@ class Usage:
         if min(change) < 0:
             self.resets += 1
             change = current
+            self.previous_reasoning = 0
         if change[1] + change[3] > change[0]:
             self.partial = True
             return
         self.previous = current
         if change != ZERO:
+            self._observe_reasoning(reasoning, change[2])
             size = last.get("input_tokens") if isinstance(last, dict) else None
             previous = self.max_request.get(self.model, 0)
             if type(size) is int and 0 < size == change[0] and previous is not None:
@@ -101,6 +110,23 @@ class Usage:
                 self.max_request[self.model] = None
             old = self.models.get(self.model, ZERO)
             self.models[self.model] = tuple(a + b for a, b in zip(old, change))
+
+    def _observe_reasoning(self, current, output):
+        # A missing baseline makes the next increment ambiguous across models.
+        # Never count a subset drop as a reset of billable usage.
+        baseline = self.previous_reasoning
+        if current is None and not output:
+            return
+        self.previous_reasoning = current
+        previous = self.reasoning.get(self.model, 0)
+        if previous is None:
+            return
+        if baseline is not None and current is not None:
+            change = current - baseline
+            if 0 <= change <= output:
+                self.reasoning[self.model] = previous + change
+                return
+        self.reasoning[self.model] = None
 
     def report(self, executable, root, ledger):
         comparison = None
@@ -145,10 +171,15 @@ class Usage:
                 delta = cached[2]
                 comparison = None
             if counts != ZERO:
+                reasoning = self.reasoning.get(model)
                 rows.append(
                     dict(
                         zip(FIELDS, counts),
                         model=model,
+                        reasoning_output_tokens=reasoning,
+                        non_reasoning_output_tokens=(
+                            counts[2] - reasoning if reasoning is not None else None
+                        ),
                         max_request_input_tokens=maximum,
                         cost_usd=cached[1],
                     )
@@ -161,6 +192,12 @@ class Usage:
         ):
             price = math.fsum(row["cost_usd"] for row in rows)
         totals = {key: sum(row[key] for row in rows) for key in FIELDS}
+        for key in ("reasoning_output_tokens", "non_reasoning_output_tokens"):
+            totals[key] = (
+                sum(row[key] for row in rows)
+                if rows and all(row[key] is not None for row in rows)
+                else None
+            )
         return dict(
             models=rows,
             partial=self.partial,

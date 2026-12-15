@@ -384,3 +384,33 @@ fn meter_preserves_small_negative_price_deltas_in_compare_mode() {
     assert_eq!(result["delta_tokens"], 0);
     assert_eq!(result["delta_usd"], -0.00000076);
 }
+
+#[test]
+fn byte_bound_admission_and_exact_limits_agree_for_both_tokenizers() {
+    let dir = TempDir::new().expect("private temporary root");
+    let root = dir.path();
+    fs::write(root.join("words.data"), "zero\r\nα β ☕\r\nlast").expect("text");
+    for codec in ["o200k_base", "cl100k_base"] {
+        for args in [
+            &["gather", "--no-cache", "words.data:1-3"][..],
+            &["focus", "words.data", "--lines", "1:3"],
+        ] {
+            let base = [args, &["--tokenizer", codec]].concat();
+            let full = run(root, &base);
+            let via_stats = run(root, &[&base[..], &["--stats"]].concat());
+            assert!(full.status.success() && via_stats.status.success());
+            assert_eq!(via_stats.stdout, full.stdout);
+            let meta: Value = serde_json::from_slice(&via_stats.stderr).expect("stats");
+            let n = meta["emitted_tokens"].as_u64().expect("count");
+            assert!(n < full.stdout.len() as u64);
+            let exact = run(root, &[&base[..], &["--budget", &n.to_string()]].concat());
+            assert!(exact.status.success());
+            assert_eq!(exact.stdout, full.stdout);
+            let short = run(
+                root,
+                &[&base[..], &["--budget", &(n - 1).to_string()]].concat(),
+            );
+            assert!(!short.status.success() && short.stdout.is_empty());
+        }
+    }
+}

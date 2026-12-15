@@ -145,6 +145,22 @@ fn gradle(path: &str, text: &str, files: &Names) -> Option<Vec<String>> {
     ])
 }
 
+// Cargo discovers tests/name.rs and tests/name/main.rs. A
+// tests/helper/mod.rs alone is not a runnable test target.
+fn cargo_target<'a>(tests: &str, path: &'a str, files: &Names) -> Option<&'a str> {
+    let target = if let Some((dir, _)) = path.split_once('/') {
+        if !files.contains(&format!("{tests}{dir}/main.rs"))
+            && !files.contains(&format!("{tests}{dir}.rs"))
+        {
+            return None;
+        }
+        dir
+    } else {
+        path.strip_suffix(".rs")?
+    };
+    (!matches!(target, "common" | "mod" | "")).then_some(target)
+}
+
 fn command(path: &str, text: &str, files: &Names) -> Option<Vec<String>> {
     let argv = match ext(path) {
         "py" if text.contains("import pytest") || text.contains("from pytest") => {
@@ -167,10 +183,7 @@ fn command(path: &str, text: &str, files: &Names) -> Option<Vec<String>> {
             let tests = join(dir, "tests/");
             let mut args = vec!["cargo", "test", "--offline", "--manifest-path", &cargo];
             if let Some(t) = path.strip_prefix(&tests) {
-                let target = t.split('/').next()?.trim_end_matches(".rs");
-                if target == "common" || target == "mod" || target.is_empty() {
-                    return None;
-                }
+                let target = cargo_target(&tests, t, files)?;
                 args.extend(["--test", target]);
             } else if files.contains(&join(dir, "src/lib.rs")) {
                 args.push("--lib");

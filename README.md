@@ -308,8 +308,18 @@ the commands saved.
 myelum --offline gather src/Panel.kt:Panel::draw src/Panel.kt:12-24 src/model.py:load
 myelum --offline gather --session local-1 'README.md:?Quick start' --context 2
 myelum --offline gather --session local-1 README.md:10-30 --fresh --stats
-myelum --offline gather --session work-1 --batch src/io.rs:read src/io.rs:write docs/spec.md:8-22
+myelum --offline gather --session work-1 --batch src/io.rs:read :write docs/spec.md:8-22
+myelum --offline gather --suffix src/gather.rs:resolve :parse_range
 ```
+
+Use `:QUERY` to repeat the previous path within a call. This works even if
+the previous lookup missed in batch mode. To discover files by basename or
+path suffix, add `--suffix`. It searches eligible source files under the
+current directory once per call, respects ignore rules and nested repository
+boundaries, and prints resolved relative paths. Matching is case-sensitive
+on whole path components. Every suffix must be unique, even in batch mode.
+If discovery fails or two files match, use explicit paths without the flag.
+Use explicit paths for arbitrary text formats and to skip the directory scan.
 
 Selectors take a relative path followed by a symbol, a closed 1-based
 `START-END` range, or `?literal` for all matching lines. Literal and range
@@ -324,11 +334,17 @@ invalid path, an unreadable file or an over-budget packet still fails
 without recording delivery. At most 48
 selectors, 1 MiB per file, 8 MiB total and 4096 output tokens by default.
 Use `--budget` to set the output limit. `--stats` reports counts separately
-on stderr.
+on stderr. For ordinary byte-pair encodings, each token covers at least
+one UTF-8 byte. If the bytes already fit, `gather` and `focus` can skip
+tokenization. Tighter limits and `--stats` use the exact count.
 
 Within a packet, `@ name` identifies the file. Equal basenames retain their
 paths. `FIRST:LAST` precedes source and `= FIRST:LAST` acknowledges lines
 previously returned at the same positions and verified against disk again.
+After an edit, `= 12:19 <- 10:17` means current lines 12 through 19 are
+identical to previously delivered lines 10 through 17 of that file.
+Use the numbers on the left for edits. The `shifted_lines` statistic is
+included in `reused_lines`.
 Use `--fresh` after context compaction or if earlier output was unavailable.
 `--no-cache` bypasses both reads and writes to the receipt ledger.
 
@@ -342,11 +358,14 @@ based on raw harness IDs may require one fresh read.
 With no scope, only within-call merging applies. Use a distinct identifier
 for each conversation. Up to 128 receipts
 per scope are stored under the local state directory in `myelum/reads-v1`
-with hashes, offsets and timestamps only. Each new range uses up to 16
-blocks of at least eight lines except for a shorter final block. A change
-invalidates only affected blocks at their original offsets. Insertions can
-invalidate all following blocks. Entries older than 30 minutes are
-ignored. The ledger updates only after writing the response. A missing or
+with hashes, offsets, byte counts and timestamps only. Each new range uses up to 16
+blocks of at least eight lines except for a shorter final block. When a
+block changes at its old position, `gather` looks up to 64 lines in either
+direction for a unique match. It checks lengths before hashing the complete
+block. This search requires at least four lines and 32 bytes, with up to
+1 MiB of candidate hashing per file. Ambiguous or unverified blocks are
+sent again. Automatic `brief` reuse stays at exact positions. Entries
+older than 30 minutes are ignored. The ledger updates only after writing the response. A missing or
 unreadable ledger falls back to returning source.
 
 Selections default to compact output, one `FIRST:LAST` header followed by

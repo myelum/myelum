@@ -45,6 +45,7 @@ struct Usage {
     #[serde(default)]
     cache_write_input_tokens: u64,
     output_tokens: u64,
+    reasoning_output_tokens: Option<u64>,
     max_request_input_tokens: Option<u64>,
     #[serde(default)]
     comparisons: Vec<Packet>,
@@ -169,6 +170,14 @@ impl Usage {
 
     fn measure(&self, prices: &Prices) -> Result<(Value, Option<i128>)> {
         let fresh = self.fresh()?;
+        let non_reasoning = self
+            .reasoning_output_tokens
+            .map(|n| {
+                self.output_tokens
+                    .checked_sub(n)
+                    .ok_or("reasoning exceeds output")
+            })
+            .transpose()?;
         let rates = prices.models.get(&self.model);
         let bill = match rates {
             Some(r) if !r.source.trim().is_empty() && !r.as_of.trim().is_empty() => {
@@ -184,6 +193,8 @@ impl Usage {
             "cached_input_tokens": self.cached_input_tokens,
             "cache_write_input_tokens": self.cache_write_input_tokens,
             "output_tokens": self.output_tokens,
+            "reasoning_output_tokens": self.reasoning_output_tokens,
+            "non_reasoning_output_tokens": non_reasoning,
             "total_tokens": total,
             "delta_tokens": self.packet_delta()?,
             "cost_usd": dollars(bill)?,
@@ -228,8 +239,14 @@ fn evaluate(reader: impl Read, compare: bool, prices: &Prices) -> Result<Value> 
     let (b, cost_b) = pair.b.measure(prices)?;
     let delta =
         i64::try_from(pair.a.total() - pair.b.total()).map_err(|_| "difference out of range")?;
+    // Keep an otherwise representable total comparison available even when
+    // offsetting input and output differences exceed the signed range.
+    let difference = |x: u64, y: u64| i64::try_from(i128::from(x) - i128::from(y)).ok();
     Ok(json!({
         "a": a, "b": b, "delta_tokens": delta,
+        "delta_output_tokens": difference(pair.a.output_tokens, pair.b.output_tokens),
+        "delta_reasoning_output_tokens": pair.a.reasoning_output_tokens
+            .zip(pair.b.reasoning_output_tokens).and_then(|(x, y)| difference(x, y)),
         "delta_usd": dollars(cost_a.zip(cost_b).map(|(x, y)| x - y))?,
     }))
 }
@@ -278,6 +295,31 @@ mod tests {
         assert_eq!(m["uncached_input_tokens"], 50);
         assert_eq!(m["cost_usd"], 0.00082);
         assert_eq!(m["delta_tokens"], -6);
+        Ok(())
+    }
+    #[test]
+    fn reasoning_is_an_optional_subset_of_output() -> Result<()> {
+        let mut a = sample();
+        a["reasoning_output_tokens"] = json!(0);
+        let mut b = sample();
+        b["reasoning_output_tokens"] = json!(8);
+        let m = check(&json!({"a":a,"b":b}), true)?;
+        assert_eq!(m["a"]["reasoning_output_tokens"], 0);
+        assert_eq!(m["b"]["non_reasoning_output_tokens"], 2);
+        assert_eq!(m["b"]["total_tokens"], 110);
+        assert_eq!(m["delta_tokens"], 0);
+        assert_eq!(m["delta_usd"], 0.0);
+        assert_eq!(m["delta_reasoning_output_tokens"], -8);
+        b["output_tokens"] = json!(12);
+        let m = check(&json!({"a":sample(),"b":b}), true)?;
+        assert_eq!(m["delta_output_tokens"], -2);
+        assert!(m["delta_reasoning_output_tokens"].is_null());
+        assert!(m["a"]["reasoning_output_tokens"].is_null());
+        assert!(m["a"]["non_reasoning_output_tokens"].is_null());
+        for n in [json!(-1), json!(11), json!(3.2), json!(true)] {
+            a["reasoning_output_tokens"] = n;
+            assert!(check(&a, false).is_err());
+        }
         Ok(())
     }
     #[test]

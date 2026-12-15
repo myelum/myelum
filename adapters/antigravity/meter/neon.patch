@@ -96,7 +96,7 @@
 +        # after another complete selection. Skip its header when counting repeats.
 +        first = stop = base = 0
 +        for i, line in enumerate(lines):
-+            if i == stop and (line.startswith("@ ") or re.fullmatch(r"= [0-9]+:[0-9]+\n?", line)):
++            if i == stop and (line.startswith("@ ") or re.fullmatch(r"= [0-9]+:[0-9]+(?: <- [0-9]+:[0-9]+)?\n?", line)):
 +                # Gather headers and reuse markers are metadata, never source.
 +                first = stop = i + 1
 +                previous = None
@@ -259,7 +259,7 @@
          "symbols, and specific test names in source (`engram outline`/`rg`) before citing; never "
          "substitute a generic test command from a memory when specific tests are needed. "
          "Keep `engram-lens` opt-in for large files, noisy build/test logs, PDFs, or HTTP probes.\n"
-+        f"Group missing reads with myelum --offline gather{reuse} --batch PATH:symbol OTHER:10-24. "
++        f"Group missing reads with myelum --offline gather{reuse} --batch PATH:symbol :10-24 OTHER:name. "
 +        f"For cross-file work with known identifiers and no excerpts, use one myelum --offline brief --policy auto{session_flag} Owner.method Symbol. "
 +        "Retry only ! misses. Pair related edits with their check in one tool call when practical. "
 +        "= means verified unchanged. Use --fresh after compaction. Avoid repeating grep output.\n"
@@ -823,7 +823,7 @@
 +            reads.observe(packet("@ File.kt\n1:10\n" + body))
 +            reads.observe(packet("@ File.kt\n= 1:10\n"))
 +            counter.assert_not_called()
-+            reads.observe(packet("@ Other.kt\n= 1:2\n@ File.kt\n1:10\n" + body))
++            reads.observe(packet("@ Other.kt\n= 1:2\n= 3:10 <- 2:9\n@ File.kt\n1:10\n" + body))
 +            self.assertEqual(counter.call_args.args[0], body)
 +            self.assertEqual(state["read_tokens"],31)
 +

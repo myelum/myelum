@@ -302,3 +302,141 @@ fn adapter_scope_reaches_implicit_shell_reads_and_respects_overrides() {
         assert!(command(&["gather", "--session", scope, "Screen.kt:show"]).contains("= 3:3"));
     }
 }
+
+#[test]
+fn short_selectors_follow_input_order_and_share_receipts() {
+    let dir = fixture();
+    let root = dir.path();
+    let data = ok(
+        root,
+        &[
+            "words.data:1-1",
+            ":?line3",
+            "Screen.kt:draw",
+            ":Screen::show",
+            "./words.data:4-4",
+            ":5-6",
+        ],
+    );
+    assert_eq!(
+        data,
+        "@ words.data\n1:1\nzero\n3:6\nline3\nline4\nline5\nlast\n@ Screen.kt\n2:3\n    fun draw() = 3\n    fun show() = 42\n"
+    );
+    assert_eq!(ok(root, &["words.data:5-6"]), "@ words.data\n= 5:6\n");
+    let partial = ok(root, &["--batch", "Screen.kt:missing", ":show"]);
+    assert!(partial.contains("= 3:3") && partial.contains("! 1:"));
+    for args in [
+        &[":draw", "Screen.kt:show"],
+        &["Screen.kt:show", ":"],
+        &["Screen.kt:draw", "./:show"],
+    ] {
+        assert!(!read(root, args).status.success());
+    }
+}
+
+#[test]
+fn suffix_resolves_components_before_merging_and_revalidates_each_time() {
+    let dir = fixture();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src/ui")).expect("src");
+    fs::rename(root.join("Screen.kt"), root.join("src/ui/Screen.kt")).expect("move");
+    fs::write(root.join("OtherScreen.kt"), "fun draw() = 2").expect("similar");
+    assert_eq!(
+        ok(
+            root,
+            &["--suffix", "Screen.kt:draw", ":show", "ui/Screen.kt:draw"]
+        ),
+        "@ src/ui/Screen.kt\n2:3\n    fun draw() = 3\n    fun show() = 42\n"
+    );
+    assert_eq!(ok(root, &["src/ui/Screen.kt:draw"]), "@ Screen.kt\n= 2:2\n");
+    fs::write(root.join("Screen.kt"), "fun draw() = 7").expect("duplicate");
+    for invalid in [
+        "Screen.kt:draw",
+        "i/Screen.kt:draw",
+        "../Screen.kt:draw",
+        "none.kt:draw",
+    ] {
+        let o = read(
+            root,
+            &["--batch", "--suffix", "OtherScreen.kt:draw", invalid],
+        );
+        assert!(!o.status.success() && o.stdout.is_empty());
+    }
+    assert!(ok(root, &["OtherScreen.kt:draw"]).contains("fun draw() = 2"));
+    assert_eq!(
+        ok(root, &["--suffix", "ui/Screen.kt:draw"]),
+        "@ src/ui/Screen.kt\n= 2:2\n"
+    );
+}
+
+#[test]
+fn suffix_stays_within_source_discovery_policy() {
+    let dir = fixture();
+    let root = dir.path();
+    fs::write(root.join(".gitignore"), "Ignored.kt\n").expect("ignore");
+    fs::write(root.join("Ignored.kt"), "fun draw() = 1").expect("ignored");
+    for name in ["nested/.git", "private", "target"] {
+        fs::create_dir_all(root.join(name)).expect("dir");
+    }
+    for path in ["nested/Sub.kt", "private/Hidden.kt", "target/Generated.kt"] {
+        fs::write(root.join(path), "fun draw() = 1").expect("excluded");
+    }
+    for path in ["Ignored.kt", "Sub.kt", "Hidden.kt", "Generated.kt"] {
+        let o = read(root, &["--suffix", &format!("{path}:draw")]);
+        assert!(!o.status.success() && o.stdout.is_empty(), "{path}");
+    }
+}
+
+#[test]
+fn shifted_blocks_report_both_coordinates_and_keep_edits_visible() {
+    let dir = fixture();
+    let root = dir.path();
+    let file = root.join("source.txt");
+    let values = (1..=32)
+        .map(|k| format!("long row {k:02}\n"))
+        .collect::<String>();
+    fs::write(&file, &values).expect("base");
+    assert!(ok(root, &["source.txt:1-32"]).contains("long row 32"));
+    let changed = format!("head\n{}", values.replace("row 12", "row XX"));
+    fs::write(&file, &changed).expect("edit");
+    // A separate read of the edited line must preserve other shifted proofs.
+    assert!(ok(root, &["source.txt:13-13"]).contains("row XX"));
+    let failed = read(root, &["source.txt:1-33", "--budget", "2"]);
+    assert!(!failed.status.success() && failed.stdout.is_empty());
+    let result = read(root, &["source.txt:1-33", "--stats"]);
+    let text = String::from_utf8(result.stdout).expect("text");
+    let stats: Value = serde_json::from_slice(&result.stderr).expect("stats");
+    assert!(text.contains("1:1\nhead\n= 2:9 <- 1:8\n10:12\n"));
+    assert!(text.contains("= 13:13\n") && text.ends_with("= 18:33 <- 17:32\n"));
+    assert_eq!(stats["shifted_lines"], 24);
+    assert_eq!(stats["reused_lines"], 25);
+    assert_eq!(stats["sent_lines"], 8);
+    assert_eq!(ok(root, &["source.txt:1-33"]), "@ source.txt\n= 1:33\n");
+    fs::write(&file, &changed[5..]).expect("delete header");
+    assert_eq!(
+        ok(root, &["source.txt:11-20"]),
+        "@ source.txt\n= 11:20 <- 12:21\n"
+    );
+    assert!(ok(root, &["source.txt:1-32", "--fresh"]).contains("row XX"));
+}
+
+#[test]
+fn duplicate_or_distant_blocks_require_new_source() {
+    let dir = fixture();
+    let root = dir.path();
+    let file = root.join("source.txt");
+    let block = "line aaa\nline bbb\nline ccc\nline ddd\n";
+    for (session, change, sel) in [
+        ("duplicates", format!("x\n{block}{block}"), "source.txt:2-5"),
+        (
+            "too-far",
+            format!("{}{block}", "x\n".repeat(65)),
+            "source.txt:66-69",
+        ),
+    ] {
+        fs::write(&file, block).expect("base");
+        assert!(ok(root, &["--session", session, "source.txt:1-4"]).contains(block));
+        fs::write(&file, change).expect("move");
+        assert!(ok(root, &["--session", session, sel]).contains(block));
+    }
+}

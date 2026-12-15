@@ -180,13 +180,7 @@ fn focus(opt: Focus, global: Option<Tokenizer>) -> Result<String, String> {
     } else {
         text.as_str()
     };
-    let used = crate::compute::count(tokenizer, output);
-    if used > opt.budget {
-        return Err(format!(
-            "need {used} tokens, narrow selection or raise --budget"
-        ));
-    }
-    if opt.stats {
+    if let Some(used) = crate::compute::check_budget(tokenizer, output, opt.budget, opt.stats)? {
         let raw = crate::compute::count(tokenizer, &source);
         let selected = if unchanged {
             crate::compute::count(tokenizer, &text)

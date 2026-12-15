@@ -71,7 +71,7 @@ struct Scan {
     sources: Vec<Source>,
 }
 
-fn safe(path: &str) -> bool {
+pub(crate) fn safe(path: &str) -> bool {
     !path.is_empty()
         && path.len() <= 512
         && !path.contains(char::is_control)
@@ -325,7 +325,9 @@ fn pack(
             continue;
         }
         let next_text = print_windows(sources, lines, &next);
-        if next_text.len() > budget * 14 || crate::compute::count(codec, &next_text) > budget {
+        if next_text.len() > budget * 14
+            || (next_text.len() > budget && crate::compute::count(codec, &next_text) > budget)
+        {
             continue;
         }
         text = next_text;

@@ -96,7 +96,7 @@ On the next SessionStart the adapter suggests `myelum gather` for small
 groups of known selectors and supplies a conversation-specific hash for
 `--session`. Without a conversation ID it supplies `--no-cache`. Recheck with
 `--fresh` after compaction. The meter recognizes compact source ranges across
-`@ file` and `= FIRST:LAST` boundaries. Neither the file header nor the
+`@ file`, `= FIRST:LAST` and `= FIRST:LAST <- OLD_FIRST:OLD_LAST` boundaries. Neither the file header nor the
 acknowledgment is counted as a repeated source line. This feature requires
 a Myelum build with `gather --batch`. The bridge does not add helper
 excerpts automatically. Request them with `brief --policy auto --follow-up`. Group

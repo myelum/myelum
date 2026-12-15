@@ -5,6 +5,13 @@ the active model and converts cumulative Codex token snapshots to increments.
 An equal snapshot adds nothing. A counter reset starts another series.
 A compacted context alone does not reset a provider counter.
 
+When `total_token_usage` includes `reasoning_output_tokens`, the adapter
+tracks its changes across model switches. Each model and the overall report
+show reasoning and non-reasoning output separately. Missing or inconsistent
+subset counts leave the affected breakdown null. A gap in cumulative reasoning
+counts can also leave the next model's increment unknown. Only the original
+billable counters go to the meter for pricing.
+
 To measure a single authorized local JSONL stream with Myelum on PATH, run
 
 ```sh

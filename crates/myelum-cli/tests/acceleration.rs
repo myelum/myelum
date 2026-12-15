@@ -168,6 +168,10 @@ fn verify_plans_related_tests_only_and_exposes_gaps() {
         ),
         ("Cargo.toml", "[package]\nname='sample'\nversion='1.0.0'\n"),
         ("tests/parser.rs", "#[test] fn checks() {}"),
+        ("tests/parser/data.rs", ""),
+        ("tests/helper/mod.rs", ""),
+        ("tests/suite/main.rs", "#[test] fn checks() {}"),
+        ("tests/suite/case.rs", ""),
         ("tests/feature.test.mjs", "import test from 'node:test';"),
         ("gradlew", ""),
         (
@@ -202,6 +206,7 @@ fn verify_plans_related_tests_only_and_exposes_gaps() {
     ] {
         assert_eq!(report(name)["commands"][0][0], runner);
     }
+    check_cargo_layout(report);
     let jvm = report("src/test/java/AlphaTest.java");
     let argv = jvm["commands"][0].as_array().expect("gradle");
     assert!(argv.iter().any(|arg| arg == "--rerun"));
@@ -213,6 +218,21 @@ fn verify_plans_related_tests_only_and_exposes_gaps() {
             .status
             .success()
     );
+}
+
+fn check_cargo_layout(report: impl Fn(&str) -> Value) {
+    let helper = report("tests/helper/mod.rs");
+    assert_eq!(helper["uncovered"], 1);
+    assert_eq!(helper["commands"], serde_json::json!([]));
+    for (name, target) in [
+        ("tests/parser/data.rs", "parser"),
+        ("tests/suite/case.rs", "suite"),
+    ] {
+        assert_eq!(
+            report(name)["commands"][0].as_array().expect("args").last(),
+            Some(&Value::from(target))
+        );
+    }
 }
 
 fn check_group(r: &Path) {

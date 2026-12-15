@@ -6,11 +6,12 @@ a network request. Its input and local price file are each limited to 1 MiB.
 
 ```sh
 myelum --offline meter --stdin --prices adapters/meter/pricing.json <<'JSON'
-{"model":"gpt-6.3-astra","input_tokens":1200,"cached_input_tokens":800,"output_tokens":50,"comparisons":[{"baseline":300,"payload":180,"reread":160}]}
+{"model":"gpt-6.3-astra","input_tokens":1200,"cached_input_tokens":800,"output_tokens":50,"reasoning_output_tokens":30,"comparisons":[{"baseline":300,"payload":180,"reread":160}]}
 JSON
 ```
 
-This example has 400 fresh input tokens. It costs USD 0.00552 at the listed
+This example has 400 fresh input tokens and 50 output tokens, including 30
+reasoning tokens. It costs USD 0.00552 at the listed
 standard text rate. The reference packet minus the emitted packet and later
 verified reads is **−40 tokens**. This hypothetical difference is never priced.
 An absent comparison yields null. The caller must merge overlapping rereads
@@ -23,8 +24,18 @@ myelum --offline meter --compare --stdin --prices adapters/meter/pricing.json <<
 JSON
 ```
 
-In compare mode the two deltas are A minus B, based on actual usage. Output
-already includes reasoning. Input includes cache reads and, when reported,
+Supply `reasoning_output_tokens` only when the client explicitly reports it
+as a subset of `output_tokens`. Its value must be between zero and the output
+count. The meter reports the remainder as `non_reasoning_output_tokens` (20
+above). Omit the subset or pass null when unknown and both breakdown fields
+will be null. The breakdown never changes the bill or total.
+
+Compare mode reports A minus B for total tokens, cost, output tokens
+(`delta_output_tokens`) and reasoning tokens (`delta_reasoning_output_tokens`).
+The reasoning difference requires counts on both sides. A difference for
+either output counter outside the signed 64-bit range returns null.
+
+Input includes cache reads and, when reported,
 cache writes. Each token belongs to one category only. Use separate records
 for different models and billing tiers. Snapshot counters are cumulative.
 Use the final one per run or sum validated changes, never sum the snapshots.

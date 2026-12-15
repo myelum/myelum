@@ -15,7 +15,60 @@ struct Seen {
     from: usize,
     to: usize,
     digest: String,
+    #[serde(default)]
+    bytes: Option<usize>,
     at: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Verified {
+    pub start: usize,
+    pub end: usize,
+    pub original: usize,
+}
+
+impl Seen {
+    fn matches(&self, lines: &[&str]) -> bool {
+        sha256_hex(lines.join("\n").as_bytes()) == self.digest
+    }
+
+    // Length only filters candidates. Verify every byte of a unique whole
+    // block before acknowledging any part of it at different line numbers.
+    fn relocated(&self, lines: &[&str], budget: &mut usize) -> Option<usize> {
+        let bytes = self.bytes?;
+        let width = self.to.checked_sub(self.from)?;
+        if width < 4 || bytes < 32 || *budget < bytes {
+            return None;
+        }
+        let first = self.from.saturating_sub(64);
+        let last = self
+            .from
+            .saturating_add(64)
+            .min(lines.len().checked_sub(width)?);
+        if first > last {
+            return None;
+        }
+        let mut size = lines[first..first + width]
+            .iter()
+            .map(|s| s.len())
+            .sum::<usize>()
+            + width
+            - 1;
+        let mut found = None;
+        for start in first..=last {
+            if start != first {
+                size = size - lines[start - 1].len() + lines[start + width - 1].len();
+            }
+            if size != bytes || start == self.from {
+                continue;
+            }
+            *budget = budget.checked_sub(bytes)?;
+            if self.matches(&lines[start..start + width]) && found.replace(start).is_some() {
+                return None;
+            }
+        }
+        found
+    }
 }
 
 #[derive(Default)]
@@ -87,31 +140,61 @@ impl Ledger {
         self.path.is_some()
     }
 
-    // Half-open line intervals. The source must still contain every byte of a
-    // previously returned range at the same position, including whitespace.
+    // Auto brief has no position markers, so it only reuses exact positions.
     pub(super) fn known(&mut self, file: &str, lines: &[&str]) -> Vec<(usize, usize)> {
+        self.verified(file, lines, &[])
+            .into_iter()
+            .map(|r| (r.start, r.end))
+            .collect()
+    }
+
+    pub(super) fn verified(
+        &mut self,
+        file: &str,
+        lines: &[&str],
+        requested: &[(usize, usize)],
+    ) -> Vec<Verified> {
         let id = sha256_hex(file.as_bytes());
         let mut valid = Vec::new();
+        let mut budget = 1024 * 1024;
         self.seen.retain(|e| {
             if e.path != id {
                 return true;
             }
-            if e.from >= e.to || e.to > lines.len() {
+            if e.from >= e.to {
                 return false;
             }
-            if sha256_hex(lines[e.from..e.to].join("\n").as_bytes()) != e.digest {
-                return false;
-            }
-            valid.push((e.from, e.to));
-            true
-        });
-        valid.sort_unstable();
-        let mut merged: Vec<(usize, usize)> = Vec::new();
-        for (start, end) in valid {
-            if let Some(last) = merged.last_mut().filter(|e| e.1 >= start) {
-                last.1 = last.1.max(end);
+            let start = if e.to <= lines.len() && e.matches(&lines[e.from..e.to]) {
+                e.from
+            } else if !requested.is_empty()
+                && let Some(start) = e.relocated(lines, &mut budget)
+            {
+                start
             } else {
-                merged.push((start, end));
+                return false;
+            };
+            valid.push(Verified {
+                start,
+                end: start + (e.to - e.from),
+                original: e.from,
+            });
+            // Keep the old proof for later requests outside this selection.
+            // Only delivery of the whole block replaces it at the new offset.
+            start == e.from
+                || !requested
+                    .iter()
+                    .any(|&(a, b)| a <= start && b >= start + (e.to - e.from))
+        });
+        valid.sort_unstable_by_key(|r| (r.start, r.start != r.original, r.end));
+        let mut merged: Vec<Verified> = Vec::new();
+        for r in valid {
+            if let Some(last) = merged.last_mut()
+                && last.end >= r.start
+                && last.original + (r.start - last.start) == r.original
+            {
+                last.end = last.end.max(r.end);
+            } else {
+                merged.push(r);
             }
         }
         merged
@@ -129,11 +212,13 @@ impl Ledger {
         let stride = (to - from).div_ceil(16).max(8);
         for start in (from..to).step_by(stride) {
             let end = (start + stride).min(to);
+            let block = lines[start..end].join("\n");
             self.seen.push(Seen {
                 path: path.clone(),
                 from: start,
                 to: end,
-                digest: sha256_hex(lines[start..end].join("\n").as_bytes()),
+                digest: sha256_hex(block.as_bytes()),
+                bytes: Some(block.len()),
                 at: self.now,
             });
         }

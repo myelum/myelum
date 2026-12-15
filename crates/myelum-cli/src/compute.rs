@@ -78,6 +78,27 @@ pub(crate) fn count(codec: Tokenizer, text: &str) -> usize {
     codec.count(text)
 }
 
+// Each ordinary BPE token consumes at least one UTF-8 byte. If the bytes
+// already fit, admission is exact without starting the tokenizer or worker.
+// Statistics and tight budgets always get a real count.
+pub(crate) fn check_budget(
+    codec: Tokenizer,
+    text: &str,
+    limit: usize,
+    stats: bool,
+) -> Result<Option<usize>, String> {
+    if !stats && text.len() <= limit {
+        return Ok(None);
+    }
+    let used = count(codec, text);
+    if used > limit {
+        return Err(format!(
+            "need {used} tokens, narrow selection or raise --budget"
+        ));
+    }
+    Ok(stats.then_some(used))
+}
+
 pub(crate) fn declarations(path: &str, text: &str, cache: bool) -> Result<Vec<Decl>, &'static str> {
     let s = STATS.get();
     if cache

@@ -1,5 +1,8 @@
 //! Gather multiple focused source intervals in a single bounded local call.
-use crate::{focus, gather_cache::Ledger};
+use crate::{
+    focus,
+    gather_cache::{Ledger, Verified},
+};
 use clap::Parser;
 use myelum_core::{detect_secret, tokens::Tokenizer};
 use serde_json::json;
@@ -17,9 +20,12 @@ type Result<T> = std::result::Result<T, String>;
     about = "Read related source intervals. Merge overlaps, verify repeat reads, and keep source local."
 )]
 struct Args {
-    /// Relative PATH:SYMBOL, PATH:Parent::symbol@LINE, PATH:10-30 or PATH:?literal
+    /// Relative PATH:SYMBOL, PATH:Parent::symbol@LINE, PATH:10-30 or PATH:?literal. Use :QUERY to repeat the last path.
     #[arg(required=true, num_args=1..=48)]
     selectors: Vec<String>,
+    /// Resolve each path as a unique source path suffix and show its full relative path.
+    #[arg(long)]
+    suffix: bool,
     /// Session-local reuse. Defaults to MYELUM_READ_SESSION or the harness conversation id, if set.
     #[arg(long)]
     session: Option<String>,
@@ -50,11 +56,61 @@ struct Group<'a> {
     queries: Vec<(usize, &'a str)>,
 }
 
-fn groups(selectors: &[String]) -> Result<Vec<Group<'_>>> {
+fn source_paths() -> Result<Vec<String>> {
+    use engram::source::{
+        discovery::enumerate_eligible_files_with_cache, git::inspect_git_worktree,
+        paths::RootHandle, policy::RepoIgnoreCache,
+    };
+    let cwd = std::env::current_dir().map_err(|_| "working directory unavailable")?;
+    let identity =
+        engram::store::path_fs_identity(&cwd).map_err(|_| "cannot verify working directory")?;
+    let root = RootHandle::open(cwd, &identity).map_err(|_| "cannot open working directory")?;
+    let git = inspect_git_worktree(root.path());
+    let mut cache = RepoIgnoreCache::new(root.path(), git.common_dir.as_deref());
+    let inventory = enumerate_eligible_files_with_cache(&root, &git, &mut cache);
+    if !inventory.is_complete() {
+        return Err("incomplete source discovery, use explicit paths".into());
+    }
+    Ok(inventory
+        .entries
+        .into_iter()
+        .map(|(p, _)| p)
+        .filter(|p| crate::brief::safe(p))
+        .collect())
+}
+
+fn unique_suffix<'a>(paths: &'a [String], suffix: &str, id: usize) -> Result<&'a str> {
+    if suffix
+        .split('/')
+        .any(|part| matches!(part, "" | "." | ".."))
+    {
+        return Err(format!("invalid suffix in selection {id}"));
+    }
+    let mut matches = paths.iter().filter(|p| {
+        p.strip_suffix(suffix)
+            .is_some_and(|s| s.is_empty() || s.ends_with('/'))
+    });
+    let path = matches
+        .next()
+        .ok_or_else(|| format!("no eligible path in selection {id}, use an explicit path"))?;
+    if matches.next().is_some() {
+        return Err(format!(
+            "ambiguous path in selection {id}, include more directories"
+        ));
+    }
+    Ok(path)
+}
+
+fn groups<'a>(selectors: &'a [String], paths: Option<&'a [String]>) -> Result<Vec<Group<'a>>> {
     let mut groups: Vec<Group<'_>> = Vec::new();
+    let mut previous = None;
     for (i, s) in selectors.iter().enumerate() {
         let (file, spec) = s.split_once(':').ok_or("expected PATH:QUERY")?;
-        let path = file.strip_prefix("./").unwrap_or(file);
+        let path = if file.is_empty() {
+            previous.ok_or("first selection requires a path")?
+        } else {
+            file.strip_prefix("./").unwrap_or(file)
+        };
         if path.is_empty()
             || path.len() > 512
             || path.contains(char::is_control)
@@ -66,6 +122,11 @@ fn groups(selectors: &[String]) -> Result<Vec<Group<'_>>> {
         {
             return Err(format!("invalid selection {}", i + 1));
         }
+        let path = match paths {
+            Some(paths) if !file.is_empty() => unique_suffix(paths, path, i + 1)?,
+            _ => path,
+        };
+        previous = Some(path);
         if let Some(g) = groups.iter_mut().find(|g| g.path == path) {
             g.queries.push((i + 1, spec));
         } else {
@@ -205,17 +266,29 @@ struct Packet {
     text: String,
     sent: usize,
     reused: usize,
+    shifted: usize,
     misses: Vec<String>,
     bytes: usize,
 }
 
 impl Packet {
-    fn emit(&mut self, lines: &[&str], a: usize, b: usize, seen: bool) {
+    fn emit(&mut self, lines: &[&str], a: usize, b: usize, original: Option<usize>) {
         if a >= b {
             return;
         }
-        if seen {
-            let _ = writeln!(self.text, "= {}:{b}", a + 1);
+        if let Some(old) = original {
+            if old == a {
+                let _ = writeln!(self.text, "= {}:{b}", a + 1);
+            } else {
+                let _ = writeln!(
+                    self.text,
+                    "= {}:{b} <- {}:{}",
+                    a + 1,
+                    old + 1,
+                    old + (b - a)
+                );
+                self.shifted += b - a;
+            }
             self.reused += b - a;
         } else {
             let _ = writeln!(self.text, "{}:{b}", a + 1);
@@ -226,9 +299,14 @@ impl Packet {
         }
     }
 
-    fn window(&mut self, lines: &[&str], known: &[Span], start: usize, end: usize) {
+    fn window(&mut self, lines: &[&str], known: &[Verified], start: usize, end: usize) {
         let mut at = start;
-        for &(a, b) in known {
+        for &Verified {
+            start: a,
+            end: b,
+            original,
+        } in known
+        {
             if a >= end {
                 break;
             }
@@ -236,14 +314,14 @@ impl Packet {
                 continue;
             }
             let next = a.max(at);
-            self.emit(lines, at, next, false);
-            self.emit(lines, next, b.min(end), true);
+            self.emit(lines, at, next, None);
+            self.emit(lines, next, b.min(end), Some(original + (next - a)));
             at = b.min(end);
             if at == end {
                 break;
             }
         }
-        self.emit(lines, at, end, false);
+        self.emit(lines, at, end, None);
     }
 
     fn append(
@@ -266,7 +344,7 @@ impl Packet {
         let known = if args.fresh {
             Vec::new()
         } else {
-            ledger.known(group.path, &lines)
+            ledger.verified(group.path, &lines, &spans)
         };
         let _ = writeln!(self.text, "@ {label}");
         for (start, end) in spans {
@@ -287,10 +365,16 @@ fn execute(args: Args, global: Option<Tokenizer>) -> Result<()> {
             .or_else(crate::gather_cache::environment_scope)
     };
     let mut ledger = Ledger::open(scope.as_deref());
-    let groups = groups(&args.selectors)?;
+    let paths = args.suffix.then(source_paths).transpose()?;
+    let groups = groups(&args.selectors, paths.as_deref())?;
     let mut packet = Packet::default();
     for group in &groups {
-        packet.append(group, label(group.path, &groups), &args, &mut ledger)?;
+        let header = if args.suffix {
+            group.path
+        } else {
+            label(group.path, &groups)
+        };
+        packet.append(group, header, &args, &mut ledger)?;
     }
     if packet.text.is_empty() {
         return Err(packet.misses.join("\n"));
@@ -301,21 +385,16 @@ fn execute(args: Args, global: Option<Tokenizer>) -> Result<()> {
     if detect_secret(&packet.text).is_some() {
         return Err("selection blocked by secret screening".into());
     }
-    let tokens = crate::compute::count(codec, &packet.text);
-    if tokens > args.budget {
-        return Err(format!(
-            "need {tokens} tokens, narrow selection or raise --budget"
-        ));
-    }
+    let measured = crate::compute::check_budget(codec, &packet.text, args.budget, args.stats)?;
     let mut output = io::stdout().lock();
     output
         .write_all(packet.text.as_bytes())
         .and_then(|_| output.flush())
         .map_err(|_| "cannot write response")?;
     let saved = ledger.save().is_some();
-    if args.stats {
+    if let Some(tokens) = measured {
         let meta = json!({"misses":packet.misses.len(),"files":groups.len(),"selectors":args.selectors.len(),"emitted_tokens":tokens,
-            "tokenizer":codec.name(),"sent_lines":packet.sent,"reused_lines":packet.reused,
+            "tokenizer":codec.name(),"sent_lines":packet.sent,"reused_lines":packet.reused,"shifted_lines":packet.shifted,
             "compute":crate::compute::stats(),"cache":ledger.enabled(),"saved":saved});
         let _ = writeln!(io::stderr(), "{meta}");
     }
