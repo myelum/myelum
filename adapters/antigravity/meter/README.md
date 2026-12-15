@@ -61,7 +61,9 @@ The reverse check is `git apply -R --check "$patch_file"` from the plugin root.
 ## Source selection at session start
 
 For an already registered project, put its absolute, canonical root on a
-line in `~/.config/myelum/brief-roots` to opt in. The adapter uses the
+line in `~/.config/myelum/brief-roots` to opt in. A single `@registered` line
+opts in all registered roots on this host. The adapter passes `--policy auto`
+and returns no source on a skip. Use a Myelum build supporting that option. The adapter uses the
 installed `~/.local/bin/myelum`. When the hook provides both the initial
 prompt and a conversation ID, the first packet may include up to 1800
 tokens of local source plus framing. The prompt travels to the local

@@ -1,4 +1,5 @@
 //! Prepare a bounded task-specific first read from local files, without an inference call.
+use crate::brief_policy::{self, Policy};
 use crate::brief_rank::{self, Hit, Query};
 use crate::gather_cache::Ledger;
 use clap::Parser;
@@ -39,6 +40,9 @@ struct Args {
     /// Record the delivered lines for subsequent gather calls in this conversation.
     #[arg(long)]
     session: Option<String>,
+    /// Defaults to auto for --task-stdin and always for explicit requests.
+    #[arg(long, value_enum)]
+    policy: Option<Policy>,
     /// Report counts only on stderr.
     #[arg(long)]
     stats: bool,
@@ -175,12 +179,43 @@ fn print_windows(sources: &[Source], lines: &[Vec<&str>], windows: &Windows) -> 
     out
 }
 
-fn pack(sources: &[Source], q: &Query, codec: Tokenizer, budget: usize) -> (String, Windows) {
+fn pack(
+    sources: &[Source],
+    q: &Query,
+    codec: Tokenizer,
+    budget: usize,
+    auto: bool,
+    session: Option<&str>,
+) -> (String, Windows, &'static str) {
+    let mut evidence = Vec::new();
     let mut hits = Vec::new();
     let mut lines = Vec::new();
     for (i, s) in sources.iter().enumerate() {
-        hits.extend(brief_rank::rank(i, &s.path, &s.text, q));
+        hits.extend(brief_rank::rank(i, &s.path, &s.text, q, &mut evidence));
         lines.push(s.text.lines().collect::<Vec<_>>());
+    }
+    if auto {
+        if evidence.len() >= 4096 {
+            return (String::new(), Windows::new(), "too_many_matches");
+        }
+        let mut anchors = brief_policy::unique(evidence);
+        if brief_policy::distinct(&anchors) < 2 {
+            return (String::new(), Windows::new(), "insufficient_definitions");
+        }
+        if session.is_some() {
+            let mut ledger = Ledger::open(session);
+            let mut known = BTreeMap::new();
+            anchors.retain(|h| {
+                let ranges = known
+                    .entry(h.file)
+                    .or_insert_with(|| ledger.known(&sources[h.file].path, &lines[h.file]));
+                !ranges.iter().any(|&(a, b)| a <= h.start && b >= h.end)
+            });
+            if brief_policy::distinct(&anchors) < 2 {
+                return (String::new(), Windows::new(), "already_covered");
+            }
+        }
+        hits = anchors;
     }
     hits.sort_by_key(|h| (Reverse(h.score), h.file, h.start));
     let resolved = hits.iter().any(|h| h.score >= 185);
@@ -209,7 +244,17 @@ fn pack(sources: &[Source], q: &Query, codec: Tokenizer, budget: usize) -> (Stri
         chosen = next;
         accepted += 1;
     }
-    (text, chosen)
+    if auto && chosen.len() < 2 {
+        return (String::new(), Windows::new(), "budget_or_layout");
+    }
+    let reason = if text.is_empty() {
+        "empty"
+    } else if auto {
+        "cross_file"
+    } else {
+        "explicit"
+    };
+    (text, chosen, reason)
 }
 
 fn remember(scope: Option<&str>, sources: &[Source], windows: &Windows) -> bool {
@@ -246,16 +291,33 @@ fn execute(args: Args, codec: Tokenizer) -> Result<()> {
         return Err("task input not eligible".into());
     }
     let q = Query::parse(&task, args.task_stdin);
-    let scan = if q.empty() {
+    let policy = args.policy.unwrap_or(if args.task_stdin {
+        Policy::Auto
+    } else {
+        Policy::Always
+    });
+    let skipped = policy.preflight(&q, &task, &args.files);
+    let scan = if skipped.is_some() {
         Scan::default()
     } else {
         discover(&q, &args.files)?
     };
-    let (text, windows) = pack(&scan.sources, &q, codec, args.budget);
+    let (text, windows, reason) = if let Some(reason) = skipped {
+        (String::new(), Windows::new(), reason)
+    } else {
+        pack(
+            &scan.sources,
+            &q,
+            codec,
+            args.budget,
+            policy == Policy::Auto,
+            args.session.as_deref(),
+        )
+    };
     if detect_secret(&text).is_some() || (args.task_stdin && text.contains("</source>")) {
         return Err("selection blocked by secret screening".into());
     }
-    if text.is_empty() && !args.task_stdin {
+    if text.is_empty() && !args.task_stdin && policy == Policy::Always {
         return Err("no match fits the requested scope and budget".into());
     }
     let mut output = io::stdout().lock();
@@ -265,7 +327,7 @@ fn execute(args: Args, codec: Tokenizer) -> Result<()> {
         .map_err(|_| "cannot write response")?;
     let saved = remember(args.session.as_deref(), &scan.sources, &windows);
     if args.stats {
-        let stats = json!({"scanned":scan.visited,"limited":scan.limited,"scored":scan.sources.len(),
+        let stats = json!({"decision":if text.is_empty(){"skip"}else{"emit"},"reason":reason,"scanned":scan.visited,"limited":scan.limited,"scored":scan.sources.len(),
         "selected":windows.len(),"saved":saved,"emitted_tokens":codec.count(&text),"tokenizer":codec.name()});
         let _ = writeln!(io::stderr(), "{stats}");
     }

@@ -13,6 +13,7 @@ mod commands {
     pub mod init;
 }
 mod brief;
+mod brief_policy;
 mod brief_rank;
 mod consent;
 mod context;

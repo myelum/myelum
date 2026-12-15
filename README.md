@@ -186,14 +186,38 @@ printf '%s' 'Fix Panel.refresh in Panel.kt' | myelum --offline brief --task-stdi
 myelum --offline brief active_index --file palette.custom --budget 400
 ```
 
-With `--task-stdin`, at most 16 KiB of input is accepted. Automatic mode
-returns no source for low-signal prose. Identifiers, syntactic owner names and
-file mentions prioritize declarations. Short local dependencies and a limited
-set of matching lines can also be selected. A range can be a header or an
-excerpt. Check the indicated file before editing. A repeated word on a line
-adds weight only once. Unrecognized formats can be selected by explicit
-`--file` using lexical matching. Separate files with the same name retain
-their paths.
+With `--task-stdin`, at most 16 KiB of input is accepted. The default policy
+for task text is `auto`. For positional identifiers the default remains
+`always`. Pass `--policy auto`, `--policy always` or `--policy never` to
+choose explicitly. For example, a launcher can pipe a task to the CLI and
+attach stdout only when nonempty.
+
+```bash
+printf '%s' 'Compare fetch_value and store_value' |
+  myelum --offline brief --task-stdin --policy auto --session work-1 --stats
+```
+
+Auto skips prose, a single strong target, a single explicit file and
+prompts containing a source block or code fence before scanning. It then
+requires independent, unambiguous declarations in at least two files
+among the bounded candidates. Matching references, class headers and
+related examples alone do not qualify. Only primary definitions are
+offered. Verified, unchanged ranges already covered by this session are
+excluded. If fewer than two files fit the budget or remain after filtering,
+the response is empty with exit code zero. No empty result earns a receipt.
+`--stats` adds `decision` (emit or skip) and a reason on stderr without task
+text. No project names, model identities, harness names or inferred costs
+are used in this decision.
+
+Use `always` to request the original broader selection, including short
+dependencies and references, or `never` to disable discovery. An unknown
+format can still be selected explicitly with `--file` using lexical matching.
+A range can be a header or an excerpt. Check the indicated file before editing.
+Automatic capture in registered workspaces is optional. See the
+[Codex bridge](adapters/codex/README.md) and
+[Antigravity bridge](adapters/antigravity/meter/README.md).
+To exercise automatic selection with 16 syntax fixtures, run
+`python3 adapters/test-brief-policy.py /absolute/path/to/myelum`.
 
 After path enumeration the scan considers up to 384 files, stopping at
 12 MiB of input (plus the final bounded file). It ranks up to 24 candidates

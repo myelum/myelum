@@ -50,11 +50,14 @@ fn prefer_qualified_definition_and_its_local_dependency() {
     )
     .expect("other");
     let prompt = "Corectează Player.syncTrack din Player.kt";
-    let x = checked(&invoke(r, &["--task-stdin"], prompt));
+    let x = checked(&invoke(r, &["--task-stdin", "--policy", "always"], prompt));
     assert!(x.contains("fun syncTrack()") && x.contains("fun redraw()"));
     assert!(!x.contains("98989") && !x.contains("unrelated"));
     assert_eq!(x.matches("fun syncTrack()").count(), 1);
-    assert_eq!(x, checked(&invoke(r, &["--task-stdin"], prompt)));
+    assert_eq!(
+        x,
+        checked(&invoke(r, &["--task-stdin", "--policy", "always"], prompt))
+    );
     assert_eq!(fs::read_dir(r).expect("root").count(), 2);
 }
 
@@ -161,4 +164,76 @@ fn scoped_brief_receipts_skip_only_delivered_and_unchanged_lines() {
     assert!(read("another").contains("return 17"));
     fs::write(&source, "def repaint_panel():\n    return 18\n").expect("edit");
     assert!(read("demo").contains("return 18"));
+}
+
+#[test]
+fn automatic_policy_declines_narrow_ambiguous_and_supplied_context() {
+    let dir = tempfile::tempdir().expect("dir");
+    let r = dir.path();
+    fs::write(
+        r.join("a.py"),
+        "def open_item():\n    return 17\ndef close_item():\n    return 3\n",
+    )
+    .expect("write");
+    fs::write(r.join("b.py"), "def close_item():\n    return 4\n").expect("write");
+    for (prompt, reason) in [
+        ("open_item", "narrow_request"),
+        ("open_item close_item", "insufficient_definitions"),
+        (
+            "open_item close_item <source>x</source>",
+            "context_supplied",
+        ),
+        ("open_item close_item ```py", "context_supplied"),
+    ] {
+        let o = invoke(r, &["--task-stdin"], prompt);
+        assert!(checked(&o).is_empty());
+        let meta: Value = serde_json::from_slice(&o.stderr).expect("json");
+        assert_eq!(meta["decision"], "skip");
+        assert_eq!(meta["reason"], reason);
+        if reason != "insufficient_definitions" {
+            assert_eq!(meta["scanned"], 0);
+        }
+    }
+    assert!(
+        checked(&invoke(
+            r,
+            &["--policy", "never", "open_item", "close_item"],
+            ""
+        ))
+        .is_empty()
+    );
+    assert!(!checked(&invoke(r, &["open_item"], "")).is_empty());
+}
+
+#[test]
+fn automatic_policy_is_cross_language_bounded_and_session_aware() {
+    let dir = tempfile::tempdir().expect("dir");
+    let r = dir.path();
+    let src = r.join("route.rs");
+    fs::write(&src, "pub fn route_user() -> bool { true }\n").expect("rust");
+    fs::write(
+        r.join("lib.py"),
+        "def build_index():\n    return 'old'\ndef unrelated():\n    return True\n",
+    )
+    .expect("python");
+    fs::write(r.join("docs.py"), "print('build_index route_user')\n").expect("ref");
+    let prompt = "route_user build_index";
+    let args = ["--task-stdin", "--session", "shared"];
+    let result = checked(&invoke(r, &args, prompt));
+    assert!(result.contains("fn route_user") && result.contains("def build_index"));
+    assert!(!result.contains("unrelated") && !result.contains("docs.py"));
+    let repeated = invoke(r, &args, prompt);
+    assert!(checked(&repeated).is_empty());
+    let stats: Value = serde_json::from_slice(&repeated.stderr).expect("stats");
+    assert_eq!(stats["reason"], "already_covered");
+    assert_eq!(stats["saved"], false);
+    assert_eq!(
+        checked(&invoke(r, &["--task-stdin", "--session", "other"], prompt)),
+        result
+    );
+    fs::write(src, "pub fn route_user() -> bool { false }\n").expect("changed");
+    fs::write(r.join("lib.py"), "def build_index():\n    return 'new'\n").expect("changed");
+    let next = checked(&invoke(r, &args, prompt));
+    assert!(next.contains("false") && next.contains("new"));
+    assert!(checked(&invoke(r, &["--task-stdin", "--budget", "32"], prompt)).is_empty());
 }
