@@ -325,24 +325,20 @@ fn compact_preserves_body_bounds_budget_and_receipt() {
 }
 
 fn meter(root: &Path, args: &[&str], input: &[u8]) -> Output {
-    use std::io::Write;
-    let mut child = Command::new(env!("CARGO_BIN_EXE_myelum"))
+    use std::io::{Seek, Write};
+    // A missing price file can make the CLI exit before reading stdin.
+    // Prepare the full packet before spawning so that neither side races.
+    let mut packet = tempfile::tempfile_in(root).expect("input fixture");
+    packet.write_all(input).expect("write packet");
+    packet.rewind().expect("rewind packet");
+    Command::new(env!("CARGO_BIN_EXE_myelum"))
         .current_dir(root)
         .env("HOME", root)
         .args(["--offline", "meter", "--stdin"])
         .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("meter");
-    child
-        .stdin
-        .take()
-        .expect("pipe")
-        .write_all(input)
-        .expect("stdin");
-    child.wait_with_output().expect("meter result")
+        .stdin(packet)
+        .output()
+        .expect("meter result")
 }
 
 #[test]

@@ -440,3 +440,28 @@ fn duplicate_or_distant_blocks_require_new_source() {
         assert!(ok(root, &["--session", session, sel]).contains(block));
     }
 }
+
+#[test]
+fn same_length_edits_at_receipt_boundaries_never_hide_changed_lines() {
+    let dir = fixture();
+    let root = dir.path();
+    let file = root.join("rows.txt");
+    let rows = (0..32)
+        .map(|i| format!("long row number {i:02}"))
+        .collect::<Vec<_>>();
+    for changed in [0, 7, 8, 15, 16, 23, 24, 31] {
+        let session = format!("edge-{changed}");
+        let query = ["--session", &session, "rows.txt:1-32"];
+        let marker = format!("edit row number {changed:02}");
+        let base = rows.join("\n");
+        fs::write(&file, &base).expect("seed");
+        assert!(ok(root, &query).contains(&rows[changed]));
+        let edit = base.replace(&rows[changed], &marker);
+        assert_eq!(base.len(), edit.len());
+        fs::write(&file, edit).expect("edit");
+        let text = ok(root, &query);
+        assert!(text.contains(&marker));
+        assert!(!text.contains(&rows[changed]));
+        assert_eq!(ok(root, &query), "@ rows.txt\n= 1:32\n");
+    }
+}

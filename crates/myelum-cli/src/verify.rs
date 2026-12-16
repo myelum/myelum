@@ -2,7 +2,8 @@
 use crate::verify_plan::{self, Plan};
 use clap::Parser;
 use myelum_noci::{
-    DEFAULT_WARN_THRESHOLD_BPS, MAX_GUARD_STDIN_BYTES, NociProfile, score_and_explain_diff,
+    DEFAULT_WARN_THRESHOLD_BPS, MAX_GUARD_STDIN_BYTES, NociProfile, RiskBand, TriageBand,
+    TriageMode, triage_unified_diff,
 };
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -70,17 +71,23 @@ fn risk(diff: &[u8]) -> Result<&'static str> {
     if diff.is_empty() {
         return Ok("no_tracked_diff");
     }
-    let (report, explanation) =
-        score_and_explain_diff(diff, NociProfile::Small, DEFAULT_WARN_THRESHOLD_BPS)
-            .map_err(|_| "NOCI unavailable")?;
-    Ok(crate::guard_risk_explain::explain_risk(
+    let report = triage_unified_diff(
         diff,
-        &report,
-        &explanation,
-        None,
-        myelum_core::HostTarget::current(),
+        NociProfile::Small,
+        TriageMode::Band(DEFAULT_WARN_THRESHOLD_BPS),
     )
-    .effective_band)
+    .map_err(|_| "NOCI unavailable")?;
+    let band = match report.score.band {
+        TriageBand::Low => RiskBand::Low,
+        TriageBand::Uncertain => RiskBand::Uncertain,
+        TriageBand::High => RiskBand::High,
+        TriageBand::NotHigh => return Err("NOCI unavailable"),
+    };
+    Ok(crate::guard_risk_explain::advisory_band(
+        diff,
+        band,
+        myelum_core::HostTarget::current(),
+    ))
 }
 
 // Fail closed if a runner exits successfully without confirming any tests.
@@ -326,6 +333,46 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::evidence;
+
+    #[test]
+    fn advisory_projection_matches_full_explanation_across_platforms() {
+        assert_eq!(super::risk(b""), Ok("no_tracked_diff"));
+        for gate in ["", "#[cfg(windows)]", "#[cfg(unix)]"] {
+            for body in [
+                "pub fn f() {}",
+                "pub unsafe fn f() {}",
+                "pub fn f() { /* λ */ }",
+            ] {
+                check_projection(gate, body);
+            }
+        }
+    }
+
+    #[allow(clippy::expect_used)]
+    fn check_projection(gate: &str, body: &str) {
+        use super::{DEFAULT_WARN_THRESHOLD_BPS, NociProfile, RiskBand, risk};
+        use crate::guard_risk_explain::{advisory_band, explain_risk};
+        use myelum_core::HostTarget;
+        use myelum_noci::score_and_explain_diff;
+
+        let diff = format!(
+            "diff --git a/lib.rs b/lib.rs\n--- a/lib.rs\n+++ b/lib.rs\n@@ -0,0 +1,2 @@\n+{gate}\n+{body}\n"
+        );
+        let bytes = diff.as_bytes();
+        let (mut full, attr) =
+            score_and_explain_diff(bytes, NociProfile::Small, DEFAULT_WARN_THRESHOLD_BPS)
+                .expect("full report");
+        let expected = explain_risk(bytes, &full, &attr, None, HostTarget::current());
+        assert_eq!(risk(bytes), Ok(expected.effective_band));
+        for host in [HostTarget::linux(), HostTarget::windows()] {
+            for band in [RiskBand::Low, RiskBand::Uncertain, RiskBand::High] {
+                full.band = band;
+                let expected = explain_risk(bytes, &full, &attr, None, host);
+                assert_eq!(advisory_band(bytes, band, host), expected.effective_band);
+            }
+        }
+    }
+
     #[test]
     fn zero_or_unrecognized_results_are_not_proof() {
         for (runner, good, bad) in [

@@ -50,9 +50,12 @@ pub(crate) struct ScanUnit {
 /// Screens a unified diff string (`--stdin`) and returns deterministic sorted hits.
 #[must_use]
 pub fn scan_unified_diff(diff: &str) -> Vec<AntibodyHit> {
-    let units = parse_unified_diff(diff);
+    scan_units(&parse_unified_diff(diff))
+}
+
+pub(crate) fn scan_units(units: &[ScanUnit]) -> Vec<AntibodyHit> {
     let mut hits = Vec::new();
-    for unit in &units {
+    for unit in units {
         screen_unit(unit, &mut hits);
     }
     sort_and_dedup_hits(&mut hits);

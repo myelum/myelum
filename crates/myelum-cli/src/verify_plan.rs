@@ -233,6 +233,14 @@ pub(super) fn plan(changes: &Names, files: &Names) -> Plan {
     let mut commands = BTreeSet::new();
     let mut covered = Names::new();
     let mut bytes = 0;
+    // Only same-family tests consume names. Keep the source reads and byte
+    // accounting even when there is no consumer for a declaration index.
+    let families: BTreeSet<_> = changes.iter().take(64).map(|p| family(p)).collect();
+    let tests: Vec<_> = files
+        .iter()
+        .filter(|p| families.contains(family(p)) && safe(p) && is_risk_test_path(p))
+        .collect();
+    let test_families: BTreeSet<_> = tests.iter().map(|p| family(p)).collect();
     for src in changes.iter().take(64) {
         if !files.contains(src) || !safe(src) {
             continue;
@@ -253,12 +261,14 @@ pub(super) fn plan(changes: &Names, files: &Names) -> Plan {
                 commands.insert(cmd);
                 covered.insert(src.clone());
             }
-            anchors.insert(src, names(src, &body));
+            if test_families.contains(family(src)) {
+                anchors.insert(src, names(src, &body));
+            }
         }
     }
-    let mut candidates = files.iter().filter(|f| {
-        safe(f) && is_risk_test_path(f) && anchors.keys().any(|k| family(k) == family(f))
-    });
+    let mut candidates = tests
+        .into_iter()
+        .filter(|f| anchors.keys().any(|k| family(k) == family(f)));
     for test in candidates.by_ref().take(512) {
         if bytes > MAX_READ {
             break;

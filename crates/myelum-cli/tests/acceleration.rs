@@ -256,3 +256,41 @@ fn check_group(r: &Path) {
     assert_eq!(args.iter().filter(|v| *v == "--rerun").count(), 1);
     assert!(args.iter().any(|v| v == "sample.BetaTest"));
 }
+
+#[test]
+fn verify_ignores_unrelated_test_families_but_keeps_inline_tests() {
+    let dir = fixture();
+    let r = dir.path();
+    assert!(
+        Command::new("git")
+            .current_dir(r)
+            .args(["init", "-q"])
+            .status()
+            .expect("git")
+            .success()
+    );
+    fs::create_dir(r.join("src")).expect("src");
+    fs::write(
+        r.join("Cargo.toml"),
+        "[package]\nname='sample'\nversion='1.0.0'\n",
+    )
+    .expect("manifest");
+    fs::write(r.join("src/lib.rs"), "#[test] fn join_alpha() {}").expect("module");
+    let plan = |file: &str| {
+        let o = cli(r, false, &["verify", "--file", file, "--json"]);
+        assert!(o.status.success());
+        let v: Value = serde_json::from_slice(&o.stdout).expect("plan");
+        v["plan"].clone()
+    };
+    let inline = plan("src/lib.rs");
+    assert_eq!(inline["uncovered"], 0);
+    assert!(inline.to_string().contains("--lib"));
+    assert_eq!(plan("a.py")["uncovered"], 1);
+    fs::write(
+        r.join("test_helpers.py"),
+        "import unittest\nfrom a import join_alpha\n",
+    )
+    .expect("test");
+    assert_eq!(inline, plan("src/lib.rs"));
+    assert_eq!(plan("a.py")["matches"], 1);
+}

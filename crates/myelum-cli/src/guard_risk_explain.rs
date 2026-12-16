@@ -10,7 +10,7 @@ use myelum_core::{HostTarget, REDACTED_SECRET_LABEL, sanitize_urls_in_text, scru
 use myelum_noci::{FeatureGroup, NociAttribution, RiskBand, RiskReport};
 use serde::Serialize;
 
-use crate::guard_antibodies::{AntibodyHit, parse_unified_diff, scan_unified_diff};
+use crate::guard_antibodies::{AntibodyHit, parse_unified_diff, scan_units};
 use crate::guard_platform::{
     PlatformAdvisory, confined_file_exists, scan_diff_platform_advisories,
 };
@@ -52,7 +52,7 @@ pub(crate) fn explain_risk(
     let canon_root = explicit_root.and_then(|p| p.canonicalize().ok().filter(|d| d.is_dir()));
     let facts = scan_diff_facts(&text);
     let units = parse_unified_diff(&text);
-    let ab_hits = scan_unified_diff(&text);
+    let ab_hits = scan_units(&units);
     let untested = scan_diff_platform_advisories(&units, canon_root.as_deref(), host);
     let callers = canon_root
         .as_deref()
@@ -70,6 +70,20 @@ pub(crate) fn explain_risk(
         untested_platforms: untested,
         verify_cmd,
     }
+}
+
+/// Same projection as explain_risk with no explicit root. Platform advisories
+/// can only raise a band. Facts only affect a nonempty advisory list.
+pub(crate) fn advisory_band(diff: &[u8], raw: RiskBand, host: HostTarget) -> &'static str {
+    if raw == RiskBand::High {
+        return raw.as_str();
+    }
+    let text = String::from_utf8_lossy(diff);
+    let untested = scan_diff_platform_advisories(&parse_unified_diff(&text), None, host);
+    if untested.is_empty() {
+        return raw.as_str();
+    }
+    compute_effective_band(raw, &untested, &scan_diff_facts(&text))
 }
 
 fn compute_effective_band(
