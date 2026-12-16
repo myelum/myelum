@@ -28,6 +28,7 @@ pub(crate) struct SourceFile {
     pub source: String,
     language: Lang,
     parsed: OnceCell<Parsed>,
+    raw_tokens: OnceCell<usize>,
     lines: Arc<LineIndex>,
     hint_root: HintRoot,
     line_numbers: bool,
@@ -50,11 +51,18 @@ impl SourceFile {
             source,
             language,
             parsed: OnceCell::new(),
+            raw_tokens: OnceCell::new(),
             lines,
             hint_root,
             line_numbers,
             deadline,
         })
+    }
+
+    fn raw_tokens(&self) -> usize {
+        *self
+            .raw_tokens
+            .get_or_init(|| super::tokens::estimate_tokens(&self.source))
     }
 
     fn parsed(&self) -> io::Result<&Parsed> {
@@ -198,7 +206,15 @@ impl SourceFile {
         // Plain whole-file target: emit verbatim when it already fits in the allocated budget
         // without paying tree-sitter parse overhead.
         let full = self.render(FileMode::FullFile, &empty, None)?;
-        if blocks_units(&full.blocks) <= allocated_units || !self.language.has_grammar() {
+        let fits = if myelum_core::tokens::Tokenizer::current()
+            == myelum_core::tokens::Tokenizer::Reference
+            || self.line_numbers
+        {
+            blocks_units(&full.blocks) <= allocated_units
+        } else {
+            self.raw_tokens() <= allocated_units / super::tokens::UNITS_PER_TOKEN
+        };
+        if fits || !self.language.has_grammar() {
             return Ok(self.make_section(requested_symbols, full));
         }
 
@@ -290,6 +306,7 @@ impl SourceFile {
             language: folded.language.as_str(),
             symbols,
             raw_bytes: self.source.len(),
+            raw_tokens: self.raw_tokens(),
             blocks: folded.blocks,
             folded_items: folded.folded_items,
             fallback_truncated: folded.fallback_truncated,

@@ -107,6 +107,11 @@ pub fn resolve_enabled_tool_op(tool_name: &str, caps: Capabilities) -> Option<&'
 #[must_use]
 pub fn enabled_tool_specs(caps: Capabilities) -> Vec<McpToolSpec> {
     let mut tools = read_tool_specs();
+    for spec in &mut tools {
+        spec.input_schema["properties"]["budget"]["properties"]["tokenizer"] = json!({
+            "enum":["o200k_base","cl100k_base"]
+        });
+    }
     if caps.allow_cache_refresh {
         tools.push(
             tool(

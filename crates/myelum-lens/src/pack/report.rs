@@ -4,7 +4,7 @@
 //! before keeps its name, type and position relative to the other original keys.
 
 use super::hint::ReadPage;
-use super::tokens::TOKEN_ESTIMATOR;
+
 use crate::json_str;
 use std::fmt::{self, Write as _};
 
@@ -118,7 +118,7 @@ pub(crate) fn render_json(report: &PackReport) -> String {
         out,
         "{{\n  \"schema\": \"engram-lens.pack.v1\",\n  \"budget_tokens\": {},\n  \"token_estimator\": {},\n  \"raw_tokens\": {},\n  \"emitted_tokens\": {},\n  \"reduction_pct\": {:.1},\n  \"truncated\": {},\n  \"truncated_callers\": {},\n  \"folded_items\": {},\n  \"degraded_targets\": {},\n  \"expand_hints\": [{hints}],\n  \"targets\": [\n",
         report.budget_tokens,
-        json_str(TOKEN_ESTIMATOR),
+        json_str(myelum_core::tokens::Tokenizer::current().name()),
         report.raw_tokens,
         report.emitted_tokens,
         report.reduction_pct(),

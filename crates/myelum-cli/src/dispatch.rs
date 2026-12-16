@@ -85,6 +85,32 @@ impl RuntimeContext {
     }
 }
 
+fn read_command(
+    subcmd: &str,
+    subargs: &[OsString],
+    tokenizer: Option<myelum_core::tokens::Tokenizer>,
+    offline: bool,
+) -> Option<ExitCode> {
+    if subcmd == "compute-worker" && offline && subargs.is_empty() {
+        return Some(crate::accelerator::serve());
+    }
+    if matches!(
+        subcmd,
+        "brief" | "gather" | "focus" | "tokens" | "verify" | "resume"
+    ) {
+        crate::compute::enable(offline);
+    }
+    match subcmd {
+        "resume" => return Some(crate::resume::run(subargs, tokenizer)),
+        "brief" => return Some(crate::brief::run(subargs, tokenizer)),
+        "gather" => return Some(crate::gather::run(subargs, tokenizer)),
+        "verify" if tokenizer.is_none() => return Some(crate::verify::run(subargs)),
+        "tokens" | "focus" => return Some(crate::focus::run(subcmd, subargs, tokenizer)),
+        _ => {}
+    }
+    None
+}
+
 /// Entrypoint for unified `myelum` invocation (after `argv[0]` multi-call check).
 pub fn run(args: Vec<OsString>) -> ExitCode {
     let (flags, rest) = match parse_top_flags(args.get(1..).unwrap_or(&[])) {
@@ -105,19 +131,23 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
         return emit_cli_error("subcommand must be valid UTF-8");
     };
     let subargs = &rest[1..];
+    if let Some(code) = read_command(subcmd, subargs, flags.tokenizer, flags.offline) {
+        return code;
+    }
+    if flags.tokenizer.is_some()
+        && !matches!(
+            subcmd,
+            "pack" | "context" | "boot" | "outline" | "impact" | "handoff" | "mcp"
+        )
+    {
+        return emit_cli_error(
+            "--tokenizer applies to tokens, focus, gather, brief, pack, context, boot, outline, impact, handoff or mcp",
+        );
+    }
+    let tokenizer = flags.tokenizer.unwrap_or_default();
 
-    // `myelum trust`, `myelum guard`, `myelum noci`, and `myelum map` operate directly without requiring a trusted target myelum.toml.
-    if subcmd == "trust" {
-        return trust::run(subargs);
-    }
-    if subcmd == "guard" {
-        return guard::run(subargs);
-    }
-    if subcmd == "noci" {
-        return guard_risk::run_noci(subargs);
-    }
-    if subcmd == "map" {
-        return map::run(subargs);
+    if let Some(exit) = local_command(subcmd, subargs) {
+        return exit;
     }
     if subcmd == "init" && is_help_or_version_only(subargs) {
         return commands::init::run(subargs);
@@ -164,7 +194,18 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
         cli_reflex_mode: flags.reflex_mode,
     };
 
-    dispatch_subcommand(subcmd, subargs, &ctx)
+    tokenizer.scope(|| dispatch_subcommand(subcmd, subargs, &ctx))
+}
+
+fn local_command(subcmd: &str, subargs: &[OsString]) -> Option<ExitCode> {
+    Some(match subcmd {
+        "meter" => crate::meter::run(subargs),
+        "trust" => trust::run(subargs),
+        "guard" => guard::run(subargs),
+        "noci" => guard_risk::run_noci(subargs),
+        "map" => map::run(subargs),
+        _ => return None,
+    })
 }
 
 /// Compat entrypoint for `argv[0] = engram` routed through `MyelumConfig` validation.
@@ -358,6 +399,7 @@ USAGE:
 
 TOP-LEVEL FLAGS:
   --config <PATH>     Load configuration from explicit myelum.toml path
+  --tokenizer <NAME>  Read budgets in o200k_base or cl100k_base (before command)
   --offline           Enforce zero-egress offline mode (no outbound HTTP)
   --no-reflex         Disable System-1 reflex commands (fail closed)
   --reflex=<MODE>     Per-invocation reflex consent: off, local (127.0.0.1), or remote
@@ -366,12 +408,20 @@ TOP-LEVEL FLAGS:
 
 UNIFIED COMMANDS:
   init                Initialize project ledger and build the initial L2 code index
+  tokens [PATH|-]     Count literal UTF-8 tokens offline (default o200k_base)
+  focus PATH          Select a symbol, line range or literal with an exact token budget
+  resume [--risk]     Recall the latest handoff, pins and live file status in one packet
+  brief [SYMBOL…]     Select definitions, adjacent dependencies and usage within a token cap
+  gather PATH:QUERY…  Merge selections across files, optionally reuse verified source spans
+  verify [--run]      Assess the tracked diff with NOCI and select affected local tests
   context             Byte-stable prelude + blast callers + AST-packed target context
   hook <event>        Native in-process Claude Code / Antigravity hook handler
   preflight           Concurrent in-process boot + impact --blast + reflex rerank [--pack]
   config <show|init>  Inspect effective config or write starter myelum.toml
   consent [set|revoke] Inspect or set explicit reflex consent (separate from config.toml)
+  meter               Account for measured tokens, cached input and priced A/B comparisons
   guard               Offline safety antibodies and edit doom-loop governor
+  verify             NOCI plus impacted test plan. Use --run to execute offline.
   noci                Offline pure-integer diff defect risk & exact BnB triage (--triage)
   map                 Offline Poincare D^2 x altitude 3D repository map (--html)
   trust               Pin, inspect (--status), or revoke (--revoke) project myelum.toml trust

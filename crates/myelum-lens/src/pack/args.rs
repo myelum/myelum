@@ -45,7 +45,7 @@ pub struct PackArgs {
     /// Emit target signatures only.
     #[arg(skip)]
     pub skeleton: bool,
-    /// Strict estimated token budget (one token per four UTF-8 bytes, rounded up).
+    /// Strict prompt budget (v1 bytes/4 by default, or myelum --tokenizer before pack).
     #[arg(
         long = "budget-tokens",
         default_value_t = DEFAULT_BUDGET_TOKENS,

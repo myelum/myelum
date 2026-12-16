@@ -122,10 +122,14 @@ pub fn run(subargs: &[OsString], ctx: &RuntimeContext) -> ExitCode {
         impact: impact_value.as_ref(),
         elapsed_ms,
     };
-    let payload = match build_context_from_memory(&params) {
+    let mut payload = match build_context_from_memory(&params) {
         Ok(v) => v,
         Err(err) => return emit_cli_error(&err),
     };
+    let tokenizer = myelum_core::tokens::Tokenizer::current();
+    if tokenizer != myelum_core::tokens::Tokenizer::Reference {
+        payload["token_estimator"] = Value::String(tokenizer.name().into());
+    }
     emit_context_output(&payload, args.json || args.compact, args.compact)
 }
 

@@ -1,0 +1,258 @@
+#![allow(clippy::expect_used, reason = "isolated CLI fixtures")]
+use serde_json::Value;
+use std::{
+    fs,
+    path::Path,
+    process::{Command, Output},
+};
+use tempfile::TempDir;
+
+fn fixture() -> TempDir {
+    let dir = TempDir::new().expect("private temporary root");
+    let r = dir.path();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(r, fs::Permissions::from_mode(0o700)).expect("mode");
+    }
+    fs::write(r.join("a.py"),"def join_alpha(x):\n    a = wrap_thing(x)\n    return wrap_thing(a)\n\ndef wrap_thing(x):\n    return str(x)\n").expect("a");
+    fs::write(r.join("b.py"),"def join_beta(x):\n    value = str(x)\n    if len(value) > 10:\n        value = value.strip()\n    return value.upper() + value.lower()\n").expect("b");
+    dir
+}
+
+fn cli(r: &Path, on: bool, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_myelum"))
+        .current_dir(r)
+        .env("HOME", r)
+        .env("XDG_RUNTIME_DIR", r)
+        .env("XDG_STATE_HOME", r.join("state"))
+        .env_remove("MYELUM_READ_SESSION")
+        .env("MYELUM_ACCELERATE", if on { "1" } else { "0" })
+        .arg("--offline")
+        .args(args)
+        .output()
+        .expect("cli")
+}
+
+fn stats(o: &Output) -> Value {
+    assert!(o.status.success(), "{:?}", o.status);
+    serde_json::from_slice(&o.stderr).expect("stats")
+}
+
+#[cfg(unix)]
+#[test]
+fn warm_cross_process_reuse_rechecks_same_length_edits_and_session_scope() {
+    let dir = fixture();
+    let r = dir.path();
+    // Darwin's long default TMPDIR may prevent AF_UNIX bind; fallback is tested separately.
+    if r.canonicalize().expect("abs").as_os_str().len() > 49 {
+        return;
+    }
+    let read = |s: &str| {
+        cli(
+            r,
+            true,
+            &[
+                "gather",
+                "--session",
+                s,
+                "--stats",
+                "a.py:join_alpha",
+                "b.py:join_beta",
+            ],
+        )
+    };
+    let cold = read("first");
+    let s = stats(&cold);
+    assert_eq!(s["compute"]["worker"], true);
+    assert_eq!(s["compute"]["parses"], 2);
+    let warm = read("second");
+    assert_eq!(stats(&warm)["compute"]["index_hits"], 2);
+    assert_eq!(cold.stdout, warm.stdout);
+    assert_eq!(stats(&read("second"))["sent_lines"], 0);
+    let src = fs::read_to_string(r.join("a.py")).expect("read");
+    fs::write(r.join("a.py"), src.replace("wrap_thing", "wrap_other")).expect("edit");
+    let after = read("third");
+    let s = stats(&after);
+    assert_eq!(s["compute"]["index_hits"], 1);
+    assert_eq!(s["compute"]["parses"], 1);
+    assert!(String::from_utf8_lossy(&after.stdout).contains("wrap_other"));
+    let bypass = cli(
+        r,
+        true,
+        &["gather", "--stats", "--no-cache", "a.py:join_alpha"],
+    );
+    assert_eq!(stats(&bypass)["compute"]["index_hits"], 0);
+    assert_eq!(stats(&bypass)["compute"]["parses"], 1);
+    fs::rename(r.join("a.py"), r.join("c.py")).expect("move");
+    assert!(!read("first").status.success());
+}
+
+#[test]
+fn prediction_is_bounded_unique_and_optional() {
+    let dir = fixture();
+    let r = dir.path();
+    let read = |predict: bool| {
+        let mut args = vec![
+            "brief",
+            "--policy",
+            "auto",
+            "--stats",
+            "join_alpha",
+            "join_beta",
+        ];
+        if predict {
+            args.push("--predict");
+        }
+        cli(r, false, &args)
+    };
+    let before = read(false);
+    let after = read(true);
+    let n = stats(&before)["emitted_tokens"].as_u64().expect("tokens");
+    let m = stats(&after)["emitted_tokens"].as_u64().expect("tokens");
+    assert_eq!(stats(&after)["reason"], "predicted_helper");
+    assert!(m > n && m - n <= 96.min(n / 4));
+    assert!(String::from_utf8_lossy(&after.stdout).contains("def wrap_thing"));
+    let src = fs::read_to_string(r.join("a.py")).expect("read");
+    for update in [
+        src.replace("wrap_thing(a)", "str(a)"),
+        src + "\ndef wrap_thing(y):\n    return y\n",
+    ] {
+        fs::write(r.join("a.py"), update).expect("edit");
+        assert_eq!(read(false).stdout, read(true).stdout);
+    }
+    assert!(
+        !cli(
+            r,
+            false,
+            &["brief", "--predict", "--follow-up", "join_alpha"]
+        )
+        .status
+        .success()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn public_runtime_dir_falls_back_to_local_compute() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = fixture();
+    let r = dir.path();
+    fs::set_permissions(r, fs::Permissions::from_mode(0o755)).expect("mode");
+    let args = ["gather", "--no-cache", "--stats", "a.py:join_alpha"];
+    let result = cli(r, true, &args);
+    assert_eq!(stats(&result)["compute"]["worker"], false);
+    assert_eq!(result.stdout, cli(r, false, &args).stdout);
+    assert!(!r.join("myelum-v1").exists());
+}
+
+#[test]
+fn verify_plans_related_tests_only_and_exposes_gaps() {
+    let dir = fixture();
+    let r = dir.path();
+    let init = Command::new("git")
+        .current_dir(r)
+        .args(["init", "-q"])
+        .status()
+        .expect("git");
+    assert!(init.success());
+    fs::create_dir(r.join("tests")).expect("tests");
+    for (name, body) in [
+        (
+            "tests/test_engine.py",
+            "import unittest\nfrom a import join_alpha\n",
+        ),
+        (
+            "tests/test_other.py",
+            "import unittest\nfrom b import join_beta\n",
+        ),
+        ("Cargo.toml", "[package]\nname='sample'\nversion='1.0.0'\n"),
+        ("tests/parser.rs", "#[test] fn checks() {}"),
+        ("tests/parser/data.rs", ""),
+        ("tests/helper/mod.rs", ""),
+        ("tests/suite/main.rs", "#[test] fn checks() {}"),
+        ("tests/suite/case.rs", ""),
+        ("tests/feature.test.mjs", "import test from 'node:test';"),
+        ("gradlew", ""),
+        (
+            "src/test/java/AlphaTest.java",
+            "package sample;\nclass AlphaTest { @Test void check() {} }\n",
+        ),
+        (
+            "src/test/java/BetaTest.java",
+            "package sample;\nclass BetaTest { @Test void check() {} }\n",
+        ),
+        ("sample.go", "package sample\n"),
+    ] {
+        fs::create_dir_all(r.join(name).parent().expect("dir")).expect("mkdir");
+        fs::write(r.join(name), body).expect("file");
+    }
+    let report = |path: &str| {
+        let o = cli(r, false, &["verify", "--file", path, "--json"]);
+        assert!(o.status.success());
+        let v: Value = serde_json::from_slice(&o.stdout).expect("json");
+        assert_eq!(v["outcome"], "plan");
+        assert_eq!(v["noci"], "no_head");
+        v["plan"].clone()
+    };
+    let py = report("a.py");
+    assert_eq!(py["commands"].as_array().expect("commands").len(), 1);
+    assert!(py.to_string().contains("test_engine.py"));
+    for (name, runner) in [
+        ("tests/parser.rs", "cargo"),
+        ("tests/feature.test.mjs", "node"),
+        ("sample.go", "go"),
+        ("src/test/java/AlphaTest.java", "./gradlew"),
+    ] {
+        assert_eq!(report(name)["commands"][0][0], runner);
+    }
+    check_cargo_layout(report);
+    let jvm = report("src/test/java/AlphaTest.java");
+    let argv = jvm["commands"][0].as_array().expect("gradle");
+    assert!(argv.iter().any(|arg| arg == "--rerun"));
+    assert!(argv.iter().any(|arg| arg == "--tests"));
+    check_group(r);
+    assert_eq!(report("Cargo.toml")["uncovered"], 1);
+    assert!(
+        !cli(r, false, &["verify", "--file", "../escape"])
+            .status
+            .success()
+    );
+}
+
+fn check_cargo_layout(report: impl Fn(&str) -> Value) {
+    let helper = report("tests/helper/mod.rs");
+    assert_eq!(helper["uncovered"], 1);
+    assert_eq!(helper["commands"], serde_json::json!([]));
+    for (name, target) in [
+        ("tests/parser/data.rs", "parser"),
+        ("tests/suite/case.rs", "suite"),
+    ] {
+        assert_eq!(
+            report(name)["commands"][0].as_array().expect("args").last(),
+            Some(&Value::from(target))
+        );
+    }
+}
+
+fn check_group(r: &Path) {
+    let both = cli(
+        r,
+        false,
+        &[
+            "verify",
+            "--file",
+            "src/test/java/AlphaTest.java",
+            "--file",
+            "src/test/java/BetaTest.java",
+            "--json",
+        ],
+    );
+    let planned: Value = serde_json::from_slice(&both.stdout).expect("plan");
+    let commands = planned["plan"]["commands"].as_array().expect("group");
+    assert_eq!(commands.len(), 1);
+    let args = commands[0].as_array().expect("args");
+    assert_eq!(args.iter().filter(|v| *v == "--tests").count(), 2);
+    assert_eq!(args.iter().filter(|v| *v == "--rerun").count(), 1);
+    assert!(args.iter().any(|v| v == "sample.BetaTest"));
+}

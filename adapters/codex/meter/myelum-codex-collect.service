@@ -1,0 +1,14 @@
+[Unit]
+Description=Merge local Codex usage counters into Engram
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -B -s %h/.local/share/myelum/adapters/meter/collect_codex.py
+Environment=DECIDE_OFFLINE=1
+UnsetEnvironment=ENGRAM_RUNS_STORE PYTHONPATH PYTHONHOME
+UMask=0077
+NoNewPrivileges=yes
+PrivateNetwork=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.local/share/agent-outcomes

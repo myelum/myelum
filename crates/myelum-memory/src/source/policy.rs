@@ -154,7 +154,9 @@ mod tests {
             ("src/a.cts", Some(SourceLanguage::TypeScript)),
             ("src/a.pyi", Some(SourceLanguage::Python)),
             ("db/schema.sql", Some(SourceLanguage::Sql)),
-            ("main.go", None),
+            ("main.go", Some(SourceLanguage::Go)),
+            ("Main.kt", Some(SourceLanguage::Kotlin)),
+            ("main.dart", None),
             ("README.md", None),
         ] {
             assert_eq!(language_for_path(path), expected, "mismatch for {path}");

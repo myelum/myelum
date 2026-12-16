@@ -10,19 +10,6 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-/// Compiled-in supported source languages across Myelum memory indexing and repository mapping.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum SourceLanguage {
-    Rust,
-    TypeScript,
-    Tsx,
-    JavaScript,
-    Jsx,
-    Python,
-    Sql,
-}
-
 /// Capabilities supported for a classified language in this build.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct LanguageCapabilities {
@@ -44,73 +31,48 @@ pub enum PathLanguage {
     NonSource,
 }
 
-/// All supported `SourceLanguage` variants in canonical display order.
-pub const SUPPORTED_LANGUAGES: &[SourceLanguage] = &[
-    SourceLanguage::Rust,
-    SourceLanguage::TypeScript,
-    SourceLanguage::Tsx,
-    SourceLanguage::JavaScript,
-    SourceLanguage::Jsx,
-    SourceLanguage::Python,
-    SourceLanguage::Sql,
-];
+// Keep classification, diagnostics, map tags and the public inventory in lockstep.
+macro_rules! languages {
+    ($($kind:ident => ($id:literal, $tag:literal, [$($ext:literal),+])) ,+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+        pub enum SourceLanguage { $(#[serde(rename=$id)] $kind),+ }
+        pub const SUPPORTED_LANGUAGES: &[SourceLanguage] = &[$(SourceLanguage::$kind),+];
+        pub const SUPPORTED_LANGUAGE_IDS: &[&str] = &[$($id),+];
+        pub const SUPPORTED_EXTENSIONS: &[&str] = &[$($($ext),+),+];
+        impl SourceLanguage {
+            #[must_use]
+            pub const fn id(self) -> &'static str { match self { $(Self::$kind => $id),+ } }
+            #[must_use]
+            pub const fn map_family_tag(self) -> &'static str { match self { $(Self::$kind => $tag),+ } }
+            #[must_use]
+            pub const fn extensions(self) -> &'static [&'static str] { match self { $(Self::$kind => &[$($ext),+]),+ } }
+        }
+        fn match_supported_ext(ext: &str) -> Option<SourceLanguage> {
+            match ext { $($($ext)|+ => Some(SourceLanguage::$kind),)+ _ => None }
+        }
+    };
+}
 
-/// Canonical lowercase language identifiers supported by this build.
-pub const SUPPORTED_LANGUAGE_IDS: &[&str] = &[
-    "rust",
-    "typescript",
-    "tsx",
-    "javascript",
-    "jsx",
-    "python",
-    "sql",
-];
-
-/// All lowercase file extensions (without leading dot) supported by this build.
-pub const SUPPORTED_EXTENSIONS: &[&str] = &[
-    "rs", "ts", "mts", "cts", "tsx", "js", "mjs", "cjs", "jsx", "py", "pyi", "sql",
-];
+languages! {
+    Rust => ("rust","rs",["rs"]),
+    TypeScript => ("typescript","ts",["ts","mts","cts"]),
+    Tsx => ("tsx","ts",["tsx"]),
+    JavaScript => ("javascript","ts",["js","mjs","cjs"]),
+    Jsx => ("jsx","ts",["jsx"]),
+    Python => ("python","py",["py","pyi"]),
+    Sql => ("sql","sql",["sql"]),
+    Kotlin => ("kotlin","kt",["kt","kts"]),
+    Java => ("java","java",["java"]),
+    Go => ("go","go",["go"]),
+    C => ("c","c",["c","h"]),
+    Cpp => ("cpp","cpp",["cc","cpp","cxx","c++","hh","hpp","hxx","h++"]),
+    CSharp => ("csharp","cs",["cs","csx"]),
+    Ruby => ("ruby","rb",["rb","rake","gemspec"]),
+    Php => ("php","php",["php","phtml"]),
+    Swift => ("swift","swift",["swift"]),
+}
 
 impl SourceLanguage {
-    /// Canonical lowercase identifier (e.g. `"rust"`, `"typescript"`, `"python"`, `"sql"`).
-    #[must_use]
-    pub const fn id(self) -> &'static str {
-        match self {
-            Self::Rust => "rust",
-            Self::TypeScript => "typescript",
-            Self::Tsx => "tsx",
-            Self::JavaScript => "javascript",
-            Self::Jsx => "jsx",
-            Self::Python => "python",
-            Self::Sql => "sql",
-        }
-    }
-
-    /// Lexical/import family tag used by `myelum map` (`"rs"`, `"ts"`, `"py"`, `"sql"`).
-    #[must_use]
-    pub const fn map_family_tag(self) -> &'static str {
-        match self {
-            Self::Rust => "rs",
-            Self::TypeScript | Self::Tsx | Self::JavaScript | Self::Jsx => "ts",
-            Self::Python => "py",
-            Self::Sql => "sql",
-        }
-    }
-
-    /// Lowercase file extensions (without leading dot) mapped to this language.
-    #[must_use]
-    pub const fn extensions(self) -> &'static [&'static str] {
-        match self {
-            Self::Rust => &["rs"],
-            Self::TypeScript => &["ts", "mts", "cts"],
-            Self::Tsx => &["tsx"],
-            Self::JavaScript => &["js", "mjs", "cjs"],
-            Self::Jsx => &["jsx"],
-            Self::Python => &["py", "pyi"],
-            Self::Sql => &["sql"],
-        }
-    }
-
     /// Honest capability matrix for this language in the current build.
     #[must_use]
     pub const fn capabilities(self) -> LanguageCapabilities {
@@ -127,7 +89,7 @@ impl SourceLanguage {
                 imports: true,
                 rules: true,
             },
-            Self::Sql => LanguageCapabilities {
+            _ => LanguageCapabilities {
                 index: true,
                 pack: true,
                 map: true,
@@ -208,14 +170,14 @@ impl ScanDiagnostics {
         !self.unsupported_languages.is_empty()
     }
 
-    /// Formats deterministic `"lang (count)"` summary text (e.g. `"go (82), java (4)"`).
+    /// Formats deterministic `"lang (count)"` summary text (e.g. `"dart (82), scala (4)"`).
     #[must_use]
     pub fn format_unsupported_summary(&self) -> String {
         format_unsupported_counts(&self.unsupported_languages)
     }
 }
 
-/// Formats an ordered language-count map as `"go (82), java (4)"` (or `"none"` when empty).
+/// Formats an ordered language-count map as `"dart (82), scala (4)"` (or `"none"` when empty).
 #[must_use]
 pub fn format_unsupported_counts<V: Copy + Display>(counts: &BTreeMap<String, V>) -> String {
     if counts.is_empty() {
@@ -256,30 +218,8 @@ pub fn classify_extension(ext: &str) -> PathLanguage {
     }
 }
 
-fn match_supported_ext(ext: &str) -> Option<SourceLanguage> {
-    match ext {
-        "rs" => Some(SourceLanguage::Rust),
-        "ts" | "mts" | "cts" => Some(SourceLanguage::TypeScript),
-        "tsx" => Some(SourceLanguage::Tsx),
-        "js" | "mjs" | "cjs" => Some(SourceLanguage::JavaScript),
-        "jsx" => Some(SourceLanguage::Jsx),
-        "py" | "pyi" => Some(SourceLanguage::Python),
-        "sql" => Some(SourceLanguage::Sql),
-        _ => None,
-    }
-}
-
 fn match_unsupported_ext(ext: &str) -> Option<&'static str> {
     match ext {
-        "go" => Some("go"),
-        "java" => Some("java"),
-        "c" | "h" => Some("c"),
-        "cc" | "cpp" | "cxx" | "c++" | "hh" | "hpp" | "hxx" | "h++" => Some("cpp"),
-        "cs" | "csx" => Some("csharp"),
-        "rb" | "rake" | "gemspec" => Some("ruby"),
-        "php" | "phtml" => Some("php"),
-        "swift" => Some("swift"),
-        "kt" | "kts" => Some("kotlin"),
         "zig" => Some("zig"),
         "scala" | "sc" => Some("scala"),
         "dart" => Some("dart"),
@@ -358,6 +298,13 @@ mod tests {
             ("db/schema.sql", SourceLanguage::Sql, "sql"),
             ("db/SCHEMA.SQL", SourceLanguage::Sql, "sql"),
         ];
+        for &lang in SUPPORTED_LANGUAGES {
+            for ext in lang.extensions() {
+                let name = format!("Example.{}", ext.to_ascii_uppercase());
+                assert_eq!(supported_language_for_path(&name), Some(lang));
+                assert_eq!(unsupported_language_for_path(&name), None);
+            }
+        }
         for (path, expected, tag) in cases {
             assert_eq!(
                 supported_language_for_path(path),
@@ -373,22 +320,7 @@ mod tests {
 
     #[test]
     fn unsupported_languages_and_non_source_files_classify_cleanly() {
-        let unsupported = [
-            ("main.go", "go"),
-            ("MAIN.GO", "go"),
-            ("App.java", "java"),
-            ("kern.c", "c"),
-            ("kern.h", "c"),
-            ("engine.cpp", "cpp"),
-            ("engine.cc", "cpp"),
-            ("engine.hpp", "cpp"),
-            ("app.rb", "ruby"),
-            ("index.php", "php"),
-            ("Program.cs", "csharp"),
-            ("App.swift", "swift"),
-            ("Main.kt", "kotlin"),
-            ("build.zig", "zig"),
-        ];
+        let unsupported = [("build.zig", "zig")];
         for (path, expected_id) in unsupported {
             assert_eq!(
                 classify_path(path),
@@ -424,11 +356,11 @@ mod tests {
         let mut diag = ScanDiagnostics::default();
         assert_eq!(diag.format_unsupported_summary(), "none");
         diag.record_unsupported("zig");
-        diag.record_unsupported("go");
-        diag.record_unsupported("go");
+        diag.record_unsupported("dart");
+        diag.record_unsupported("dart");
         diag.record_supported_candidate();
         assert_eq!(diag.candidates, 4);
         assert_eq!(diag.supported_candidates, 1);
-        assert_eq!(diag.format_unsupported_summary(), "go (2), zig (1)");
+        assert_eq!(diag.format_unsupported_summary(), "dart (2), zig (1)");
     }
 }

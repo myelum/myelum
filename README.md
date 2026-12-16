@@ -29,7 +29,7 @@ Prebuilt binaries for Linux x86_64, Linux ARM64, and Windows x86_64 ship on [Git
 **Linux:**
 
 ```sh
-VER=2.2.2
+VER=2.3.0
 TARGET=x86_64-unknown-linux-gnu   # ARM64: aarch64-unknown-linux-gnu
 BASE=https://github.com/myelum/myelum/releases/download/v$VER
 curl -fsSLO "$BASE/myelum-$VER-$TARGET.tar.gz" &&
@@ -42,7 +42,7 @@ install -Dm755 myelum ~/.local/bin/myelum
 **Windows (PowerShell):**
 
 ```powershell
-$ver = "2.2.2"
+$ver = "2.3.0"
 $asset = "myelum-$ver-x86_64-pc-windows-msvc.zip"
 $base = "https://github.com/myelum/myelum/releases/download/v$ver"
 Invoke-WebRequest "$base/$asset" -OutFile $asset
@@ -74,8 +74,8 @@ for name in engram engram-lens decide; do ln -sf ~/.local/bin/myelum ~/.local/bi
 <summary>Or let your coding agent install and verify it (copy this prompt)</summary>
 
 ```text
-Install and verify myelum v2.2.2 on this machine and set it up for the current repository:
-1. Detect OS and CPU architecture. Download the matching v2.2.2 archive and SHA256SUMS.txt from https://github.com/myelum/myelum/releases/tag/v2.2.2, or build with `cargo install --path crates/myelum-cli --locked` if none matches. Verify the SHA-256 checksum before extracting.
+Install and verify myelum v2.3.0 on this machine and set it up for the current repository:
+1. Detect OS and CPU architecture. Download the matching v2.3.0 archive and SHA256SUMS.txt from https://github.com/myelum/myelum/releases/tag/v2.3.0, or build with `cargo install --path crates/myelum-cli --locked` if none matches. Verify the SHA-256 checksum before extracting.
 2. Install `myelum` into `~/.local/bin` and ensure it is on PATH. Create symlinks `engram`, `engram-lens`, and `decide` pointing to `myelum`.
 3. Run `myelum --version` and `myelum doctor --explain-egress`, and report what can leave this machine.
 4. Only if no user config exists, run `myelum config init --path ~/.config/myelum/config.toml`. Never overwrite an existing config, and never trust a project-local `./myelum.toml` without showing its sensitive keys first.
@@ -129,6 +129,304 @@ myelum --offline preflight --path src/lib.rs --pack --compact
 # Collapse a verbose compiler or test log into structured ir.v1 failure JSON
 cargo test 2>&1 | myelum ci-slice --format ir
 ```
+
+### Resuming work from project memory
+
+Run `myelum --offline resume` in a registered worktree for a short account of
+the last open handoff, pinned memories, next steps, questions and evidence.
+This is a read of existing project state. The command never executes a saved
+check or treats a previous pass as a current test result.
+
+```bash
+myelum --offline resume --budget 1200 --stats
+myelum --offline resume --focus parser --risk
+```
+
+The packet uses one read-only dispatcher. Engram chooses the checkpoint
+using the same rules as boot. The reader checks the ledger snapshot and
+epoch before combining the two responses. For each file with a saved blob
+digest, Myelum checks the working bytes again, including uncommitted changes.
+A missing file and a file that cannot be checked are separate states.
+Only checks with complete, matching file evidence and a prior pass are
+labeled as having unchanged listed files. Other checks say `recheck`.
+At the registered Git root, `--risk` adds advisory NOCI analysis of the
+current tracked diff against HEAD. Its scope can differ from the handoff.
+
+The default cap is 1,200 o200k_base tokens. Required pins, the handoff summary
+and the state counts must fit. Optional rows are admitted whole in priority
+order. `[more omitted]` signals a budget cut. The compact view excludes notes,
+saved command strings and most ordinary memories. Use `myelum handoff --id ID`
+for the original checkpoint. The normal Engram boot hint now tries complete
+next steps without verification before falling back to summary-only text.
+The native preflight hook shows the first next step ahead of ordinary memories.
+
+### Exact offline token counts and focused reads
+
+Available in myelum v2.3.0 and later.
+
+```sh
+myelum tokens src/Panel.kt --json
+printf 'Bună lume' | myelum tokens --tokenizer cl100k_base
+myelum focus src/Panel.kt
+myelum focus src/Panel.kt --symbol Panel::draw --stats --budget 400
+myelum focus README.md --find 'Quick start' --context 3
+myelum focus input.custom --lines 17:26
+myelum focus input.custom --lines 17:26 --numbered
+myelum --tokenizer o200k_base pack --target src/Panel.kt:draw --budget-tokens 400
+myelum --tokenizer o200k_base outline src/Panel.kt --budget 512
+myelum --tokenizer o200k_base mcp --read-only
+```
+
+`tokens` and `focus` default to `o200k_base`. Both vocabularies ship in the binary.
+The counts cover ordinary UTF-8 including whitespace. They exclude provider chat framing,
+special-token inference, cache discounts and billing. Files must be under the working
+directory and pass the source path and ignore checks. Both commands also accept `-`
+for stdin. Input is limited to 1 MiB. Binary and invalid UTF-8 inputs fail closed.
+
+For a persistent local counter, launch `myelum tokens --worker` with private
+stdin/stdout pipes. The worker writes `o200k_base/1` or `cl100k_base/1` and LF.
+Send a little-endian u32 byte length followed by up to 4 MiB of UTF-8 per request.
+The response is one little-endian u32 token count. Invalid UTF-8 returns
+`0xffffffff`. Oversized and incomplete frames end the process with an error.
+The worker never echoes input and does not add separators to counted text.
+
+With no selector, `focus` lists declaration ranges and names. Use `--at LINE` to
+resolve overloads or repeated matches. Use `--language kotlin` with stdin or an
+unrecognized extension. `--find` and `--lines` work on any eligible text without a
+parser or an initialized ledger. Output includes whole source lines. A selection
+over budget returns an error with the required count and no partial text.
+
+`--stats` reports a SHA-256 of the displayed selection and token counts on stderr.
+Pass the digest back with `--known HEX` to revalidate and return only `unchanged`
+on a match. `delta_tokens` compares the whole source to stdout. For a repeat read,
+`repeat_delta_tokens` compares the selected text to the acknowledgment. These are
+alternative baselines. Do not sum them or treat them as measured API savings.
+
+#### Finding the first source ranges locally
+
+Use `brief` when you have exact names from a task but have yet to locate
+their definitions and related code. It reads eligible files under the working
+directory, without an index, network request, model call or stored task text.
+If you already have the exact locations, use `focus` or `gather` directly.
+
+```bash
+myelum --offline brief Panel.refresh State --session work-1 --stats
+myelum --offline gather src/Panel.kt:refresh src/Panel.kt:35-45 --session work-1
+printf '%s' 'Fix Panel.refresh in Panel.kt' | myelum --offline brief --task-stdin
+myelum --offline brief active_index --file palette.custom --budget 400
+```
+
+With `--task-stdin`, at most 16 KiB of input is accepted. The default policy
+for task text is `auto`. For positional identifiers the default remains
+`always`. Pass `--policy auto`, `--policy always` or `--policy never` to
+choose explicitly. For example, a launcher can pipe a task to the CLI and
+attach stdout only when nonempty.
+
+```bash
+printf '%s' 'Compare fetch_value and store_value' |
+  myelum --offline brief --task-stdin --policy auto --session work-1 --stats
+```
+
+Auto skips prose, a single strong target, a single explicit file and
+prompts containing a source block or code fence before scanning. It then
+requires independent, unambiguous declarations in at least two files
+among the bounded candidates. Matching references, class headers and
+related examples alone do not qualify. By default only primary definitions
+are offered. Add `--follow-up` for short local helpers on selected files.
+They can use at most half the size of the primary packet or 320 additional
+tokens, whichever is smaller, and must fit inside the original budget.
+Helpers cannot trigger selection or displace a primary definition. Verified,
+unchanged ranges already covered by this session are excluded. If fewer
+than two files fit the budget or remain after filtering,
+the response is empty with exit code zero. No empty result earns a receipt.
+`--stats` adds `decision` (emit or skip) and a reason on stderr without task
+text. No project names, model identities, harness names or inferred costs
+are used in this decision.
+
+For a smaller experiment, use `--predict` in auto mode instead of
+`--follow-up`. It can add one unambiguous local declaration with at most
+12 lines, called from at least two distinct selected lines. The extra
+budget is the smaller of 96 tokens and a quarter of the primary packet,
+inside the overall cap. Results depend on parser call coverage. The
+default stays primary-only. Compare complete session cost and correctness
+before enabling this in an adapter.
+
+Use `always` to request the original broader selection, including short
+dependencies and references, or `never` to disable discovery. An unknown
+format can still be selected explicitly with `--file` using lexical matching.
+A range can be a header or an excerpt. Check the indicated file before editing.
+Automatic capture in registered workspaces is optional. See the
+[Codex bridge](adapters/codex/README.md) and
+[Antigravity bridge](adapters/antigravity/meter/README.md).
+To exercise automatic selection with 16 syntax fixtures, run
+`python3 adapters/test-brief-policy.py /absolute/path/to/myelum`.
+
+After path enumeration the scan considers up to 384 files, stopping at
+12 MiB of input (plus the final bounded file). It ranks up to 24 candidates
+for detailed inspection and emits excerpts from at most eight files. The
+default cap of 1800 `o200k_base` tokens includes headers. This is a bounded
+heuristic, and relevant code can be absent. `--stats` reports scan counters
+and the actual tokenizer on stderr. A limited scan is not an exhaustive
+search.
+
+`--session ID` or `--session-env` records only emitted windows after a successful write,
+using the same local receipt ledger as `gather`. In auto mode only uncovered
+portions of the selected windows are eligible. Explicit `--policy always`
+prints the selection again. Subsequent `gather` calls with the same scope
+revalidate those windows and suppress overlap. Use `--fresh` on `gather` if earlier
+output never reached the reader.
+
+#### Persistent offline reads
+
+```bash
+MYELUM_ACCELERATE=1 myelum --offline gather src/lib.rs:render --stats --fresh
+MYELUM_ACCELERATE=1 myelum --offline gather src/lib.rs:render --stats --fresh
+```
+
+Unix users can opt in for their account by creating the empty file
+`~/.config/myelum/accelerate-v1`. Set `MYELUM_ACCELERATE=0` to override.
+The worker starts on demand for offline CLI operations only, including
+`brief`, `gather`, `focus`, `tokens` and test selection. A private canonical
+runtime directory and a short enough Unix socket path are required.
+Otherwise the caller computes locally. The first call loads the tokenizer.
+
+Each executable and working directory has an independent worker with a
+180-second idle timeout. Callers still read files under the usual path
+constraints. The worker receives UTF-8 input locally and retains only
+declaration and call metadata, bounded to 64 entries and an estimated
+8 MiB beyond the tokenizer. Changed file contents invalidate that file's
+entire symbol index. No source or task text is written to the cache.
+The index can be shared across conversations, while delivery receipts are
+scoped separately. With `gather --no-cache`, receipts and symbol reuse are
+disabled. `--fresh` forces delivery and allows metadata reuse. See
+`compute.worker`, `compute.index_hits` and `compute.parses` under `--stats`.
+The original framed `tokens --worker` interface remains available.
+
+#### Risk and targeted checks
+
+```bash
+myelum --offline verify --json
+myelum --offline verify --file src/lib.rs
+myelum --offline verify --file src/lib.rs --run
+```
+
+Run at the Git root. NOCI assesses the bounded tracked diff against HEAD.
+The test plan includes untracked paths unless narrowed with repeatable
+`--file`. This filter has no effect on NOCI. The preview does not execute
+tests. Commands include project-relative paths and can contain test names.
+Plans use filename conventions, local definitions and lexical references.
+They can miss indirect dependencies or select unrelated tests. Limits are
+64 inputs, 512 candidates, 8 MiB of source and 24 distinct test selections.
+
+Use `--run` only in trusted projects. It executes project code with normal
+local file access in a separate Linux network namespace using `bwrap` and
+`timeout` (180 seconds per command). Supported suggestions include Cargo,
+Python unittest and pytest, Go, Node's built-in runner and conventional
+Gradle JVM or Android unit tests with a wrapper supporting `--rerun`.
+Run the listed commands separately for detailed logs. A test failure returns
+1. Partial selection or missing test evidence returns 3. A targeted pass
+returns 0. Review NOCI separately, especially when HEAD or a tracked diff
+is absent. Run the full suite before release.
+
+#### Related reads in one request
+
+Use `gather` when you already know which declarations or ranges you need.
+Keep `focus` for one-off lookups. Asking for extra code can cost more than
+the commands saved.
+
+```bash
+myelum --offline gather src/Panel.kt:Panel::draw src/Panel.kt:12-24 src/model.py:load
+myelum --offline gather --session local-1 'README.md:?Quick start' --context 2
+myelum --offline gather --session local-1 README.md:10-30 --fresh --stats
+myelum --offline gather --session work-1 --batch src/io.rs:read :write docs/spec.md:8-22
+myelum --offline gather --suffix src/gather.rs:resolve :parse_range
+```
+
+Use `:QUERY` to repeat the previous path within a call. This works even if
+the previous lookup missed in batch mode. To discover files by basename or
+path suffix, add `--suffix`. It searches eligible source files under the
+current directory once per call, respects ignore rules and nested repository
+boundaries, and prints resolved relative paths. Matching is case-sensitive
+on whole path components. Every suffix must be unique, even in batch mode.
+If discovery fails or two files match, use explicit paths without the flag.
+Use explicit paths for arbitrary text formats and to skip the directory scan.
+
+Selectors take a relative path followed by a symbol, a closed 1-based
+`START-END` range, or `?literal` for all matching lines. Literal and range
+queries work without a language parser. Use `Parent::symbol@20` to distinguish
+overloads by declaration line. Overlaps merge per path. An upper bound past
+EOF is clipped if the start exists. A missing declaration, ambiguous match
+or invalid range fails the whole request by default. With `--batch`, lookup
+failures in readable files produce `! ID: reason` in the packet, with the
+one-based selector number. Retry just those selectors. Use strict mode
+when every match is required. A request with no successful lookups, an
+invalid path, an unreadable file or an over-budget packet still fails
+without recording delivery. At most 48
+selectors, 1 MiB per file, 8 MiB total and 4096 output tokens by default.
+Use `--budget` to set the output limit. `--stats` reports counts separately
+on stderr. For ordinary byte-pair encodings, each token covers at least
+one UTF-8 byte. If the bytes already fit, `gather` and `focus` can skip
+tokenization. Tighter limits and `--stats` use the exact count.
+
+Within a packet, `@ name` identifies the file. Equal basenames retain their
+paths. `FIRST:LAST` precedes source and `= FIRST:LAST` acknowledges lines
+previously returned at the same positions and verified against disk again.
+After an edit, `= 12:19 <- 10:17` means current lines 12 through 19 are
+identical to previously delivered lines 10 through 17 of that file.
+Use the numbers on the left for edits. The `shifted_lines` statistic is
+included in `reused_lines`.
+Use `--fresh` after context compaction or if earlier output was unavailable.
+`--no-cache` bypasses both reads and writes to the receipt ledger.
+
+Reuse is scoped to the working directory and `--session`, or the first available
+variable among `MYELUM_READ_SESSION`, `CODEX_THREAD_ID`, `AGY_CONVERSATION_ID`
+and `ANTIGRAVITY_CONVERSATION_ID`. For `brief`, pass `--session-env` to opt
+into this same lookup. An explicit `--session` wins. It and
+`MYELUM_READ_SESSION` use the supplied value. Harness IDs use the first 16
+hex digits of their SHA-256 digest to match the adapters. Older receipts
+based on raw harness IDs may require one fresh read.
+With no scope, only within-call merging applies. Use a distinct identifier
+for each conversation. Up to 128 receipts
+per scope are stored under the local state directory in `myelum/reads-v1`
+with hashes, offsets, byte counts and timestamps only. Each new range uses up to 16
+blocks of at least eight lines except for a shorter final block. When a
+block changes at its old position, `gather` looks up to 64 lines in either
+direction for a unique match. It checks lengths before hashing the complete
+block. This search requires at least four lines and 32 bytes, with up to
+1 MiB of candidate hashing per file. Ambiguous or unverified blocks are
+sent again. Automatic `brief` reuse stays at exact positions. Entries
+older than 30 minutes are ignored. The ledger updates only after writing the response. A missing or
+unreadable ledger falls back to returning source.
+
+Selections default to compact output, one `FIRST:LAST` header followed by
+the source lines. The explicit `--compact` flag remains accepted. Pass
+`--numbered` for the previous `N|source` format. The header or labels count
+toward the budget and digest. A digest from the other format causes one
+fresh read. Declaration lists and MCP envelopes keep their existing formats.
+
+The global `--tokenizer` flag before `pack`, `context`, `boot`, `outline`, `impact`,
+`handoff` or `mcp` opts into BPE. Existing clients retain the v1 byte estimate by
+default. MCP reads can override the server setting per call using
+`"budget":{"tokens":512,"tokenizer":"o200k_base"}`. Writes and pin admission keep v1
+accounting. Memory budgets cover the compact envelope including LF before MCP framing.
+For `pack` and `context` the budget covers the final prompt, including any footer.
+Their optional JSON reports contain a copy in `text` plus extra metadata outside that
+budget. To measure a complete JSON report, pipe it into `myelum tokens`.
+
+Kotlin (`.kt`, `.kts`), Java, Go, C, C++, C#, Ruby, PHP and Swift share declaration
+adapters between the index and symbol packer. These are syntactic matches. The new
+adapters do not resolve imports, types or overload dispatch. Headers ending in `.h`
+default to C. Use `focus --language cpp` for C++ headers with that extension.
+After upgrading, run `myelum admin index --all` in a registered project to refresh
+the versioned outline cache. Unparseable files can still be read by line or literal.
+
+### Offline usage meter
+
+Use [the shared meter](adapters/meter/README.md) to compare a pair of observed
+runs, or to price per-model usage without rounding away tiny differences.
+The [Codex](adapters/codex/meter/README.md) and
+[Antigravity](adapters/antigravity/meter/README.md) adapters use the same binary. Unknown tariffs stay unpriced. Signed packet differences remain
+separate from API-equivalent run costs.
 
 ### Guard: offline safety antibodies and doom-loop barrier
 
@@ -317,6 +615,7 @@ The name comes from the myelin sheath, which insulates axons so nerve signals ju
 - [User guide](docs/USER-GUIDE.md): installation, configuration, workflows, harness integration, troubleshooting.
 - [Architecture](docs/ARCHITECTURE.md): crate firewall, storage invariants, packing, egress boundary.
 - [Benchmarks](docs/BENCHMARKS.md): latency baselines, 8-model A/B results, caveats, reproduction steps.
+- [Release notes (v2.3.0)](release-notes/2.3.0.md) cover verified session recovery, context reuse and local usage measurement.
 - [Release notes (v2.2.2)](release-notes/2.2.2.md): v2.2.2 polyglot test-file detection and prod-locus grounding fix in `myelum guard risk` / `myelum noci`.
 - [Release notes (v2.2.1)](release-notes/2.2.1.md): v2.2.1 full Linux + Windows release (includes all v2.2.0 features plus Windows CI runner `unzip` fix).
 - [Release notes (v2.2.0)](release-notes/2.2.0.md): v2.2.0 changelog (`myelum-noci`, pure-Rust SQL parser v11, Core v2 speedups, reflex failover hardening).

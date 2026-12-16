@@ -8,10 +8,16 @@
 //! - `decide` -> `myelum-reflex` (fails closed in air-gapped `--no-default-features` builds)
 //! - anything else -> unified `myelum` CLI router
 
+mod accelerator;
+mod activity;
 mod cli_args;
+mod compute;
 mod commands {
     pub mod init;
 }
+mod brief;
+mod brief_policy;
+mod brief_rank;
 mod consent;
 mod context;
 mod context_build;
@@ -23,6 +29,9 @@ mod context_ledger;
 mod context_pack;
 mod dispatch;
 mod doctor;
+mod focus;
+mod gather;
+mod gather_cache;
 mod guard;
 mod guard_antibodies;
 mod guard_lexer;
@@ -48,10 +57,16 @@ mod map_scan;
 mod map_scan_git;
 mod map_topo;
 mod map_webgl_js;
+mod meter;
+mod predict;
 mod preflight;
 mod preflight_reflex;
 mod reflex_bridge;
+mod resume;
+mod token_worker;
 mod trust;
+mod verify;
+mod verify_plan;
 
 use std::ffi::OsString;
 use std::path::Path;
@@ -70,12 +85,19 @@ fn run_multicall(args: Vec<OsString>) -> ExitCode {
         .map(strip_exe_suffix)
         .unwrap_or("myelum");
 
-    match invoked_as {
+    let op = activity::operation(invoked_as, args.get(1..).unwrap_or_default()).map(str::to_owned);
+    let result = match invoked_as {
         "engram" => dispatch::run_engram_compat(args),
         "engram-lens" => dispatch::run_lens_compat(args),
         "decide" => dispatch::run_decide_compat(args),
         _ => dispatch::run(args),
+    };
+    if result == ExitCode::SUCCESS
+        && let Some(name) = op
+    {
+        let _ = activity::record(&name);
     }
+    result
 }
 
 fn strip_exe_suffix(name: &str) -> &str {

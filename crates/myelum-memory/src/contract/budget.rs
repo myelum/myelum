@@ -60,10 +60,10 @@ pub struct EnvelopeMeasurement {
     pub bytes: usize,
 }
 
-/// Counts deterministic reference tokens using the `bytes/4` ceiling (`text.len().div_ceil(4)`).
+/// Count with the active read tokenizer. Admission and writes keep the v1 reference.
 #[must_use]
-pub const fn count_tokens(text: &str) -> usize {
-    text.len().div_ceil(4)
+pub fn count_tokens(text: &str) -> usize {
+    myelum_core::tokens::Tokenizer::current().count(text)
 }
 
 /// Resolves optional caller budget fields against operation defaults and server bounds.

@@ -9,6 +9,7 @@ use myelum_core::ReflexMode;
 pub(crate) struct TopFlags {
     pub(crate) config: Option<PathBuf>,
     pub(crate) offline: bool,
+    pub(crate) tokenizer: Option<myelum_core::tokens::Tokenizer>,
     pub(crate) no_reflex: bool,
     pub(crate) reflex_mode: Option<ReflexMode>,
     pub(crate) help: bool,
@@ -237,6 +238,14 @@ pub(crate) fn parse_top_flags(raw: &[OsString]) -> Result<(TopFlags, Vec<OsStrin
             "-V" | "--version" => {
                 flags.version = true;
                 i += 1;
+            }
+            "--tokenizer" => {
+                let value = raw
+                    .get(i + 1)
+                    .and_then(|v| v.to_str())
+                    .ok_or("--tokenizer requires an encoding")?;
+                flags.tokenizer = Some(value.parse()?);
+                i += 2;
             }
             "--offline" => {
                 flags.offline = true;

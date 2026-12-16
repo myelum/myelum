@@ -1,9 +1,8 @@
-//! The single token estimator used for every `engram-lens pack` budget decision.
+//! Additive byte offsets for placement and the active tokenizer for final reports.
 //!
 //! Sizes are measured in additive "units" so that the size of a joined document is the sum of
-//! its parts; one token is [`UNITS_PER_TOKEN`] units and a unit is one UTF-8 byte.
+//! its parts. Only the v1 reference uses a fixed number of bytes per token.
 
-pub(crate) const TOKEN_ESTIMATOR: &str = "ceil_bytes_div_4";
 pub(crate) const UNITS_PER_TOKEN: usize = 4;
 
 /// Budget units of `text`.
@@ -18,7 +17,7 @@ pub(crate) fn tokens_for(units: usize) -> usize {
 
 /// Estimated tokens of `text`.
 pub fn estimate_tokens(text: &str) -> usize {
-    tokens_for(units(text))
+    myelum_core::tokens::Tokenizer::current().count(text)
 }
 
 #[cfg(test)]

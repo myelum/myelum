@@ -1,0 +1,426 @@
+//! Prepare a bounded task-specific first read from local files, without an inference call.
+use crate::brief_policy::{self, Policy};
+use crate::brief_rank::{self, Hit, Query};
+use crate::gather_cache::Ledger;
+use clap::Parser;
+use engram::source::{
+    discovery::enumerate_eligible_files,
+    git::inspect_git_worktree,
+    paths::{RootHandle, read_confined_file},
+};
+use myelum_core::{detect_secret, tokens::Tokenizer};
+use serde_json::json;
+use std::{
+    cmp::Reverse,
+    collections::BTreeMap,
+    ffi::OsString,
+    fmt::Write as _,
+    io::{self, Read, Write},
+    process::ExitCode,
+};
+
+#[derive(Parser)]
+#[command(
+    name = "myelum brief",
+    about = "Pick relevant definitions, local dependencies and examples without a model call."
+)]
+struct Args {
+    /// Identifiers, qualified names or file names. Prefer the actual names from the task.
+    #[arg(required_unless_present="task_stdin",num_args=1..=24)]
+    terms: Vec<String>,
+    /// Extract identifiers locally from up to 16 KiB of task text on stdin. Empty on low confidence.
+    #[arg(long, conflicts_with = "terms")]
+    task_stdin: bool,
+    /// Restrict discovery to these relative paths. Also allows unknown text formats.
+    #[arg(long="file",action=clap::ArgAction::Append)]
+    files: Vec<String>,
+    /// Exact maximum stdout tokens, including paths and line numbers.
+    #[arg(long, default_value_t = 1800)]
+    budget: usize,
+    /// Record the delivered lines for subsequent gather calls in this conversation.
+    #[arg(long)]
+    session: Option<String>,
+    /// Use the same environment session as gather when no explicit --session is given.
+    #[arg(long)]
+    session_env: bool,
+    /// Defaults to auto for --task-stdin and always for explicit requests.
+    #[arg(long, value_enum)]
+    policy: Option<Policy>,
+    /// In auto mode, include short local dependencies of the selected declarations.
+    #[arg(long)]
+    follow_up: bool,
+    /// Add at most one short, unambiguous helper called from multiple selected lines.
+    #[arg(long, conflicts_with = "follow_up")]
+    predict: bool,
+    /// Report counts only on stderr.
+    #[arg(long)]
+    stats: bool,
+}
+
+type Result<T> = std::result::Result<T, String>;
+struct Source {
+    path: String,
+    text: String,
+    score: u16,
+}
+#[derive(Default)]
+struct Scan {
+    visited: usize,
+    bytes: usize,
+    limited: bool,
+    sources: Vec<Source>,
+}
+
+pub(crate) fn safe(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= 512
+        && !path.contains(char::is_control)
+        && !path.contains(['@', ':', '\\'])
+        && !std::path::Path::new(path).is_absolute()
+        && !engram::source::policy::is_excluded_relative_path(path)
+        && detect_secret(path).is_none()
+        && !path.split('/').any(|p| {
+            p.starts_with('.')
+                || matches!(
+                    p.to_ascii_lowercase().as_str(),
+                    "private"
+                        | "secret"
+                        | "secrets"
+                        | "credentials"
+                        | "build"
+                        | "target"
+                        | "node_modules"
+                        | "vendor"
+                )
+        })
+}
+
+fn eligible(text: &str) -> bool {
+    detect_secret(text).is_none()
+        && !text.split_whitespace().any(|word| {
+            word.split_once('@')
+                .is_some_and(|(local, domain)| !local.is_empty() && domain.contains('.'))
+        })
+}
+
+fn discover(q: &Query, files: &[String]) -> Result<Scan> {
+    let cwd = std::env::current_dir().map_err(|_| "working directory unavailable")?;
+    let identity =
+        engram::store::path_fs_identity(&cwd).map_err(|_| "cannot verify working directory")?;
+    let git = inspect_git_worktree(&cwd);
+    let root = RootHandle::open(cwd, &identity).map_err(|_| "cannot open working directory")?;
+    let mut paths: Vec<String> = if files.is_empty() {
+        enumerate_eligible_files(&root, &git)
+            .into_iter()
+            .map(|(p, _)| p)
+            .filter(|p| safe(p))
+            .collect()
+    } else {
+        if files.len() > 48 || !files.iter().all(|p| safe(p) && p.match_indices('/').all(|(i,_)|
+            matches!(std::fs::symlink_metadata(root.path().join(&p[..i]).join(".git")),Err(e) if e.kind()==io::ErrorKind::NotFound))) {
+            return Err("invalid --file scope".into());
+        }
+        files.to_vec()
+    };
+    paths.sort_by_cached_key(|p| (Reverse(q.affinity(p)), p.clone()));
+    paths.dedup();
+    let mut scan = Scan::default();
+    for path in paths {
+        if scan.visited >= 384 || scan.bytes >= 12 * 1024 * 1024 {
+            scan.limited = true;
+            break;
+        }
+        scan.visited += 1;
+        let Ok(read) = read_confined_file(&root, &path, true, Some(git.common_dir.as_deref()))
+        else {
+            continue;
+        };
+        scan.bytes += read.bytes.len();
+        let Ok(text) = String::from_utf8(read.bytes) else {
+            continue;
+        };
+        if text.contains('\0') {
+            continue;
+        }
+        let score = q.file_score(&path, &text);
+        if score > 0 && eligible(&text) {
+            scan.sources.push(Source { path, text, score });
+        }
+    }
+    scan.sources.sort_by_key(|src| Reverse(src.score));
+    scan.limited |= scan.sources.len() > 24;
+    scan.sources.truncate(24);
+    Ok(scan)
+}
+
+pub(crate) type Windows = BTreeMap<usize, Vec<(usize, usize)>>;
+fn insert(windows: &mut Windows, h: Hit) -> bool {
+    let spans = windows.entry(h.file).or_default();
+    if spans.iter().any(|&(a, b)| a <= h.start && b >= h.end) {
+        return false;
+    }
+    let mut lo = h.start;
+    let mut hi = h.end;
+    spans.retain(|&(a, b)| {
+        if a > hi || b < lo {
+            return true;
+        }
+        lo = lo.min(a);
+        hi = hi.max(b);
+        false
+    });
+    spans.push((lo, hi));
+    spans.sort_unstable();
+    true
+}
+
+fn print_windows(sources: &[Source], lines: &[Vec<&str>], windows: &Windows) -> String {
+    let mut out = String::new();
+    for (&index, spans) in windows {
+        let _ = writeln!(out, "@ {}", sources[index].path);
+        for &(a, b) in spans {
+            let _ = writeln!(out, "{}:{b}", a + 1);
+            for line in &lines[index][a..b] {
+                let _ = writeln!(out, "{line}");
+            }
+        }
+    }
+    out
+}
+
+fn select(
+    sources: &[Source],
+    q: &Query,
+    codec: Tokenizer,
+    args: &Args,
+    auto: bool,
+) -> (String, Windows, &'static str) {
+    let mut predictions = crate::predict::Signals::new(auto && args.predict);
+    let mut related = Vec::new();
+    let mut known = Windows::new();
+    let mut evidence = Vec::new();
+    let mut hits = Vec::new();
+    let mut lines = Vec::new();
+    for (i, s) in sources.iter().enumerate() {
+        hits.extend(brief_rank::rank(
+            (i, &s.path, &s.text),
+            q,
+            &mut evidence,
+            &mut related,
+            &mut predictions,
+        ));
+        lines.push(s.text.lines().collect::<Vec<_>>());
+    }
+    if auto {
+        if evidence.len() >= 4096 {
+            return (String::new(), Windows::new(), "too_many_matches");
+        }
+        let mut anchors = brief_policy::unique(evidence);
+        if brief_policy::distinct(&anchors) < 2 {
+            return (String::new(), Windows::new(), "insufficient_definitions");
+        }
+        if args.session.is_some() {
+            let mut ledger = Ledger::open(args.session.as_deref());
+            anchors.retain(|h| {
+                let ranges = known
+                    .entry(h.file)
+                    .or_insert_with(|| ledger.known(&sources[h.file].path, &lines[h.file]));
+                !ranges.iter().any(|&(a, b)| a <= h.start && b >= h.end)
+            });
+            if brief_policy::distinct(&anchors) < 2 {
+                return (String::new(), Windows::new(), "already_covered");
+            }
+        }
+        hits = gaps(anchors, &known);
+    }
+    let (mut text, mut chosen) = pack(sources, &lines, hits, args.budget, codec, Windows::new());
+    if auto && chosen.len() < 2 {
+        return (String::new(), Windows::new(), "budget_or_layout");
+    }
+    if auto && args.predict {
+        related = predictions.pick(&chosen).into_iter().collect();
+    }
+    let mut expanded = false;
+    if auto && (args.follow_up || args.predict) && !related.is_empty() {
+        related.retain(|h| chosen.contains_key(&h.file));
+        let extra = gaps(related, &known);
+        if !extra.is_empty() {
+            let size = crate::compute::count(codec, &text);
+            let cap = if args.predict {
+                (size / 4).min(96)
+            } else {
+                (size / 2).min(320)
+            };
+            let budget = args.budget.min(size + cap);
+            let (extended, windows) = pack(sources, &lines, extra, budget, codec, chosen.clone());
+            if !extended.is_empty() {
+                expanded = args.predict;
+                text = extended;
+                chosen = windows;
+            }
+        }
+    }
+    let reason = if text.is_empty() {
+        "empty"
+    } else if expanded {
+        "predicted_helper"
+    } else if auto {
+        "cross_file"
+    } else {
+        "explicit"
+    };
+    (text, chosen, reason)
+}
+
+// Subtract verified half-open intervals before packing. One changed
+// block must not cause the other blocks of the same symbol to be resent.
+fn gaps(hits: Vec<Hit>, known: &Windows) -> Vec<Hit> {
+    if known.is_empty() {
+        return hits;
+    }
+    let mut out = Vec::new();
+    for h in hits {
+        let mut start = h.start;
+        for &(a, b) in known.get(&h.file).into_iter().flatten() {
+            if start >= h.end || a >= h.end {
+                break;
+            }
+            if start < a {
+                out.push(Hit { start, end: a, ..h });
+            }
+            start = start.max(b);
+        }
+        if start < h.end {
+            out.push(Hit { start, ..h });
+        }
+    }
+    out
+}
+
+fn pack(
+    sources: &[Source],
+    lines: &[Vec<&str>],
+    mut hits: Vec<Hit>,
+    budget: usize,
+    codec: Tokenizer,
+    mut chosen: Windows,
+) -> (String, Windows) {
+    let mut text = String::new();
+    hits.sort_by_key(|h| (Reverse(h.score), h.file, h.start));
+    let resolved = hits.iter().any(|h| h.score >= 185);
+
+    let mut accepted = 0;
+    for h in hits.into_iter().take(128) {
+        if accepted >= 22 || (chosen.len() >= 8 && !chosen.contains_key(&h.file)) {
+            continue;
+        }
+        if (resolved && h.score < 145) || (!resolved && h.score < 57) {
+            continue;
+        }
+        if lines[h.file][h.start..h.end].iter().any(|s| s.len() > 1600) {
+            continue;
+        }
+        let mut next = chosen.clone();
+        if !insert(&mut next, h) {
+            continue;
+        }
+        let next_text = print_windows(sources, lines, &next);
+        if next_text.len() > budget * 14
+            || (next_text.len() > budget && crate::compute::count(codec, &next_text) > budget)
+        {
+            continue;
+        }
+        text = next_text;
+        chosen = next;
+        accepted += 1;
+    }
+    (text, chosen)
+}
+
+fn remember(scope: Option<&str>, sources: &[Source], windows: &Windows) -> bool {
+    if scope.is_none() || windows.is_empty() {
+        return false;
+    }
+    let mut ledger = Ledger::open(scope);
+    for (&index, spans) in windows {
+        let source = &sources[index];
+        let lines = source.text.lines().collect::<Vec<_>>();
+        for &(from, to) in spans {
+            ledger.remember(&source.path, &lines, from, to);
+        }
+    }
+    ledger.save().is_some()
+}
+
+fn execute(mut args: Args, codec: Tokenizer) -> Result<()> {
+    if args.session_env && args.session.is_none() {
+        args.session = crate::gather_cache::environment_scope();
+    }
+    if !(32..=8192).contains(&args.budget) {
+        return Err("budget must be 32..8192".into());
+    }
+    let task = if args.task_stdin {
+        let mut input = String::new();
+        io::stdin()
+            .lock()
+            .take(16385)
+            .read_to_string(&mut input)
+            .map_err(|_| "invalid task input")?;
+        input
+    } else {
+        args.terms.join(" ")
+    };
+    if task.len() > 16384 || task.contains('\0') || !eligible(&task) {
+        return Err("task input not eligible".into());
+    }
+    let q = Query::parse(&task, args.task_stdin);
+    let policy = args.policy.unwrap_or(if args.task_stdin {
+        Policy::Auto
+    } else {
+        Policy::Always
+    });
+    let skipped = policy.preflight(&q, &task, &args.files);
+    let scan = if skipped.is_some() {
+        Scan::default()
+    } else {
+        discover(&q, &args.files)?
+    };
+    let (text, windows, reason) = if let Some(reason) = skipped {
+        (String::new(), Windows::new(), reason)
+    } else {
+        select(&scan.sources, &q, codec, &args, policy == Policy::Auto)
+    };
+    if detect_secret(&text).is_some() || (args.task_stdin && text.contains("</source>")) {
+        return Err("selection blocked by secret screening".into());
+    }
+    if text.is_empty() && !args.task_stdin && policy == Policy::Always {
+        return Err("no match fits the requested scope and budget".into());
+    }
+    let mut output = io::stdout().lock();
+    output
+        .write_all(text.as_bytes())
+        .and_then(|_| output.flush())
+        .map_err(|_| "cannot write response")?;
+    let saved = remember(args.session.as_deref(), &scan.sources, &windows);
+    if args.stats {
+        let stats = json!({"decision":if text.is_empty(){"skip"}else{"emit"},"reason":reason,"scanned":scan.visited,"limited":scan.limited,"scored":scan.sources.len(),
+        "compute":crate::compute::stats(),"selected":windows.len(),"saved":saved,"emitted_tokens":crate::compute::count(codec,&text),"tokenizer":codec.name()});
+        let _ = writeln!(io::stderr(), "{stats}");
+    }
+    Ok(())
+}
+
+pub(crate) fn run(args: &[OsString], global: Option<Tokenizer>) -> ExitCode {
+    let argv = std::iter::once(OsString::from("brief")).chain(args.iter().cloned());
+    match Args::try_parse_from(argv) {
+        Err(err) if !err.use_stderr() => {
+            let _ = err.print();
+            ExitCode::SUCCESS
+        }
+        Err(_) => crate::dispatch::emit_cli_error("invalid options, see myelum brief --help"),
+        Ok(opts) => match execute(opts, global.unwrap_or(Tokenizer::O200kBase)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(msg) => crate::dispatch::emit_cli_error(&msg),
+        },
+    }
+}

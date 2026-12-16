@@ -1,12 +1,14 @@
 //! Deterministic token budget enforcement for `engram-lens pack`.
 //!
-//! Invariant: the emitted text never exceeds `budget_tokens * 4` bytes, footer included.
+//! The final prompt text, footer included, must fit the active tokenizer budget.
 
 use super::clip::clip_block;
 use super::fold::{PackedBlock, clip_utf8};
 use super::hint::{Expand, ReadPages, pack_hint};
 use super::report::{PackReport, SectionCompleteness, SectionReport};
+use super::tokens::estimate_tokens;
 use super::tokens::{UNITS_PER_TOKEN, tokens_for, units};
+use myelum_core::tokens::Tokenizer;
 use std::borrow::Cow;
 
 /// Upper bound on top-level `expand_hints` entries.
@@ -18,6 +20,7 @@ pub(crate) struct PackedSection {
     pub language: &'static str,
     pub symbols: Vec<String>,
     pub raw_bytes: usize,
+    pub raw_tokens: usize,
     pub blocks: Vec<PackedBlock>,
     pub folded_items: usize,
     /// `fallback_fold` omitted or clipped lines on an unsupported/marker-only file.
@@ -148,22 +151,59 @@ pub(crate) fn footer_reserve(
     footer + 2
 }
 
-/// Assemble target and caller blocks strictly within `budget_tokens` (`ceil(bytes / 4)`).
+/// Placement uses byte offsets, including UTF-8 clipping and line ranges. BPE joins
+/// are non-additive. Reuse the parsed sections and measure each complete candidate.
 pub(crate) fn assemble_within_budget(
     targets: Vec<PackedSection>,
     callers: Vec<PackedSection>,
     budget_tokens: usize,
 ) -> PackReport {
-    let budget_bytes = budget_tokens.saturating_mul(UNITS_PER_TOKEN);
+    let mut ceiling = budget_tokens.saturating_mul(UNITS_PER_TOKEN);
+    if Tokenizer::current() != Tokenizer::Reference {
+        // Both embedded vocabularies have at most 128 ordinary bytes per token.
+        ceiling = joined_units(&targets, &callers).min(budget_tokens.saturating_mul(128));
+    }
+    for _ in 0..8 {
+        let report = place(&targets, &callers, budget_tokens, ceiling);
+        if report.emitted_tokens <= budget_tokens {
+            return report;
+        }
+        ceiling = (report.text.len().saturating_mul(budget_tokens) / report.emitted_tokens)
+            .max("// [truncated]".len());
+    }
+    // Each ordinary BPE token consumes at least a byte. A complete marker always fits.
+    let mut minimal = place(&targets, &callers, budget_tokens, budget_tokens);
+    if budget_tokens < "// [truncated]".len() {
+        minimal = place(&targets, &callers, budget_tokens, 0);
+        minimal.text = "// [truncated]".to_owned();
+        minimal.emitted_tokens = estimate_tokens(&minimal.text);
+    }
+    minimal
+}
+
+fn place(
+    targets: &[PackedSection],
+    callers: &[PackedSection],
+    budget_tokens: usize,
+    budget_bytes: usize,
+) -> PackReport {
     let all_kept = |sections: &[PackedSection]| -> Vec<Vec<Slot>> {
         sections
             .iter()
             .map(|s| s.blocks.iter().map(|_| Slot::Kept).collect())
             .collect()
     };
-    if joined_units(&targets, &callers) <= budget_bytes {
-        let (t_slots, c_slots) = (all_kept(&targets), all_kept(&callers));
-        return finish(targets, t_slots, callers, c_slots, budget_tokens, false);
+    if joined_units(targets, callers) <= budget_bytes {
+        let (t_slots, c_slots) = (all_kept(targets), all_kept(callers));
+        return finish(
+            targets,
+            t_slots,
+            callers,
+            c_slots,
+            budget_tokens,
+            false,
+            budget_bytes,
+        );
     }
 
     let max_hint = targets
@@ -182,9 +222,17 @@ pub(crate) fn assemble_within_budget(
         blocks: 0,
         cap: budget_bytes.saturating_sub(reserve),
     };
-    let (t_slots, overflow) = place_targets(&targets, &mut ledger);
-    let c_slots = super::submodular::place_callers_submodular(&callers, &mut ledger, overflow);
-    finish(targets, t_slots, callers, c_slots, budget_tokens, true)
+    let (t_slots, overflow) = place_targets(targets, &mut ledger);
+    let c_slots = super::submodular::place_callers_submodular(callers, &mut ledger, overflow);
+    finish(
+        targets,
+        t_slots,
+        callers,
+        c_slots,
+        budget_tokens,
+        true,
+        budget_bytes,
+    )
 }
 
 /// Places targeted symbol blocks (`is_target == true`) ahead of folded siblings so late targeted
@@ -223,22 +271,23 @@ fn place_targets(targets: &[PackedSection], ledger: &mut Ledger) -> (Vec<Vec<Slo
 }
 
 fn finish(
-    targets: Vec<PackedSection>,
+    targets: &[PackedSection],
     t_slots: Vec<Vec<Slot>>,
-    callers: Vec<PackedSection>,
+    callers: &[PackedSection],
     c_slots: Vec<Vec<Slot>>,
     budget_tokens: usize,
     clipped_path: bool,
+    budget_bytes: usize,
 ) -> PackReport {
     let raw_bytes = targets
         .iter()
-        .chain(&callers)
+        .chain(callers)
         .fold(0usize, |acc, s| acc.saturating_add(s.raw_bytes));
     let folded_items = targets
         .iter()
-        .chain(&callers)
+        .chain(callers)
         .fold(0usize, |acc, s| acc.saturating_add(s.folded_items));
-    let any_fallback_truncated = targets.iter().chain(&callers).any(|s| s.fallback_truncated);
+    let any_fallback_truncated = targets.iter().chain(callers).any(|s| s.fallback_truncated);
     let mut hints: Vec<String> = Vec::new();
     let mut push_hint = |hint: &Option<String>| {
         if let Some(hint) = hint
@@ -250,7 +299,7 @@ fn finish(
     };
     let mut degraded_targets = 0usize;
     let mut target_reports = Vec::with_capacity(targets.len());
-    for (section, slots) in targets.into_iter().zip(t_slots) {
+    for (section, slots) in targets.iter().zip(t_slots) {
         let report = section_report(section, &slots, false);
         if report.budget_degraded {
             degraded_targets += 1;
@@ -260,7 +309,7 @@ fn finish(
     }
     let mut truncated_callers = 0usize;
     let mut caller_reports = Vec::with_capacity(callers.len());
-    for (section, slots) in callers.into_iter().zip(c_slots) {
+    for (section, slots) in callers.iter().zip(c_slots) {
         let report = section_report(section, &slots, true);
         if report.budget_degraded {
             truncated_callers += 1;
@@ -276,7 +325,7 @@ fn finish(
         .filter(|c| !c.is_empty())
         .collect::<Vec<_>>()
         .join("\n\n");
-    let budget_bytes = budget_tokens.saturating_mul(UNITS_PER_TOKEN);
+
     if clipped_path {
         let base = footer_base(degraded_targets, truncated_callers, budget_tokens);
         let mut tiers: Vec<String> = hints
@@ -295,8 +344,12 @@ fn finish(
     }
     PackReport {
         budget_tokens,
-        raw_tokens: tokens_for(raw_bytes),
-        emitted_tokens: tokens_for(units(&text)),
+        raw_tokens: if Tokenizer::current() == Tokenizer::Reference {
+            tokens_for(raw_bytes)
+        } else {
+            targets.iter().chain(callers).map(|s| s.raw_tokens).sum()
+        },
+        emitted_tokens: estimate_tokens(&text),
         truncated: clipped_path || folded_items > 0 || any_fallback_truncated,
         degraded_targets,
         truncated_callers,
@@ -309,7 +362,7 @@ fn finish(
 }
 
 /// Builds the report of one section from its assembly slots.
-fn section_report(section: PackedSection, slots: &[Slot], is_caller: bool) -> SectionReport {
+fn section_report(section: &PackedSection, slots: &[Slot], is_caller: bool) -> SectionReport {
     let mut parts: Vec<Cow<'_, str>> = Vec::with_capacity(slots.len());
     let mut omitted_lines = 0usize;
     let mut cut = false;
@@ -360,9 +413,9 @@ fn section_report(section: PackedSection, slots: &[Slot], is_caller: bool) -> Se
         lost || (section.budget_degraded && completeness != SectionCompleteness::Full)
     };
     SectionReport {
-        raw_tokens: tokens_for(section.raw_bytes),
+        raw_tokens: section.raw_tokens,
         emitted_bytes: content.len(),
-        emitted_tokens: tokens_for(units(&content)),
+        emitted_tokens: estimate_tokens(&content),
         truncated: cut || section.folded_items > 0 || section.fallback_truncated,
         budget_degraded,
         completeness,
@@ -372,9 +425,9 @@ fn section_report(section: PackedSection, slots: &[Slot], is_caller: bool) -> Se
         read_page: section.pages.page(1, usize::MAX),
         line_number_bytes: section.pages.prefix_units(),
         content,
-        path: section.display,
+        path: section.display.clone(),
         language: section.language,
-        symbols: section.symbols,
+        symbols: section.symbols.clone(),
         raw_bytes: section.raw_bytes,
     }
 }

@@ -1993,7 +1993,9 @@ fn preflight_pack_screens_secret_targets_before_routing_and_fails_top_level_ok()
         .success()
     );
 
-    let cfg = tmp.path().join("myelum.toml");
+    // Only run_online opts into this fixture via --config. The other calls
+    // must reach argument and revision checks without discovering a parent config.
+    let cfg = tmp.path().join("preflight-mock.toml");
     fs::write(
         &cfg,
         format!(

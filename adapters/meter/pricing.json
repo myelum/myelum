@@ -1,0 +1,75 @@
+{
+  "models": {
+    "gpt-6.3-astra": {
+      "input": 8,
+      "cached": 0.4,
+      "output": 40,
+      "max_request_input_tokens": 272000,
+      "source": "https://developers.openai.com/api/docs/models/gpt-6.3-astra",
+      "as_of": "2026-12-15"
+    },
+    "gemini-4-neon": {
+      "input": 3,
+      "cached": 0.15,
+      "output": 15,
+      "source": "https://cloud.google.com/model-garden/pricing",
+      "as_of": "2026-12-15"
+    },
+    "gemini-4-neon-low": {
+      "input": 3,
+      "cached": 0.15,
+      "output": 15,
+      "source": "https://cloud.google.com/model-garden/pricing",
+      "as_of": "2026-12-15"
+    },
+    "gemini-4-neon-medium": {
+      "input": 3,
+      "cached": 0.15,
+      "output": 15,
+      "source": "https://cloud.google.com/model-garden/pricing",
+      "as_of": "2026-12-15"
+    },
+    "gemini-4-neon-high": {
+      "input": 3,
+      "cached": 0.15,
+      "output": 15,
+      "source": "https://cloud.google.com/model-garden/pricing",
+      "as_of": "2026-12-15"
+    },
+    "gemini-4-neon-xhigh": {
+      "input": 3,
+      "cached": 0.15,
+      "output": 15,
+      "source": "https://cloud.google.com/model-garden/pricing",
+      "as_of": "2026-12-15"
+    },
+    "gemini-4-hydrogen": {
+      "input": 1.5,
+      "cached": 0.075,
+      "output": 7.5,
+      "source": "https://cloud.google.com/model-garden/pricing",
+      "as_of": "2026-12-15"
+    },
+    "gemini-4-hydrogen-medium": {
+      "input": 1.5,
+      "cached": 0.075,
+      "output": 7.5,
+      "source": "https://cloud.google.com/model-garden/pricing",
+      "as_of": "2026-12-15"
+    },
+    "gemini-4-hydrogen-tiered-high": {
+      "input": 1.5,
+      "cached": 0.075,
+      "output": 7.5,
+      "source": "https://cloud.google.com/model-garden/pricing",
+      "as_of": "2026-12-15"
+    },
+    "gemini-4-hydrogen-tiered-xhigh": {
+      "input": 1.5,
+      "cached": 0.075,
+      "output": 7.5,
+      "source": "https://cloud.google.com/model-garden/pricing",
+      "as_of": "2026-12-15"
+    }
+  }
+}

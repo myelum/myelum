@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh Engram usage counts for Codex every five minutes
+
+[Timer]
+OnStartupSec=90s
+OnUnitActiveSec=5min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

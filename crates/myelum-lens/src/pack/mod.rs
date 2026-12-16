@@ -9,6 +9,7 @@ mod budget;
 mod clip;
 mod elide;
 mod fold;
+mod fold_extended;
 mod fold_js;
 mod fold_py;
 mod fold_rust;
@@ -176,6 +177,15 @@ pub(crate) fn run_report(args: &PackArgs, deadline: Instant) -> io::Result<PackR
     )?;
 
     let budget = args.budget_tokens as usize;
+    let codec = myelum_core::tokens::Tokenizer::current();
+    if codec != myelum_core::tokens::Tokenizer::Reference
+        && budget < codec.count("// [truncated]\n")
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "budget cannot fit the truncation marker",
+        ));
+    }
     let cap = budget.saturating_mul(tokens::UNITS_PER_TOKEN);
     let caller_units = budget::section_units(&caller_sections);
     let non_empty_callers = caller_sections
@@ -276,16 +286,19 @@ fn par_map_indexed<T: Sync, R: Send>(
         for _ in 0..workers {
             let next_ref = &next_idx;
             let f_ref = &f;
+            let encoder = myelum_core::tokens::Tokenizer::current();
             handles.push(s.spawn(move || {
-                let mut local = Vec::new();
-                loop {
-                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                    if idx >= items.len() {
-                        break;
+                encoder.scope(|| {
+                    let mut local = Vec::new();
+                    loop {
+                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if idx >= items.len() {
+                            break;
+                        }
+                        local.push((idx, f_ref(&items[idx])));
                     }
-                    local.push((idx, f_ref(&items[idx])));
-                }
-                local
+                    local
+                })
             }));
         }
         for h in handles {
