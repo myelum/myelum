@@ -27,7 +27,7 @@ pub(crate) fn request(req: &Request<'_>) -> Option<Reply> {
             Request::Count { codec, text } => {
                 let _ = (codec, text);
             }
-            Request::Index { path, text } => {
+            Request::Index { path, text } | Request::TestNames { path, text } => {
                 let _ = (path, text);
             }
         }
@@ -160,6 +160,7 @@ mod unix {
         let (op, attr, text) = match *req {
             Request::Count { codec, text } => (0, codec, text),
             Request::Index { path, text } => (1, path, text),
+            Request::TestNames { path, text } => (2, path, text),
         };
         if text.len() > MAX || attr.len() > 1024 {
             return Err(invalid());
@@ -184,6 +185,7 @@ mod unix {
         let req = match op[0] {
             0 => Request::Count { codec: &attr, text },
             1 => Request::Index { path: &attr, text },
+            2 => Request::TestNames { path: &attr, text },
             _ => return Err(invalid()),
         };
         let res = index.compute(req);

@@ -60,22 +60,25 @@ fn family(p: &str) -> &str {
     }
 }
 
+// Bound the declaration stream before deduplication. Repeated names still
+// occupy a slot, just as they did when the caller received the entire index.
+pub(crate) fn declaration_keys(path: &str, index: &[crate::compute::Decl]) -> Names {
+    let jvm = family(path) == "jvm";
+    index
+        .iter()
+        .filter(|s| {
+            !s.is_call
+                && s.name.len() >= 4
+                && (!jvm || s.enclosing_symbol.is_none())
+                && !matches!(s.kind.as_str(), "local" | "variable" | "parameter")
+        })
+        .take(128)
+        .map(|s| s.name.clone())
+        .collect()
+}
+
 fn names(path: &str, body: &str) -> Names {
-    let mut keys = Names::new();
-    if let Ok(index) = crate::compute::declarations(path, body, true) {
-        for d in index
-            .into_iter()
-            .filter(|s| {
-                !s.is_call
-                    && s.name.len() >= 4
-                    && (family(path) != "jvm" || s.enclosing_symbol.is_none())
-                    && !matches!(s.kind.as_str(), "local" | "variable" | "parameter")
-            })
-            .take(128)
-        {
-            keys.insert(d.name);
-        }
-    }
+    let mut keys = crate::compute::test_names(path, body);
     let base = stem(path);
     if base.len() >= 2 && !matches!(base, "lib" | "main" | "mod" | "index" | "__init__") {
         keys.insert(base.into());
@@ -309,4 +312,35 @@ pub(super) fn plan(changes: &Names, files: &Names) -> Plan {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compute::Decl;
+
+    #[test]
+    fn filter_before_limit_and_deduplicate_after_limit() {
+        let decl = Decl {
+            name: "shared".into(),
+            kind: "function".into(),
+            is_call: false,
+            enclosing_symbol: None,
+            first_line: 1,
+            last_line: 1,
+        };
+        let mut entries = vec![decl; 132];
+        entries[0].is_call = true;
+        entries[1].kind = "local".into();
+        entries[2].name = "abc".into();
+        entries[3].enclosing_symbol = Some("parent".into());
+        entries[130].name = "inside".into();
+        entries[131].name = "outside".into();
+        let mut expected = Names::from(["shared".into(), "inside".into()]);
+        assert_eq!(declaration_keys("lib.rs", &entries), expected);
+        expected.insert("outside".into());
+        for path in ["App.kt", "App.java"] {
+            assert_eq!(declaration_keys(path, &entries), expected);
+        }
+    }
 }

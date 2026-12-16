@@ -294,3 +294,44 @@ fn verify_ignores_unrelated_test_families_but_keeps_inline_tests() {
     assert_eq!(inline, plan("src/lib.rs"));
     assert_eq!(plan("a.py")["matches"], 1);
 }
+
+#[cfg(unix)]
+#[test]
+fn verify_uses_the_same_declarations_as_gather_and_local_fallback() {
+    let dir = fixture();
+    let r = dir.path();
+    if r.canonicalize().expect("abs").as_os_str().len() > 49 {
+        return;
+    }
+    assert!(
+        Command::new("git")
+            .current_dir(r)
+            .args(["init", "-q"])
+            .status()
+            .expect("git")
+            .success()
+    );
+    fs::write(
+        r.join("test_helper.py"),
+        "import unittest\nfrom a import join_alpha\n",
+    )
+    .expect("test");
+    let args = ["verify", "--json", "--file", "a.py"];
+    for expected in [1, 0] {
+        let cold = cli(r, false, &args);
+        let warm = cli(r, true, &args);
+        assert!(cold.status.success() && warm.status.success());
+        assert_eq!(cold.stdout, warm.stdout);
+        let value: Value = serde_json::from_slice(&warm.stdout).expect("plan");
+        assert_eq!(value["plan"]["matches"], expected);
+        let gathered = cli(
+            r,
+            true,
+            &["gather", "--stats", "--fresh", "a.py:wrap_thing"],
+        );
+        assert_eq!(stats(&gathered)["compute"]["index_hits"], 1);
+        let path = r.join("a.py");
+        let contents = fs::read_to_string(&path).expect("source");
+        fs::write(path, contents.replace("join_alpha", "join_gamma")).expect("edit");
+    }
+}

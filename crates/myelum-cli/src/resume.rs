@@ -81,8 +81,17 @@ fn checkpoint(db: &mut AppDispatcher, boot: &Value) -> Result<Value> {
     Ok(item.clone())
 }
 
+#[derive(Default)]
+struct Counts {
+    same: usize,
+    changed: usize,
+    missing: usize,
+    unknown: usize,
+}
+
 struct Evidence<'a> {
-    states: BTreeMap<&'a str, &'static str>,
+    states: BTreeMap<&'a str, EvidenceFreshness>,
+    counts: Counts,
     head: &'static str,
 }
 
@@ -96,36 +105,45 @@ impl<'a> Evidence<'a> {
         };
         let mut states = BTreeMap::new();
         for path in rows(h, "touchedFiles").iter().filter_map(Value::as_str) {
-            states.insert(path, "unknown");
+            states.insert(path, EvidenceFreshness::Unknown);
         }
         for check in rows(h, "checks") {
             for path in rows(check, "files").iter().filter_map(Value::as_str) {
-                states.insert(path, "unknown");
+                states.insert(path, EvidenceFreshness::Unknown);
             }
         }
         for tracked in rows(h, "trackedFiles") {
             let path = field(tracked, "path");
-            let state = match src.verify_evidence(path, field(tracked, "blob")) {
-                EvidenceFreshness::Matching => "same",
-                EvidenceFreshness::Changed => "changed",
-                EvidenceFreshness::Missing => "missing",
-                _ => "unknown",
-            };
-            states.insert(path, state);
+            states.insert(path, src.verify_evidence(path, field(tracked, "blob")));
         }
-        Self { states, head }
+        Self::from_states(states, head)
     }
 
-    fn count(&self, state: &str) -> usize {
-        self.states.values().filter(|s| **s == state).count()
+    fn from_states(states: BTreeMap<&'a str, EvidenceFreshness>, head: &'static str) -> Self {
+        // Count each path once after merging touched, checked and tracked files.
+        let mut counts = Counts::default();
+        for status in states.values() {
+            match status {
+                EvidenceFreshness::Matching => counts.same += 1,
+                EvidenceFreshness::Changed => counts.changed += 1,
+                EvidenceFreshness::Missing => counts.missing += 1,
+                EvidenceFreshness::Relocated | EvidenceFreshness::Unknown => counts.unknown += 1,
+            }
+        }
+        Self {
+            states,
+            counts,
+            head,
+        }
     }
 
     fn check(&self, check: &Value) -> String {
         let paths = rows(check, "files");
         let matches = !paths.is_empty()
-            && paths
-                .iter()
-                .all(|p| p.as_str().and_then(|path| self.states.get(path)) == Some(&"same"));
+            && paths.iter().all(|p| {
+                p.as_str().and_then(|path| self.states.get(path))
+                    == Some(&EvidenceFreshness::Matching)
+            });
         let outcome = field(check, "outcome");
         let status = if matches && outcome == "pass" {
             "listed files unchanged"
@@ -162,10 +180,10 @@ fn base_packet(boot: &Value, h: &Value, files: &Evidence<'_>, risk: bool) -> Vec
         out.push(format!(
             "ledger {ledger}, HEAD {}, files {} same, {} changed, {} missing, {} unknown",
             files.head,
-            files.count("same"),
-            files.count("changed"),
-            files.count("missing"),
-            files.count("unknown")
+            files.counts.same,
+            files.counts.changed,
+            files.counts.missing,
+            files.counts.unknown
         ));
     }
     if risk {
@@ -189,9 +207,13 @@ fn details(boot: &Value, h: &Value, files: &Evidence<'_>) -> Vec<String> {
         }
     }
     for (path, status) in &files.states {
-        if *status != "same" {
-            out.push(format!("{status} {}", clean(path)));
-        }
+        let label = match status {
+            EvidenceFreshness::Matching => continue,
+            EvidenceFreshness::Changed => "changed",
+            EvidenceFreshness::Missing => "missing",
+            EvidenceFreshness::Relocated | EvidenceFreshness::Unknown => "unknown",
+        };
+        out.push(format!("{label} {}", clean(path)));
     }
     for check in rows(h, "checks") {
         out.push(files.check(check));
@@ -209,7 +231,7 @@ fn details(boot: &Value, h: &Value, files: &Evidence<'_>) -> Vec<String> {
         }
     }
     for (path, status) in &files.states {
-        if *status == "same" {
+        if *status == EvidenceFreshness::Matching {
             out.push(format!("same {}", clean(path)));
         }
     }
@@ -235,13 +257,20 @@ fn details(boot: &Value, h: &Value, files: &Evidence<'_>) -> Vec<String> {
     out
 }
 
-// Keep complete rows. Binary search a prefix to bound re-tokenization work.
+struct Packet {
+    text: String,
+    measured: Option<usize>,
+    omitted: usize,
+}
+
+// Keep the accepted rendering and its count together, including after a budget cut.
 fn fit(
     base: &[String],
     optional: &[String],
     limit: usize,
     codec: Tokenizer,
-) -> Result<(String, usize)> {
+    stats: bool,
+) -> Result<Packet> {
     let render = |n: usize| {
         let mut text = base.join("\n");
         text.push('\n');
@@ -252,29 +281,28 @@ fn fit(
         if n < optional.len() {
             text.push_str("[more omitted]\n");
         }
-        text
+        let measured = crate::compute::check_budget(codec, &text, limit, stats).ok()?;
+        Some(Packet {
+            text,
+            measured,
+            omitted: optional.len() - n,
+        })
     };
-    let fits = |s: &str| s.len() <= limit || crate::compute::count(codec, s) <= limit;
-    let full = render(optional.len());
-    if fits(&full) {
-        return Ok((full, 0));
+    if let Some(full) = render(optional.len()) {
+        return Ok(full);
     }
-    let mut best = render(0);
-    if !fits(&best) {
-        return Err("required memory exceeds budget, raise --budget".into());
-    }
+    let mut best = render(0).ok_or("required memory exceeds budget, raise --budget")?;
     let (mut lo, mut hi) = (0, optional.len());
     while hi - lo > 1 {
         let mid = lo + (hi - lo) / 2;
-        let attempt = render(mid);
-        if fits(&attempt) {
+        if let Some(attempt) = render(mid) {
             lo = mid;
             best = attempt;
         } else {
             hi = mid;
         }
     }
-    Ok((best, optional.len() - lo))
+    Ok(best)
 }
 
 fn execute(args: Args, global: Option<Tokenizer>) -> Result<()> {
@@ -310,17 +338,17 @@ fn execute(args: Args, global: Option<Tokenizer>) -> Result<()> {
     let files = Evidence::read(&db, &h);
     let base = base_packet(boot, &h, &files, args.risk);
     let optional = details(boot, &h, &files);
-    let (packet, omitted) = fit(&base, &optional, args.budget, codec)?;
-    if detect_secret(&packet).is_some() {
+    let packet = fit(&base, &optional, args.budget, codec, args.stats)?;
+    if detect_secret(&packet.text).is_some() {
         return Err("memory blocked by secret screening".into());
     }
     io::stdout()
-        .write_all(packet.as_bytes())
+        .write_all(packet.text.as_bytes())
         .map_err(|_| "cannot write packet")?;
-    if args.stats {
-        let meta = json!({"emitted_tokens":crate::compute::count(codec,&packet), "tokenizer":codec.name(),
-            "omitted_rows":omitted, "same":files.count("same"),"changed":files.count("changed"),
-            "missing":files.count("missing"),"unknown":files.count("unknown")});
+    if let Some(tokens) = packet.measured {
+        let meta = json!({"emitted_tokens":tokens, "tokenizer":codec.name(),
+            "omitted_rows":packet.omitted, "same":files.counts.same,"changed":files.counts.changed,
+            "missing":files.counts.missing,"unknown":files.counts.unknown});
         let _ = writeln!(io::stderr(), "{meta}");
     }
     Ok(())
@@ -338,5 +366,62 @@ pub(crate) fn run(args: &[OsString], global: Option<Tokenizer>) -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(msg) => crate::dispatch::emit_cli_error(&msg),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_matching_blob_can_support_a_prior_pass() {
+        use EvidenceFreshness::*;
+        for state in [Matching, Changed, Missing, Relocated, Unknown] {
+            let evidence = Evidence::from_states(BTreeMap::from([("lib.rs", state)]), "same");
+            let c = &evidence.counts;
+            assert_eq!(c.same + c.changed + c.missing + c.unknown, 1);
+            assert_eq!(c.unknown, usize::from(matches!(state, Relocated | Unknown)));
+            for (outcome, paths, eligible) in [
+                ("pass", json!(["lib.rs"]), true),
+                ("fail", json!(["lib.rs"]), false),
+                ("unknown", json!(["lib.rs"]), false),
+                ("pass", json!([]), false),
+                ("pass", json!(["lib.rs", "other"]), false),
+            ] {
+                let check = json!({"files":paths, "outcome":outcome, "name":"unit"});
+                assert_eq!(
+                    evidence.check(&check).contains("listed files unchanged"),
+                    state == Matching && eligible
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn budget_diagnostics_match_the_accepted_packet() {
+        check_budgets(Tokenizer::O200kBase);
+        check_budgets(Tokenizer::Cl100kBase);
+    }
+
+    #[allow(clippy::expect_used)]
+    fn check_budgets(codec: Tokenizer) {
+        let base = ["pin stable".to_owned()];
+        let extra = [
+            "next αβγ".to_owned(),
+            "done 🚀".repeat(10),
+            "end".to_owned(),
+        ];
+        for limit in [1, 8, 12, 24, 40, 1000] {
+            let plain = fit(&base, &extra, limit, codec, false);
+            let measured = fit(&base, &extra, limit, codec, true);
+            assert_eq!(plain.is_ok(), measured.is_ok());
+            let Ok(plain) = plain else { continue };
+            let measured = measured.expect("same budget");
+            assert_eq!(plain.text, measured.text);
+            assert_eq!(plain.omitted, measured.omitted);
+            assert_eq!(plain.measured, None);
+            assert_eq!(measured.measured, Some(codec.count(&measured.text)));
+            assert!(codec.count(&plain.text) <= limit);
+        }
     }
 }

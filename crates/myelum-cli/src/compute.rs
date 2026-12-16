@@ -6,6 +6,7 @@ use myelum_core::sha256_bytes;
 use myelum_core::{SourceLanguage, detect_secret, supported_language_for_path, tokens::Tokenizer};
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
+use std::collections::BTreeSet;
 #[cfg(unix)]
 use std::collections::VecDeque;
 
@@ -61,10 +62,8 @@ pub(crate) fn stats() -> serde_json::Value {
 }
 
 pub(crate) fn count(codec: Tokenizer, text: &str) -> usize {
-    if ENABLED.get()
-        && codec != Tokenizer::Reference
-        && detect_secret(text).is_none()
-        && let Some(Reply::Count(n)) = crate::accelerator::request(&Request::Count {
+    if codec != Tokenizer::Reference
+        && let Some(Reply::Count(n)) = worker_request(Request::Count {
             codec: codec.name(),
             text,
         })
@@ -99,31 +98,54 @@ pub(crate) fn check_budget(
     Ok(stats.then_some(used))
 }
 
-pub(crate) fn declarations(path: &str, text: &str, cache: bool) -> Result<Vec<Decl>, &'static str> {
+fn record_index(hit: Option<bool>) {
     let s = STATS.get();
+    STATS.set(Stats {
+        warm: s.warm || hit.is_some(),
+        hits: s.hits + usize::from(hit == Some(true)),
+        parses: s.parses + usize::from(hit != Some(true)),
+    });
+}
+
+fn worker_request(req: Request<'_>) -> Option<Reply> {
+    let text = match req {
+        Request::Count { text, .. }
+        | Request::Index { text, .. }
+        | Request::TestNames { text, .. } => text,
+    };
+    if !ENABLED.get() || detect_secret(text).is_some() {
+        return None;
+    }
+    crate::accelerator::request(&req)
+}
+
+pub(crate) fn declarations(path: &str, text: &str, cache: bool) -> Result<Vec<Decl>, &'static str> {
     if cache
-        && ENABLED.get()
-        && detect_secret(text).is_none()
-        && let Some(Reply::Index { decls, hit }) =
-            crate::accelerator::request(&Request::Index { path, text })
+        && let Some(Reply::Index { decls, hit }) = worker_request(Request::Index { path, text })
     {
-        STATS.set(Stats {
-            warm: true,
-            hits: s.hits + usize::from(hit),
-            parses: s.parses + usize::from(!hit),
-        });
+        record_index(Some(hit));
         return Ok(decls);
     }
-    STATS.set(Stats {
-        parses: s.parses + 1,
-        ..s
-    });
+    record_index(None);
     parse(path, text)
+}
+
+pub(crate) fn test_names(path: &str, text: &str) -> BTreeSet<String> {
+    if let Some(Reply::TestNames { names, hit }) = worker_request(Request::TestNames { path, text })
+    {
+        record_index(Some(hit));
+        return names;
+    }
+    record_index(None);
+    parse(path, text)
+        .map(|index| crate::verify_plan::declaration_keys(path, &index))
+        .unwrap_or_default()
 }
 
 pub(crate) enum Request<'a> {
     Count { codec: &'a str, text: &'a str },
     Index { path: &'a str, text: &'a str },
+    TestNames { path: &'a str, text: &'a str },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -132,6 +154,7 @@ pub(crate) enum Request<'a> {
 pub(crate) enum Reply<T = Vec<Decl>> {
     Count(usize),
     Index { decls: T, hit: bool },
+    TestNames { names: BTreeSet<String>, hit: bool },
     Local,
 }
 
@@ -210,6 +233,13 @@ impl Index {
                 .parse::<Tokenizer>()
                 .map_or(Reply::Local, |c| Reply::Count(c.count(text))),
             Request::Index { path, text } => self.lookup(path, text),
+            Request::TestNames { path, text } => match self.lookup(path, text) {
+                Reply::Index { decls, hit } => Reply::TestNames {
+                    names: crate::verify_plan::declaration_keys(path, decls),
+                    hit,
+                },
+                _ => Reply::Local,
+            },
         }
     }
 }
@@ -217,6 +247,37 @@ impl Index {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn planner_projection_shares_the_full_index_and_invalidates_on_edits() {
+        let path = "lib.rs";
+        let text = (0..4096)
+            .map(|i| format!("pub fn function_{i}() {{}}\n"))
+            .collect::<String>();
+        let mut index = Index::default();
+        let reply = index.compute(Request::TestNames { path, text: &text });
+        let wire = serde_json::to_vec(&reply).expect("projection");
+        let decoded: Reply = serde_json::from_slice(&wire).expect("client");
+        let expected = (0..128)
+            .map(|i| format!("function_{i}"))
+            .collect::<BTreeSet<_>>();
+        assert!(matches!(decoded, Reply::TestNames { names, hit: false } if names == expected));
+        let full = index.compute(Request::Index { path, text: &text });
+        assert!(matches!(full, Reply::Index { decls, hit: true } if decls.len() == 4096));
+        let bytes = serde_json::to_vec(&full).expect("full index").len();
+        assert!(wire.len() < bytes);
+        eprintln!("projection bytes {} of {bytes}", wire.len());
+        let edited = text.replacen("function_0", "function_z", 1);
+        for hit in [false, true] {
+            let projected = index.compute(Request::TestNames {
+                path,
+                text: &edited,
+            });
+            assert!(matches!(projected, Reply::TestNames { names, hit: h }
+                if h == hit && names.contains("function_z") && !names.contains("function_0")));
+        }
+    }
 
     #[test]
     #[allow(clippy::expect_used)]
