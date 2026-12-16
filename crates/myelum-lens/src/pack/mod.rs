@@ -25,6 +25,7 @@ mod rust_items;
 mod sig;
 mod since;
 mod submodular;
+mod survey;
 mod tokens;
 mod trivia;
 mod window;
@@ -32,6 +33,7 @@ mod window;
 pub use args::{CallSiteLines, DEFAULT_BUDGET_TOKENS, PackArgs, PackFormat, TargetSpec};
 pub use hint::ReadPage;
 pub use report::{PackReport, SectionCompleteness, SectionReport};
+pub use survey::declaration_names;
 pub use tokens::estimate_tokens;
 
 use crate::read::open_regular;

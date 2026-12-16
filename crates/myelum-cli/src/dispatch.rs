@@ -412,6 +412,7 @@ UNIFIED COMMANDS:
   focus PATH          Select a symbol, line range or literal with an exact token budget
   resume [--risk]     Recall the latest handoff, pins and live file status in one packet
   brief [SYMBOL…]     Select definitions, adjacent dependencies and usage within a token cap
+  brief --engine      Join live memory, handoff, source, NOCI and Lens test hints
   gather PATH:QUERY…  Merge selections across files, optionally reuse verified source spans
   verify [--run]      Assess the tracked diff with NOCI and select affected local tests
   context             Byte-stable prelude + blast callers + AST-packed target context

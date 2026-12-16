@@ -1,0 +1,211 @@
+//! One local task packet. Only complete, delivered sections earn receipts.
+//! A NUL in receipt keys separates metadata from every possible source path.
+use crate::{
+    brief, brief_policy::Policy, compute, gather_cache::Ledger, resume, verify, verify_plan,
+};
+use myelum_core::tokens::Tokenizer;
+use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
+
+#[derive(Default)]
+pub(super) struct Engine {
+    memory: String,
+    checks: String,
+    scope: BTreeSet<String>,
+    changes: Option<verify::Changes>,
+    ledger: Ledger,
+    pub reused: usize,
+}
+
+const MEMORY: &str = "\0engine/memory";
+const CHECKS: &str = "\0engine/checks";
+
+impl Engine {
+    pub fn prepare(
+        policy: Policy,
+        task: &str,
+        session: Option<&str>,
+        codec: Tokenizer,
+        limit: &mut usize,
+        supplied: bool,
+    ) -> Result<Option<Self>, String> {
+        if policy == Policy::Never
+            || task.trim().is_empty()
+            || crate::brief_policy::has_context(task)
+        {
+            return Ok(None);
+        }
+        let engine = Self::start(session, codec, *limit, supplied)?;
+        *limit = engine.source_budget(codec, *limit);
+        Ok(Some(engine))
+    }
+
+    pub fn target(&mut self, path: &str) {
+        self.scope.insert(path.into());
+    }
+
+    pub fn relevant(&self, path: &str) -> bool {
+        self.scope.contains(path)
+    }
+
+    fn start(
+        session: Option<&str>,
+        codec: Tokenizer,
+        limit: usize,
+        supplied: bool,
+    ) -> Result<Self, String> {
+        let cwd = std::env::current_dir().map_err(|_| "working directory unavailable")?;
+        if myelum_core::check_no_egress_sentinel(&cwd).is_blocked() {
+            return Err("automatic context disabled".into());
+        }
+        let (memory, drift) = resume::for_engine(codec, (limit / 2).min(800), supplied)?;
+        let mut scope = drift;
+        let mut changes = verify::changes().ok();
+        if let Some(git) = &mut changes {
+            scope.append(&mut git.changed);
+        }
+        let mut engine = Self {
+            scope,
+            changes,
+            ledger: Ledger::open(session),
+            ..Self::default()
+        };
+        if !memory.is_empty() {
+            engine.memory = engine.delta(MEMORY, format!("@ [memory]\n{memory}"));
+        }
+        Ok(engine)
+    }
+
+    fn delta(&mut self, key: &str, text: String) -> String {
+        if !brief::eligible(&text) || text.contains("</source>") {
+            return String::new();
+        }
+        if !self.ledger.known(key, &[&text]).is_empty() {
+            self.reused += 1;
+            return String::new();
+        }
+        text
+    }
+
+    fn source_budget(&self, codec: Tokenizer, limit: usize) -> usize {
+        let memory = compute::count(codec, &self.memory);
+        limit.saturating_sub(memory + (limit / 6).min(240)).max(32)
+    }
+
+    pub fn finish(
+        &mut self,
+        paths: impl Iterator<Item = String>,
+        text: &mut String,
+        codec: Tokenizer,
+        limit: usize,
+    ) -> Result<(), String> {
+        let mut scope = std::mem::take(&mut self.scope);
+        scope.extend(paths);
+        if let Some(mut changes) = self.changes.take() {
+            changes.files.retain(|p| brief::safe(p));
+            if !scope.is_empty() {
+                let band = verify::tracked_risk(changes.has_head).unwrap_or("unavailable");
+                let checks = preview(&scope, &changes.files, changes.new.len(), band);
+                self.checks = self.delta(CHECKS, checks);
+            }
+        } else {
+            self.checks = self.delta(
+                CHECKS,
+                "@ [checks]\nNOCI advisory and test plan unavailable\n".into(),
+            );
+        }
+        // Recount the joined bytes, including boundaries. Never clip a source block.
+        let fits = |memory: &str, checks: &str| {
+            let packet = format!("{memory}{checks}{text}");
+            compute::check_budget(codec, &packet, limit, false)
+                .ok()
+                .map(|_| packet)
+        };
+        let packet = fits(&self.memory, &self.checks)
+            .or_else(|| {
+                self.checks.clear();
+                fits(&self.memory, "")
+            })
+            .or_else(|| {
+                self.memory.clear();
+                fits("", "")
+            })
+            .ok_or("packet exceeds budget")?;
+        *text = packet;
+        Ok(())
+    }
+
+    pub fn stats(&self) -> serde_json::Value {
+        serde_json::json!({
+            "memory_emitted": !self.memory.is_empty(),
+            "checks_emitted": !self.checks.is_empty(),
+            "lens_hints":self.checks.lines().filter(|line|line.starts_with("Lens ")).count(),
+        })
+    }
+
+    pub fn receipts(mut self) -> Option<Ledger> {
+        if self.memory.is_empty() && self.checks.is_empty() {
+            return None;
+        }
+        for (key, section) in [(MEMORY, &self.memory), (CHECKS, &self.checks)] {
+            if !section.is_empty() {
+                self.ledger.remember(key, &[section], 0, 1);
+            }
+        }
+        Some(self.ledger)
+    }
+}
+
+fn preview(scope: &BTreeSet<String>, files: &BTreeSet<String>, new: usize, band: &str) -> String {
+    let mut hints = Vec::new();
+    let mut attempts = 0;
+    let plan = verify_plan::plan_with(scope, files, |path, body| {
+        if attempts >= 3 || hints.len() >= 2 || body.len() > 256 * 1024 || !brief::eligible(body) {
+            return;
+        }
+        attempts += 1;
+        let Ok(names) = engram_lens::pack::declaration_names(
+            path,
+            body,
+            Instant::now() + Duration::from_millis(30),
+        ) else {
+            return;
+        };
+        let valid = |s: &String| {
+            s.len() <= 64
+                && !s.is_empty()
+                && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        };
+        let mut names: Vec<_> = names.into_iter().filter(valid).collect();
+        names.sort_by_key(|s| !s.to_lowercase().contains("test"));
+        if let Some(name) = names.first() {
+            hints.push(format!("Lens {path}:{name}\n"));
+        }
+    });
+    let partial = band == "unavailable"
+        || plan.limited
+        || plan.skipped > 0
+        || plan.uncovered > 0
+        || plan.commands.is_empty();
+    let mut out = format!(
+        "@ [checks]\nNOCI advisory {band} (tracked only, {new} untracked)\nverify plan only: {} targets, {} commands, {} uncovered{}\n",
+        scope.len(),
+        plan.commands.len(),
+        plan.uncovered,
+        if partial {
+            ", partial. Use full suite"
+        } else {
+            ""
+        }
+    );
+    for cmd in plan.commands.iter().take(2) {
+        let line = cmd.join(" ");
+        if line.len() <= 200 {
+            out.push_str(&format!("suggested {line}\n"));
+        }
+    }
+    for hint in hints {
+        out.push_str(&hint);
+    }
+    out
+}

@@ -231,6 +231,15 @@ fn read(path: &str, bytes: &mut usize) -> Option<String> {
 }
 
 pub(super) fn plan(changes: &Names, files: &Names) -> Plan {
+    plan_with(changes, files, |_, _| {})
+}
+
+// Hand Lens the exact test bytes that matched. Never reopen paths for hints.
+pub(super) fn plan_with(
+    changes: &Names,
+    files: &Names,
+    mut on_match: impl FnMut(&str, &str),
+) -> Plan {
     let mut out = Plan::default();
     let mut anchors = BTreeMap::new();
     let mut commands = BTreeSet::new();
@@ -254,6 +263,7 @@ pub(super) fn plan(changes: &Names, files: &Names) -> Plan {
         };
         if is_risk_test_path(src) {
             if let Some(cmd) = command(src, &body, files) {
+                on_match(src, &body);
                 commands.insert(cmd);
                 covered.insert(src.clone());
             }
@@ -261,6 +271,7 @@ pub(super) fn plan(changes: &Names, files: &Names) -> Plan {
             if ((ext(src) == "rs" && body.contains("#[test]")) || ext(src) == "go")
                 && let Some(cmd) = command(src, &body, files)
             {
+                on_match(src, &body);
                 commands.insert(cmd);
                 covered.insert(src.clone());
             }
@@ -291,6 +302,7 @@ pub(super) fn plan(changes: &Names, files: &Names) -> Plan {
             }
         }
         if matched {
+            on_match(test, &body);
             out.matches += 1;
             commands.insert(args);
         }
@@ -300,6 +312,11 @@ pub(super) fn plan(changes: &Names, files: &Names) -> Plan {
         || candidates.next().is_some()
         || bytes > MAX_READ
         || commands.len() > 24;
+    add_commands(&mut out, commands);
+    out
+}
+
+fn add_commands(out: &mut Plan, commands: BTreeSet<Vec<String>>) {
     for cmd in commands.into_iter().take(24) {
         // A single Gradle invocation may carry several test filters for the same task.
         if cmd.first().is_some_and(|s| s == "./gradlew")
@@ -311,7 +328,6 @@ pub(super) fn plan(changes: &Names, files: &Names) -> Plan {
             out.commands.push(cmd);
         }
     }
-    out
 }
 
 #[cfg(test)]

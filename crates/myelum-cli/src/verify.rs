@@ -195,7 +195,7 @@ pub(crate) fn resume_risk() -> &'static str {
     tracked_risk(has_head).unwrap_or("unavailable")
 }
 
-fn tracked_risk(has_head: bool) -> Result<&'static str> {
+pub(super) fn tracked_risk(has_head: bool) -> Result<&'static str> {
     if !has_head {
         return Ok("no_head");
     }
@@ -208,13 +208,16 @@ fn tracked_risk(has_head: bool) -> Result<&'static str> {
     }
 }
 
-struct Changes {
-    files: BTreeSet<String>,
-    changed: BTreeSet<String>,
-    new: BTreeSet<String>,
-    has_head: bool,
+pub(super) struct Changes {
+    pub files: BTreeSet<String>,
+    pub changed: BTreeSet<String>,
+    pub new: BTreeSet<String>,
+    pub has_head: bool,
 }
-fn changes() -> Result<Changes> {
+pub(super) fn changes() -> Result<Changes> {
+    if git(&["rev-parse", "--show-prefix"], 4096)? != b"\n" {
+        return Err("run at Git root");
+    }
     let files = paths(&[
         "ls-files",
         "-z",
@@ -238,9 +241,6 @@ fn changes() -> Result<Changes> {
     })
 }
 fn inspect(opts: Args) -> Result<ExitCode> {
-    if git(&["rev-parse", "--show-prefix"], 4096)? != b"\n" {
-        return Err("run at Git root");
-    }
     let Changes {
         files,
         changed,

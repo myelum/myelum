@@ -95,19 +95,14 @@ impl SourceFile {
         if !parsed.has_tree() {
             return BTreeSet::new();
         }
-        let empty = BTreeSet::new();
-        let survey = RefCell::new(Survey::default());
-        let mut aux = FoldAux::new(&self.lines, &empty);
-        aux.survey = Some(&survey);
-        let ctx = FoldCtx {
-            src: &self.source,
-            display_path: &self.display,
-            mode: FileMode::FoldAll,
-            deadline: self.deadline,
-            aux: &aux,
-        };
-        let _ = render_parsed(parsed, ctx);
-        survey.into_inner().decls
+        super::survey::survey_names(
+            &self.display,
+            &self.source,
+            &self.lines,
+            parsed,
+            self.deadline,
+        )
+        .unwrap_or_default()
     }
 
     /// Add 1-based line numbers referencing any symbol in `names` to `out`.

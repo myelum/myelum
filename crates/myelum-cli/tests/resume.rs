@@ -233,3 +233,159 @@ fn local_activity_requires_opt_in_and_counts_only_successful_reads() {
         r#"{"gather":2}"#
     );
 }
+
+fn engine_project() -> TempDir {
+    let dir = project();
+    let r = dir.path();
+    fs::write(r.join(".gitignore"), ".*\n").expect("ignore host state");
+    fs::write(r.join("route.py"), "def route_user():\n    return 17\n").expect("route");
+    fs::write(r.join("index.py"), "def build_index():\n    return 18\n").expect("index");
+    fs::write(
+        r.join("test_route.py"),
+        "import pytest\ndef test_routing():\n    assert route_user() == 17\n",
+    )
+    .expect("test");
+    git(r, &["add", "route.py", "index.py", "test_route.py"]);
+    git(r, &["commit", "-qm", "fixture"]);
+    save(r);
+    fs::write(r.join("edited.rs"), "fn updated() {}\n").expect("edit");
+    dir
+}
+
+fn engine(r: &Path, session: &str, opts: &[&str]) -> (String, Value) {
+    let args = [
+        &[
+            "brief",
+            "--engine",
+            "--stats",
+            "--policy",
+            "auto",
+            "--session",
+            session,
+        ][..],
+        opts,
+        &["route_user", "build_index"],
+    ]
+    .concat();
+    let out = run(r, &args);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout).expect("packet");
+    let stats: Value = serde_json::from_slice(&out.stderr).expect("counts");
+    assert_eq!(stats["emitted_tokens"], Tokenizer::O200kBase.count(&text));
+    assert!(!text.contains("internal_notes_marker") && !text.contains("replayed"));
+    assert!(!r.join("replayed").exists());
+    (text, stats)
+}
+
+#[test]
+fn engine_shares_one_scope_across_recall_source_risk_and_test_symbols() {
+    let dir = engine_project();
+    let r = dir.path();
+    let (first, stats) = engine(r, "main", &[]);
+    for marker in [
+        "Keep outputs deterministic",
+        "Checkpoint ready",
+        "changed edited.rs",
+        "NOCI advisory",
+        "verify plan only",
+        "suggested python3",
+        "Lens test_route.py:test_routing",
+        "def route_user",
+        "def build_index",
+    ] {
+        assert!(first.contains(marker), "missing {marker} in {first}");
+    }
+    assert_eq!(stats["selected"], 2);
+    let risk = run(r, &["verify", "--json"]);
+    let verify: Value = serde_json::from_slice(&risk.stdout).expect("plan");
+    assert!(first.contains(&format!(
+        "NOCI advisory {}",
+        verify["noci"].as_str().expect("band")
+    )));
+    let (repeat, stats) = engine(r, "main", &[]);
+    assert!(repeat.is_empty(), "{repeat}");
+    assert_eq!(stats["reused_sections"], 2);
+    let gather = run(r, &["gather", "--session", "main", "route.py:1-2"]);
+    assert!(gather.status.success());
+    assert!(String::from_utf8_lossy(&gather.stdout).contains("= 1:2"));
+    assert_eq!(engine(r, "other", &[]).0, first);
+    fs::write(r.join("route.py"), "def route_user():\n    return 22\n").expect("update one");
+    let (delta, _) = engine(r, "main", &[]);
+    assert!(delta.contains("return 22") && !delta.contains("def build_index"));
+    assert!(!delta.contains("Checkpoint ready"));
+    fs::write(
+        r.join("test_route.py"),
+        "import pytest\ndef test_live_change():\n    assert route_user() == 22\n",
+    )
+    .expect("new test");
+    let (new_plan, _) = engine(r, "main", &[]);
+    assert!(new_plan.contains("test_live_change") && !new_plan.contains("test_routing"));
+    assert!(!new_plan.contains("return 22"));
+    assert!(
+        run(
+            r,
+            &[
+                "memory",
+                "handoff-save",
+                "--summary",
+                "Second checkpoint",
+                "--branch",
+                "main"
+            ]
+        )
+        .status
+        .success()
+    );
+    let (next, _) = engine(r, "main", &[]);
+    assert!(next.contains("Second checkpoint") && !next.contains("Checkpoint ready"));
+}
+
+#[test]
+fn engine_bounds_privacy_and_supplied_boot() {
+    let dir = engine_project();
+    let r = dir.path();
+    let (extra, _) = engine(r, "agy", &["--boot-supplied"]);
+    assert!(extra.contains("changed edited.rs") && extra.contains("NOCI advisory"));
+    assert!(!extra.contains("Checkpoint ready") && !extra.contains("Keep outputs deterministic"));
+    for limit in [32, 64, 128, 256, 512, 1024, 1800] {
+        let session = format!("budget{limit}");
+        let (part, stats) = engine(r, &session, &["--budget", &limit.to_string()]);
+        assert!(stats["emitted_tokens"].as_u64().expect("tokens") <= limit);
+        let retry = engine(r, &session, &[]).0;
+        for marker in [
+            "Checkpoint ready",
+            "NOCI advisory",
+            "def route_user",
+            "def build_index",
+        ] {
+            assert!(
+                part.contains(marker) || retry.contains(marker),
+                "lost {marker} at {limit}"
+            );
+        }
+    }
+    assert!(
+        run(
+            r,
+            &[
+                "brief",
+                "--engine",
+                "--policy",
+                "never",
+                "route_user",
+                "build_index"
+            ]
+        )
+        .stdout
+        .is_empty()
+    );
+    let guard = r.join(".engram");
+    fs::create_dir_all(&guard).expect("guard");
+    fs::write(guard.join("no-egress"), "").expect("sentinel");
+    let blocked = run(r, &["brief", "--engine", "route_user", "build_index"]);
+    assert!(blocked.stdout.is_empty() && !blocked.status.success());
+}

@@ -305,10 +305,9 @@ fn fit(
     Ok(best)
 }
 
-fn execute(args: Args, global: Option<Tokenizer>) -> Result<()> {
-    let codec = crate::focus::choose(args.tokenizer, global)?;
+fn recall(focus: Option<String>, require_root: bool) -> Result<(AppDispatcher, Value, Value)> {
     let root = std::env::current_dir().map_err(|_| "working directory unavailable")?;
-    if args.risk
+    if require_root
         && !engram::transport::cli_ops::resolve_bound_paths(Some(&root))
             .is_ok_and(|paths| paths.root_path == root)
     {
@@ -316,10 +315,10 @@ fn execute(args: Args, global: Option<Tokenizer>) -> Result<()> {
     }
     let mut db =
         open_gated_ro_dispatcher(Some(&root)).map_err(|_| "registered memory unavailable")?;
-    let reply = dispatch_on(
+    let mut reply = dispatch_on(
         &mut db,
         OperationV1::Boot(BootArgs {
-            focus: args.focus,
+            focus,
             ..BootArgs::default()
         }),
         RequestBudget {
@@ -335,9 +334,52 @@ fn execute(args: Args, global: Option<Tokenizer>) -> Result<()> {
         return Err("boot incomplete, use memory boot with a larger budget".into());
     }
     let h = checkpoint(&mut db, boot)?;
+    Ok((db, reply["data"].take(), h))
+}
+
+pub(super) fn for_engine(
+    codec: Tokenizer,
+    limit: usize,
+    boot_supplied: bool,
+) -> Result<(String, BTreeSet<String>)> {
+    let (db, boot, h) = recall(None, true)?;
     let files = Evidence::read(&db, &h);
-    let base = base_packet(boot, &h, &files, args.risk);
-    let optional = details(boot, &h, &files);
+    let drift = files
+        .states
+        .iter()
+        .filter(|(_, v)| **v == EvidenceFreshness::Changed)
+        .map(|(p, _)| (*p).to_owned())
+        .collect();
+    let mut base = base_packet(&boot, &h, &files, false);
+    let mut optional = details(&boot, &h, &files);
+    if boot_supplied {
+        base.retain(|s| s.starts_with("ledger "));
+        optional.retain(|s| {
+            !["next ", "decision ", "blocker "]
+                .iter()
+                .any(|p| s.starts_with(p))
+        });
+    }
+    let empty =
+        h.is_null() && !base.iter().any(|row| row.starts_with("pin ")) && optional.is_empty();
+    let text = if empty {
+        String::new()
+    } else {
+        fit(&base, &optional, limit, codec, false)
+            .map(|p| p.text)
+            .unwrap_or_else(|_| {
+                "Memory exceeds allocation. Use myelum resume with a larger budget.\n".into()
+            })
+    };
+    Ok((text, drift))
+}
+
+fn execute(args: Args, global: Option<Tokenizer>) -> Result<()> {
+    let codec = crate::focus::choose(args.tokenizer, global)?;
+    let (db, boot, h) = recall(args.focus, args.risk)?;
+    let files = Evidence::read(&db, &h);
+    let base = base_packet(&boot, &h, &files, args.risk);
+    let optional = details(&boot, &h, &files);
     let packet = fit(&base, &optional, args.budget, codec, args.stats)?;
     if detect_secret(&packet.text).is_some() {
         return Err("memory blocked by secret screening".into());

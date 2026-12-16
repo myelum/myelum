@@ -33,6 +33,7 @@ class Adapter(unittest.TestCase):
         self.assertIn("@ file", result["hookSpecificOutput"]["additionalContext"])
         self.assertNotIn("scope-private", str(run.call_args.args))
         self.assertIn("auto", run.call_args.args[0])
+        self.assertNotIn("--engine", run.call_args.args[0])
         self.assertNotIn("--follow-up", run.call_args.args[0])
         self.assertIn("--batch", result["hookSpecificOutput"]["additionalContext"])
         self.assertEqual(run.call_args.kwargs["input"], self.event["prompt"].encode())
@@ -62,3 +63,19 @@ class Adapter(unittest.TestCase):
         for _ in range(2):
             self.assertEqual(auto_brief.select(self.event, self.root), {})
         self.assertEqual(run.call_count, 3)
+
+    @patch("auto_brief.subprocess.run")
+    def test_engine_needs_exact_root_and_shares_scope(self, run):
+        settings = self.roots.with_name("engine-roots")
+        for value, enabled in (("@registered", False), (str(self.root), True)):
+            settings.write_text(value + "\n")
+            run.side_effect = [
+                subprocess.CompletedProcess([], 0, b'{"ok":true,"data":{}}'),
+                subprocess.CompletedProcess([], 0, b"@ [memory]\nCheckpoint\n"),
+            ]
+            ctx = auto_brief.select(self.event, self.root)["hookSpecificOutput"]["additionalContext"]
+            args = run.call_args.args[0]
+            self.assertEqual("--engine" in args, enabled)
+            self.assertEqual("NOCI is advisory" in ctx, enabled)
+            self.assertIn(args[args.index("--session") + 1], ctx)
+            self.assertNotIn(self.event["prompt"], str(args))

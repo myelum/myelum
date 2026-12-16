@@ -29,6 +29,7 @@ mod context_ledger;
 mod context_pack;
 mod dispatch;
 mod doctor;
+mod engine;
 mod focus;
 mod gather;
 mod gather_cache;

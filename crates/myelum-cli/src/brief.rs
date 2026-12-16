@@ -1,7 +1,7 @@
 //! Prepare a bounded task-specific first read from local files, without an inference call.
 use crate::brief_policy::{self, Policy};
 use crate::brief_rank::{self, Hit, Query};
-use crate::gather_cache::Ledger;
+use crate::{engine::Engine, gather_cache::Ledger};
 use clap::Parser;
 use engram::source::{
     discovery::enumerate_eligible_files,
@@ -15,7 +15,7 @@ use std::{
     collections::BTreeMap,
     ffi::OsString,
     fmt::Write as _,
-    io::{self, Read, Write},
+    io::{self, Write},
     process::ExitCode,
 };
 
@@ -52,6 +52,12 @@ struct Args {
     /// Add at most one short, unambiguous helper called from multiple selected lines.
     #[arg(long, conflicts_with = "follow_up")]
     predict: bool,
+    /// Join verified Engram memory, handoff, NOCI and Lens test hints to the first read.
+    #[arg(long)]
+    engine: bool,
+    /// Host already supplied the Engram boot. Include only live evidence and additional details.
+    #[arg(long, requires = "engine")]
+    boot_supplied: bool,
     /// Report counts only on stderr.
     #[arg(long)]
     stats: bool,
@@ -71,39 +77,9 @@ struct Scan {
     sources: Vec<Source>,
 }
 
-pub(crate) fn safe(path: &str) -> bool {
-    !path.is_empty()
-        && path.len() <= 512
-        && !path.contains(char::is_control)
-        && !path.contains(['@', ':', '\\'])
-        && !std::path::Path::new(path).is_absolute()
-        && !engram::source::policy::is_excluded_relative_path(path)
-        && detect_secret(path).is_none()
-        && !path.split('/').any(|p| {
-            p.starts_with('.')
-                || matches!(
-                    p.to_ascii_lowercase().as_str(),
-                    "private"
-                        | "secret"
-                        | "secrets"
-                        | "credentials"
-                        | "build"
-                        | "target"
-                        | "node_modules"
-                        | "vendor"
-                )
-        })
-}
+pub(crate) use brief_policy::{eligible, safe};
 
-fn eligible(text: &str) -> bool {
-    detect_secret(text).is_none()
-        && !text.split_whitespace().any(|word| {
-            word.split_once('@')
-                .is_some_and(|(local, domain)| !local.is_empty() && domain.contains('.'))
-        })
-}
-
-fn discover(q: &Query, files: &[String]) -> Result<Scan> {
+fn discover(q: &Query, files: &[String], engine: Option<&Engine>) -> Result<Scan> {
     let cwd = std::env::current_dir().map_err(|_| "working directory unavailable")?;
     let identity =
         engram::store::path_fs_identity(&cwd).map_err(|_| "cannot verify working directory")?;
@@ -122,7 +98,14 @@ fn discover(q: &Query, files: &[String]) -> Result<Scan> {
         }
         files.to_vec()
     };
-    paths.sort_by_cached_key(|p| (Reverse(q.affinity(p)), p.clone()));
+    // Exact prompt affinity still wins. Prefer files with live changes on ties.
+    paths.sort_by_cached_key(|p| {
+        (
+            Reverse(q.affinity(p)),
+            !engine.is_some_and(|e| e.relevant(p)),
+            p.clone(),
+        )
+    });
     paths.dedup();
     let mut scan = Scan::default();
     for path in paths {
@@ -194,6 +177,7 @@ fn select(
     codec: Tokenizer,
     args: &Args,
     auto: bool,
+    engine: Option<&mut Engine>,
 ) -> (String, Windows, &'static str) {
     let mut predictions = crate::predict::Signals::new(auto && args.predict);
     let mut related = Vec::new();
@@ -211,6 +195,7 @@ fn select(
         ));
         lines.push(s.text.lines().collect::<Vec<_>>());
     }
+    let mut required = 2;
     if auto {
         if evidence.len() >= 4096 {
             return (String::new(), Windows::new(), "too_many_matches");
@@ -218,6 +203,13 @@ fn select(
         let mut anchors = brief_policy::unique(evidence);
         if brief_policy::distinct(&anchors) < 2 {
             return (String::new(), Windows::new(), "insufficient_definitions");
+        }
+        if let Some(engine) = engine {
+            for h in &anchors {
+                engine.target(&sources[h.file].path);
+            }
+            // The two-file confidence check above includes previously verified definitions.
+            required = 1;
         }
         if args.session.is_some() {
             let mut ledger = Ledger::open(args.session.as_deref());
@@ -227,14 +219,14 @@ fn select(
                     .or_insert_with(|| ledger.known(&sources[h.file].path, &lines[h.file]));
                 !ranges.iter().any(|&(a, b)| a <= h.start && b >= h.end)
             });
-            if brief_policy::distinct(&anchors) < 2 {
+            if brief_policy::distinct(&anchors) < required {
                 return (String::new(), Windows::new(), "already_covered");
             }
         }
         hits = gaps(anchors, &known);
     }
     let (mut text, mut chosen) = pack(sources, &lines, hits, args.budget, codec, Windows::new());
-    if auto && chosen.len() < 2 {
+    if auto && chosen.len() < required {
         return (String::new(), Windows::new(), "budget_or_layout");
     }
     if auto && args.predict {
@@ -260,15 +252,7 @@ fn select(
             }
         }
     }
-    let reason = if text.is_empty() {
-        "empty"
-    } else if expanded {
-        "predicted_helper"
-    } else if auto {
-        "cross_file"
-    } else {
-        "explicit"
-    };
+    let reason = brief_policy::reason(text.is_empty(), expanded, auto);
     (text, chosen, reason)
 }
 
@@ -337,11 +321,16 @@ fn pack(
     (text, chosen)
 }
 
-fn remember(scope: Option<&str>, sources: &[Source], windows: &Windows) -> bool {
-    if scope.is_none() || windows.is_empty() {
+fn remember(
+    scope: Option<&str>,
+    sources: &[Source],
+    windows: &Windows,
+    metadata: Option<Ledger>,
+) -> bool {
+    if scope.is_none() || (windows.is_empty() && metadata.is_none()) {
         return false;
     }
-    let mut ledger = Ledger::open(scope);
+    let mut ledger = metadata.unwrap_or_else(|| Ledger::open(scope));
     for (&index, spans) in windows {
         let source = &sources[index];
         let lines = source.text.lines().collect::<Vec<_>>();
@@ -352,45 +341,8 @@ fn remember(scope: Option<&str>, sources: &[Source], windows: &Windows) -> bool 
     ledger.save().is_some()
 }
 
-fn execute(mut args: Args, codec: Tokenizer) -> Result<()> {
-    if args.session_env && args.session.is_none() {
-        args.session = crate::gather_cache::environment_scope();
-    }
-    if !(32..=8192).contains(&args.budget) {
-        return Err("budget must be 32..8192".into());
-    }
-    let task = if args.task_stdin {
-        let mut input = String::new();
-        io::stdin()
-            .lock()
-            .take(16385)
-            .read_to_string(&mut input)
-            .map_err(|_| "invalid task input")?;
-        input
-    } else {
-        args.terms.join(" ")
-    };
-    if task.len() > 16384 || task.contains('\0') || !eligible(&task) {
-        return Err("task input not eligible".into());
-    }
-    let q = Query::parse(&task, args.task_stdin);
-    let policy = args.policy.unwrap_or(if args.task_stdin {
-        Policy::Auto
-    } else {
-        Policy::Always
-    });
-    let skipped = policy.preflight(&q, &task, &args.files);
-    let scan = if skipped.is_some() {
-        Scan::default()
-    } else {
-        discover(&q, &args.files)?
-    };
-    let (text, windows, reason) = if let Some(reason) = skipped {
-        (String::new(), Windows::new(), reason)
-    } else {
-        select(&scan.sources, &q, codec, &args, policy == Policy::Auto)
-    };
-    if detect_secret(&text).is_some() || (args.task_stdin && text.contains("</source>")) {
+fn emit(args: &Args, policy: Policy, text: &str) -> Result<()> {
+    if detect_secret(text).is_some() || (args.task_stdin && text.contains("</source>")) {
         return Err("selection blocked by secret screening".into());
     }
     if text.is_empty() && !args.task_stdin && policy == Policy::Always {
@@ -401,10 +353,78 @@ fn execute(mut args: Args, codec: Tokenizer) -> Result<()> {
         .write_all(text.as_bytes())
         .and_then(|_| output.flush())
         .map_err(|_| "cannot write response")?;
-    let saved = remember(args.session.as_deref(), &scan.sources, &windows);
+    Ok(())
+}
+
+fn execute(mut args: Args, codec: Tokenizer) -> Result<()> {
+    if (args.session_env || args.engine) && args.session.is_none() {
+        args.session = crate::gather_cache::environment_scope();
+    }
+    if !(32..=8192).contains(&args.budget) {
+        return Err("budget must be 32..8192".into());
+    }
+    let task = brief_policy::task(args.task_stdin, &args.terms)?;
+    let q = Query::parse(&task, args.task_stdin);
+    let policy = args.policy.unwrap_or(if args.task_stdin {
+        Policy::Auto
+    } else {
+        Policy::Always
+    });
+    let skipped = policy.preflight(&q, &task, &args.files);
+    let limit = args.budget;
+    let mut engine = if args.engine {
+        Engine::prepare(
+            policy,
+            &task,
+            args.session.as_deref(),
+            codec,
+            &mut args.budget,
+            args.boot_supplied,
+        )?
+    } else {
+        None
+    };
+    let scan = if skipped.is_some() {
+        Scan::default()
+    } else {
+        discover(&q, &args.files, engine.as_ref())?
+    };
+    let (mut text, windows, reason) = if let Some(reason) = skipped {
+        (String::new(), Windows::new(), reason)
+    } else {
+        select(
+            &scan.sources,
+            &q,
+            codec,
+            &args,
+            policy == Policy::Auto,
+            engine.as_mut(),
+        )
+    };
+    if let Some(e) = &mut engine {
+        e.finish(
+            windows.keys().map(|i| scan.sources[*i].path.clone()),
+            &mut text,
+            codec,
+            limit,
+        )?;
+    }
+    emit(&args, policy, &text)?;
+    let reused = engine.as_ref().map_or(0, |e| e.reused);
+    let diagnostics = engine.as_ref().filter(|_| args.stats).map(Engine::stats);
+    let saved = remember(
+        args.session.as_deref(),
+        &scan.sources,
+        &windows,
+        engine.and_then(Engine::receipts),
+    );
     if args.stats {
-        let stats = json!({"decision":if text.is_empty(){"skip"}else{"emit"},"reason":reason,"scanned":scan.visited,"limited":scan.limited,"scored":scan.sources.len(),
+        let mut stats = json!({"decision":if text.is_empty(){"skip"}else{"emit"},"reason":reason,"scanned":scan.visited,"limited":scan.limited,"scored":scan.sources.len(),
         "compute":crate::compute::stats(),"selected":windows.len(),"saved":saved,"emitted_tokens":crate::compute::count(codec,&text),"tokenizer":codec.name()});
+        if args.engine {
+            stats["reused_sections"] = json!(reused);
+            stats["engine"] = json!(diagnostics);
+        }
         let _ = writeln!(io::stderr(), "{stats}");
     }
     Ok(())

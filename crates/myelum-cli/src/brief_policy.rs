@@ -1,7 +1,9 @@
 //! Local intervention policy. No model identity, client protocol or project vocabulary.
 use crate::brief_rank::{Hit, Query};
 use clap::ValueEnum;
+use myelum_core::detect_secret;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Read};
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(super) enum Policy {
@@ -19,7 +21,7 @@ impl Policy {
             return Some("no_identifiers");
         }
         if self == Self::Auto {
-            if task.contains("<source>") || task.contains("```") || task.contains("~~~") {
+            if has_context(task) {
                 return Some("context_supplied");
             }
             if files.len() == 1 || query.specific() < 2 {
@@ -49,4 +51,70 @@ pub(super) fn unique(evidence: Vec<(String, Hit)>) -> Vec<Hit> {
 
 pub(super) fn distinct(hits: &[Hit]) -> usize {
     hits.iter().map(|h| h.file).collect::<BTreeSet<_>>().len()
+}
+
+pub(super) fn has_context(task: &str) -> bool {
+    task.contains("<source>") || task.contains("```") || task.contains("~~~")
+}
+
+pub(crate) fn safe(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= 512
+        && !path.contains(char::is_control)
+        && !path.contains(['@', ':', '\\'])
+        && !std::path::Path::new(path).is_absolute()
+        && !engram::source::policy::is_excluded_relative_path(path)
+        && detect_secret(path).is_none()
+        && !path.split('/').any(|p| {
+            p.starts_with('.')
+                || matches!(
+                    p.to_ascii_lowercase().as_str(),
+                    "private"
+                        | "secret"
+                        | "secrets"
+                        | "credentials"
+                        | "build"
+                        | "target"
+                        | "node_modules"
+                        | "vendor"
+                )
+        })
+}
+
+pub(super) fn eligible(text: &str) -> bool {
+    detect_secret(text).is_none()
+        && !text.split_whitespace().any(|word| {
+            word.split_once('@')
+                .is_some_and(|(local, domain)| !local.is_empty() && domain.contains('.'))
+        })
+}
+
+pub(super) fn task(stdin: bool, terms: &[String]) -> Result<String, String> {
+    let task = if stdin {
+        let mut input = String::new();
+        io::stdin()
+            .lock()
+            .take(16385)
+            .read_to_string(&mut input)
+            .map_err(|_| "invalid task input")?;
+        input
+    } else {
+        terms.join(" ")
+    };
+    if task.len() > 16384 || task.contains('\0') || !eligible(&task) {
+        return Err("task input not eligible".into());
+    }
+    Ok(task)
+}
+
+pub(super) fn reason(empty: bool, expanded: bool, auto: bool) -> &'static str {
+    if empty {
+        "empty"
+    } else if expanded {
+        "predicted_helper"
+    } else if auto {
+        "cross_file"
+    } else {
+        "explicit"
+    }
 }
