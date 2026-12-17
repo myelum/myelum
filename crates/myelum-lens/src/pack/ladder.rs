@@ -12,7 +12,7 @@ use super::hint::ReadPages;
 use super::read_source;
 use super::refs::{collect_text_references, collect_tree_references, is_ident_kind};
 use super::tokens::units;
-use myelum_core::HintRoot;
+use myelum_core::{HintRoot, tokens::Tokenizer};
 use std::{
     cell::{OnceCell, RefCell},
     collections::{BTreeMap, BTreeSet},
@@ -198,13 +198,9 @@ impl SourceFile {
             return Ok(section);
         }
 
-        // Plain whole-file target: emit verbatim when it already fits in the allocated budget
-        // without paying tree-sitter parse overhead.
+        // Skip parsing when the verbatim file fits.
         let full = self.render(FileMode::FullFile, &empty, None)?;
-        let fits = if myelum_core::tokens::Tokenizer::current()
-            == myelum_core::tokens::Tokenizer::Reference
-            || self.line_numbers
-        {
+        let fits = if Tokenizer::current() == Tokenizer::Reference || self.line_numbers {
             blocks_units(&full.blocks) <= allocated_units
         } else {
             self.raw_tokens() <= allocated_units / super::tokens::UNITS_PER_TOKEN
@@ -215,6 +211,10 @@ impl SourceFile {
 
         let (degraded, steps) =
             self.render_ladder(KeepPolicy::AllFull, &empty, &plan.symbols, allocated_units)?;
+        // AST gaps can hide blank lines. Clip the numbered original to account for every line.
+        if self.line_numbers && degraded.folded_items == 0 && hidden_in(&degraded.blocks) == 0 {
+            return Ok(self.make_section(requested_symbols, full));
+        }
         let mut section = self.make_section(requested_symbols, degraded);
         section.budget_degraded = steps > 0 || hidden_in(&section.blocks) > 0;
         Ok(section)

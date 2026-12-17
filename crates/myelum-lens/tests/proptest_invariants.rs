@@ -124,6 +124,31 @@ fn inv_lens_3_full_file_trailing_blank_lines_match_header_and_gutter() {
 }
 
 #[test]
+fn inv_lens_3_numbered_whole_file_cannot_lose_unparsed_blank_lines_as_full() {
+    let dir = TempDir::new().expect("tempdir");
+    let file = dir.path().join("sample.rs");
+    let src = "pub fn f_0(x: u64) -> u64 {\n    let y = x + 0;\n    y * 2\n}\n\n";
+    for nl in ["\n", "\r\n"] {
+        fs::write(&file, src.replace('\n', nl)).expect("fixture");
+        for budget in [22, 21, 23, 24, 25, 26, 500] {
+            let report = pack_report(dir.path(), vec![target_file(&file)], budget, true);
+            let section = &report.targets[0];
+            assert!(estimate_tokens(&report.text) <= budget as usize);
+            if section.completeness == SectionCompleteness::Full {
+                assert!(
+                    section.content.starts_with("// sample.rs:1-5\n"),
+                    "budget {budget}"
+                );
+                assert!(section.content.contains("\n5: "));
+            } else {
+                assert!(section.truncated && report.truncated && section.omitted_lines > 0);
+                assert_ne!(budget, 500);
+            }
+        }
+    }
+}
+
+#[test]
 fn inv_lens_4_since_binary_diff_treats_working_utf8_as_changed_in_full() {
     let tmp = TempDir::new().expect("tempdir");
     let git = |args: &[&str]| {
