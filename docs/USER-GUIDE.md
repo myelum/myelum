@@ -20,7 +20,7 @@ The following commands install the standard build. Use a new download directory 
 ```sh
 (
   set -eu
-  ver=2.4.1
+  ver=2.4.2
   case "$(uname -m)" in
     x86_64|aarch64) target="$(uname -m)-unknown-linux-gnu" ;;
     *) echo "Build from source on this architecture" >&2; exit 1 ;;
@@ -32,7 +32,11 @@ The following commands install the standard build. Use a new download directory 
   curl -fsSLO "$base/SHA256SUMS.txt"
   sha256sum --check SHA256SUMS.txt --ignore-missing
   tar -xzf "$archive" myelum
-  install -Dm755 myelum "$HOME/.local/bin/myelum"
+  bin="$HOME/.local/bin"
+  mkdir -p "$bin"
+  staged=$(mktemp "$bin/.myelum.XXXXXXXX")
+  install -m755 myelum "$staged"
+  mv -fT "$staged" "$bin/myelum"
 )
 ```
 
@@ -44,7 +48,7 @@ Run in PowerShell.
 
 ```powershell
 $ErrorActionPreference = "Stop"
-$ver = "2.4.1"
+$ver = "2.4.2"
 $asset = "myelum-$ver-x86_64-pc-windows-msvc.zip"
 $base = "https://github.com/myelum/myelum/releases/download/v$ver"
 Invoke-WebRequest "$base/$asset" -OutFile $asset
@@ -422,7 +426,7 @@ The output conforms to `myelum.preflight.v1` and includes `boot`, `impact`, `rou
 | A read returns only `=` and a range | Supply `--fresh` if the earlier text was lost. |
 | `brief --policy auto` returns nothing | Try a known symbol with `focus`. The automatic policy can abstain. |
 | An MCP call cannot find the project | Register the Git worktree and confirm the server root. |
-| A new command is missing | Check `myelum --version` and restart persistent MCP processes. |
+| A new command is missing | Check `myelum --version` and the [MCP upgrade procedure](INTEGRATIONS.md#linux-hot-reload). |
 | Reflex uses local fallback | Check `myelum consent show` and `myelum doctor --explain-egress`. |
 
 ### Reflex fell back to offline mode

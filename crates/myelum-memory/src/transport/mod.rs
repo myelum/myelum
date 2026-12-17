@@ -13,6 +13,14 @@ pub mod cli_ops;
 mod cli_remember;
 pub mod mcp;
 mod mcp_protocol;
+#[cfg(target_os = "linux")]
+mod mcp_reload;
+#[cfg(target_os = "linux")]
+mod mcp_reload_child;
+#[cfg(target_os = "linux")]
+mod mcp_reload_guard;
+#[cfg(target_os = "linux")]
+mod mcp_reload_proto;
 pub mod mcp_roots;
 pub mod mcp_schemas;
 mod mcp_uri;

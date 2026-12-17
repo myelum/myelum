@@ -279,8 +279,9 @@ adapters/lib/engram-handoff.sh <handoff.md> [--cwd DIR] [--session ID] [--previo
 
 The CLI plus these adapters is the recommended integration for any harness with a shell. MCP is
 optional, for clients without one. Over MCP, Pi used several times more prompt tokens for the same
-work, and a long-running MCP server keeps serving the old binary after an upgrade until it
-restarts. The repository therefore ships no `.mcp.json`; opt in as shown below.
+work. Linux users can enable [hot reload](../docs/INTEGRATIONS.md#linux-hot-reload) for
+long-running servers. Otherwise, reconnect MCP after each upgrade. The repository ships
+without a `.mcp.json` file. To opt in, follow the steps below.
 
 ## MCP Setup
 

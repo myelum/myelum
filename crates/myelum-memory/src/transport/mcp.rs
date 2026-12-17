@@ -36,7 +36,7 @@ pub enum McpSessionPhase {
 }
 
 /// Per-connection MCP lifecycle handshake and `roots/list` negotiation state.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct McpSessionState {
     pub phase: McpSessionPhase,
     pub client_supports_roots: bool,
@@ -61,10 +61,20 @@ impl McpSessionState {
 /// Runs the synchronous single-flight stdio MCP loop until EOF or framing loss.
 pub fn run_stdio_loop<R: BufRead, W: Write>(
     router: &mut McpRouter,
-    mut reader: R,
-    mut writer: W,
+    reader: R,
+    writer: W,
 ) -> Result<(), std::io::Error> {
     let mut session = McpSessionState::default();
+    serve_frames(reader, writer, |line| {
+        handle_mcp_frame_with_state(router, &mut session, line)
+    })
+}
+
+pub(super) fn serve_frames(
+    mut reader: impl BufRead,
+    mut writer: impl Write,
+    mut handle: impl FnMut(&[u8]) -> Option<Value>,
+) -> std::io::Result<()> {
     let mut line_buf: Vec<u8> = Vec::with_capacity(4096);
     loop {
         line_buf.clear();
@@ -91,7 +101,7 @@ pub fn run_stdio_loop<R: BufRead, W: Write>(
             continue;
         }
 
-        let Some(reply) = handle_mcp_frame_with_state(router, &mut session, &line_buf) else {
+        let Some(reply) = handle(&line_buf) else {
             continue;
         };
         write_rpc_frame(&mut writer, &reply)?;
@@ -303,6 +313,26 @@ impl<'de> Visitor<'de> for IdProbeVisitor {
     }
 }
 
+/// Extracts the JSON-RPC `id` for an error reply when a hot-reload worker dies mid-request.
+/// Returns `None` for notifications or client responses (which must never receive an error reply).
+#[cfg(target_os = "linux")]
+pub(crate) fn request_id_for_worker_failure(raw: &[u8]) -> Option<Value> {
+    if raw.len() > MAX_INPUT_BYTES {
+        return Some(Value::Null);
+    }
+    if let Ok(CanonicalValue::Object(obj)) = parse_strict_json(raw) {
+        if !obj.contains_key("method") && (obj.contains_key("result") || obj.contains_key("error"))
+        {
+            return None;
+        }
+        return match validate_rpc_id(obj.get("id")) {
+            Ok(id) => id,
+            Err(_) => Some(Value::Null),
+        };
+    }
+    recover_rpc_id(raw)
+}
+
 /// Builds a JSON-RPC error reply frame.
 pub(crate) fn rpc_error(id: Value, code: i32, message: &str) -> Value {
     json!({
@@ -329,7 +359,7 @@ fn write_rpc_frame<W: Write>(writer: &mut W, payload: &Value) -> Result<(), std:
     writer.flush()
 }
 
-fn read_bounded_line<R: BufRead>(
+pub(crate) fn read_bounded_line<R: BufRead>(
     reader: &mut R,
     out: &mut Vec<u8>,
     max_bytes: usize,

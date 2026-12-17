@@ -287,7 +287,11 @@ pub fn cmd_mcp(root_arg: Option<&Path>, allow_cache_refresh: bool, allow_write: 
         allow_write,
         operator: false,
     };
-    let mut router = match open_mcp_router(root_arg, caps) {
+    #[cfg(target_os = "linux")]
+    let worker = crate::transport::mcp_reload::is_worker_mode();
+    #[cfg(not(target_os = "linux"))]
+    let worker = false;
+    let mut router = match open_mcp_router(root_arg, caps, worker) {
         Ok(r) => r,
         Err(err) => {
             write_stderr_code("startup", &err.message);
@@ -296,14 +300,33 @@ pub fn cmd_mcp(root_arg: Option<&Path>, allow_cache_refresh: bool, allow_write: 
     };
     let stdin = io::stdin();
     let stdout = io::stdout();
-    if let Err(err) = run_stdio_loop(&mut router, stdin.lock(), stdout.lock()) {
+    #[cfg(target_os = "linux")]
+    let loop_res = if worker {
+        crate::transport::mcp_reload::run_worker_loop(&mut router, stdin.lock(), stdout.lock())
+    } else if crate::transport::mcp_reload::is_hot_reload_enabled() {
+        crate::transport::mcp_reload::run_hot_reload_stdio_loop(
+            &mut router,
+            stdin.lock(),
+            stdout.lock(),
+        )
+    } else {
+        run_stdio_loop(&mut router, stdin.lock(), stdout.lock())
+    };
+    #[cfg(not(target_os = "linux"))]
+    let loop_res = run_stdio_loop(&mut router, stdin.lock(), stdout.lock());
+
+    if let Err(err) = loop_res {
         write_stderr_code("mcp_io", &err.to_string());
         return ExitCode::from(ErrorCode::IoError.exit_code());
     }
     ExitCode::SUCCESS
 }
 
-fn open_mcp_router(root_arg: Option<&Path>, caps: Capabilities) -> Result<McpRouter, DomainError> {
+fn open_mcp_router(
+    root_arg: Option<&Path>,
+    caps: Capabilities,
+    quiet_unbound: bool,
+) -> Result<McpRouter, DomainError> {
     if let Some(explicit) = root_arg {
         let opened = resolve_bound_paths(Some(explicit))
             .and_then(|paths| AppDispatcher::open(paths, caps, Arc::new(SystemClock)));
@@ -314,7 +337,9 @@ fn open_mcp_router(root_arg: Option<&Path>, caps: Capabilities) -> Result<McpRou
                 Some(dispatcher),
             )),
             Err(err) if err.code == ErrorCode::UnregisteredRoot => {
-                write_stderr_code("unbound", &err.message);
+                if !quiet_unbound {
+                    write_stderr_code("unbound", &err.message);
+                }
                 Ok(McpRouter::pinned(explicit.to_path_buf(), caps, None))
             }
             Err(err) => Err(err),
@@ -329,7 +354,9 @@ fn open_mcp_router(root_arg: Option<&Path>, caps: Capabilities) -> Result<McpRou
     match opened {
         Ok(pair) => Ok(McpRouter::dynamic(cwd, caps, Some(pair))),
         Err(err) if err.code == ErrorCode::UnregisteredRoot => {
-            write_stderr_code("unbound", &err.message);
+            if !quiet_unbound {
+                write_stderr_code("unbound", &err.message);
+            }
             Ok(McpRouter::dynamic(cwd, caps, None))
         }
         Err(err) => Err(err),
