@@ -29,7 +29,23 @@ Start a local server over standard input and output. In a client configuration, 
 
 `--read-only` disables cache refresh and ledger writes. If you need derived index refresh, replace that flag with `--allow-cache-refresh`. Enable `--allow-write` only for clients that should change the ledger. For clients that choose the workspace at runtime, see [multi-root setup](../adapters/README.md#mcp-setup).
 
-After upgrading, restart the MCP process to load the new binary. If a call returns `unregistered_root`, check the selected directory with `myelum doctor` and register the correct Git root.
+If a call returns `unregistered_root`, check the selected directory with `myelum doctor` and register the correct Git root.
+
+### Linux hot reload
+
+Build from source to use this feature. The published 2.4.1 binaries predate it. Enable it **once** in the MCP server environment, then reconnect Myelum in the host. A process started before this change cannot upgrade itself.
+
+In Codex, add this line inside the existing `[mcp_servers.myelum]` table in `~/.codex/config.toml`. Merge it with any existing environment entries.
+
+```toml
+env = { MYELUM_MCP_HOT_RELOAD = "1" }
+```
+
+In Antigravity or another JSON client, add `"MYELUM_MCP_HOT_RELOAD": "1"` to the `env` object of the Myelum server. Keep the existing command and arguments.
+
+Install only verified binaries into a directory you control. Stage the new executable in the same directory and rename it over the old one, as in the [Linux installation steps](USER-GUIDE.md#linux). The server checks for a replacement between requests. A compatible build takes over without a second client handshake. If the replacement fails its startup check, the previous version continues serving. Calls already sent are never replayed.
+
+To change MCP arguments, permissions or environment variables, reconnect the server. Other platforms and installations without the opt-in still need a reconnect after upgrading.
 
 ## Codex
 

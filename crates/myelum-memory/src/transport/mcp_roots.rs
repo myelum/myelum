@@ -106,6 +106,40 @@ impl McpRouter {
         self.pinned_root.is_none()
     }
 
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub(crate) fn pinned_root(&self) -> Option<&Path> {
+        self.pinned_root.as_deref()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub(crate) fn startup_cwd(&self) -> &Path {
+        &self.startup_cwd
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn set_startup_cwd(&mut self, cwd: PathBuf) {
+        self.startup_cwd = cwd;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub(crate) fn init_advertised_roots(&self) -> &AdvertisedRoots {
+        &self.init_roots
+    }
+
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub(crate) fn client_advertised_roots(&self) -> &AdvertisedRoots {
+        &self.client_roots
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn clear_dispatchers(&mut self) {
+        self.dispatchers.clear();
+    }
+
     #[must_use]
     pub fn has_bound_startup(&self) -> bool {
         !self.dispatchers.is_empty()
