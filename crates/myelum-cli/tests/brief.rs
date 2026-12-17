@@ -283,3 +283,148 @@ fn receipt_revalidation_only_emits_changed_parts_of_auto_definitions() {
     assert!(!result.contains("x = 21"));
     assert!(checked(&invoke(r, &args, task)).is_empty());
 }
+
+#[test]
+fn bundle_rechecks_helpers_even_when_callers_are_unchanged() {
+    let tmp = tempfile::tempdir().expect("dir");
+    let r = tmp.path();
+    let a = "def _load_alpha(value):\n    value = value.strip()\n    return trim_value(value)\n\ndef trim_value(v):\n    return leaf_value(v)\n\ndef leaf_value(x):\n    return x\n";
+    fs::write(r.join("a.py"), a).expect("write");
+    fs::write(r.join("b.py"), "def _store_beta(x):\n    value = str(x)\n    if len(value) > 10:\n        value = value.strip()\n    return value.upper() + value.lower()\n").expect("write");
+    let q = "Review _load_alpha and _store_beta";
+    let args = ["--task-stdin", "--bundle", "--session", "delta"];
+    let normal = checked(&invoke(r, &["--task-stdin"], q));
+    assert!(normal.contains("def _load_alpha") && !normal.contains("def trim_value"));
+    let first = checked(&invoke(r, &args, q));
+    assert!(first.contains("def trim_value") && !first.contains("def leaf_value"));
+    let n = Tokenizer::O200kBase.count(&normal);
+    assert!(Tokenizer::O200kBase.count(&first) <= n + (n / 2).min(160));
+    assert!(checked(&invoke(r, &args, q)).is_empty());
+    fs::write(
+        r.join("a.py"),
+        a.replace("return leaf_value(v)", "return v.strip()"),
+    )
+    .expect("edit");
+    let delta = checked(&invoke(r, &args, q));
+    assert!(
+        delta.contains("return v.strip()")
+            && !delta.contains("_load_alpha")
+            && !delta.contains("_store_beta")
+    );
+    assert!(checked(&invoke(r, &args, q)).is_empty());
+    assert!(
+        checked(&invoke(
+            r,
+            &["--task-stdin", "--bundle", "--session", "other"],
+            q
+        ))
+        .contains("_store_beta")
+    );
+    for flag in ["--predict", "--follow-up"] {
+        assert!(
+            !invoke(r, &["--bundle", flag, "--task-stdin"], q)
+                .status
+                .success()
+        );
+    }
+    fs::write(
+        r.join("a.py"),
+        format!("{a}\ndef trim_value(x):\n    return x\n"),
+    )
+    .expect("duplicate");
+    assert_eq!(
+        normal,
+        checked(&invoke(r, &["--task-stdin", "--bundle"], q))
+    );
+}
+
+#[test]
+fn bundle_preserves_two_file_gate_and_exact_budget() {
+    let tmp = tempfile::tempdir().expect("dir");
+    let r = tmp.path();
+    fs::write(
+        r.join("a.rs"),
+        "fn fetch_value(x: i32) -> i32 { transform(x) }\nfn transform(x: i32) -> i32 { x + 1 }\n",
+    )
+    .expect("rust");
+    fs::write(r.join("b.kt"), "fun storeValue(x: Int): Int {\n    val next = x + 123\n    val scaled = next * 456\n    return scaled + 1\n}\n").expect("kotlin");
+    let args = ["--bundle", "--task-stdin"];
+    for query in [
+        "_  ___",
+        "fetch_value",
+        "fetch_value transform",
+        "fetch_value storeValue ~~~",
+    ] {
+        assert!(checked(&invoke(r, &args, query)).is_empty());
+    }
+    let q = "fetch_value storeValue";
+    let normal = checked(&invoke(r, &["--task-stdin"], q));
+    let n = Tokenizer::O200kBase.count(&normal);
+    assert!(n > 32);
+    let joined = checked(&invoke(r, &args, q));
+    assert!(joined.contains("fn transform") && joined.contains("fun storeValue"));
+    for limit in [32, n - 1, n, n + 1, n + 10, 1800] {
+        let reply = checked(&invoke(
+            r,
+            &["--bundle", "--task-stdin", "--budget", &limit.to_string()],
+            q,
+        ));
+        assert!(Tokenizer::O200kBase.count(&reply) <= limit);
+        if limit == n {
+            assert_eq!(reply, normal);
+        }
+    }
+}
+
+#[test]
+fn cache_budget_changes_only_optional_evidence_and_respects_helper_refresh() {
+    let tmp = tempfile::tempdir().expect("dir");
+    let r = tmp.path();
+    let a = "def read_input(x):\n    clean = x.strip()\n    if not clean:\n        return None\n    return normalize(clean)\n\ndef normalize(x):\n    return x.lower()\n";
+    fs::write(r.join("a.py"), a).expect("a");
+    fs::write(r.join("b.py"), "def store_output(value):\n    clean = str(value).strip()\n    if len(clean) > 10:\n        return clean.upper()\n    return clean\n").expect("b");
+    let task = "read_input store_output";
+    let read = |scope: &str, ratio: &str| {
+        invoke(
+            r,
+            &[
+                "--bundle",
+                "--task-stdin",
+                "--session",
+                scope,
+                "--cache-window",
+                ratio,
+            ],
+            task,
+        )
+    };
+    let primary = checked(&invoke(r, &["--task-stdin"], task));
+    let warm = checked(&read("warm", "90/100"));
+    assert_eq!(primary, warm);
+    assert!(warm.contains("store_output") && !warm.contains("def normalize"));
+    let first = checked(&read("cold", "0/100"));
+    assert!(first.contains("def normalize"));
+    let repeated = read("cold", "100/100");
+    assert!(checked(&repeated).is_empty());
+    let stats: Value = serde_json::from_slice(&repeated.stderr).expect("counts");
+    assert_eq!(stats["reason"], "already_covered");
+    assert!(
+        stats["guidance"]
+            .as_str()
+            .is_some_and(|s| s.contains("earlier reads"))
+    );
+    fs::write(r.join("a.py"), a.replace("x.lower()", "x.upper()")).expect("edit");
+    let delta = checked(&read("cold", "90/100"));
+    assert!(delta.contains("x.upper()") && !delta.contains("def read_input"));
+    for bad in ["12/11", "-1/4", "0", "0/3/3", "18446744073709551616/0"] {
+        let out = read("other", bad);
+        assert!(!out.status.success() && out.stdout.is_empty());
+    }
+    let narrow = invoke(
+        r,
+        &["--bundle", "--task-stdin", "--cache-window", "0/0"],
+        "read_input",
+    );
+    let stats: Value = serde_json::from_slice(&narrow.stderr).expect("counts");
+    assert!(narrow.stdout.is_empty() && stats.get("guidance").is_none());
+}

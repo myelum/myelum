@@ -140,6 +140,15 @@ impl Ledger {
         self.path.is_some()
     }
 
+    // A previous delivery can justify checking a helper again. This is
+    // never a freshness proof. Only verified() can suppress a read.
+    pub(super) fn touched(&self, file: &str, start: usize, end: usize) -> bool {
+        let id = sha256_hex(file.as_bytes());
+        self.seen
+            .iter()
+            .any(|e| e.path == id && e.from < end && e.to > start)
+    }
+
     // Auto brief has no position markers, so it only reuses exact positions.
     pub(super) fn known(&mut self, file: &str, lines: &[&str]) -> Vec<(usize, usize)> {
         self.verified(file, lines, &[])

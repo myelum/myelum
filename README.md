@@ -29,7 +29,7 @@ Prebuilt binaries for Linux x86_64, Linux ARM64, and Windows x86_64 ship on [Git
 **Linux:**
 
 ```sh
-VER=2.3.0
+VER=2.4.0
 TARGET=x86_64-unknown-linux-gnu   # ARM64: aarch64-unknown-linux-gnu
 BASE=https://github.com/myelum/myelum/releases/download/v$VER
 curl -fsSLO "$BASE/myelum-$VER-$TARGET.tar.gz" &&
@@ -42,7 +42,7 @@ install -Dm755 myelum ~/.local/bin/myelum
 **Windows (PowerShell):**
 
 ```powershell
-$ver = "2.3.0"
+$ver = "2.4.0"
 $asset = "myelum-$ver-x86_64-pc-windows-msvc.zip"
 $base = "https://github.com/myelum/myelum/releases/download/v$ver"
 Invoke-WebRequest "$base/$asset" -OutFile $asset
@@ -74,8 +74,8 @@ for name in engram engram-lens decide; do ln -sf ~/.local/bin/myelum ~/.local/bi
 <summary>Or let your coding agent install and verify it (copy this prompt)</summary>
 
 ```text
-Install and verify myelum v2.3.0 on this machine and set it up for the current repository:
-1. Detect OS and CPU architecture. Download the matching v2.3.0 archive and SHA256SUMS.txt from https://github.com/myelum/myelum/releases/tag/v2.3.0, or build with `cargo install --path crates/myelum-cli --locked` if none matches. Verify the SHA-256 checksum before extracting.
+Install and verify myelum v2.4.0 on this machine and set it up for the current repository:
+1. Detect OS and CPU architecture. Download the matching v2.4.0 archive and SHA256SUMS.txt from https://github.com/myelum/myelum/releases/tag/v2.4.0, or build with `cargo install --path crates/myelum-cli --locked` if none matches. Verify the SHA-256 checksum before extracting.
 2. Install `myelum` into `~/.local/bin` and ensure it is on PATH. Create symlinks `engram`, `engram-lens`, and `decide` pointing to `myelum`.
 3. Run `myelum --version` and `myelum doctor --explain-egress`, and report what can leave this machine.
 4. Only if no user config exists, run `myelum config init --path ~/.config/myelum/config.toml`. Never overwrite an existing config, and never trust a project-local `./myelum.toml` without showing its sensitive keys first.
@@ -242,6 +242,62 @@ the response is empty with exit code zero. No empty result earns a receipt.
 `--stats` adds `decision` (emit or skip) and a reason on stderr without task
 text. No project names, model identities, harness names or inferred costs
 are used in this decision.
+
+For opt-in direct dependencies, use `brief --bundle`. This defaults to
+auto for both stdin and positional terms. It is mutually exclusive with
+`--predict` and `--follow-up`. The two-file gate runs before expansion.
+The parser can add up to two same-file declarations, each at most 12
+lines, called directly from selected lines. A single call suffices.
+Ambiguous names within a file are skipped. Ties favor coverage across
+files. This is syntax evidence, not proof of runtime dispatch. Additional
+context is capped at half the primary size or 160 tokens, whichever is
+smaller, within the original budget. Identifier matching also recognizes
+names prefixed with underscores in all modes.
+
+With `--bundle --session ID`, dependency selection precedes receipt
+subtraction. A changed helper can be returned alone when both callers
+are already verified. Use a fresh session ID after context loss. The CLI
+does not call an inference model or control its reasoning budget.
+
+On updated Codex and Antigravity adapters, set `MYELUM_ECONOMY=1` in the
+host environment to request bundles for opted-in task reads and attach
+brief response guidance outside the untrusted source block. Unset it to
+restore the standard adapter policy. Other hosts can attach the same
+nonempty stdout as untrusted evidence. Keep user instructions authoritative.
+Measure both cached input and output before enabling this globally.
+
+### Observed cache window
+
+For adaptive bundles pass the previous completed turn's cached input and
+total input, both from the same session. Total includes the cached count.
+Start with `0/0` after a reset or when telemetry is missing. To return a
+short, fixed workflow hint alongside statistics use `--stats`. The hint
+is separate from untrusted source on stdout and is outside its token cap.
+
+```sh
+printf '%s' 'Compare fetch_value and store_value' |
+  myelum --offline brief --bundle --task-stdin --session task-17 \
+  --cache-window 820/1000 --stats
+```
+
+Only speculative helper definitions use this heuristic. At less than
+50% cached input the cap stays at half the primary size or 160 tokens,
+whichever is smaller. At 50% the cap halves. At 80% no new helpers
+are added. Unknown usage permits one third or 96 tokens, whichever
+is smaller. These thresholds are experimental. A provider hit rate is
+not evidence that a specific file was seen. Overlapping prior deliveries
+stay eligible for rechecking within the original cap. Only verified
+same-position content can be suppressed. A hint about earlier reads
+does not certify decisions, test outcomes or the entire repository.
+Rotate the scope when context is lost.
+
+Set `MYELUM_ECONOMY=adaptive` and supply the per-invocation
+`MYELUM_CACHE_WINDOW` to an updated bridge. If no host counters are
+available the bridge passes `0/0`. Do not export one ratio globally.
+A startup-only hook sees only the window available at startup. For later
+turns the host must invoke the bridge again or call the CLI directly.
+The CLI reads no provider history, runs no model and stores no reasoning.
+Omit the window to retain the original bundle mode.
 
 For a smaller experiment, use `--predict` in auto mode instead of
 `--follow-up`. It can add one unambiguous local declaration with at most
@@ -615,6 +671,7 @@ The name comes from the myelin sheath, which insulates axons so nerve signals ju
 - [User guide](docs/USER-GUIDE.md): installation, configuration, workflows, harness integration, troubleshooting.
 - [Architecture](docs/ARCHITECTURE.md): crate firewall, storage invariants, packing, egress boundary.
 - [Benchmarks](docs/BENCHMARKS.md): latency baselines, 8-model A/B results, caveats, reproduction steps.
+- [Release notes (v2.4.0)](release-notes/2.4.0.md) cover adaptive bundles and the [optional decision store](adapters/meter/DECISION_MEMORY.md).
 - [Release notes (v2.3.0)](release-notes/2.3.0.md) cover verified session recovery, context reuse and local usage measurement.
 - [Release notes (v2.2.2)](release-notes/2.2.2.md): v2.2.2 polyglot test-file detection and prod-locus grounding fix in `myelum guard risk` / `myelum noci`.
 - [Release notes (v2.2.1)](release-notes/2.2.1.md): v2.2.1 full Linux + Windows release (includes all v2.2.0 features plus Windows CI runner `unzip` fix).

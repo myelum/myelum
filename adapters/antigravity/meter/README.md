@@ -119,3 +119,9 @@ deadline. Timed-out, partially processed or failed packets increment the
 skipped count once. Previously cached calls lacking fingerprints count as
 skipped without rescanning. Partial coverage is indicated for skipped
 packets and historical sessions without diagnostics.
+
+With the updated startup patch, `MYELUM_ECONOMY=adaptive` enables adaptive
+bundles for task-bearing events. Supply `MYELUM_CACHE_WINDOW` separately
+on every invocation as cached/total input from the prior turn. Add fresh
+and cached input for the denominator. Without telemetry the value is
+`0/0`. For later turns use the CLI directly if only SessionStart fires.

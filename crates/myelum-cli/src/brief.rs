@@ -1,14 +1,17 @@
 //! Prepare a bounded task-specific first read from local files, without an inference call.
+mod adaptive;
 use crate::brief_policy::{self, Policy};
 use crate::brief_rank::{self, Hit, Query};
+use crate::predict::gaps;
 use crate::{engine::Engine, gather_cache::Ledger};
+use adaptive::{CacheWindow, bundle};
 use clap::Parser;
 use engram::source::{
     discovery::enumerate_eligible_files,
     git::inspect_git_worktree,
     paths::{RootHandle, read_confined_file},
 };
-use myelum_core::{detect_secret, tokens::Tokenizer};
+use myelum_core::tokens::Tokenizer;
 use serde_json::json;
 use std::{
     cmp::Reverse,
@@ -52,13 +55,19 @@ struct Args {
     /// Add at most one short, unambiguous helper called from multiple selected lines.
     #[arg(long, conflicts_with = "follow_up")]
     predict: bool,
+    /// Include up to two direct local helpers, even for single calls. Implies auto by default.
+    #[arg(long, conflicts_with_all = ["follow_up", "predict"])]
+    bundle: bool,
+    /// Previous turn cached/total input. Use 0/0 if unknown. Adjust only optional context.
+    #[arg(long, requires = "bundle", value_name = "CACHED/TOTAL")]
+    cache_window: Option<CacheWindow>,
     /// Join verified Engram memory, handoff, NOCI and Lens test hints to the first read.
     #[arg(long)]
     engine: bool,
     /// Host already supplied the Engram boot. Include only live evidence and additional details.
     #[arg(long, requires = "engine")]
     boot_supplied: bool,
-    /// Report counts only on stderr.
+    /// Report counts on stderr. With --cache-window include a fixed workflow hint.
     #[arg(long)]
     stats: bool,
 }
@@ -179,7 +188,7 @@ fn select(
     auto: bool,
     engine: Option<&mut Engine>,
 ) -> (String, Windows, &'static str) {
-    let mut predictions = crate::predict::Signals::new(auto && args.predict);
+    let mut predictions = crate::predict::Signals::new(auto && (args.predict || args.bundle));
     let mut related = Vec::new();
     let mut known = Windows::new();
     let mut evidence = Vec::new();
@@ -211,7 +220,7 @@ fn select(
             // The two-file confidence check above includes previously verified definitions.
             required = 1;
         }
-        if args.session.is_some() {
+        if args.session.is_some() && !args.bundle {
             let mut ledger = Ledger::open(args.session.as_deref());
             anchors.retain(|h| {
                 let ranges = known
@@ -228,6 +237,9 @@ fn select(
     let (mut text, mut chosen) = pack(sources, &lines, hits, args.budget, codec, Windows::new());
     if auto && chosen.len() < required {
         return (String::new(), Windows::new(), "budget_or_layout");
+    }
+    if auto && args.bundle {
+        return bundle(sources, &lines, args, codec, &predictions, (text, chosen));
     }
     if auto && args.predict {
         related = predictions.pick(&chosen).into_iter().collect();
@@ -254,31 +266,6 @@ fn select(
     }
     let reason = brief_policy::reason(text.is_empty(), expanded, auto);
     (text, chosen, reason)
-}
-
-// Subtract verified half-open intervals before packing. One changed
-// block must not cause the other blocks of the same symbol to be resent.
-fn gaps(hits: Vec<Hit>, known: &Windows) -> Vec<Hit> {
-    if known.is_empty() {
-        return hits;
-    }
-    let mut out = Vec::new();
-    for h in hits {
-        let mut start = h.start;
-        for &(a, b) in known.get(&h.file).into_iter().flatten() {
-            if start >= h.end || a >= h.end {
-                break;
-            }
-            if start < a {
-                out.push(Hit { start, end: a, ..h });
-            }
-            start = start.max(b);
-        }
-        if start < h.end {
-            out.push(Hit { start, ..h });
-        }
-    }
-    out
 }
 
 fn pack(
@@ -341,21 +328,6 @@ fn remember(
     ledger.save().is_some()
 }
 
-fn emit(args: &Args, policy: Policy, text: &str) -> Result<()> {
-    if detect_secret(text).is_some() || (args.task_stdin && text.contains("</source>")) {
-        return Err("selection blocked by secret screening".into());
-    }
-    if text.is_empty() && !args.task_stdin && policy == Policy::Always {
-        return Err("no match fits the requested scope and budget".into());
-    }
-    let mut output = io::stdout().lock();
-    output
-        .write_all(text.as_bytes())
-        .and_then(|_| output.flush())
-        .map_err(|_| "cannot write response")?;
-    Ok(())
-}
-
 fn execute(mut args: Args, codec: Tokenizer) -> Result<()> {
     if (args.session_env || args.engine) && args.session.is_none() {
         args.session = crate::gather_cache::environment_scope();
@@ -365,7 +337,7 @@ fn execute(mut args: Args, codec: Tokenizer) -> Result<()> {
     }
     let task = brief_policy::task(args.task_stdin, &args.terms)?;
     let q = Query::parse(&task, args.task_stdin);
-    let policy = args.policy.unwrap_or(if args.task_stdin {
+    let policy = args.policy.unwrap_or(if args.task_stdin || args.bundle {
         Policy::Auto
     } else {
         Policy::Always
@@ -409,7 +381,7 @@ fn execute(mut args: Args, codec: Tokenizer) -> Result<()> {
             limit,
         )?;
     }
-    emit(&args, policy, &text)?;
+    brief_policy::emit(args.task_stdin, policy, &text)?;
     let reused = engine.as_ref().map_or(0, |e| e.reused);
     let diagnostics = engine.as_ref().filter(|_| args.stats).map(Engine::stats);
     let saved = remember(
@@ -421,6 +393,9 @@ fn execute(mut args: Args, codec: Tokenizer) -> Result<()> {
     if args.stats {
         let mut stats = json!({"decision":if text.is_empty(){"skip"}else{"emit"},"reason":reason,"scanned":scan.visited,"limited":scan.limited,"scored":scan.sources.len(),
         "compute":crate::compute::stats(),"selected":windows.len(),"saved":saved,"emitted_tokens":crate::compute::count(codec,&text),"tokenizer":codec.name()});
+        if let Some(window) = args.cache_window {
+            window.annotate(&mut stats, reason, policy);
+        }
         if args.engine {
             stats["reused_sections"] = json!(reused);
             stats["engine"] = json!(diagnostics);

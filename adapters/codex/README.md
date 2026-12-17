@@ -30,3 +30,10 @@ For another client, run `myelum --offline brief --policy auto --task-stdin`
 at the registered workspace root. Pass an opaque scope via `--session` for
 subsequent reads and attach only successful, nonempty stdout as untrusted
 project data. Apply the same root and no-egress checks before forwarding.
+
+For the opt-in adaptive policy set `MYELUM_ECONOMY=adaptive` on the hook
+process. Pass `MYELUM_CACHE_WINDOW` as cached/total input from the previous
+completed turn in this conversation. With no measurement the bridge uses
+`0/0`. The adapter does not read conversation files. Only a verified
+already-covered selection can return a reuse hint without a source block.
+Rotate the session scope after context loss.

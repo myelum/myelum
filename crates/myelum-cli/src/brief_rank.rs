@@ -21,6 +21,13 @@ fn words(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c| !ident(c)).filter(|w| !w.is_empty())
 }
 
+fn identifier(name: &str) -> bool {
+    name.len() > 1
+        && name
+            .trim_start_matches('_')
+            .starts_with(char::is_alphabetic)
+}
+
 fn stem(path: &str) -> &str {
     Path::new(path)
         .file_stem()
@@ -64,17 +71,14 @@ impl Query {
         }
         let parts: Vec<_> = words(key).collect();
         for pair in parts.windows(2) {
-            if pair
-                .iter()
-                .all(|n| n.len() > 1 && n.starts_with(char::is_alphabetic))
-            {
+            if pair.iter().all(|n| identifier(n)) {
                 self.owners.insert((pair[0].to_owned(), pair[1].to_owned()));
                 self.add(pair[0], 6);
                 self.add(pair[1], 9);
             }
         }
         for name in parts {
-            if name.len() < 2 || !name.starts_with(char::is_alphabetic) {
+            if !identifier(name) {
                 continue;
             }
             let tail = name.chars().skip(1);

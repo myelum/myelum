@@ -389,3 +389,19 @@ fn engine_bounds_privacy_and_supplied_boot() {
     let blocked = run(r, &["brief", "--engine", "route_user", "build_index"]);
     assert!(blocked.stdout.is_empty() && !blocked.status.success());
 }
+
+#[test]
+fn engine_bundle_tracks_helper_edits_independently_of_boot() {
+    let dir = engine_project();
+    let r = dir.path();
+    let route = "def route_user(value):\n    clean = value.strip()\n    if len(clean) > 20:\n        clean = clean.upper()\n    return map_value(clean)\n\ndef map_value(v):\n    return v.lower()\n";
+    fs::write(r.join("route.py"), route).expect("route");
+    let read = || engine(r, "bundle-engine", &["--bundle", "--boot-supplied"]).0;
+    let first = read();
+    assert!(first.contains("def map_value") && first.contains("def build_index"));
+    assert!(!read().contains("def map_value"));
+    fs::write(r.join("route.py"), route.replace("v.lower()", "v.strip()")).expect("edit");
+    let changed = read();
+    assert!(changed.contains("return v.strip()"));
+    assert!(!changed.contains("def route_user") && !changed.contains("def build_index"));
+}
