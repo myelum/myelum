@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1180" height="450" viewBox="0 0 1180 450" role="img" aria-labelledby="title desc">
+<title id="title">How gather handles repeat reads</title>
+<desc id="desc">The first read returns the function. An unchanged range returns = 1:2. An edit returns the new function.</desc>
+<rect width="1180" height="450" rx="18" fill="#091422"/>
+<text x="43" y="65" text-anchor="start" font-family="monospace" font-size="31" letter-spacing="0" font-weight="550" fill="#6de3cf">$</text>
+<text x="85" y="65" text-anchor="start" font-family="monospace" font-size="28" letter-spacing="0" font-weight="500" fill="#ebf3ff">myelum gather --session review cart.py:total</text>
+<path d="M44 102H1135M405 135V410M783 135V410" fill="none" stroke="#25384e" stroke-width="2" opacity="1"/>
+<path d="M60 155H1110" fill="none" stroke="#39516b" stroke-width="2" opacity="1"/>
+<circle cx="59.0" cy="155.0" r="15" fill="#091422" opacity="1"/>
+<circle cx="59.0" cy="155.0" r="8" fill="#77b6ff" opacity="1"/>
+<text x="45" y="211" text-anchor="start" font-family="Inter,Arial,sans-serif" font-size="30" letter-spacing="-0.5" font-weight="600" fill="#77b6ff">First read</text>
+<text x="45" y="270" text-anchor="start" font-family="monospace" font-size="24" letter-spacing="0" font-weight="400" fill="#c7daef">@ cart.py</text>
+<text x="45" y="307" text-anchor="start" font-family="monospace" font-size="24" letter-spacing="0" font-weight="400" fill="#c7daef">1:2</text>
+<text x="45" y="351" text-anchor="start" font-family="monospace" font-size="23" letter-spacing="0" font-weight="400" fill="#f1f5ff">def total(p, q):</text>
+<text x="69" y="390" text-anchor="start" font-family="monospace" font-size="22" letter-spacing="0" font-weight="400" fill="#77b6ff">  return p * q</text>
+<circle cx="437.0" cy="155.0" r="15" fill="#091422" opacity="1"/>
+<circle cx="437.0" cy="155.0" r="8" fill="#63e0c3" opacity="1"/>
+<text x="423" y="211" text-anchor="start" font-family="Inter,Arial,sans-serif" font-size="30" letter-spacing="-0.5" font-weight="600" fill="#63e0c3">Same bytes</text>
+<text x="423" y="270" text-anchor="start" font-family="monospace" font-size="24" letter-spacing="0" font-weight="400" fill="#c7daef">@ cart.py</text>
+<text x="423" y="307" text-anchor="start" font-family="monospace" font-size="24" letter-spacing="0" font-weight="400" fill="#c7daef">= 1:2</text>
+<circle cx="815.0" cy="155.0" r="15" fill="#091422" opacity="1"/>
+<circle cx="815.0" cy="155.0" r="8" fill="#fac687" opacity="1"/>
+<text x="801" y="211" text-anchor="start" font-family="Inter,Arial,sans-serif" font-size="30" letter-spacing="-0.5" font-weight="600" fill="#fac687">After an edit</text>
+<text x="801" y="270" text-anchor="start" font-family="monospace" font-size="24" letter-spacing="0" font-weight="400" fill="#c7daef">@ cart.py</text>
+<text x="801" y="307" text-anchor="start" font-family="monospace" font-size="24" letter-spacing="0" font-weight="400" fill="#c7daef">1:2</text>
+<text x="801" y="351" text-anchor="start" font-family="monospace" font-size="23" letter-spacing="0" font-weight="400" fill="#f1f5ff">def total(p, q):</text>
+<text x="825" y="390" text-anchor="start" font-family="monospace" font-size="22" letter-spacing="0" font-weight="400" fill="#fac687">  return p * max(0, q)</text>
+
+</svg>

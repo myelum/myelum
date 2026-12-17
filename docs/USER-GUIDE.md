@@ -1,65 +1,160 @@
-# myelum User Guide
+[myelum](../README.md) / [Documentation](README.md) / User guide
 
-This guide walks through installing `myelum`, configuring offline and reflex behavior, running everyday memory/lens/reflex workflows, integrating agent harnesses, and troubleshooting common issues.
+# Set up Myelum
 
-## 1. Getting Started
+[Install](#install) · [Try a repeat read](#try-a-repeat-read) · [Project memory](#project-memory) · [Configuration](#configuration) · [Troubleshooting](#troubleshooting)
 
-### Prerequisites
+## Install
 
-- Rust toolchain `1.99` or newer (workspace uses Rust edition `2024`).
-- Git (for repository registration, worktree discovery, and `pack --since`).
-- `myelum pack`, `myelum ci-slice`, and `myelum lens read` are built into the Rust binary and require zero external tools.
+Choose one build from [GitHub Releases](https://github.com/myelum/myelum/releases/latest). Git is useful for project history and change analysis. Rust is only needed when building from source.
 
-### Installing the Binary
+| Build | Archive prefix | When to use it |
+| --- | --- | --- |
+| Standard | `myelum-` | Local commands with the option to enable Reflex later |
+| Offline | `myelum-offline-` | Environments that exclude HTTP and TLS dependencies from Myelum |
 
-**Standard build** (includes Memory, Lens, and optional System-1 Reflex):
+The following commands install the standard build. Use a new download directory and check the archive against the published checksum before extracting it. For the offline archive, use the `myelum-offline` prefix and install its executable under the name `myelum`.
 
-```sh
-cargo install --path crates/myelum-cli --locked
-```
-
-**Air-gapped / zero-network build** (omits `myelum-reflex` and all HTTP/TLS crates at compile time):
+### Linux
 
 ```sh
-cargo install --path crates/myelum-cli --locked --no-default-features
+(
+  set -eu
+  ver=2.4.0
+  case "$(uname -m)" in
+    x86_64|aarch64) target="$(uname -m)-unknown-linux-gnu" ;;
+    *) echo "Build from source on this architecture" >&2; exit 1 ;;
+  esac
+  cd "$(mktemp -d)"
+  base="https://github.com/myelum/myelum/releases/download/v$ver"
+  archive="myelum-$ver-$target.tar.gz"
+  curl -fsSLO "$base/$archive"
+  curl -fsSLO "$base/SHA256SUMS.txt"
+  sha256sum --check SHA256SUMS.txt --ignore-missing
+  tar -xzf "$archive" myelum
+  install -Dm755 myelum "$HOME/.local/bin/myelum"
+)
 ```
 
-To install into `~/.local/bin` from a release build:
+Add `$HOME/.local/bin` to your `PATH` if necessary.
+
+### Windows x86-64
+
+Run in PowerShell.
+
+```powershell
+$ErrorActionPreference = "Stop"
+$ver = "2.4.0"
+$asset = "myelum-$ver-x86_64-pc-windows-msvc.zip"
+$base = "https://github.com/myelum/myelum/releases/download/v$ver"
+Invoke-WebRequest "$base/$asset" -OutFile $asset
+Invoke-WebRequest "$base/SHA256SUMS.txt" -OutFile SHA256SUMS.txt
+$pattern = '^[0-9a-fA-F]{64}\s+\*?' + [regex]::Escape($asset) + '$'
+$entry = @(Select-String -Path SHA256SUMS.txt -Pattern $pattern)
+if ($entry.Count -ne 1) { throw "Missing or ambiguous checksum" }
+if ((Get-FileHash $asset -Algorithm SHA256).Hash -ne $entry[0].Line.Substring(0,64)) {
+    throw "SHA-256 mismatch"
+}
+Expand-Archive $asset -DestinationPath "$env:LOCALAPPDATA\myelum\bin" -Force
+```
+
+Add `%LOCALAPPDATA%\myelum\bin` to your `PATH` and open a new terminal.
+
+### From source
+
+Use Rust 1.99 or newer. Clone the repository, then choose one install command.
 
 ```sh
-cargo build --release --locked -p myelum-cli
-install -m 755 target/release/myelum ~/.local/bin/myelum
+git clone https://github.com/myelum/myelum.git
+cd myelum
 ```
-
-### Compatibility Symlinks (Multi-Call Dispatch)
-
-If existing scripts, hooks, or muscle memory invoke `engram`, `engram-lens`, or `decide`, point them at the single `myelum` binary:
 
 ```sh
-ln -sf ~/.local/bin/myelum ~/.local/bin/engram
-ln -sf ~/.local/bin/myelum ~/.local/bin/engram-lens
-ln -sf ~/.local/bin/myelum ~/.local/bin/decide
+# Standard
+cargo install --locked --path crates/myelum-cli
+
+# Offline
+cargo install --locked --path crates/myelum-cli --no-default-features
 ```
 
-`myelum` inspects `argv[0]` at startup and routes directly to the matching subsystem with identical CLI flags and exit codes.
+### Compatibility links
 
-### Verifying Your Installation
-
-Run `myelum doctor` inside any directory (or with `--root /path/to/repo`):
+Some shell adapters invoke `engram` or `engram-lens`. On Linux, create links next to the executable if those names are free. The binary selects its command set from the name used to launch it.
 
 ```sh
-myelum doctor
-myelum doctor --json
+bin=$(command -v myelum)
+ln -s "$bin" "$(dirname "$bin")/engram"
+ln -s "$bin" "$(dirname "$bin")/engram-lens"
 ```
 
-`myelum doctor` performs read-only checks and reports:
+### Verify the installation
 
-- Compiled features (`memory`, `lens`, `reflex`)
-- Effective configuration source and flags (`offline`, `reflex_enabled`, `visual_enabled`, budgets, timeouts)
-- Egress status (`.engram/no-egress` sentinel check and offline environment variables)
-- SQLite ledger health (`healthy`, `unregistered`, or `error`) without ever printing secrets or raw `$HOME` paths
+```sh
+myelum --version
+myelum --offline doctor --json
+```
 
-## 2. Configuration Walkthrough
+An unregistered directory is expected before setup. You can already read source files.
+
+## Try a repeat read
+
+This example uses a new directory and a two-line Python file. No repository registration or Python runtime is required.
+
+```sh
+cd "$(mktemp -d)" || exit 1
+printf 'def total(p, q):\n    return p * q\n' > cart.py
+myelum --offline gather --session review cart.py:total
+myelum --offline gather --session review cart.py:total
+```
+
+The second read prints a receipt for the two unchanged lines.
+
+```text
+@ cart.py
+= 1:2
+```
+
+Change the calculation and ask for the same symbol.
+
+```sh
+printf 'def total(p, q):\n    return p * max(0, q)\n' > cart.py
+myelum --offline gather --session review cart.py:total
+```
+
+```text
+@ cart.py
+1:2
+def total(p, q):
+    return p * max(0, q)
+```
+
+If the earlier output is no longer available, request it again with `--fresh`. Use `--no-cache` to avoid consulting or updating receipts. See [context selection](CONTEXT.md) for budgets, cache windows and lookup limits.
+
+## Project memory
+
+Return to your own Git repository and run the following at its root. The ledger records decisions and handoffs. The per-worktree index can be rebuilt separately.
+
+```sh
+myelum --offline init
+myelum --offline handoff-save --summary "Inspected the cart total" --next-step "Check returns"
+myelum --offline resume
+```
+
+Use `myelum --offline admin index --all` to rebuild the index after upgrading. Inspect the [agent integration guide](INTEGRATIONS.md) before adding hooks.
+
+## Configuration
+
+**Reflex starts with consent off.** Provider settings alone do not enable requests. Inspect the saved choice with `myelum consent show` and the effective policy with `myelum doctor --explain-egress`. The scope of these controls is Myelum. A separate coding agent may still send context to its provider.
+
+| Scope | Control |
+| --- | --- |
+| One command | `myelum --offline …` |
+| One repository | Create `.engram/no-egress` or `.myelum/no-egress` at the root |
+| All invocations in this shell | `export DECIDE_OFFLINE=1` |
+| Persistent Reflex consent | `myelum consent set off`, `local` or `remote` |
+| Remove saved consent | `myelum consent revoke` restores the default |
+
+Local consent allows only `127.0.0.1`. Remote consent permits provider access subject to configuration and offline restrictions. Inspect any repository configuration before using `myelum trust`. A saved trust pin and network consent are separate decisions.
 
 ### Creating `myelum.toml`
 
@@ -132,9 +227,9 @@ You can enforce zero-egress mode at any scope. All of these block outbound netwo
 - **Config file**: Set `offline = true` in `myelum.toml` or `~/.config/myelum/config.toml`.
 - **Disable Reflex completely at runtime**: Set `MYELUM_NO_REFLEX=1`, pass `--no-reflex`, or set `[reflex] enabled = false`.
 
-### Provider-Agnostic `[reflex]` Configuration (BYOK, Work Gateways, Local Hosted)
+### Optional provider configuration
 
-All Reflex rerank workflows (`myelum preflight`, `myelum hook preflight`, `myelum rerank` / `decide rerank-engram`) can be configured in a single `myelum.toml` or `~/.config/myelum/config.toml` file under `[reflex]`, while remaining 100% backward-compatible with `~/.config/decide/config.json` and `DECIDE_*` environment variables (precedence: explicit `decide --config <json>` or `DECIDE_*` env > `myelum.toml` `[reflex]` > `~/.config/decide/config.json` > defaults).
+These examples configure the destination used by Reflex after consent. Store credentials outside the repository. Review the [configuration reference](ARCHITECTURE.md#configuration-and-dispatch) for accepted fields.
 
 #### Recipe 1: Default OpenRouter ZDR
 
@@ -187,7 +282,7 @@ timeout_ms = 5000
 
 #### Recipe 4: Local Hosted Ollama / `llama-server` / vLLM (Keyless Loopback)
 
-Strict loopback URLs (`http://127.0.0.1:...`, `http://localhost:...`, `http://[::1]:...`) work without `allow_custom_base_url` and send keyless requests (omitting `Authorization`) when `api_key_env` is empty or unset. Zero-egress controls (`.engram/no-egress`, `--offline`, `MYELUM_OFFLINE=1`) still block loopback requests with 0 sockets dialed.
+For local consent, endpoints on `http://127.0.0.1` work without `allow_custom_base_url` and send keyless requests (omitting `Authorization`) when `api_key_env` is empty or unset. Zero-egress controls (`.engram/no-egress`, `--offline`, `MYELUM_OFFLINE=1`) still block loopback requests with 0 sockets dialed.
 
 ```toml
 [reflex]
@@ -201,17 +296,11 @@ timeout_ms = 5000
 
 Legacy `~/.config/decide/config.json` files (or `DECIDE_CONFIG`) continue to work unchanged when `[reflex]` fields are omitted from `myelum.toml`.
 
-## 3. Everyday Workflows
+## Everyday workflows
 
-### A. Project Memory & Handoffs (`myelum memory` / `engram`)
+The source examples below use paths from the Myelum repository. Substitute a real path and symbol from your project. Save a decision only after checking that its evidence matches the current file.
 
-Initialize a repository once and build its per-worktree L2 symbol index:
-
-```sh
-cd /path/to/repo
-myelum memory admin init
-myelum memory admin index --all
-```
+### Record a decision
 
 Record a verified architectural decision or invariant (with optional file evidence, tags, or pinning):
 
@@ -241,8 +330,7 @@ myelum handoff-save \
   --summary "Completed config parser and added CLI doctor JSON mode." \
   --completed "Added strict duplicate-key TOML parser" \
   --next-step "Run full workspace nextest and clippy gate" \
-  --file crates/myelum-core/src/config.rs \
-  --supersede-latest
+  --file crates/myelum-core/src/config.rs
 
 # Inspect latest open handoffs
 myelum handoff
@@ -254,7 +342,7 @@ Fetch a deterministic bounded boot packet (strictly read-only):
 myelum memory --read-only boot --budget 2500
 ```
 
-### B. Blast-Radius Radar (`myelum impact --blast`)
+### Find affected callers
 
 Before editing a file, compute its blast radius (line budget, symbols, callers, co-changed files, linked memories, and test gates without executing any tests):
 
@@ -262,7 +350,7 @@ Before editing a file, compute its blast radius (line budget, symbols, callers, 
 myelum impact --blast crates/myelum-core/src/config.rs
 ```
 
-### C. Deterministic Context Slicing & AST Packing (`myelum lens` / `engram-lens`)
+### Pack code and isolate failures
 
 Pack full target implementations alongside 1-line tree-sitter signatures of caller files under a strict token budget (100% offline and deterministic):
 
@@ -299,7 +387,7 @@ Perform bounded local line-range reads:
 myelum lens read crates/myelum-cli/src/main.rs --range 1:55
 ```
 
-### D. Fast Boot-Memory Reranking (`myelum decide` / `decide`)
+### Rerank memories with Reflex
 
 Rerank non-pinned Engram boot memories for a specific task (pinned invariants are always preserved):
 
@@ -309,12 +397,12 @@ myelum rerank \
   --task "Fix strict read-only WAL sidecar locking"
 ```
 
-### E. Unified One-Shot Preflight (`myelum preflight`)
+### Combine memory and impact analysis
 
-Run `boot`, `impact --blast`, and optional Reflex memory reranking concurrently in a single process with zero subprocess forks:
+Run `boot`, `impact --blast`, and optional Reflex memory reranking concurrently in one command:
 
 ```sh
-# Online (single rerank call + concurrent local impact --blast)
+# Reranking requires consent and provider configuration
 myelum preflight \
   --path crates/myelum-core/src/config.rs \
   --brief "Add validation bounds for preflight_timeout_ms"
@@ -327,18 +415,15 @@ myelum --offline preflight \
 
 The output conforms to `myelum.preflight.v1` and includes `boot`, `impact`, `route`, `offline`, `sockets_dialed`, and `elapsed_ms`.
 
-## 4. Agent Harness Integration
+## Troubleshooting
 
-The CLI plus thin opt-in hooks in `adapters/` is the recommended integration for shell-capable coding agents. See [adapters/README.md](../adapters/README.md) for full setup instructions and JSON snippets.
-
-- **Claude Code**: Wire `adapters/claude-code/engram-elr-context.py` on `SessionStart` for bounded boot packets with optional `decide` reranking and fail-closed fallback, or use the native hooks (`myelum --offline hook preflight`, `myelum hook match`) or shell hooks (`engram-context.sh`, `engram-handoff-start.sh`, `engram-match.sh`, `engram-hook.sh`).
-- **Stdio MCP server**: For clients without a shell or where MCP is preferred, launch `myelum mcp --allow-cache-refresh` (or `engram admin mcp --allow-cache-refresh`). Add `--allow-write` only when the agent should mutate the ledger; omit it for read-only reviewers and scouts.
-- **Antigravity**: Symlink `adapters/antigravity` into your Antigravity plugins directory (`~/.gemini/config/plugins/engram`) and enable it with `agy plugin enable engram`.
-- **Pi**: Symlink `adapters/pi/engram-context.ts` and `engram-match.ts` into `~/.pi/agent/extensions/`.
-- **Grok Build**: Use `adapters/grok-build/hooks.tui.json` (Terminal UI), `adapters/grok-build/hooks.agents.json` (Agents Window), or `grok mcp add engram -- engram admin mcp --allow-cache-refresh`.
-- **Codex**: Uses the `myelum` / `engram` CLI and stdio MCP server directly (no vendor adapter scripts needed).
-
-## 5. Troubleshooting
+| Symptom | First check |
+| --- | --- |
+| A read returns only `=` and a range | Supply `--fresh` if the earlier text was lost. |
+| `brief --policy auto` returns nothing | Try a known symbol with `focus`. The automatic policy can abstain. |
+| An MCP call cannot find the project | Register the Git worktree and confirm the server root. |
+| A new command is missing | Check `myelum --version` and restart persistent MCP processes. |
+| Reflex uses local fallback | Check `myelum consent show` and `myelum doctor --explain-egress`. |
 
 ### Reflex fell back to offline mode
 
@@ -348,8 +433,6 @@ Check `myelum doctor` to see why egress is blocked:
 - One of `MYELUM_OFFLINE`, `DECIDE_OFFLINE`, or `ENGRAM_RERANK_OFFLINE` is set to a truthy value (or non-UTF-8).
 - `offline = true` is set in `myelum.toml` or `~/.config/myelum/config.toml`.
 - `--offline` was passed on the command line.
-
-If you intentionally want online calls in a non-sensitive repo, remove `.engram/no-egress` and unset the offline environment variables.
 
 ### Missing API key or forbidden secrets file
 
@@ -364,7 +447,7 @@ Your `myelum` binary was compiled with `--no-default-features`, which strips `my
 
 ### Read-only sandbox fails with missing WAL sidecars or `engram.db.close.lock`
 
-Sandboxed agents running with a read-only data directory cannot create SQLite `-wal`/`-shm` sidecars or `<db>.close.lock`. Run one command with a writable data directory (for example `engram --read-only status` or `myelum memory admin status`) from your normal shell to initialize `engram.db.close.lock` and restore the WAL sidecars.
+Sandboxed agents running with a read-only data directory cannot create SQLite `-wal`/`-shm` sidecars or `<db>.close.lock`. Run one command with a writable data directory (for example `myelum --offline admin status`) from your normal shell to initialize `engram.db.close.lock` and restore the WAL sidecars.
 
 ### `myelum doctor` reports `sqlite: status=unregistered`
 
@@ -372,8 +455,7 @@ The current directory is not yet registered in the global root registry. Registe
 
 ```sh
 cd /path/to/repo
-myelum memory admin init
-myelum memory admin index --all
+myelum --offline init
 ```
 
 ### `myelum` rejects `myelum.toml` with a parse error
