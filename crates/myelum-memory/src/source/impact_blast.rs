@@ -372,6 +372,86 @@ mod tests {
     };
 
     #[test]
+    fn same_length_edit_is_distinct_from_expired_caller_verification()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::contract::SkippedCounts;
+        use crate::source::discovery::{RefreshTarget, refresh_single_file};
+
+        let tmp = tempfile::TempDir::new()?;
+        let root = tmp.path().join("repo");
+        fs::create_dir(&root)?;
+        let root = root.canonicalize()?;
+        let file = "same_size.rs";
+        let before = "pub fn alpha() -> u32 { 100 }\n";
+        let after = "pub fn bravo() -> u32 { 200 }\n";
+        assert_eq!(before.len(), after.len());
+        fs::write(root.join(file), before)?;
+        let paths = build_project_paths(
+            tmp.path().join("data"),
+            compute_project_key(None, &root),
+            compute_root_id(&root),
+            root.clone(),
+        );
+        let now = 1_795_700_000;
+        let (project_id, _, _) = LedgerStore::init_or_register_root(&paths, now)
+            .map_err(|e| format!("init_or_register_root failed: {e:?}"))?;
+        let engine = SourceEngine::new(
+            root.clone(),
+            paths.cache_db.clone(),
+            project_id.clone(),
+            paths.root_id.clone(),
+            path_fs_identity(&root).map_err(|e| format!("path_fs_identity failed: {e:?}"))?,
+        )
+        .map_err(|e| format!("SourceEngine::new failed: {e:?}"))?;
+        let CacheOpenResult::Ready(mut cache) =
+            WorktreeCache::open_or_rebuild_quiesced(&paths.cache_db, &project_id, &paths.root_id)
+                .map_err(|e| format!("open_or_rebuild_quiesced failed: {e:?}"))?
+        else {
+            return Err("expected ready cache".into());
+        };
+        refresh_single_file(
+            &engine.root,
+            &engine.git,
+            &mut cache,
+            RefreshTarget {
+                rel_path: file,
+                index_oid: None,
+                now_secs: now,
+            },
+            &mut SkippedCounts::default(),
+        )
+        .map_err(|e| format!("refresh_single_file failed: {e:?}"))?;
+        // Pin the cache handle. Exercise the caller deadline without sleeping,
+        // lock contention, a Git process, or depending on scheduler timing.
+        let inspect = |deadline| -> Result<_, &'static str> {
+            let live = engine
+                .read_live_blast_file(file)
+                .ok_or("expected live blast file")?;
+            let targets = [(file.to_string(), Some(&live))];
+            let mut validator = CallerValidator::new(&targets);
+            Ok(engine.collect_one_file_blast(&cache, Some(&live), None, &mut validator, deadline))
+        };
+        let (fresh, incomplete) = inspect(Instant::now() + Duration::from_secs(30))?;
+        assert!(!incomplete);
+        assert_eq!(fresh.target_freshness, TargetFreshness::Fresh);
+        assert_eq!(fresh.caller_coverage, Some(CallerCoverage::Complete));
+        assert_eq!(fresh.cache_status, ImpactCacheStatus::Fresh);
+
+        let (late, incomplete) = inspect(Instant::now())?;
+        assert!(incomplete);
+        assert_eq!(late.target_freshness, TargetFreshness::Fresh);
+        assert_eq!(late.caller_coverage, Some(CallerCoverage::DeadlineReached));
+        assert_eq!(late.cache_status, ImpactCacheStatus::Stale);
+
+        fs::write(root.join(file), after)?;
+        let (stale, _) = inspect(Instant::now() + Duration::from_secs(30))?;
+        assert_eq!(stale.target_freshness, TargetFreshness::Stale);
+        assert_eq!(stale.cache_status, ImpactCacheStatus::Stale);
+        assert_eq!(stale.caller_coverage, None);
+        Ok(())
+    }
+
+    #[test]
     fn collect_cache_blast_degrades_within_deadline_when_close_lock_contended() {
         let tmp = tempfile::TempDir::new().unwrap();
         let root = tmp.path().join("repo");

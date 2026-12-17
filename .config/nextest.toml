@@ -1,0 +1,14 @@
+# The CLI checks a complete result under a shared 50 ms wall-clock budget.
+# Keep unrelated nextest workers from using the CPU while these subprocesses
+# are scheduled. This does not change product deadlines or enable retries.
+[[profile.default.overrides]]
+filter = 'package(myelum-memory) & binary(conformance_v21_impact)'
+threads-required = "num-test-threads"
+
+[[profile.default.overrides]]
+filter = '''
+package(myelum-memory) & binary(conformance_v18_impact_blast) &
+(test(=v18_impact_blast_full_radar_symbols_callers_cochange_memories_and_latency)
+ | test(=v18_impact_blast_cochange_utf8_spaces_rename_delete_and_shallow))
+'''
+threads-required = "num-test-threads"
