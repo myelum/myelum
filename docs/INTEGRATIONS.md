@@ -33,7 +33,7 @@ If a call returns `unregistered_root`, check the selected directory with `myelum
 
 ### Linux hot reload
 
-Build from source to use this feature. The published 2.4.1 binaries predate it. Enable it **once** in the MCP server environment, then reconnect Myelum in the host. A process started before this change cannot upgrade itself.
+Linux builds support hot reload starting with Myelum 2.4.2. Enable it **once** in the MCP server environment, then reconnect Myelum in the host. A process started before this change cannot upgrade itself.
 
 In Codex, add this line inside the existing `[mcp_servers.myelum]` table in `~/.codex/config.toml`. Merge it with any existing environment entries.
 
