@@ -2,7 +2,7 @@
 
 # Measure the cost of a task
 
-**The results on this page refer to historical versions.** A shorter prompt alone cannot predict the cost, speed or correctness of a new session. No percentage below is a savings claim for the current release.
+My local log measures how much context my agents read. The historical studies below tested specific releases. To find out whether Myelum saves you time or money, compare completed tasks on your own projects.
 
 ## Compare two runs
 
@@ -19,6 +19,31 @@
 | Matched, verified sessions | Whether the intervention helped for those tasks |
 
 Do not sum overlapping token categories. When cached input is included in total input, subtract it before applying the uncached rate. A subscription and an equivalent API charge answer different questions.
+
+## My December log
+
+I took this snapshot on 17 December 2026 at 20:46 EET. I counted both sides of each comparison with `o200k_base` so I could use the same unit across agents. I didn’t run every task a second time with Myelum switched off.
+
+| What I counted | Sessions | Reference tokens | Tokens sent | Later reads counted | Fewer tokens |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Codex, 14 to 17 Dec | 58 | 1,167,510 | 225,252 | 386,720 | 555,538 (47.6%) |
+| Antigravity, 6 to 17 Dec | 518 | 2,497,750 | 1,780,698 | Unknown | 717,052 (28.7%) |
+
+**Codex.** Across six projects, my counter recorded 250 entries for code reads and 11 for `resume`. For code, it uses the full file as the reference at most once per context cycle. A single request can cover several files. The counter charges the response once. The difference was 942,258 tokens (80.7%). I subtracted later reads of those files, counting overlapping passages only once per comparison. That left 555,538 tokens. The counter can only charge reads it can match to a selection.
+
+**Antigravity.** I compared the context offered at startup with the packet the agent received. I reconstructed 473 of the 518 pairs from earlier records. I couldn’t match later reads to these packets, so the two percentages measure different things. Sessions without a pair stay out of the count.
+
+### One day up close
+
+On 17 December, 16 Codex entries for code reads saved 153,811 tokens after repeat reads. Two `resume` comparisons added 142 tokens. That left **153,669** fewer tokens across the 18 comparisons recorded that day.
+
+Two Antigravity sessions with paired measurements ended that day. One started the night before. Its packet shrank from 5,163 to 4,939 tokens. The other grew from 5,272 to 5,273. Together they saved **223** tokens at startup. The day’s combined difference was **153,892** tokens, already included in the table above.
+
+### What the difference was worth
+
+Across the 576 sessions, the measured inputs added up to **1,272,590 fewer tokens**. Using my counter’s per-model API rates, that works out to **$5.87** if every token were uncached, **$0.61** at the input cache shares I observed per session, or **$0.29** if every token were cached.
+
+Those are estimates. I can’t tell which omitted tokens would have hit the cache. The comparison also leaves out model output, reasoning, retries and whether the task succeeded. It can’t tell me how much my bill changed.
 
 ## Historical replay · v2.0.0
 
