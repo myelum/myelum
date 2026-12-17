@@ -271,7 +271,7 @@ impl<'a> Supervisor<'a> {
             let bad_stamp = dead.stamp;
             drop(dead);
             if let Some(watch) = &mut self.watch {
-                watch.mark_rejected(bad_stamp);
+                watch.worker_exited(bad_stamp);
             }
         }
         if let Err(err) = self.snapshot.apply(self.router, &mut self.session) {
