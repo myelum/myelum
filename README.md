@@ -7,8 +7,6 @@
 
 **Disclosure** · Built with AI using [Claude](https://claude.com/product/claude-code), [Codex](https://openai.com/codex/) and [Antigravity](https://antigravity.google/).
 
-I built this for my own projects so I could switch coding agents mid-task without explaining the same decisions all over again.
-
 <p align="center">
   <a href="docs/USER-GUIDE.md#install">Install</a> ·
   <a href="docs/README.md">Documentation</a> ·
@@ -17,11 +15,19 @@ I built this for my own projects so I could switch coding agents mid-task withou
   <a href="https://github.com/myelum/myelum/actions/workflows/ci.yml">CI</a>
 </p>
 
-# Give your agent the code that changed
+# Why I built Myelum
 
-**Myelum** is a local Rust CLI for coding agents. Ask for a function, save a project decision, or pick up an unfinished change. Myelum checks the working tree before reusing a previous read. The core workflow runs offline without a model or API key.
+I built this for my own projects. I’d ask one coding agent to write a fix and another to review it. The reviewer would suggest something we’d already tried, and there I was, digging through an old chat to find out why it hadn’t worked.
+
+I wanted to save that explanation once and have it follow the project. In the [first release](release-notes/1.1.0.md), I put three tools into one Rust CLI. Engram kept the notes, Lens pulled out the relevant code, and Reflex helped pick which notes to show the agent.
+
+Now I can [leave a task half-finished](docs/CONTEXT.md#resume-a-session) in Codex and pick it up in Antigravity. I get the last decision, what we tried and what to do next. Myelum also checks the files I linked to the handoff, so I know when to take a second look at an old conclusion.
+
+I also wanted to know if I was saving time and money. In an [early test with eight models](docs/BENCHMARKS.md#historical-coding-study--v130), Myelum used 36% to 46% fewer prompt tokens on tasks that finished in both runs. Seven of the eight models took longer overall. That’s why I now [measure the whole session](docs/BENCHMARKS.md#compare-two-runs), including the extra calls an agent makes to fetch code Myelum left out.
 
 ## Quick start
+
+Myelum stores project memory locally. You can run this example offline without a model or API key.
 
 [Download a binary](https://github.com/myelum/myelum/releases/latest) for Linux or Windows, or [build from source](docs/USER-GUIDE.md#from-source). Run this example in a POSIX shell. It creates a temporary folder with a two-line file. No repository, index or Python installation is required.
 
