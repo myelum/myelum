@@ -5,7 +5,9 @@
   </picture>
 </p>
 
-**TL;DR** · [trykA123](https://github.com/trykA123) built Myelum with AI. [Claude](https://claude.com/product/claude-code), [Codex](https://openai.com/codex/) and [Gemini](https://antigravity.google/) helped write, test and review the code.
+**Disclosure** · Built with AI using [Claude](https://claude.com/product/claude-code), [Codex](https://openai.com/codex/) and [Antigravity](https://antigravity.google/).
+
+I built this for my own projects so I could switch coding agents mid-task without explaining the same decisions all over again.
 
 <p align="center">
   <a href="docs/USER-GUIDE.md#install">Install</a> ·
