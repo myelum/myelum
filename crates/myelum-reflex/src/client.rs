@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use crate::client_http::{
     AttemptOutcome, DecisionCallMeta, DecisionTransport, ExecuteErr, build_provider_call,
-    error_attempt, is_retryable_status, offline_attempt, resolve_optional_api_key_for_url,
-    resolve_validated_target_url, send_decision_call,
+    elapsed_millis, error_attempt, is_retryable_status, offline_attempt,
+    resolve_optional_api_key_for_url, resolve_validated_target_url, send_decision_call,
 };
 use crate::config::{
     Config, EgressPermit, OPENAI_COMPAT_DEFAULT_BASE_URL, Provider, is_no_paid_fallback_os_env,
@@ -299,6 +299,7 @@ impl Client {
         fallback_model: &str,
         deadline: Instant,
     ) -> FailoverDecision {
+        let started = Instant::now();
         let mut primary_req = req.clone();
         if primary_req.model.is_none() {
             primary_req.model = Some(primary_model.to_owned());
@@ -333,6 +334,7 @@ impl Client {
         let mut fallback = self.decide_attempt(&fallback_req, Some(deadline));
         let total_attempts = primary_attempts.saturating_add(u8::from(fallback.dialed));
         let failover_used = fallback.response.ok;
+        fallback.response.latency_ms = elapsed_millis(started);
         if !failover_used && let Some(primary_err) = &primary.response.error {
             let fb_err = fallback
                 .response
@@ -361,7 +363,7 @@ impl Client {
             .response
     }
 
-    fn validated_target_url(&self, provider: Provider) -> Result<String, String> {
+    pub(crate) fn validated_target_url(&self, provider: Provider) -> Result<String, String> {
         resolve_validated_target_url(
             provider,
             &self.openrouter_url,

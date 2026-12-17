@@ -389,6 +389,7 @@ mod tests {
             fallback_used: false,
             offline: false,
             error: None,
+            cache_hit: false,
             kept_scores: None,
             dropped_scores: None,
         };

@@ -50,11 +50,14 @@ The reverse check is `git apply -R --check "$patch_file"` from the plugin root.
   Previously cached usage without a completeness flag is handled
   conservatively on the next incremental update.
 * rerankPacketDelta is raw packet tokens minus reranked packet tokens, signed,
-  using the same o200k_base tokenizer. Only an actual rerank with both counts
-  qualifies. The comparison excludes wrapper text, costs of reranking and
-  subsequent reads. This gross difference measures packet size only.
-  No session savings or dollar savings are inferred. Offline mode disables
-  reranking, so a new offline boot normally has no comparison.
+  using the same o200k_base tokenizer. When a boot packet is reranked, both
+  lengths are measured in one `myelum --offline --tokenizer o200k_base tokens --worker`
+  call, and reranks that fail to reduce measured tokens fall back to the raw
+  packet. Only an actual rerank with both counts qualifies. The comparison
+  excludes wrapper text, costs of reranking and subsequent reads. This gross
+  difference measures packet size only. No session savings or dollar savings
+  are inferred. Offline local reranking (`myelum --offline reflex rerank-engram --local`)
+  keeps packet pruning fast without network egress.
 * Rollover retains previous context size only. Historical estimates remain
   separate under legacyEstimates in the stats summary. No history is rewritten.
 

@@ -317,6 +317,7 @@ fn maybe_run_hook_reflex(
         timeout_ms: Some(timeout_ms),
         dry_run: false,
         offline: false,
+        ..Default::default()
     };
     let paths = if input.file_path.is_empty() {
         Vec::new()

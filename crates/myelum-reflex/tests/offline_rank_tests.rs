@@ -521,3 +521,133 @@ fn offline_rerank_scopes_unpinned_project_invariants_while_preserving_global_and
         "{win_ids:?}"
     );
 }
+
+#[test]
+fn decide_binary_local_flag_succeeds_without_fallback_under_offline_and_no_egress_and_caches() {
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_decide"));
+    let tmp = TempDir::new().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    let state_dir = tmp.path().join("xdg-state");
+    std::fs::create_dir_all(repo.join(".git")).expect("mkdir .git");
+    std::fs::create_dir_all(repo.join(".engram")).expect("mkdir .engram");
+    std::fs::write(repo.join(".engram/no-egress"), "").expect("write sentinel");
+    let boot_path = repo.join("boot.json");
+    std::fs::write(&boot_path, realistic_boot_packet().to_string()).expect("write boot");
+    let empty_cfg = tmp.path().join("empty.json");
+    std::fs::write(&empty_cfg, "{}").expect("write cfg");
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
+    let gw_url = format!(
+        "http://{}/v1/decisions",
+        listener.local_addr().expect("addr")
+    );
+    let run_local = |task: &str, extra: &[&str]| -> Value {
+        let out = Command::new(&bin)
+            .env("OPENROUTER_API_KEY", "or-unused-key")
+            .env(DECIDE_BASE_URL_ENV, &gw_url)
+            .env(DECIDE_ALLOW_CUSTOM_BASE_URL_ENV, "1")
+            .env(DECIDE_OFFLINE_ENV, "1")
+            .env("XDG_STATE_HOME", &state_dir)
+            .current_dir(&repo)
+            .args([
+                "--compact",
+                "--config",
+                empty_cfg.to_str().expect("utf8"),
+                "--offline",
+                "rerank-engram",
+                "--local",
+                "--boot-json",
+                boot_path.to_str().expect("utf8"),
+                "--task",
+                task,
+                "--top-k",
+                "2",
+            ])
+            .args(extra)
+            .output()
+            .expect("run decide --local");
+        assert!(
+            out.status.success(),
+            "decide --local failed: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).expect("parse stdout json")
+    };
+
+    let task = "Upgrade offline rerank_engram in crates/myelum-reflex/src/rerank.rs";
+    let cold_json = run_local(task, &[]);
+    assert_eq!(cold_json["ok"], true);
+    assert_eq!(cold_json["stats"]["offline"], true);
+    assert_eq!(cold_json["stats"]["fallback_used"], false);
+    assert!(cold_json["stats"].get("error").is_none());
+    assert_eq!(cold_json["stats"]["model"], OFFLINE_RANKER_MODEL);
+    assert_eq!(cold_json["stats"]["dropped"], 4);
+    assert!(cold_json["stats"].get("cache_hit").is_none());
+    assert_eq!(
+        cold_json["stats"]["kept_scores"][0]["id"],
+        "DEC-target-path"
+    );
+
+    let warm_json = run_local(task, &[]);
+    #[cfg(unix)]
+    assert_eq!(warm_json["stats"]["cache_hit"], true);
+    #[cfg(not(unix))]
+    assert!(warm_json["stats"].get("cache_hit").is_none());
+    assert_eq!(warm_json["stats"]["fallback_used"], false);
+    assert_eq!(warm_json["packet"], cold_json["packet"]);
+
+    let nc_json = run_local(task, &["--no-cache"]);
+    assert!(nc_json["stats"].get("cache_hit").is_none());
+
+    let sk_json = run_local(task, &["--min-candidates", "10"]);
+    assert_eq!(sk_json["ok"], true);
+    assert_eq!(sk_json["stats"]["fallback_used"], false);
+    assert_eq!(sk_json["stats"]["dropped"], 0);
+    assert_eq!(sk_json["stats"]["kept"], 8);
+    assert_eq!(sk_json["stats"]["est_tokens_saved"], 0);
+
+    assert_zero_tcp_connections(&listener);
+}
+
+#[test]
+fn min_candidates_skip_reports_offline_and_local_dry_run_omits_remote_provider() {
+    let client = Client::new(Config::default())
+        .expect("client")
+        .with_offline(true);
+    let boot = realistic_boot_packet();
+
+    // Finding 7a: min_candidates skip must derive offline from client.effective_offline_reason().
+    let skip_opts = WorkflowOptions {
+        min_candidates: Some(10),
+        ..WorkflowOptions::default()
+    };
+    let RerankResult::Filtered { ok, stats, .. } =
+        rerank_engram(&client, &boot, "Fix rerank", 2, 1.0, &skip_opts).expect("skip")
+    else {
+        panic!("expected filtered");
+    };
+    assert!(ok);
+    assert!(
+        stats.offline,
+        "min_candidates skip must report offline=true when client is offline"
+    );
+    assert!(!stats.fallback_used);
+
+    // Finding 7b: local_only + dry_run returns clean local preview without remote provider.
+    let dry_opts = WorkflowOptions {
+        local_only: true,
+        dry_run: true,
+        ..WorkflowOptions::default()
+    };
+    let dry = rerank_engram(&client, &boot, "Fix rerank", 2, 1.0, &dry_opts).expect("local dry");
+    let val = serde_json::to_value(&dry).expect("json");
+    assert_eq!(val["ok"], true);
+    assert_eq!(val["dry_run"], true);
+    assert_eq!(val["model"], OFFLINE_RANKER_MODEL);
+    assert!(
+        val.get("provider").is_none(),
+        "local dry_run must not report a remote provider: {val}"
+    );
+    assert_eq!(val["stats"]["question_count"], 0);
+    assert_eq!(val["stats"]["state_bytes"], 0);
+}

@@ -92,6 +92,7 @@ pub(crate) fn run_reflex_stage(req: &ReflexStageRequest<'_>) -> ReflexStageOutpu
         timeout_ms: Some(req.timeout_ms),
         dry_run: false,
         offline: req.effective_offline,
+        ..Default::default()
     };
     let result = engram_reflex::rerank_engram(
         &client,

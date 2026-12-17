@@ -117,3 +117,34 @@ class Adapter(unittest.TestCase):
             ctx = reply["hookSpecificOutput"]["additionalContext"]
             self.assertIn("Reuse evidence.", ctx)
             self.assertNotIn("<source>", ctx)
+
+    @patch("auto_brief.subprocess.run")
+    def test_skips_myelum_ensure_when_registered_and_falls_back_when_unregistered(self, run):
+        helper = self.root / ".local/bin/myelum-ensure"
+        helper.parent.mkdir(parents=True)
+        marker = self.root / "ensure-called.txt"
+        helper.write_text(
+            "from pathlib import Path\n"
+            f"def ensure(cwd):\n    Path({str(marker)!r}).write_text(str(cwd))\n    return 'initialized'\n",
+            encoding="utf-8",
+        )
+
+        # Already registered: status succeeds -> myelum-ensure MUST NOT run.
+        run.side_effect = [
+            subprocess.CompletedProcess([], 0, b'{"ok":true,"data":{}}'),
+            subprocess.CompletedProcess([], 0, b"@ file\n2:2\nx\n"),
+        ]
+        reply = auto_brief.select(self.event, self.root)
+        self.assertIn("@ file", reply["hookSpecificOutput"]["additionalContext"])
+        self.assertFalse(marker.exists(), "myelum-ensure must not run when already registered")
+
+        # Unregistered on first status: falls back to myelum-ensure, retries status, then briefs.
+        run.side_effect = [
+            subprocess.CompletedProcess([], 1, b'{"ok":false,"error":{"code":"unregistered_root"}}'),
+            subprocess.CompletedProcess([], 0, b'{"ok":true,"data":{}}'),
+            subprocess.CompletedProcess([], 0, b"@ file\n2:2\ny\n"),
+        ]
+        reply2 = auto_brief.select(self.event, self.root)
+        self.assertTrue(marker.exists(), "myelum-ensure must run as fallback when unregistered")
+        self.assertEqual(marker.read_text(encoding="utf-8"), str(self.root))
+        self.assertIn("@ file", reply2["hookSpecificOutput"]["additionalContext"])

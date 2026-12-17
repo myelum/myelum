@@ -160,6 +160,7 @@ fn flag_takes_separate_value(flag: &str) -> bool {
             | "--max-tokens"
             | "--top-k"
             | "--min-score"
+            | "--min-candidates"
             | "--check"
             | "--file"
             | "--brief"

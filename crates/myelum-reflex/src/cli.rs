@@ -117,18 +117,6 @@ pub struct RouteArgs {
     pub timeout_ms: Option<u64>,
 }
 
-impl RouteArgs {
-    fn to_workflow_options(&self, dry_run: bool) -> WorkflowOptions {
-        WorkflowOptions {
-            provider: self.provider.map(Provider::from),
-            model: self.model.clone(),
-            timeout_ms: self.timeout_ms,
-            dry_run,
-            offline: false,
-        }
-    }
-}
-
 #[derive(Debug, Subcommand)]
 pub enum Commands {
     /// Rerank non-pinned Engram boot memories in one call
@@ -157,9 +145,9 @@ pub enum Commands {
         #[arg(long, default_value_t = 10)]
         top_k: usize,
 
-        /// Minimum score (0..3)
-        #[arg(long, default_value_t = 1.0)]
-        min_score: f64,
+        /// Minimum score (0..3, remote rubric scoring only; default 1.0, conflicts with --local)
+        #[arg(long, conflicts_with = "local")]
+        min_score: Option<f64>,
 
         /// Preview batch stats without API call
         #[arg(long)]
@@ -168,6 +156,18 @@ pub enum Commands {
         /// Emit only filtered boot JSON
         #[arg(long)]
         packet_only: bool,
+
+        /// Run deterministic local BM25+struct ranker directly (zero network dials)
+        #[arg(long)]
+        local: bool,
+
+        /// Bypass persistent snapshot-keyed rerank cache
+        #[arg(long)]
+        no_cache: bool,
+
+        /// Skip reranking when non-protected candidate count is below this threshold
+        #[arg(long)]
+        min_candidates: Option<usize>,
 
         #[command(flatten)]
         route: RouteArgs,
@@ -422,11 +422,24 @@ fn dispatch(command: &Commands, client: &Client) -> Result<Value, String> {
         min_score,
         dry_run,
         packet_only,
+        local,
+        no_cache,
+        min_candidates,
         route,
     } = command;
     let packet = load_boot_packet(root.as_deref(), boot_json.as_deref(), *max_tokens)?;
-    let opts = route.to_workflow_options(*dry_run);
-    let result = rerank_engram(client, &packet, task, *top_k, *min_score, &opts)?;
+    let opts = WorkflowOptions {
+        provider: route.provider.map(Provider::from),
+        model: route.model.clone(),
+        timeout_ms: route.timeout_ms,
+        dry_run: *dry_run,
+        local_only: *local,
+        no_cache: *no_cache,
+        min_candidates: *min_candidates,
+        ..WorkflowOptions::default()
+    };
+    let min_score = min_score.unwrap_or(1.0);
+    let result = rerank_engram(client, &packet, task, *top_k, min_score, &opts)?;
     if *packet_only && let Some(filtered) = result.packet() {
         return Ok(filtered.clone());
     }
@@ -457,6 +470,9 @@ mod tests {
             "1.5",
             "--dry-run",
             "--packet-only",
+            "--no-cache",
+            "--min-candidates",
+            "4",
             "--provider",
             "openai-compatible",
             "--model",
@@ -473,27 +489,60 @@ mod tests {
             min_score,
             dry_run,
             packet_only,
+            local,
+            no_cache,
+            min_candidates,
             route,
             ..
         } = rr.command;
         assert_eq!(root.as_deref(), Some("/tmp/repo"));
         assert_eq!(max_tokens, 4096);
         assert_eq!(top_k, 5);
-        assert!((min_score - 1.5).abs() < 1e-9);
-        assert!(dry_run && packet_only);
+        assert!((min_score.expect("min_score") - 1.5).abs() < 1e-9);
+        assert!(dry_run && packet_only && !local && no_cache);
+        assert_eq!(min_candidates, Some(4));
         assert_eq!(route.model.as_deref(), Some("local-qwen"));
         assert_eq!(route.timeout_ms, Some(2500));
 
-        let stdin_rr = Cli::try_parse_from([
+        let local_rr = Cli::try_parse_from([
             "decide",
             "rerank-engram",
             "--boot-json",
             "-",
             "--task",
             "Fix bug",
+            "--local",
+            "--top-k",
+            "4",
         ])
-        .expect("parse stdin rerank");
-        assert!(!stdin_rr.offline);
+        .expect("parse local rerank");
+        assert!(!local_rr.offline);
+        let Commands::RerankEngram {
+            local: local_flag,
+            min_score: local_min_score,
+            top_k: local_top_k,
+            ..
+        } = local_rr.command;
+        assert!(local_flag);
+        assert_eq!(local_min_score, None);
+        assert_eq!(local_top_k, 4);
+    }
+
+    #[test]
+    fn cli_rejects_min_score_combined_with_local() {
+        let err = Cli::try_parse_from([
+            "decide",
+            "rerank-engram",
+            "--boot-json",
+            "-",
+            "--task",
+            "Fix bug",
+            "--local",
+            "--min-score",
+            "1.5",
+        ])
+        .expect_err("--min-score must conflict with --local");
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 
     #[test]

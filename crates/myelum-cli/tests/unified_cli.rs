@@ -2114,3 +2114,89 @@ fn preflight_rejects_removed_tier_role_and_context_flags() {
         );
     }
 }
+
+#[cfg(feature = "reflex")]
+#[test]
+fn unified_offline_reflex_rerank_local_works_under_offline_and_no_egress_with_cache() {
+    let tmp = TempDir::new().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    let data_dir = make_data_dir(&tmp);
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(repo.join(".engram")).expect("mkdir .engram");
+    init_git_repo(&repo);
+    fs::write(repo.join(".engram/no-egress"), "").expect("write no-egress");
+
+    let boot_path = repo.join("boot.json");
+    let boot = serde_json::json!({
+        "v": 1,
+        "ok": true,
+        "data": {
+            "snapshot": "snap-unified-local-1",
+            "hot": [
+                {"id": "INV-1", "kind": "invariant", "pinned": true, "heat": 1000, "text": "Keep gate green."},
+                {"id": "DEC-hit", "kind": "decision", "heat": 400, "path": "src/lib.rs", "text": "Fix alpha helper in src/lib.rs."},
+                {"id": "DEC-noise-1", "kind": "decision", "heat": 900, "text": "Footer color token."},
+                {"id": "DEC-noise-2", "kind": "decision", "heat": 850, "text": "Sidebar icon spacing."}
+            ],
+            "ready": []
+        },
+        "truncated": false
+    });
+    fs::write(&boot_path, boot.to_string()).expect("write boot");
+
+    let run_local = |extra: &[&str]| {
+        let mut cmd = Command::new(myelum_bin());
+        cmd.current_dir(&repo)
+            .env("ENGRAM_DATA_DIR", &data_dir)
+            .env("HOME", &data_dir)
+            .env("XDG_STATE_HOME", &state_dir)
+            .env("DECIDE_OFFLINE", "1")
+            .args([
+                "--offline",
+                "reflex",
+                "rerank-engram",
+                "--local",
+                "--boot-json",
+                boot_path.to_str().expect("utf8"),
+                "--task",
+                "Fix alpha helper in src/lib.rs",
+                "--top-k",
+                "1",
+                "--compact",
+            ])
+            .args(extra)
+            .stdin(Stdio::null());
+        cmd.output().expect("spawn myelum reflex --local")
+    };
+
+    let cold = run_local(&[]);
+    assert!(
+        cold.status.success(),
+        "cold failed: stderr={}",
+        String::from_utf8_lossy(&cold.stderr)
+    );
+    let cold_json = parse_stdout_json(&cold);
+    assert_eq!(cold_json["ok"], true);
+    assert_eq!(cold_json["stats"]["offline"], true);
+    assert_eq!(cold_json["stats"]["fallback_used"], false);
+    assert!(cold_json["stats"].get("error").is_none());
+    assert_eq!(cold_json["stats"]["model"], "offline-bm25-struct");
+    assert_eq!(cold_json["stats"]["dropped"], 2);
+    assert!(cold_json["stats"].get("cache_hit").is_none());
+
+    let warm = run_local(&[]);
+    assert!(warm.status.success());
+    let warm_json = parse_stdout_json(&warm);
+    #[cfg(unix)]
+    assert_eq!(warm_json["stats"]["cache_hit"], true);
+    #[cfg(not(unix))]
+    assert!(warm_json["stats"].get("cache_hit").is_none());
+    assert_eq!(warm_json["packet"], cold_json["packet"]);
+
+    let skipped = run_local(&["--min-candidates", "5"]);
+    assert!(skipped.status.success());
+    let sk_json = parse_stdout_json(&skipped);
+    assert_eq!(sk_json["ok"], true);
+    assert_eq!(sk_json["stats"]["dropped"], 0);
+    assert_eq!(sk_json["stats"]["fallback_used"], false);
+}

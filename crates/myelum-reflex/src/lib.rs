@@ -17,6 +17,9 @@ pub mod offline_rank;
 pub mod openai_compat;
 pub mod param_profiles;
 pub mod rerank;
+pub mod rerank_cache;
+mod rerank_cache_fs;
+mod rerank_pack;
 pub mod secret;
 pub mod types;
 mod wire;
@@ -53,6 +56,7 @@ pub use rerank::{
     MAX_MEMORY_SNIPPET_CHARS, MemoryScore, RerankDryRunStats, RerankResult, RerankStats,
     WorkflowOptions, rerank_engram,
 };
+pub use rerank_cache::{MAX_CACHE_ENTRIES, MYELUM_RERANK_NO_CACHE_ENV};
 pub use secret::{
     SecretString, expand_tilde, expand_tilde_with_env, has_api_key_configured_for_permit,
     has_api_key_configured_with_env_and_permit, has_named_api_key, load_api_key,

@@ -2225,3 +2225,103 @@ fn decide_with_failover_enforces_decide_no_paid_fallback_strict_fail_closed() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[derive(Debug)]
+struct SlowPrimaryThenFastFallbackTransport {
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl engram_reflex::DecisionTransport for SlowPrimaryThenFastFallbackTransport {
+    fn post_json(
+        &self,
+        _url: &str,
+        _auth: Option<(&'static str, &str)>,
+        body: &[u8],
+        _timeout: Duration,
+    ) -> Result<(u16, Vec<u8>), (bool, String)> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let parsed: Value = serde_json::from_slice(body).expect("json");
+        if parsed["model"] == DEFAULT_RERANK_MODEL {
+            thread::sleep(Duration::from_millis(90));
+            Ok((503, br#"{"error":{"message":"slow primary 503"}}"#.to_vec()))
+        } else {
+            thread::sleep(Duration::from_millis(10));
+            let ok = json!({
+                "model": DEFAULT_RERANK_FALLBACK_MODEL,
+                "answers": {
+                    "q": { "type": "noul", "noul": 0.9 }
+                }
+            });
+            Ok((200, ok.to_string().into_bytes()))
+        }
+    }
+}
+
+#[test]
+fn failover_latency_includes_primary_attempt_wall_clock_time() {
+    const CHILD_FLAG: &str = "MYELUM_TEST_FAILOVER_LATENCY_CHILD";
+    if std::env::var_os(CHILD_FLAG).is_none() {
+        let exe = std::env::current_exe().expect("current test exe");
+        let tmp = TempDir::new().expect("tempdir");
+        std::fs::create_dir_all(tmp.path().join(".git")).expect("mkdir .git");
+        let out = std::process::Command::new(&exe)
+            .current_dir(tmp.path())
+            .env(CHILD_FLAG, "1")
+            .env_remove(DECIDE_OFFLINE_ENV)
+            .env_remove(ENGRAM_RERANK_OFFLINE_ENV)
+            .env_remove(myelum_core::MYELUM_OFFLINE_ENV)
+            .env_remove(engram_reflex::DECIDE_NO_PAID_FALLBACK_ENV)
+            .args([
+                "--exact",
+                "failover_latency_includes_primary_attempt_wall_clock_time",
+                "--nocapture",
+            ])
+            .output()
+            .expect("spawn failover latency child");
+        assert!(
+            out.status.success(),
+            "failover latency child failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let client = Client::new(Config::default())
+        .expect("client")
+        .with_egress_permit(EgressPermit::Remote)
+        .with_api_key(
+            Provider::OpenRouter,
+            SecretString::new("or-test-key-abcdef"),
+        )
+        .with_transport(Arc::new(SlowPrimaryThenFastFallbackTransport {
+            calls: Arc::clone(&calls),
+        }));
+
+    let mut questions = BTreeMap::new();
+    questions.insert("q".to_owned(), Question::noul("ok?"));
+    let req = DecisionRequest {
+        text: "check failover latency".to_owned(),
+        questions,
+        provider: Some(Provider::OpenRouter),
+        model: None,
+        timeout_ms: Some(2000),
+    };
+    let dl = Instant::now() + Duration::from_secs(2);
+    let out = client.decide_with_failover_deadline(
+        &req,
+        DEFAULT_RERANK_MODEL,
+        DEFAULT_RERANK_FALLBACK_MODEL,
+        dl,
+    );
+    assert!(out.response.ok, "unexpected err: {:?}", out.response.error);
+    assert!(out.failover_used);
+    assert_eq!(out.attempts, 2);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert!(
+        out.response.latency_ms >= 90,
+        "failover latency_ms ({}) must include primary attempt delay (~90ms), not only fallback",
+        out.response.latency_ms
+    );
+}

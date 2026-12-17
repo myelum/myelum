@@ -105,7 +105,7 @@ Each spoke represents one mapped file. Longer spokes indicate more lines of code
 
 ## Project
 
-[Release notes](release-notes/2.5.0.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Benchmarks](docs/BENCHMARKS.md)
+[Release notes](release-notes/2.6.0.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Benchmarks](docs/BENCHMARKS.md)
 
 Myelum takes its name from myelin, the insulating sheath around nerve fibres.
 

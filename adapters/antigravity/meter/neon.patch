@@ -1,10 +1,11 @@
 --- /dev/null
 +++ b/scripts/myelum_meter.py
-@@ -0,0 +1,153 @@
+@@ -0,0 +1,185 @@
 +"""Offline measurements. Only aggregated counts and model identifiers reach meter."""
 +import hashlib
 +import json
 +import re
++import struct
 +import time
 +import math
 +import pathlib
@@ -33,6 +34,37 @@
 +            and type(n) is int and n >= 0):
 +        return n
 +    return None
++
++
++def tokens_many(packets, timeout=1.5):
++    if not packets:
++        return []
++    if len(packets) == 1:
++        return [tokens(packets[0], timeout=timeout)]
++    try:
++        frames = bytearray()
++        for packet in packets:
++            raw = packet.encode()
++            frames.extend(struct.pack("<I", len(raw)))
++            frames.extend(raw)
++        cli = shutil.which("myelum") or str(pathlib.Path.home() / ".local/bin/myelum")
++        proc = subprocess.run(
++            [cli, "--offline", "--tokenizer", "o200k_base", "tokens", "--worker"],
++            input=bytes(frames),
++            capture_output=True,
++            timeout=timeout,
++            check=True,
++        )
++        prefix = b"o200k_base/1\n"
++        out = proc.stdout
++        if isinstance(out, bytes) and out.startswith(prefix):
++            body = out[len(prefix):]
++            if len(body) == 4 * len(packets):
++                counts = list(struct.unpack(f"<{len(packets)}I", body))
++                return [None if c == 0xFFFFFFFF else c for c in counts]
++    except (OSError, ValueError, struct.error, subprocess.SubprocessError):
++        pass
++    return [tokens(packet, timeout=timeout) for packet in packets]
 +
 +
 +def measure(stats, boot):
@@ -246,17 +278,30 @@
  def main() -> int:
      if os.environ.get("ENGRAM_AUTOPILOT_DISABLE") == "1":
          print("{}")
-@@ -366,7 +436,8 @@
+@@ -366,7 +436,21 @@
          tiny_diff=tiny_diff,
          raw_boot_tokens=raw_boot_tokens,
      )
 -    boot_tokens = max(1, len(boot_stdout) // 4) if rr_meta["reranked"] else raw_boot_tokens
-+    raw_boot_tokens = myelum_meter.tokens(raw_boot_stdout)
-+    boot_tokens = myelum_meter.tokens(boot_stdout) if rr_meta["reranked"] else raw_boot_tokens
++    if rr_meta["reranked"]:
++        raw_boot_tokens, boot_tokens = myelum_meter.tokens_many([raw_boot_stdout, boot_stdout])
++        if not (
++            type(raw_boot_tokens) is int
++            and type(boot_tokens) is int
++            and boot_tokens < raw_boot_tokens
++        ):
++            boot_stdout = raw_boot_stdout
++            boot_tokens = raw_boot_tokens
++            rr_meta["reranked"] = False
++            rr_meta["rerank_ms"] = 0
++            rr_meta["hot_kept"] = rr_meta["hot_total"]
++    else:
++        raw_boot_tokens = myelum_meter.tokens(raw_boot_stdout)
++        boot_tokens = raw_boot_tokens
 
      conv_id = str(hook_input.get("conversationId", "")).strip()
      if conv_id:
-@@ -381,6 +452,7 @@
+@@ -381,6 +465,7 @@
                  {
                      "repo": repo_name,
                      "boot_tokens": boot_tokens,
@@ -264,7 +309,7 @@
                      "raw_boot_tokens": raw_boot_tokens,
                      "reranked": rr_meta["reranked"],
                      "rerank_ms": rr_meta["rerank_ms"],
-@@ -395,18 +467,27 @@
+@@ -395,18 +480,27 @@
      if rr_meta["reranked"]:
          mode_note = (
              f"reranked via `decide rerank-engram`: {rr_meta['hot_kept']}/{rr_meta['hot_total']} hot "
@@ -606,7 +651,7 @@
                  if "boot" in cmd:
                      return subprocess.CompletedProcess(cmd, 0, stdout=raw, stderr="")
                  if "rerank-engram" in cmd:
-@@ -193,12 +205,82 @@
+@@ -193,12 +205,121 @@
 
              emitted = json.loads(out.getvalue())
              msg = emitted["injectSteps"][0]["systemMessage"]["systemMessage"]
@@ -620,6 +665,45 @@
              self.assertTrue(boot_meta["reranked"])
              self.assertEqual(boot_meta["hot_kept"], 2)
              self.assertGreater(boot_meta["raw_boot_tokens"], boot_meta["boot_tokens"])
++
++    def test_zero_savings_guard_restores_raw_packet_when_tokenizer_unavailable(self) -> None:
++        with tempfile.TemporaryDirectory() as tmpdir:
++            tmp = pathlib.Path(tmpdir)
++            raw_obj = _boot_payload(12)
++            raw = json.dumps(raw_obj)
++            pruned_obj = _boot_payload(2)
++            rr_resp = json.dumps({"ok": True, "packet": pruned_obj,
++                "stats": {"kept": 2, "total_hot": 12, "latency_ms": 95, "fallback_used": False}})
++            out = io.StringIO()
++            payload = {"cwd": str(tmp), "conversationId": "conv-tok-none", "prompt": "Audit sidecars"}
++
++            def fake_run(cmd, **_kwargs):
++                if "tokens" in cmd:
++                    return subprocess.CompletedProcess(cmd, 1, stdout=b"", stderr=b"")
++                if "boot" in cmd:
++                    return subprocess.CompletedProcess(cmd, 0, stdout=raw, stderr="")
++                if "rerank-engram" in cmd:
++                    return subprocess.CompletedProcess(cmd, 0, stdout=rr_resp, stderr="")
++                return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
++
++            with (
++                mock.patch.dict(os.environ, {"PLUGIN_DATA": str(tmp / "pdata")}, clear=True),
++                mock.patch.object(session_start, "find_engram_bin", return_value="/usr/bin/engram"),
++                mock.patch.object(session_start, "find_decide_bin", return_value="/usr/bin/decide"),
++                mock.patch.object(session_start, "find_registered_root", return_value=(str(tmp), {"head": "abcd"})),
++                mock.patch.object(session_start, "git_dirty_context", return_value=([], 0)),
++                mock.patch.object(subprocess, "run", side_effect=fake_run),
++                mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload))),
++                mock.patch.object(sys, "stdout", out),
++            ):
++                self.assertEqual(session_start.main(), 0)
++
++            boot_meta = json.loads((tmp / "pdata" / "state" / "conv-tok-none.boot.json").read_text(encoding="utf-8"))
++            self.assertFalse(boot_meta["reranked"])
++            self.assertEqual(boot_meta["rerank_ms"], 0)
++            self.assertEqual(boot_meta["hot_kept"], 12)
++            emitted = json.loads(out.getvalue())
++            self.assertIn(raw, emitted["injectSteps"][0]["systemMessage"]["systemMessage"])
 +
 +
 +class SourceBriefTest(unittest.TestCase):
@@ -689,7 +773,7 @@
 
 
  class FreeHandMeterTest(unittest.TestCase):
-@@ -235,12 +317,12 @@
+@@ -235,12 +356,12 @@
              }
          ]
          summary = stats.summarize(recs)
@@ -706,9 +790,11 @@
 
 --- /dev/null
 +++ b/scripts/test_myelum_meter.py
-@@ -0,0 +1,195 @@
+@@ -0,0 +1,210 @@
 +import json
 +import pathlib
++import struct
++import subprocess
 +import tempfile
 +import unittest
 +from unittest.mock import patch
@@ -776,9 +862,22 @@
 +    def test_unavailable_cli(self):
 +        with patch.object(meter.subprocess, "run", side_effect=FileNotFoundError):
 +            self.assertIsNone(meter.tokens("abc"))
++            self.assertEqual(meter.tokens_many(["a", "b"]), [None, None])
 +            data = meter.measure({"by_model": {"a": [2, 4, 1]}}, {})
 +            self.assertIsNone(data["estimatedCostUsd"])
 +            self.assertIsNone(data["rerankPacketDelta"])
++
++    def test_tokens_many_uses_single_worker_subprocess(self):
++        reply = b"o200k_base/1\n" + struct.pack("<2I", 120, 45)
++        fake = subprocess.CompletedProcess(["myelum"], 0, stdout=reply, stderr=b"")
++        with patch.object(meter.subprocess, "run", return_value=fake) as run_mock:
++            self.assertEqual(meter.tokens_many(["raw packet", "pruned"]), [120, 45])
++            run_mock.assert_called_once()
++            cmd = run_mock.call_args.args[0]
++            self.assertIn("--worker", cmd)
++            self.assertIn("o200k_base", cmd)
++            sent = run_mock.call_args.kwargs["input"]
++            self.assertEqual(sent, struct.pack("<I", 10) + b"raw packet" + struct.pack("<I", 6) + b"pruned")
 +
 +    def test_incremental_migration_keeps_unknown_usage(self):
 +        with tempfile.TemporaryDirectory() as tmp:

@@ -3,9 +3,36 @@
 import hashlib
 import json
 import os
+import runpy
 import subprocess
 import sys
 from pathlib import Path
+
+
+def _status_ok(home, root, options):
+    status = subprocess.run(
+        [home / ".local/bin/engram", "--root", root, "--read-only", "status"],
+        timeout=1,
+        check=False,
+        **options,
+    )
+    if status.returncode != 0:
+        return False
+    info = json.loads(status.stdout)
+    return isinstance(info, dict) and bool(info.get("ok")) and isinstance(info.get("data"), dict)
+
+
+def _ensure_registered(home, root, options):
+    if _status_ok(home, root, options):
+        return True
+    helper = home / ".local/bin/myelum-ensure"
+    if not helper.is_file():
+        return False
+    try:
+        runpy.run_path(str(helper))["ensure"](str(root))
+    except Exception:
+        return False
+    return _status_ok(home, root, options)
 
 
 def select(event, home):
@@ -45,18 +72,7 @@ def select(event, home):
         "stderr": subprocess.DEVNULL,
         "env": {**os.environ, "DECIDE_OFFLINE": "1"},
     }
-    status = subprocess.run(
-        [home / ".local/bin/engram", "--root", root, "--read-only", "status"],
-        timeout=1,
-        check=True,
-        **options,
-    )
-    info = json.loads(status.stdout)
-    if (
-        not isinstance(info, dict)
-        or not info.get("ok")
-        or not isinstance(info.get("data"), dict)
-    ):
+    if not _ensure_registered(home, root, options):
         return {}
     scope = hashlib.sha256(session.encode()).hexdigest()[:16]
     result = subprocess.run(
