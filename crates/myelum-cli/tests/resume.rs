@@ -405,3 +405,63 @@ fn engine_bundle_tracks_helper_edits_independently_of_boot() {
     assert!(changed.contains("return v.strip()"));
     assert!(!changed.contains("def route_user") && !changed.contains("def build_index"));
 }
+
+#[test]
+fn linked_checkout_reads_main_memory_but_verifies_its_own_files() {
+    let dir = project();
+    let r = dir.path();
+    save(r);
+    let sibling = tempfile::tempdir().expect("sibling");
+    let work = sibling.path().join("checkout");
+    git(
+        r,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            work.to_str().expect("fixture path"),
+        ],
+    );
+    let query = |at: &Path, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_myelum"))
+            .current_dir(at)
+            .env("HOME", r)
+            .env("ENGRAM_DATA_DIR", r.join(".data"))
+            .env("DECIDE_OFFLINE", "1")
+            .arg("--offline")
+            .args(args)
+            .output()
+            .expect("recall")
+    };
+    fs::write(work.join("edited.rs"), "fn local_only() -> u8 { 42 }\n").expect("drift");
+    for args in [
+        &["resume", "--risk"][..],
+        &["brief", "--engine", "--max-tokens", "1600", "local_only"],
+    ] {
+        let out = query(&work, args);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let packet = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            packet.contains("Checkpoint ready") && packet.contains("changed edited.rs"),
+            "{packet}"
+        );
+        if args[0] == "brief" {
+            assert!(packet.contains("fn local_only"));
+        }
+    }
+    let nested = work.join("nested");
+    fs::create_dir(&nested).expect("nested");
+    assert!(!query(&nested, &["resume", "--risk"]).status.success());
+    git(&nested, &["init", "-q"]);
+    assert!(!query(&nested, &["resume", "--risk"]).status.success());
+    assert!(query(&work, &["memory", "init"]).status.success());
+    let local = query(&work, &["resume", "--risk"]);
+    assert!(local.status.success());
+    // Registered worktrees share project memory but keep their own live files.
+    assert!(String::from_utf8_lossy(&local.stdout).contains("changed edited.rs"));
+}

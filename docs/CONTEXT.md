@@ -15,7 +15,7 @@ Start with the narrowest request that answers the question. Use one session ID f
 
 ## Resume a session
 
-Run `myelum --offline resume` in a registered worktree for a short account of
+Run `myelum --offline resume` for a short account of
 the last open handoff, pinned memories, next steps, questions and evidence.
 This is a read of existing project state. The command never executes a saved
 check or treats a previous pass as a current test result.
@@ -32,7 +32,12 @@ digest, Myelum checks the working bytes again, including uncommitted changes.
 A missing file and a file that cannot be checked are separate states.
 Only checks with complete, matching file evidence and a prior pass are
 labeled as having unchanged listed files. Other checks say `recheck`.
-At the registered Git root, `--risk` adds advisory NOCI analysis of the
+At the root of a linked Git worktree, `resume` and `brief --engine` can read
+the registered main checkout's ledger. Git must link both checkouts to each
+other. A local registration takes precedence. File checks, HEAD, risk and
+test selection refer to the current checkout. Writes still require registration.
+
+At the Git root, `--risk` adds advisory NOCI analysis of the
 current tracked diff against HEAD. Its scope can differ from the handoff.
 
 The default cap is 1,200 o200k_base tokens. Required pins, the handoff summary
@@ -84,6 +89,9 @@ on a match. `delta_tokens` compares the whole source to stdout. For a repeat rea
 alternative baselines. Do not sum them or treat them as measured API savings.
 
 ## Find source from a task
+
+Run `brief` from the project root. `--max-tokens` is an alias for `--budget`.
+For a Rust method on a generic type, use `Owner.method` without type arguments.
 
 Use `brief` when you have exact names from a task but have yet to locate
 their definitions and related code. It reads eligible files under the working
@@ -228,6 +236,9 @@ output never reached the reader.
 
 ## Read related code
 
+If a Java selector misses a method, `gather` can suggest looking in the
+declared superclass. The hint does not claim the method exists there.
+
 Use `gather` when you already know which declarations or ranges you need.
 Keep `focus` for one-off lookups. Asking for extra code can cost more than
 the commands saved.
@@ -358,7 +369,14 @@ The test plan includes untracked paths unless narrowed with repeatable
 tests. Commands include project-relative paths and can contain test names.
 Plans use filename conventions, local definitions and lexical references.
 They can miss indirect dependencies or select unrelated tests. Limits are
-64 inputs, 512 candidates, 8 MiB of source and 24 distinct test selections.
+64 source inputs, 512 candidate tests, 8 MiB of source and 24 distinct test selections.
+
+In a monorepo, Myelum checks up to 512 changed paths for the nearest Cargo
+manifest or Gradle wrapper. Project-wide suggestions leave unmatched files
+marked uncovered. A clean checkout does not imply coverage of the last commit
+or of downstream Rust crates. Python suggestions exclude `conftest.py` and
+`__init__.py`. On Linux, `--run` prefers the interpreter in `VIRTUAL_ENV`
+when set. Plans omit the absolute interpreter path.
 
 Use `--run` only in trusted projects. It executes project code with normal
 local file access in a separate Linux network namespace using `bwrap` and
@@ -371,6 +389,12 @@ returns 0. Review NOCI separately, especially when HEAD or a tracked diff
 is absent. Run the full suite before release.
 
 ## Screen a diff
+
+When a Rust diff starts inside a test module, Myelum checks the new line
+numbers and context against the local file before excluding test-only unwrap,
+file read and HTTP findings. Supply `--root` when piping a diff from another
+checkout. This changes the findings and NOCI explanations. The raw NOCI model
+still scores the submitted diff.
 
 `myelum guard antibodies` runs a Rust lexical state machine (`#[cfg(test)]` aware, rejecting `cfg(any(test, ...))`), tracks `@@` hunk line counts against spoofed `+++` diff headers, detects renamed Cargo dependency firewall bypasses (`package = "reqwest"`), and walks repositories with canonical-directory + `(dev, ino)` TOCTOU checks.
 

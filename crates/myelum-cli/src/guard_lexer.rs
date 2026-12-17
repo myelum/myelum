@@ -115,7 +115,7 @@ pub(crate) fn screen_generic_unit(unit: &ScanUnit, hits: &mut Vec<AntibodyHit>) 
     }
     let test_flags = if unit.path.ends_with(".rs") {
         let stripped = strip_rust_lines(&unit.lines);
-        mark_cfg_test_lines(&stripped)
+        hunk_test_flags(&unit.lines, &stripped)
     } else {
         vec![false; unit.lines.len()]
     };
@@ -211,7 +211,12 @@ pub(crate) fn strip_rust_lines(lines: &[ScanLine]) -> Vec<String> {
     let mut block_depth = 0usize;
     let mut raw_hashes: Option<usize> = None;
     let mut in_str = false;
-    for line in lines {
+    for (i, line) in lines.iter().enumerate() {
+        if i > 0 && line.line_no != lines[i - 1].line_no.saturating_add(1) {
+            block_depth = 0;
+            raw_hashes = None;
+            in_str = false;
+        }
         out.push(strip_one_rust_line(
             line.raw.as_bytes(),
             &mut block_depth,
@@ -367,64 +372,65 @@ fn step_string_lit(pair: (u8, u8), in_str: &mut bool) -> usize {
     1
 }
 
-/// Marks lines inside `#[cfg(test)]` / `#[cfg(all(test, ...))]` items by tracking brace depth.
-pub(crate) fn mark_cfg_test_lines(stripped: &[String]) -> Vec<bool> {
-    let mut flags = vec![false; stripped.len()];
-    let mut pending_cfg_test = false;
-    let mut in_test_block = false;
-    let mut brace_depth = 0i32;
+// A gap can contain a closing brace. Never borrow a test scope from a
+// previous hunk without the complete matching file.
+pub(crate) fn hunk_test_flags(lines: &[ScanLine], stripped: &[String]) -> Vec<bool> {
+    let mut flags = Vec::with_capacity(lines.len());
+    for hunk in lines.chunk_by(|a, b| b.line_no == a.line_no.saturating_add(1)) {
+        let first = flags.len();
+        flags.extend(mark_cfg_test_lines(&stripped[first..first + hunk.len()]));
+    }
+    flags
+}
 
-    for (idx, code) in stripped.iter().enumerate() {
-        let trimmed = code.trim();
-        if let Some(after_attr) = strip_cfg_test_attr(trimmed) {
-            flags[idx] = true;
-            let tail = after_attr.trim();
-            if tail.contains('{') {
-                brace_depth = count_brace_delta(tail);
-                in_test_block = brace_depth > 0;
-                pending_cfg_test = false;
-            } else if !tail.ends_with(';') {
-                pending_cfg_test = true;
-            }
+/// Track test-only items after stripping strings and comments. A production
+/// item on the same line as the closing brace must still be checked.
+pub(crate) fn mark_cfg_test_lines(stripped: &[String]) -> Vec<bool> {
+    let mut pending = false;
+    let mut depth = 0usize;
+    let mut flags = Vec::with_capacity(stripped.len());
+    for line in stripped {
+        let mut code = line.trim();
+        if depth == 0
+            && let Some(rest) = strip_cfg_test_attr(code)
+        {
+            pending = true;
+            code = rest.trim();
+        }
+        if depth == 0 && !pending {
+            flags.push(false);
             continue;
         }
-        let delta = count_brace_delta(code);
-        if pending_cfg_test {
-            flags[idx] = true;
-            if code.contains('{') {
-                pending_cfg_test = false;
-                brace_depth = delta;
-                in_test_block = brace_depth > 0;
-            } else if trimmed.ends_with(';') {
-                pending_cfg_test = false;
+        let mut test_only = true;
+        for (i, c) in code.char_indices() {
+            match c {
+                '{' => {
+                    depth += 1;
+                    pending = false;
+                }
+                '}' => {
+                    depth = depth.saturating_sub(1);
+                    pending = false;
+                }
+                ';' if pending => pending = false,
+                _ => continue,
             }
-            continue;
-        }
-        if in_test_block {
-            flags[idx] = true;
-            brace_depth += delta;
-            if brace_depth <= 0 {
-                in_test_block = false;
-                brace_depth = 0;
+            if depth == 0 && !pending {
+                test_only = code[i + 1..].trim().is_empty();
+                break;
             }
         }
+        flags.push(test_only);
     }
     flags
 }
 
 fn strip_cfg_test_attr(trimmed: &str) -> Option<&str> {
-    let pos = trimmed
-        .find("#[cfg(test)]")
-        .or_else(|| trimmed.find("#[cfg(all(test,"))?;
-    let rest = &trimmed[pos..];
-    let end = rest.find(']')?;
-    Some(&rest[end + 1..])
-}
-
-fn count_brace_delta(code: &str) -> i32 {
-    let opens = code.bytes().filter(|&b| b == b'{').count() as i32;
-    let closes = code.bytes().filter(|&b| b == b'}').count() as i32;
-    opens - closes
+    let attr = trimmed.strip_prefix("#[")?;
+    let (meta, rest) = attr.split_once(']')?;
+    let compact: String = meta.split_whitespace().collect();
+    (compact == "cfg(test)" || compact.starts_with("cfg(all(test,") && compact.ends_with("))"))
+        .then_some(rest)
 }
 
 pub(crate) fn is_test_path(path: &str) -> bool {

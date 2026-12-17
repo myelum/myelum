@@ -49,8 +49,15 @@ fn manifest(path: &str, files: &Names, marker: &str) -> Option<String> {
     Path::new(path)
         .ancestors()
         .skip(1)
-        .filter_map(|dir| dir.join(marker).to_str().map(str::to_owned))
-        .find(|name| files.contains(name))
+        .filter_map(|dir| {
+            dir.join(marker)
+                .to_str()
+                .map(|name| name.replace('\\', "/"))
+        })
+        .find(|name| safe(name) && files.contains(name))
+}
+fn is_test_target(path: &str) -> bool {
+    is_risk_test_path(path) && !(ext(path) == "py" && matches!(stem(path), "conftest" | "__init__"))
 }
 fn family(p: &str) -> &str {
     match ext(p) {
@@ -80,7 +87,12 @@ pub(crate) fn declaration_keys(path: &str, index: &[crate::compute::Decl]) -> Na
 fn names(path: &str, body: &str) -> Names {
     let mut keys = crate::compute::test_names(path, body);
     let base = stem(path);
-    if base.len() >= 2 && !matches!(base, "lib" | "main" | "mod" | "index" | "__init__") {
+    if base.len() >= 2
+        && !matches!(
+            base,
+            "lib" | "main" | "mod" | "index" | "__init__" | "conftest"
+        )
+    {
         keys.insert(base.into());
     }
     keys
@@ -110,8 +122,17 @@ fn affinity(test: &str, text: &str, src: &str, keys: &Names) -> bool {
         .any(|w| keys.contains(w))
 }
 
-fn gradle(path: &str, text: &str, files: &Names) -> Option<Vec<String>> {
-    let (module, _) = path.split_once("src/test/")?;
+fn gradle(path: &str, text: &str, files: &Names, wrapper: &str) -> Option<Vec<String>> {
+    if !safe(wrapper) {
+        return None;
+    }
+    let project_dir = parent(wrapper);
+    let rel_path = if project_dir == "." {
+        path
+    } else {
+        path.strip_prefix(&format!("{project_dir}/"))?
+    };
+    let (module, _) = rel_path.split_once("src/test/")?;
     if !text.contains("@Test")
         && !text.contains("@org.junit.")
         && !text.contains("@ParameterizedTest")
@@ -133,11 +154,14 @@ fn gradle(path: &str, text: &str, files: &Names) -> Option<Vec<String>> {
     if package.is_empty() || package.len() > 180 || myelum_core::detect_secret(package).is_some() {
         return None;
     }
-    let android = files.contains("AndroidManifest.xml")
-        || files.contains(&format!("{module}src/main/AndroidManifest.xml"));
+    let android = files.contains(&join(project_dir, "AndroidManifest.xml"))
+        || files.contains(&join(
+            project_dir,
+            &format!("{module}src/main/AndroidManifest.xml"),
+        ));
     let task = if android { "testDebugUnitTest" } else { "test" };
-    Some(vec![
-        "./gradlew".into(),
+    let mut argv = gradle_prefix(wrapper);
+    argv.extend([
         "--offline".into(),
         format!(":{}{task}", module.replace('/', ":")),
         "--rerun".into(),
@@ -145,7 +169,8 @@ fn gradle(path: &str, text: &str, files: &Names) -> Option<Vec<String>> {
         "--console=plain".into(),
         "--tests".into(),
         format!("{package}.{}", stem(path)),
-    ])
+    ]);
+    Some(argv)
 }
 
 // Cargo discovers tests/name.rs and tests/name/main.rs. A
@@ -166,6 +191,7 @@ fn cargo_target<'a>(tests: &str, path: &'a str, files: &Names) -> Option<&'a str
 
 fn command(path: &str, text: &str, files: &Names) -> Option<Vec<String>> {
     let argv = match ext(path) {
+        "py" if matches!(stem(path), "conftest" | "__init__") => return None,
         "py" if text.contains("import pytest") || text.contains("from pytest") => {
             vec!["python3", "-B", "-m", "pytest", "-q", path]
         }
@@ -188,8 +214,12 @@ fn command(path: &str, text: &str, files: &Names) -> Option<Vec<String>> {
             if let Some(t) = path.strip_prefix(&tests) {
                 let target = cargo_target(&tests, t, files)?;
                 args.extend(["--test", target]);
+            } else if path == join(dir, "src/main.rs") {
+                args.push("--bins");
             } else if files.contains(&join(dir, "src/lib.rs")) {
                 args.push("--lib");
+            } else if files.contains(&join(dir, "src/main.rs")) {
+                args.push("--bins");
             } else {
                 return None;
             }
@@ -203,8 +233,9 @@ fn command(path: &str, text: &str, files: &Names) -> Option<Vec<String>> {
             ]);
         }
         "js" | "mjs" | "cjs" if text.contains("node:test") => vec!["node", "--test", path],
-        "kt" | "java" if files.contains("gradlew") => {
-            return gradle(path, text, files);
+        "kt" | "java" => {
+            let wrapper = manifest(path, files, "gradlew")?;
+            return gradle(path, text, files, &wrapper);
         }
         _ => return None,
     };
@@ -250,7 +281,7 @@ pub(super) fn plan_with(
     let families: BTreeSet<_> = changes.iter().take(64).map(|p| family(p)).collect();
     let tests: Vec<_> = files
         .iter()
-        .filter(|p| families.contains(family(p)) && safe(p) && is_risk_test_path(p))
+        .filter(|p| families.contains(family(p)) && safe(p) && is_test_target(p))
         .collect();
     let test_families: BTreeSet<_> = tests.iter().map(|p| family(p)).collect();
     for src in changes.iter().take(64) {
@@ -261,7 +292,7 @@ pub(super) fn plan_with(
             out.skipped += 1;
             continue;
         };
-        if is_risk_test_path(src) {
+        if is_test_target(src) {
             if let Some(cmd) = command(src, &body, files) {
                 on_match(src, &body);
                 commands.insert(cmd);
@@ -307,6 +338,7 @@ pub(super) fn plan_with(
             commands.insert(args);
         }
     }
+    add_project_checks(changes, files, &covered, &mut commands);
     out.uncovered = changes.len().saturating_sub(covered.len());
     out.limited = changes.len() > 64
         || candidates.next().is_some()
@@ -316,14 +348,62 @@ pub(super) fn plan_with(
     out
 }
 
+// A broad suggestion must never earn coverage for a file with no matching test.
+fn add_project_checks(
+    changes: &Names,
+    files: &Names,
+    covered: &Names,
+    commands: &mut BTreeSet<Vec<String>>,
+) {
+    // Inspect paths only beyond the source-read cap, so a later subproject
+    // can still get a manifest-level suggestion on a large diff.
+    for src in changes.iter().take(512) {
+        if covered.contains(src) || !safe(src) || !files.contains(src) || is_risk_test_path(src) {
+            continue;
+        }
+        match ext(src) {
+            "rs" => commands.extend(command(src, "", files)),
+            "kt" | "java" | "kts" => {
+                let Some(wrapper) = manifest(src, files, "gradlew") else {
+                    continue;
+                };
+                let mut cmd = gradle_prefix(&wrapper);
+                cmd.extend([
+                    "--offline".into(),
+                    "test".into(),
+                    "--rerun".into(),
+                    "--no-daemon".into(),
+                    "--console=plain".into(),
+                ]);
+                commands.insert(cmd);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn gradle_prefix(wrapper: &str) -> Vec<String> {
+    let mut argv = vec![format!("./{wrapper}")];
+    if parent(wrapper) != "." {
+        argv.extend(["-p".into(), parent(wrapper).into()]);
+    }
+    argv
+}
+
+pub(super) fn is_gradlew(runner: &str) -> bool {
+    runner == "./gradlew" || (runner.starts_with("./") && runner.ends_with("/gradlew"))
+}
+
 fn add_commands(out: &mut Plan, commands: BTreeSet<Vec<String>>) {
     for cmd in commands.into_iter().take(24) {
         // A single Gradle invocation may carry several test filters for the same task.
-        if cmd.first().is_some_and(|s| s == "./gradlew")
+        if cmd.first().is_some_and(|s| is_gradlew(s))
+            && let Some(split) = cmd.iter().position(|s| s == "--tests")
             && let Some(last) = out.commands.last_mut()
-            && cmd.get(..6) == last.get(..6)
+            && cmd.get(..split) == last.get(..split)
+            && last.get(split).is_some_and(|s| s == "--tests")
         {
-            last.extend(cmd.into_iter().skip(6));
+            last.extend(cmd.into_iter().skip(split));
         } else {
             out.commands.push(cmd);
         }
@@ -358,5 +438,110 @@ mod tests {
         for path in ["App.kt", "App.java"] {
             assert_eq!(declaration_keys(path, &entries), expected);
         }
+    }
+
+    #[test]
+    fn excludes_conftest_and_init_from_pytest_targets() {
+        let files = Names::from([
+            "tests/conftest.py".into(),
+            "tests/__init__.py".into(),
+            "tests/test_sample.py".into(),
+        ]);
+        let body = "import pytest\ndef test_ok():\n    assert True\n";
+        assert!(!is_test_target("tests/conftest.py"));
+        assert!(!is_test_target("tests/__init__.py"));
+        assert!(is_test_target("tests/test_sample.py"));
+        assert_eq!(command("tests/conftest.py", body, &files), None);
+        assert_eq!(command("tests/__init__.py", body, &files), None);
+        assert_eq!(
+            command("tests/test_sample.py", body, &files),
+            Some(vec![
+                "python3".into(),
+                "-B".into(),
+                "-m".into(),
+                "pytest".into(),
+                "-q".into(),
+                "tests/test_sample.py".into(),
+            ])
+        );
+    }
+
+    #[test]
+    fn discovers_nested_cargo_and_gradle_manifests_without_root_cargo() {
+        let files = Names::from([
+            "services/core/Cargo.toml".into(),
+            "services/core/src/lib.rs".into(),
+            "services/core/src/worker.rs".into(),
+            "services/cli/Cargo.toml".into(),
+            "services/cli/src/main.rs".into(),
+            "mobile/gradlew".into(),
+            "mobile/app/src/main/AndroidManifest.xml".into(),
+            "mobile/app/src/test/java/AlphaTest.java".into(),
+            "mobile/app/src/test/java/BetaTest.java".into(),
+        ]);
+        assert_eq!(
+            command("services/core/src/worker.rs", "", &files),
+            Some(vec![
+                "cargo".into(),
+                "test".into(),
+                "--offline".into(),
+                "--manifest-path".into(),
+                "services/core/Cargo.toml".into(),
+                "--lib".into(),
+            ])
+        );
+        assert_eq!(
+            command("services/cli/src/main.rs", "", &files),
+            Some(vec![
+                "cargo".into(),
+                "test".into(),
+                "--offline".into(),
+                "--manifest-path".into(),
+                "services/cli/Cargo.toml".into(),
+                "--bins".into(),
+            ])
+        );
+        let alpha = command(
+            "mobile/app/src/test/java/AlphaTest.java",
+            "package demo;\nclass AlphaTest { @Test void a() {} }\n",
+            &files,
+        );
+        let beta = command(
+            "mobile/app/src/test/java/BetaTest.java",
+            "package demo;\nclass BetaTest { @Test void b() {} }\n",
+            &files,
+        );
+        assert_eq!(
+            alpha,
+            Some(vec![
+                "./mobile/gradlew".into(),
+                "-p".into(),
+                "mobile".into(),
+                "--offline".into(),
+                ":app:testDebugUnitTest".into(),
+                "--rerun".into(),
+                "--no-daemon".into(),
+                "--console=plain".into(),
+                "--tests".into(),
+                "demo.AlphaTest".into(),
+            ])
+        );
+        let mut out = Plan::default();
+        let mut cmds = BTreeSet::new();
+        if let Some(c) = alpha {
+            cmds.insert(c);
+        }
+        if let Some(c) = beta {
+            cmds.insert(c);
+        }
+        add_commands(&mut out, cmds);
+        assert_eq!(out.commands.len(), 1);
+        assert_eq!(
+            out.commands[0]
+                .iter()
+                .filter(|arg| arg.as_str() == "--tests")
+                .count(),
+            2
+        );
     }
 }

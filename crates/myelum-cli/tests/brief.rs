@@ -428,3 +428,24 @@ fn cache_budget_changes_only_optional_evidence_and_respects_helper_refresh() {
     let stats: Value = serde_json::from_slice(&narrow.stderr).expect("counts");
     assert!(narrow.stdout.is_empty() && stats.get("guidance").is_none());
 }
+
+#[test]
+fn token_alias_and_unknown_flags_without_their_values() {
+    let dir = tempfile::tempdir().expect("dir");
+    let r = dir.path();
+    fs::write(r.join("a.py"), "def demo_unique():\n    return 17\n").expect("file");
+    let a = checked(&invoke(r, &["--budget", "600", "demo_unique"], ""));
+    assert!(a.contains("return 17"));
+    assert_eq!(
+        a,
+        checked(&invoke(r, &["--max-tokens", "600", "demo_unique"], ""))
+    );
+    for flag in ["--root", "--other-option"] {
+        let bad = invoke(r, &[&format!("{flag}=private_marker"), "demo_unique"], "");
+        let err = String::from_utf8_lossy(&bad.stderr);
+        assert!(
+            !bad.status.success() && err.contains(flag) && !err.contains("private_marker"),
+            "{err}"
+        );
+    }
+}

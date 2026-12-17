@@ -49,10 +49,11 @@ pub(crate) fn explain_risk(
     host: HostTarget,
 ) -> RiskExplanation {
     let text = String::from_utf8_lossy(raw_diff);
+    let text = crate::guard::normalize_mnemonic_diff_headers(&text);
     let canon_root = explicit_root.and_then(|p| p.canonicalize().ok().filter(|d| d.is_dir()));
     let facts = scan_diff_facts(&text);
     let units = parse_unified_diff(&text);
-    let ab_hits = scan_units(&units);
+    let ab_hits = scan_units(&units, canon_root.as_deref());
     let untested = scan_diff_platform_advisories(&units, canon_root.as_deref(), host);
     let callers = canon_root
         .as_deref()
@@ -283,6 +284,56 @@ fn fallback_factor(facts: &DiffFacts) -> RiskFactor {
     )
 }
 
+// Only emit bounded, safe relative paths for projects below the checkout root.
+fn nested_checks(root: &Path, facts: &DiffFacts) -> Option<String> {
+    // A root Cargo project already has package selection, workspace-wide
+    // escalation and nextest detection. Never replace those with a subset.
+    if facts.langs[0] > 0 && confined_file_exists(root, "Cargo.toml") {
+        return None;
+    }
+    let mut commands = std::collections::BTreeSet::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for file in facts.files.iter().take(128) {
+        let path = Path::new(&file.path);
+        let marker = match path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+        {
+            "rs" => "Cargo.toml",
+            "kt" | "java" | "kts" => "gradlew",
+            _ => continue,
+        };
+        if !crate::verify_plan::safe(&file.path) {
+            continue;
+        }
+        for dir in path.ancestors().skip(1).take(16) {
+            let Some(name) = dir.join(marker).to_str().map(|s| s.replace('\\', "/")) else {
+                continue;
+            };
+            if !seen.insert(name.clone()) {
+                break;
+            }
+            if !confined_file_exists(root, &name) {
+                continue;
+            }
+            if name == marker || !crate::verify_plan::safe(&name) {
+                break;
+            }
+            commands.insert(if marker == "Cargo.toml" {
+                format!("cargo clippy --manifest-path {name} --all-targets -- -D warnings && cargo test --manifest-path {name}")
+            } else {
+                format!("./{name} --offline -p {} test",name.trim_end_matches("/gradlew"))
+            });
+            break;
+        }
+        if commands.len() > 4 {
+            return Some("myelum --offline verify --json".into());
+        }
+    }
+    (!commands.is_empty()).then(|| commands.into_iter().collect::<Vec<_>>().join(" && "))
+}
+
 fn synthesize_verify_cmd(
     canon_root: Option<&Path>,
     untested: &[PlatformAdvisory],
@@ -302,6 +353,11 @@ fn synthesize_verify_cmd(
             .or_else(|| crates.first().map(String::as_str))
             .map_or_else(String::new, |p| format!(" -p {p}"));
         return format!("{} && {runner}{pkg}", adv.verify_cmd);
+    }
+    if let Some(root) = canon_root
+        && let Some(commands) = nested_checks(root, facts)
+    {
+        return commands;
     }
     if facts.langs[0] > 0 {
         let scope = if (1..=2).contains(&crates.len()) {

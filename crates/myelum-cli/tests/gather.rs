@@ -465,3 +465,18 @@ fn same_length_edits_at_receipt_boundaries_never_hide_changed_lines() {
         assert_eq!(ok(root, &query), "@ rows.txt\n= 1:32\n");
     }
 }
+
+#[test]
+fn java_lookup_hints_actual_parent_without_claiming_an_implementation() {
+    let dir = fixture();
+    let r = dir.path();
+    fs::write(r.join("Display.java"), "// class Display extends Wrong {}\nclass Display<T> extends ui.Scene<T> { void local() {} }").expect("java");
+    let out = read(r, &["Display.java:onFrame"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && err.contains("myelum brief Scene.onFrame"),
+        "{err}"
+    );
+    assert!(!err.contains("Wrong"));
+    assert!(ok(r, &["Display.java:local"]).contains("void local"));
+}

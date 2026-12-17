@@ -74,6 +74,39 @@ pub const INDEX_PAGE_SIZE: usize = 64;
 /// Command suggested on `outline` pages until a full `index --all` completes (FR4b).
 const FULL_INDEX_HINT: &str = "engram admin index --all";
 
+/// Verify a live receipt against this checkout without opening another checkout's cache.
+#[must_use]
+pub fn verify_worktree_evidence(
+    root: &RootHandle,
+    git: &GitWorktreeInfo,
+    rel_path: &str,
+    expected_blob: &str,
+) -> EvidenceFreshness {
+    let start = Instant::now();
+    let policy = Some(git.common_dir.as_deref());
+    match read_confined_file(root, rel_path, false, policy) {
+        Ok(read) => {
+            if start.elapsed() >= L2_SERVICE_DEADLINE {
+                return EvidenceFreshness::Unknown;
+            }
+            let alg = if expected_blob.starts_with("sha1:") {
+                git::BlobHashAlg::Sha1
+            } else if expected_blob.starts_with("sha256:") {
+                git::BlobHashAlg::Sha256
+            } else {
+                git.blob_alg
+            };
+            if hash_working_blob(alg, &read.bytes) == expected_blob {
+                EvidenceFreshness::Matching
+            } else {
+                EvidenceFreshness::Changed
+            }
+        }
+        Err(FileSkipReason::Missing) => EvidenceFreshness::Missing,
+        Err(_) => EvidenceFreshness::Unknown,
+    }
+}
+
 /// L2 worktree source engine bound to one verified root directory handle and its isolated `cache.db`.
 pub struct SourceEngine {
     pub(super) root: RootHandle,
@@ -137,29 +170,7 @@ impl SourceEngine {
     /// (`ARCHITECTURE.md:159, 165`).
     #[must_use]
     pub fn verify_evidence(&self, rel_path: &str, expected_blob: &str) -> EvidenceFreshness {
-        let start = Instant::now();
-        let policy = Some(self.git.common_dir.as_deref());
-        match read_confined_file(&self.root, rel_path, false, policy) {
-            Ok(read) => {
-                if start.elapsed() >= L2_SERVICE_DEADLINE {
-                    return EvidenceFreshness::Unknown;
-                }
-                let alg = if expected_blob.starts_with("sha1:") {
-                    git::BlobHashAlg::Sha1
-                } else if expected_blob.starts_with("sha256:") {
-                    git::BlobHashAlg::Sha256
-                } else {
-                    self.git.blob_alg
-                };
-                if hash_working_blob(alg, &read.bytes) == expected_blob {
-                    EvidenceFreshness::Matching
-                } else {
-                    EvidenceFreshness::Changed
-                }
-            }
-            Err(FileSkipReason::Missing) => EvidenceFreshness::Missing,
-            Err(_) => EvidenceFreshness::Unknown,
-        }
+        verify_worktree_evidence(&self.root, &self.git, rel_path, expected_blob)
     }
 
     /// Resolves and verifies a live source evidence reference (`rel_path`, 1-based inclusive

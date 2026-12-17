@@ -1,6 +1,8 @@
 //! Read a single Engram checkpoint and verify its saved evidence against disk.
 //! No changes to the ledger or source receipts. Historical checks never run.
-use crate::context::{dispatch_on, open_gated_ro_dispatcher};
+mod checkout;
+use crate::context::dispatch_on;
+use checkout::Checkout;
 use clap::Parser;
 use engram::app::AppDispatcher;
 use engram::contract::{
@@ -96,8 +98,7 @@ struct Evidence<'a> {
 }
 
 impl<'a> Evidence<'a> {
-    fn read(db: &AppDispatcher, h: &'a Value) -> Self {
-        let src = db.source();
+    fn read(src: &Checkout, h: &'a Value) -> Self {
         let head = match (h["gitHead"].as_str(), src.current_git_head()) {
             (Some(saved), Some(now)) if saved == now => "same",
             (Some(_), Some(_)) => "changed",
@@ -305,16 +306,8 @@ fn fit(
     Ok(best)
 }
 
-fn recall(focus: Option<String>, require_root: bool) -> Result<(AppDispatcher, Value, Value)> {
-    let root = std::env::current_dir().map_err(|_| "working directory unavailable")?;
-    if require_root
-        && !engram::transport::cli_ops::resolve_bound_paths(Some(&root))
-            .is_ok_and(|paths| paths.root_path == root)
-    {
-        return Err("run resume --risk at the registered project root".into());
-    }
-    let mut db =
-        open_gated_ro_dispatcher(Some(&root)).map_err(|_| "registered memory unavailable")?;
+fn recall(focus: Option<String>, require_root: bool) -> Result<(Checkout, Value, Value)> {
+    let (mut db, checkout) = checkout::open(require_root)?;
     let mut reply = dispatch_on(
         &mut db,
         OperationV1::Boot(BootArgs {
@@ -334,7 +327,7 @@ fn recall(focus: Option<String>, require_root: bool) -> Result<(AppDispatcher, V
         return Err("boot incomplete, use memory boot with a larger budget".into());
     }
     let h = checkpoint(&mut db, boot)?;
-    Ok((db, reply["data"].take(), h))
+    Ok((checkout, reply["data"].take(), h))
 }
 
 pub(super) fn for_engine(
@@ -342,8 +335,8 @@ pub(super) fn for_engine(
     limit: usize,
     boot_supplied: bool,
 ) -> Result<(String, BTreeSet<String>)> {
-    let (db, boot, h) = recall(None, true)?;
-    let files = Evidence::read(&db, &h);
+    let (checkout, boot, h) = recall(None, true)?;
+    let files = Evidence::read(&checkout, &h);
     let drift = files
         .states
         .iter()
@@ -376,8 +369,8 @@ pub(super) fn for_engine(
 
 fn execute(args: Args, global: Option<Tokenizer>) -> Result<()> {
     let codec = crate::focus::choose(args.tokenizer, global)?;
-    let (db, boot, h) = recall(args.focus, args.risk)?;
-    let files = Evidence::read(&db, &h);
+    let (checkout, boot, h) = recall(args.focus, args.risk)?;
+    let files = Evidence::read(&checkout, &h);
     let base = base_packet(&boot, &h, &files, args.risk);
     let optional = details(&boot, &h, &files);
     let packet = fit(&base, &optional, args.budget, codec, args.stats)?;

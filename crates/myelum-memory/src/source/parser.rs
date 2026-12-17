@@ -92,6 +92,36 @@ pub fn extract_symbols_with_deadline(
     Ok(raw)
 }
 
+/// Direct Java superclass for a missing selector. Match only a top-level class
+/// and never infer that it implements the requested method.
+#[must_use]
+pub fn java_superclass<'a>(source: &'a str, owner: &str) -> Option<&'a str> {
+    let tree = parse_tree_sitter_with_deadline(SourceLanguage::Java, source, None).ok()?;
+    let root = tree.root_node();
+    let mut cursor = root.walk();
+    let bytes = source.as_bytes();
+    let mut classes = root.named_children(&mut cursor).filter(|n| {
+        n.kind() == "class_declaration"
+            && n.child_by_field_name("name")
+                .and_then(|s| s.utf8_text(bytes).ok())
+                == Some(owner)
+    });
+    let class = classes.next()?;
+    if classes.next().is_some() || class.has_error() {
+        return None;
+    }
+    let mut ty = class.child_by_field_name("superclass")?.named_child(0)?;
+    if ty.kind() == "generic_type" {
+        ty = ty.named_child(0)?;
+    }
+    if ty.kind() == "scoped_type_identifier" {
+        ty = ty.named_child(ty.named_child_count().checked_sub(1)? as u32)?;
+    }
+    (ty.kind() == "type_identifier")
+        .then(|| ty.utf8_text(bytes).ok())
+        .flatten()
+}
+
 fn parse_tree_sitter_with_deadline(
     lang: SourceLanguage,
     source: &str,

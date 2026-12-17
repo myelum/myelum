@@ -38,7 +38,7 @@ struct Args {
     #[arg(long="file",action=clap::ArgAction::Append)]
     files: Vec<String>,
     /// Exact maximum stdout tokens, including paths and line numbers.
-    #[arg(long, default_value_t = 1800)]
+    #[arg(long, visible_alias = "max-tokens", default_value_t = 1800)]
     budget: usize,
     /// Record the delivered lines for subsequent gather calls in this conversation.
     #[arg(long)]
@@ -412,7 +412,27 @@ pub(crate) fn run(args: &[OsString], global: Option<Tokenizer>) -> ExitCode {
             let _ = err.print();
             ExitCode::SUCCESS
         }
-        Err(_) => crate::dispatch::emit_cli_error("invalid options, see myelum brief --help"),
+        Err(err) => {
+            use clap::error::{ContextKind, ContextValue, ErrorKind};
+            if err.kind() == ErrorKind::UnknownArgument
+                && let Some(ContextValue::String(raw)) = err.get(ContextKind::InvalidArg)
+                && let Some(flag) = raw.split('=').next().and_then(|s| s.strip_prefix("--"))
+                && !flag.is_empty()
+                && flag.len() <= 32
+                && flag.bytes().all(|c| c.is_ascii_lowercase() || c == b'-')
+                && myelum_core::detect_secret(flag).is_none()
+            {
+                let hint = if flag == "root" {
+                    "run myelum brief from the project root"
+                } else {
+                    "see myelum brief --help"
+                };
+                return crate::dispatch::emit_cli_error(&format!(
+                    "unknown option '--{flag}' for brief, {hint}"
+                ));
+            }
+            crate::dispatch::emit_cli_error("invalid options, see myelum brief --help")
+        }
         Ok(opts) => match execute(opts, global.unwrap_or(Tokenizer::O200kBase)) {
             Ok(()) => ExitCode::SUCCESS,
             Err(msg) => crate::dispatch::emit_cli_error(&msg),

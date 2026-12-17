@@ -11,7 +11,7 @@ use std::process::ExitCode;
 use myelum_core::HostTarget;
 use serde_json::json;
 
-use crate::guard_antibodies::{parse_unified_diff, scan_repo_root_report, scan_unified_diff};
+use crate::guard_antibodies::{parse_unified_diff, scan_repo_root_report, scan_units};
 use crate::guard_loop::{LoopVerdict, evaluate_trajectory, parse_trajectory};
 use crate::guard_platform::{PlatformAdvisory, scan_diff_platform_advisories};
 use crate::guard_severity::{AntibodyEvaluation, ScanMode, evaluate_hits};
@@ -112,9 +112,9 @@ fn run_antibodies(args: &[OsString]) -> ExitCode {
             match read_bounded_stdin(MAX_GUARD_STDIN_BYTES) {
                 Ok(text) => {
                     let normalized = normalize_mnemonic_diff_headers(&text);
-                    let hits = scan_unified_diff(&normalized);
                     let units = parse_unified_diff(&normalized);
                     let ctx_root = opt_root.or_else(default_git_cwd);
+                    let hits = scan_units(&units, ctx_root.as_deref());
                     let advisories = scan_diff_platform_advisories(
                         &units,
                         ctx_root.as_deref(),
@@ -238,7 +238,7 @@ pub(crate) fn emit_error(message: &str) -> ExitCode {
 /// Normalizes git `diff.mnemonicPrefix=true` (`c/`, `i/`, `w/`, `o/`) file headers outside hunks
 /// to standard `a/` / `b/` headers so path-prefix rules (`.github/workflows/`, `adapters/`) match
 /// regardless of user git config.
-fn normalize_mnemonic_diff_headers(diff: &str) -> Cow<'_, str> {
+pub(crate) fn normalize_mnemonic_diff_headers(diff: &str) -> Cow<'_, str> {
     if !diff.contains("diff --git ") {
         return Cow::Borrowed(diff);
     }

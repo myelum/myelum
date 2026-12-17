@@ -39,6 +39,7 @@ mod guard_lexer;
 mod guard_loop;
 mod guard_loop_lex;
 mod guard_platform;
+mod guard_postimage;
 mod guard_risk;
 mod guard_risk_explain;
 mod guard_risk_facts;
