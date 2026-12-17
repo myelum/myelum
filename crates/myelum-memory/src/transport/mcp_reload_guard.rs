@@ -83,6 +83,7 @@ pub(crate) enum CheckOutcome {
 #[derive(Debug, Clone)]
 pub(crate) struct ExeWatch {
     exe_path: PathBuf,
+    supervisor_id: FileId,
     active_id: FileId,
     rejected: Option<CandidateStamp>,
 }
@@ -97,6 +98,7 @@ impl ExeWatch {
         let stamp = validate_executable_path(&canon, current_euid())?;
         Ok(Self {
             exe_path: canon,
+            supervisor_id: stamp.id,
             active_id: stamp.id,
             rejected: None,
         })
@@ -107,6 +109,7 @@ impl ExeWatch {
     pub(crate) fn from_parts(exe_path: PathBuf, active_id: FileId) -> Self {
         Self {
             exe_path,
+            supervisor_id: active_id,
             active_id,
             rejected: None,
         }
@@ -154,6 +157,12 @@ impl ExeWatch {
     pub(crate) fn mark_adopted(&mut self, stamp: CandidateStamp) {
         self.active_id = stamp.id;
         self.rejected = None;
+    }
+
+    /// The supervisor serves requests again. A dead worker no longer pins its inode.
+    pub(crate) fn worker_exited(&mut self, failed: CandidateStamp) {
+        self.active_id = self.supervisor_id;
+        self.mark_rejected(failed);
     }
 
     /// Remembers a failed candidate stamp so it is not re-spawned on every subsequent request.
@@ -379,6 +388,30 @@ mod tests {
     }
 
     #[test]
+    fn new_binary_can_reuse_a_dead_workers_inode() {
+        let tmp = TempDir::new().unwrap();
+        let exe = fs::canonicalize(tmp.path()).unwrap().join("myelum");
+        make_exec(&exe, b"supervisor", 0o700);
+        let _running = fs::File::open(&exe).unwrap();
+        let original = validate_executable_path(&exe, current_euid()).unwrap();
+        let mut watch = ExeWatch::from_parts(exe.clone(), original.id);
+
+        let next = exe.with_extension("new");
+        make_exec(&next, b"replacement", 0o700);
+        fs::rename(next, &exe).unwrap();
+        let good = validate_executable_path(&exe, current_euid()).unwrap();
+        // Simulate inode reuse deterministically, regardless of the filesystem allocator.
+        let dead = CandidateStamp {
+            size: good.size + 1,
+            ..good
+        };
+        watch.mark_adopted(dead);
+        watch.worker_exited(dead);
+        assert_eq!(watch.active_id, original.id);
+        assert_eq!(watch.check_replacement(), CheckOutcome::Ready(good));
+    }
+
+    #[test]
     fn rejected_candidate_is_not_retried_until_stamp_changes() {
         let tmp = TempDir::new().unwrap();
         let dir = fs::canonicalize(tmp.path()).unwrap().join("bin");
@@ -388,6 +421,9 @@ mod tests {
         let exe = dir.join("myelum");
         make_exec(&exe, b"v1", 0o700);
         let euid = current_euid();
+        // A running supervisor pins its executable across renames. Keep the fixture
+        // open too, so the allocator cannot recycle v1's inode when creating v3.
+        let _running = fs::File::open(&exe).unwrap();
         let v1 = validate_executable_path(&exe, euid).unwrap();
         let mut watch = ExeWatch::from_parts(exe.clone(), v1.id);
 
