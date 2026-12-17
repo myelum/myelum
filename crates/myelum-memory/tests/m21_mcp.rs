@@ -507,7 +507,7 @@ fn m21_impact_tool_parity_strict_readonly_schema_and_yagni_lean_tools_list() {
     let _ = mcp.init(json!({}));
     mcp.write_raw(INITIALIZED);
 
-    // 1) tools/list exposes ONLY 9 read-only tools (existing 8 + engram_impact), stays lean (< 8 KiB)
+    // 1) tools/list exposes 10 read-only tools, stays lean (< 8 KiB)
     let list = mcp.send(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}));
     let serialized_bytes = serde_json::to_vec(&list)
         .expect("serialize tools/list")
@@ -519,8 +519,8 @@ fn m21_impact_tool_parity_strict_readonly_schema_and_yagni_lean_tools_list() {
     let tools = list["result"]["tools"].as_array().expect("tools array");
     assert_eq!(
         tools.len(),
-        9,
-        "expected exactly 9 read-only MCP tools: {list}"
+        10,
+        "expected exactly 10 read-only MCP tools: {list}"
     );
     let names: Vec<&str> = tools
         .iter()
@@ -858,4 +858,42 @@ fn mcp_read_budget_tokenizer_is_scoped_and_rejects_unknown_names() {
     let after = mcp.send(&call);
     assert_eq!(parse_tool_envelope(&after)["ok"], true);
     mcp.close();
+}
+
+#[test]
+fn sync_observes_another_writer_in_an_open_read_only_mcp_session() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data = tmp.path().join("data");
+    let repo = tmp.path().join("source");
+    init_rust_repo(&repo, &data, "D-BOOT", "old note", "init_score");
+    let mut cmd = engram_cmd(&data);
+    cmd.arg("--root").arg(&repo).args(["mcp", "--read-only"]);
+    let mut mcp = McpProc::spawn(cmd);
+    mcp.init(json!({}));
+    mcp.write_raw(INITIALIZED);
+    let mut sync = |id, args: Value| {
+        parse_tool_envelope(&mcp.send(&json!({
+            "jsonrpc":"2.0","id":id,"method":"tools/call",
+            "params":{"name":"engram_sync","arguments":{"args":args}}
+        })))
+    };
+    let base = sync(1, json!({}));
+    assert_eq!(base["data"]["items"], json!([]));
+    let writer = engram_cmd(&data)
+        .arg("--root")
+        .arg(&repo)
+        .args([
+            "remember", "--kind", "decision", "--id", "D-NOW", "--title", "New", "--text",
+            "new note",
+        ])
+        .output()
+        .expect("writer");
+    assert!(writer.status.success());
+    let page = sync(2, json!({"since":base["data"]["snapshot"]}));
+    assert_eq!(page["data"]["items"][0]["id"], "D-NOW");
+    assert_eq!(page["data"]["items"].as_array().expect("items").len(), 1);
+    let empty = sync(3, json!({"since":page["data"]["snapshot"]}));
+    assert_eq!(empty["data"]["items"], json!([]));
+    mcp.close();
+    assert!(!data.join("sync-v1").exists());
 }

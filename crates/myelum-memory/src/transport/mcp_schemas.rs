@@ -88,6 +88,7 @@ pub fn resolve_enabled_tool_op(tool_name: &str, caps: Capabilities) -> Option<&'
         "engram_outline" => ("outline", false, false),
         "engram_impact" | "myelum_impact" => ("impact", false, false),
         "engram_history" => ("history", false, false),
+        "engram_sync" => ("sync", false, false),
         "engram_diff" => ("diff", false, false),
         "engram_inspect" => ("inspect", false, false),
         "engram_handoff" => ("handoff", false, false),
@@ -134,6 +135,11 @@ pub fn enabled_tool_specs(caps: Capabilities) -> Vec<McpToolSpec> {
 fn read_tool_specs() -> Vec<McpToolSpec> {
     let mut specs = ledger_read_tool_specs();
     specs.extend(source_and_inspect_read_specs());
+    specs.push(tool(
+        "engram_sync",
+        "Use to get decision changes since a snapshot or omit since to start.",
+        obj(json!({"since":{"type":"string"},"cursor":{"type":"string"},"limit":{"type":"integer"},"excludeSession":{"type":"string"}}),&[]),
+    ));
     specs
 }
 
@@ -294,7 +300,7 @@ fn tool(name: &'static str, description: &'static str, args_schema: Value) -> Mc
             "properties": {
                 "root": {
                     "type": "string",
-                    "description": "Optional path inside the target registered workspace (omit when bound via --root, startup cwd, initialize rootUri/workspaceFolders, or MCP roots/list)."
+                    "description": "Path in a registered project. Omit if bound."
                 },
                 "args": args_schema,
                 "budget": {
@@ -348,7 +354,7 @@ mod tests {
     #[test]
     fn enabled_tool_specs_include_optional_root_property() {
         let specs = enabled_tool_specs(Capabilities::full());
-        assert_eq!(specs.len(), 13);
+        assert_eq!(specs.len(), 14);
         for spec in specs {
             assert_eq!(
                 spec.input_schema["properties"]["root"]["type"], "string",

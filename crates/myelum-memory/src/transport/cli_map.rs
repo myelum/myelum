@@ -15,6 +15,19 @@ pub(super) fn command_to_operation(command: Command) -> Result<OperationV1, Doma
         Command::Boot { .. } | Command::MemorySearch(_) | Command::Decay(_) => {
             map_ledger_read_cmd(command)
         }
+        Command::Sync {
+            since,
+            cursor,
+            limit,
+            exclude_session,
+            session,
+            ..
+        } => Ok(OperationV1::Sync(crate::contract::SyncArgs {
+            since,
+            cursor,
+            limit,
+            exclude_session: session.or(exclude_session),
+        })),
         Command::Match { path, exclude } => Ok(OperationV1::Match(MatchArgs { path, exclude })),
         Command::Impact(a) => Ok(OperationV1::Impact(ImpactArgs {
             paths: a.paths,

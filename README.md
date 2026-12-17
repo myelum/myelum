@@ -79,6 +79,7 @@ myelum verify
 | --- | --- |
 | Find a definition from names in a task | [`brief` and adaptive bundles](docs/CONTEXT.md#find-source-from-a-task) |
 | Read one symbol, several files, or a specific line range | [`focus` and `gather`](docs/CONTEXT.md#read-related-code) |
+| Share decisions between active sessions | [Incremental sync over CLI and MCP](docs/SYNC.md) |
 | Restore a decision and check its evidence | [Engram memory and handoffs](docs/CONTEXT.md#resume-a-session) |
 | Trace callers or shorten a failure log | [Impact analysis and Lens](docs/USER-GUIDE.md#everyday-workflows) |
 | Screen a diff and select tests | [Guard and NOCI](docs/CONTEXT.md#plan-tests) |
@@ -104,7 +105,7 @@ Each spoke represents one mapped file. Longer spokes indicate more lines of code
 
 ## Project
 
-[Release notes](release-notes/2.4.2.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Benchmarks](docs/BENCHMARKS.md)
+[Release notes](release-notes/2.5.0.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Benchmarks](docs/BENCHMARKS.md)
 
 Myelum takes its name from myelin, the insulating sheath around nerve fibres.
 

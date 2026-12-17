@@ -1,4 +1,4 @@
-//! Strict wire request decoding and boundary validation for all 15 v1 operations.
+//! Strict wire request decoding and boundary validation for all v1 operations.
 
 use std::collections::BTreeMap;
 
@@ -214,6 +214,20 @@ pub fn validate_request(mut req: RequestV1) -> Result<RequestV1, DomainError> {
         OperationV1::Rollback(a) => validate_rollback(a)?,
         OperationV1::History(a) => validate_history(a)?,
         OperationV1::Diff(a) => validate_diff(a)?,
+        OperationV1::Sync(a) => {
+            if let Some(since) = &a.since {
+                validate_sha256_hex(since, "since")?;
+            } else if a.cursor.is_some() {
+                return Err(DomainError::new(
+                    ErrorCode::InvalidInput,
+                    "sync cursor requires since",
+                ));
+            }
+            if let Some(session) = &a.exclude_session {
+                crate::contract::validate_ops::validate_session(session)?;
+            }
+            validate_limit(a.limit)?;
+        }
         OperationV1::Inspect(a) => validate_inspect(a)?,
         OperationV1::Handoff(a) => validate_handoff(a)?,
         OperationV1::HandoffSave(a) => validate_handoff_save(a)?,

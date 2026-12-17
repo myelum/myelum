@@ -186,6 +186,14 @@ fn run_v1_request_command(
 ) -> ExitCode {
     // Hints decorate named CLI verbs only; `request` stays a byte-exact wire passthrough.
     let named = !matches!(command, Command::Request);
+    let delivery = match &command {
+        Command::Sync {
+            session: Some(_),
+            ack_stdin,
+            ..
+        } => Some(*ack_stdin),
+        _ => None,
+    };
     let req = match build_request_v1(command, budget_tokens, budget_bytes) {
         Ok(r) => r,
         Err(err) => return emit_domain_error(&err),
@@ -196,10 +204,14 @@ fn run_v1_request_command(
         Ok(p) => p,
         Err(err) => return emit_domain_error(&err),
     };
+    let data_dir = paths.data_dir.clone();
     let mut dispatcher = match open_dispatcher(paths, read_only, &req.op) {
         Ok(d) => d,
         Err(err) => return emit_domain_error(&err),
     };
+    if let Some(wait_for_ack) = delivery {
+        return super::cli_sync::poll(&mut dispatcher, req, &data_dir, wait_for_ack);
+    }
     let mut res = dispatcher.dispatch(req);
     if outline && !res.ok {
         res.json_with_lf = cli_hints::outline_path_hint(res.json_with_lf, budget);

@@ -265,7 +265,7 @@ fn v16_top_level_help_advertises_only_agent_verbs() {
         .filter(|line| !line.starts_with(' '))
         .filter_map(|line| line.split_whitespace().next())
         .collect();
-    assert_eq!(commands, ["remember", "handoff", "admin", "help"]);
+    assert_eq!(commands, ["sync", "remember", "handoff", "admin", "help"]);
 }
 
 #[test]

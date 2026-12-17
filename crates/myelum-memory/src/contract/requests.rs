@@ -37,6 +37,7 @@ pub enum OperationV1 {
     Rollback(RollbackArgs),
     History(HistoryArgs),
     Diff(DiffArgs),
+    Sync(SyncArgs),
     Inspect(InspectArgs),
     Handoff(HandoffArgs),
     HandoffSave(Box<HandoffSaveArgs>),
@@ -73,6 +74,16 @@ impl OperationV1 {
     pub const fn requires_cache_refresh(&self) -> bool {
         matches!(self, Self::Index(_))
     }
+}
+
+/// Incremental decisions. Omit since for a checkpoint without any replay.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SyncArgs {
+    pub since: Option<String>,
+    pub cursor: Option<String>,
+    pub limit: Option<usize>,
+    pub exclude_session: Option<String>,
 }
 
 /// Arguments for `boot`.
@@ -303,6 +314,7 @@ operation_table! {
     Rollback(RollbackArgs) => "rollback";
     History(HistoryArgs) => "history";
     Diff(DiffArgs) => "diff";
+    Sync(SyncArgs) => "sync";
     Inspect(InspectArgs) => "inspect";
     Handoff(HandoffArgs) => "handoff";
     HandoffSave(Box<HandoffSaveArgs>) => "handoff_save";
