@@ -23,7 +23,11 @@ I wanted to save that explanation once and have it follow the project. In the [f
 
 Now I can [leave a task half-finished](docs/CONTEXT.md#resume-a-session) in Codex and pick it up in Antigravity. I get the last decision, what we tried and what to do next. Myelum also checks the files I linked to the handoff, so I know when to take a second look at an old conclusion.
 
-I also wanted to know if I was saving time and money. In an [early test with eight models](docs/BENCHMARKS.md#historical-coding-study--v130), Myelum used 36% to 46% fewer prompt tokens on tasks that finished in both runs. Seven of the eight models took longer overall. That’s why I now [measure the whole session](docs/BENCHMARKS.md#compare-two-runs), including the extra calls an agent makes to fetch code Myelum left out.
+## How much did that save?
+
+At first I thought I’d cut the context I sent to Codex by **80.7%**. Then I counted the code Codex went back for. Across [261 comparisons in six of my projects](docs/BENCHMARKS.md#my-december-log), those extra reads added 386,720 tokens. That brought the reduction down to **47.6%** compared with reading full files and the original session notes.
+
+A shorter prompt can still mean a longer evening. In an [earlier test with eight models](docs/BENCHMARKS.md#historical-coding-study--v130), tasks that finished in both runs used 36% to 46% fewer prompt tokens with Myelum. Seven of the eight models took longer overall.
 
 ## Quick start
 
