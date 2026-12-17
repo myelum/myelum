@@ -1,7 +1,7 @@
 //! Deterministic rule matchers and Rust lexical stripper for Thymic Antibodies.
 
 use crate::guard_antibodies::{AntibodyHit, ScanLine, ScanUnit};
-use crate::guard_lexer::{is_ident, is_test_path, mark_cfg_test_lines, strip_rust_lines};
+use crate::guard_lexer::{hunk_test_flags, is_ident, is_test_path, strip_rust_lines};
 
 struct RustScreenCtx {
     is_reflex: bool,
@@ -17,7 +17,7 @@ pub(crate) fn screen_rust_unit(unit: &ScanUnit, hits: &mut Vec<AntibodyHit>) {
     screen_diff_removals(unit, hits);
 
     let stripped = strip_rust_lines(&unit.lines);
-    let in_test_flags = mark_cfg_test_lines(&stripped);
+    let in_test_flags = hunk_test_flags(&unit.lines, &stripped);
     let ctx = RustScreenCtx {
         is_reflex: unit.path.contains("myelum-reflex/"),
         is_core_layer: unit.path.contains("/src/core/") || unit.path.starts_with("src/core/"),

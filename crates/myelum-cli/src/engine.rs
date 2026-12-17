@@ -182,7 +182,10 @@ fn preview(scope: &BTreeSet<String>, files: &BTreeSet<String>, new: usize, band:
             hints.push(format!("Lens {path}:{name}\n"));
         }
     });
-    let partial = band == "unavailable"
+    let clean_rust =
+        band == "no_tracked_diff" && new == 0 && scope.iter().any(|p| p.ends_with(".rs"));
+    let partial = clean_rust
+        || band == "unavailable"
         || plan.limited
         || plan.skipped > 0
         || plan.uncovered > 0
@@ -192,10 +195,12 @@ fn preview(scope: &BTreeSet<String>, files: &BTreeSet<String>, new: usize, band:
         scope.len(),
         plan.commands.len(),
         plan.uncovered,
-        if partial {
-            ", partial. Use full suite"
+        if clean_rust {
+            format!(", partial. {}", verify::CLEAN_RUST_NOTE)
+        } else if partial {
+            ", partial. Use full suite".into()
         } else {
-            ""
+            String::new()
         }
     );
     for cmd in plan.commands.iter().take(2) {

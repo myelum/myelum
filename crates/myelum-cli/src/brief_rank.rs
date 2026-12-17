@@ -39,6 +39,39 @@ fn base(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
+fn owner_for<'a>(path: &'a str, owner: Option<&'a str>) -> &'a str {
+    match owner {
+        Some(s) if path.ends_with(".rs") => owner_name(s),
+        Some(s) => s,
+        None => stem(path),
+    }
+}
+
+fn owner_name(raw: &str) -> &str {
+    let head = raw.split('<').next().unwrap_or(raw).trim();
+    let trim_wrap = |c: char| matches!(c, '(' | ')' | '&' | '*') || c.is_whitespace();
+    let mut s = head.trim_matches(trim_wrap);
+    loop {
+        let next = if let Some(rest) = s.strip_prefix('\'') {
+            rest.trim_start_matches(ident)
+        } else if let Some(rest) = s
+            .strip_prefix("mut")
+            .filter(|r| r.starts_with(char::is_whitespace))
+        {
+            rest
+        } else if let Some(rest) = s
+            .strip_prefix("const")
+            .filter(|r| r.starts_with(char::is_whitespace))
+        {
+            rest
+        } else {
+            break;
+        };
+        s = next.trim_matches(trim_wrap);
+    }
+    s.rsplit("::").next().unwrap_or(s).trim()
+}
+
 impl Query {
     pub fn parse(text: &str, automatic: bool) -> Self {
         let mut q = Self::default();
@@ -246,10 +279,7 @@ pub(super) fn rank(
         };
         let start = sym.first_line as usize - 1;
         let end = sym.last_line as usize;
-        let owner = sym
-            .enclosing_symbol
-            .as_deref()
-            .unwrap_or_else(|| stem(path));
+        let owner = owner_for(path, sym.enclosing_symbol.as_deref());
         let qualified = q.owners.contains(&(owner.to_owned(), sym.name.clone()));
         if !qualified && q.owners.iter().any(|(_, name)| name == &sym.name) {
             continue;
@@ -261,7 +291,7 @@ pub(super) fn rank(
         };
         let is_type = matches!(
             sym.kind.as_str(),
-            "class" | "struct" | "object" | "interface" | "enum" | "trait"
+            "class" | "struct" | "object" | "interface" | "enum" | "trait" | "impl"
         );
         let until = window_end(&lines, start, end, is_type);
         let primary = hit(file, score, start, until);
@@ -343,4 +373,151 @@ fn references(file: usize, affinity: u16, lines: &[&str], q: &Query) -> Vec<Hit>
     refs.sort_by_key(|h| (std::cmp::Reverse(h.score), h.start));
     refs.truncate(3);
     refs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_generic_scoped_and_wrapped_owner_names() {
+        assert_eq!(owner_name("Owner"), "Owner");
+        assert_eq!(owner_name("Owner<B>"), "Owner");
+        assert_eq!(owner_name("Owner<'a, B>"), "Owner");
+        assert_eq!(owner_name("crate::broker::Owner<B>"), "Owner");
+        assert_eq!(owner_name("&'a mut Owner<B>"), "Owner");
+        assert_eq!(owner_name("*const Owner<B>"), "Owner");
+        assert_eq!(owner_name("Wrapper<Owner<B>>"), "Wrapper");
+        assert_eq!(owner_name("OwnerBox<B>"), "OwnerBox");
+        assert_eq!(owner_name("Other<B>"), "Other");
+        assert_eq!(owner_name("mut_owner"), "mut_owner");
+    }
+
+    #[test]
+    fn matches_qualified_method_on_generic_rust_impl_with_body() {
+        let src = "\
+pub trait Broker {}
+
+pub struct Owner<B> {
+    broker: B,
+}
+
+impl<B: Broker> Owner<B> {
+    pub fn method(&self) -> usize {
+        let step = 41;
+        step + 1
+    }
+
+    pub fn unrelated(&self) -> usize {
+        999
+    }
+}
+";
+        let lines: Vec<_> = src.lines().collect();
+        for automatic in [false, true] {
+            let q = Query::parse("Owner.method", automatic);
+            let mut evidence = Vec::new();
+            let mut related = Vec::new();
+            let mut signals = crate::predict::Signals::new(false);
+            let hits = rank(
+                (0, "service.rs", src),
+                &q,
+                &mut evidence,
+                &mut related,
+                &mut signals,
+            );
+            let method_hit = hits.iter().find(|h| h.score == 540);
+            assert!(
+                method_hit.is_some(),
+                "expected qualified method hit (automatic={automatic})"
+            );
+            if let Some(h) = method_hit {
+                let body = lines[h.start..h.end].join("\n");
+                assert!(body.contains("pub fn method(&self) -> usize"));
+                assert!(body.contains("step + 1"));
+                assert!(!body.contains("unrelated"));
+                assert!(
+                    evidence
+                        .iter()
+                        .any(|(key, ev)| key == "Owner.method" && *ev == *h)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn matches_scoped_and_trait_generic_rust_impl_owners() {
+        let src = "\
+impl<B: Broker> pkg::Owner<B> {
+    pub fn method(&self) -> usize {
+        11
+    }
+}
+impl<B: Broker> Service for Owner<B> {
+    fn handle(&self) -> usize {
+        12
+    }
+}
+";
+        let lines: Vec<_> = src.lines().collect();
+        for (query, expected_body) in [("Owner.method", "11"), ("Owner.handle", "12")] {
+            let q = Query::parse(query, false);
+            let mut evidence = Vec::new();
+            let mut related = Vec::new();
+            let mut signals = crate::predict::Signals::new(false);
+            let hits = rank(
+                (0, "service.rs", src),
+                &q,
+                &mut evidence,
+                &mut related,
+                &mut signals,
+            );
+            let qualified = hits.iter().find(|h| h.score == 540);
+            assert!(qualified.is_some(), "missing qualified hit for {query}");
+            if let Some(h) = qualified {
+                let body = lines[h.start..h.end].join("\n");
+                assert!(body.contains(expected_body));
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_wrong_generic_owner_impls() {
+        let src = "\
+pub struct Other<B> {
+    broker: B,
+}
+
+impl<B: Broker> Other<B> {
+    pub fn method(&self) -> usize {
+        777
+    }
+}
+
+impl<B: Broker> OwnerBox<B> {
+    pub fn method(&self) -> usize {
+        778
+    }
+}
+
+impl<B: Broker> Wrapper<Owner<B>> {
+    pub fn method(&self) -> usize {
+        779
+    }
+}
+";
+        let q = Query::parse("Owner.method", false);
+        let mut evidence = Vec::new();
+        let mut related = Vec::new();
+        let mut signals = crate::predict::Signals::new(false);
+        let hits = rank(
+            (0, "other.rs", src),
+            &q,
+            &mut evidence,
+            &mut related,
+            &mut signals,
+        );
+        assert!(hits.iter().all(|h| h.score < 185));
+        assert!(evidence.is_empty());
+    }
 }

@@ -47,16 +47,21 @@ pub(crate) struct ScanUnit {
     pub(crate) is_diff: bool,
 }
 
+#[cfg(test)]
 /// Screens a unified diff string (`--stdin`) and returns deterministic sorted hits.
 #[must_use]
 pub fn scan_unified_diff(diff: &str) -> Vec<AntibodyHit> {
-    scan_units(&parse_unified_diff(diff))
+    scan_units(&parse_unified_diff(diff), None)
 }
 
-pub(crate) fn scan_units(units: &[ScanUnit]) -> Vec<AntibodyHit> {
+pub(crate) fn scan_units(units: &[ScanUnit], root: Option<&Path>) -> Vec<AntibodyHit> {
     let mut hits = Vec::new();
+    let mut context = crate::guard_postimage::Postimage::new(root);
+    let mut current = Vec::new();
     for unit in units {
-        screen_unit(unit, &mut hits);
+        screen_unit(unit, &mut current);
+        context.check(unit, &mut current);
+        hits.append(&mut current);
     }
     sort_and_dedup_hits(&mut hits);
     hits

@@ -103,7 +103,7 @@ fn positive(line: &str, runner: &str) -> bool {
         }
         ("node", Some("#" | "ℹ"), Some("pass"), Some(n)) => count(n),
         ("go", Some("ok"), Some(_), _) => !line.contains("[no tests to run]"),
-        ("./gradlew", Some(">"), Some("Task"), Some(task)) => {
+        (name, Some(">"), Some("Task"), Some(task)) if verify_plan::is_gradlew(name) => {
             (task.ends_with(":test") || task.ends_with(":testDebugUnitTest"))
                 && parts.next().is_none()
         }
@@ -129,6 +129,19 @@ fn evidence(stream: impl Read, runner: &str) -> bool {
         skipped = n == 4096 && !line.ends_with(b"\n");
     }
 }
+// Keep the virtualenv path out of serialized plans and logs. Activation by
+// VIRTUAL_ENV alone is enough even if this process inherited a different PATH.
+fn python_in_venv(dir: &std::path::Path) -> Result<std::path::PathBuf> {
+    if !dir.is_absolute() {
+        return Err("VIRTUAL_ENV must be absolute");
+    }
+    ["bin/python3", "bin/python"]
+        .iter()
+        .map(|name| dir.join(name))
+        .find(|path| path.is_file())
+        .ok_or("VIRTUAL_ENV has no Python interpreter")
+}
+
 fn execute(plan: &Plan) -> Result<Vec<Option<bool>>> {
     if !cfg!(target_os = "linux") {
         return Err("automatic execution requires Linux and bwrap");
@@ -152,7 +165,6 @@ fn execute(plan: &Plan) -> Result<Vec<Option<bool>>> {
             "/proc",
             "--",
         ])
-        .args(cmd)
         .env("DECIDE_OFFLINE", "1")
         .env("DECIDE_NO_PAID_FALLBACK", "1")
         .env("MYELUM_ACCELERATE", "0")
@@ -162,10 +174,18 @@ fn execute(plan: &Plan) -> Result<Vec<Option<bool>>> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-        if cmd.first().is_some_and(|s| s == "python3") {
+        let (runner, args) = cmd.split_first().ok_or("missing test runner")?;
+        if runner == "python3" {
             job.env("PYTHONPATH", "src");
+            if let Some(dir) = std::env::var_os("VIRTUAL_ENV").filter(|d| !d.is_empty()) {
+                job.arg(python_in_venv(std::path::Path::new(&dir))?);
+            } else {
+                job.arg(runner);
+            }
+        } else {
+            job.arg(runner);
         }
-        let runner = cmd.first().ok_or("missing test runner")?;
+        job.args(args);
         let mut child = job.spawn().map_err(|_| "offline launcher unavailable")?;
         let out = child.stdout.take().ok_or("no test output")?;
         let err = child.stderr.take().ok_or("no test output")?;
@@ -240,6 +260,26 @@ pub(super) fn changes() -> Result<Changes> {
         has_head,
     })
 }
+pub(super) const CLEAN_RUST_NOTE: &str =
+    "Clean tree: last commit and dependent crates not traced. Use full suite";
+
+fn selected_paths(
+    requested: Vec<String>,
+    changed: &BTreeSet<String>,
+    files: &BTreeSet<String>,
+) -> Result<BTreeSet<String>> {
+    if requested.is_empty() {
+        return Ok(changed.clone());
+    }
+    if requested
+        .iter()
+        .any(|p| !verify_plan::safe(p) || !files.contains(p))
+    {
+        return Err("unavailable --file");
+    }
+    Ok(requested.into_iter().collect())
+}
+
 fn inspect(opts: Args) -> Result<ExitCode> {
     let Changes {
         files,
@@ -247,18 +287,7 @@ fn inspect(opts: Args) -> Result<ExitCode> {
         new,
         has_head,
     } = changes()?;
-    let scope = if opts.files.is_empty() {
-        changed.clone()
-    } else {
-        if opts
-            .files
-            .iter()
-            .any(|p| !verify_plan::safe(p) || !files.contains(p))
-        {
-            return Err("unavailable --file");
-        }
-        opts.files.into_iter().collect()
-    };
+    let scope = selected_paths(opts.files, &changed, &files)?;
     let band = tracked_risk(has_head)?;
     let plan = verify_plan::plan(&scope, &files);
     let status = if opts.run {
@@ -266,6 +295,10 @@ fn inspect(opts: Args) -> Result<ExitCode> {
     } else {
         Vec::new()
     };
+    let clean_rust = has_head
+        && changed.is_empty()
+        && (scope.iter().any(|p| p.ends_with(".rs"))
+            || scope.is_empty() && files.iter().any(|p| p.ends_with("Cargo.toml")));
     let failed = status.contains(&Some(false));
     let incomplete = status.contains(&None)
         || plan.uncovered > 0
@@ -283,7 +316,10 @@ fn inspect(opts: Args) -> Result<ExitCode> {
         "targeted_pass"
     };
     if opts.json {
-        let data = json!({"schema":"myelum.verify.v1","noci":band,"tracked_only":true,"changed":changed.len(),"untracked":new.len(),"targets":scope.len(),"plan":plan,"outcome":outcome,"results":status,"advisory":true});
+        let mut data = json!({"schema":"myelum.verify.v1","noci":band,"tracked_only":true,"changed":changed.len(),"untracked":new.len(),"targets":scope.len(),"plan":plan,"outcome":outcome,"results":status,"advisory":true});
+        if clean_rust {
+            data["scope_note"] = json!(CLEAN_RUST_NOTE);
+        }
         writeln!(io::stdout(), "{data}").map_err(|_| "cannot write result")?;
     } else {
         println!(
@@ -300,6 +336,9 @@ fn inspect(opts: Args) -> Result<ExitCode> {
                 None => "pending",
             };
             println!("  [{mark}] {}", c.join(" "));
+        }
+        if clean_rust {
+            println!("{CLEAN_RUST_NOTE}");
         }
         if incomplete {
             println!(

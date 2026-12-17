@@ -214,9 +214,17 @@ fn resolve_one(
                 && scope.is_none_or(|p| s.enclosing_symbol.as_deref() == Some(p))
                 && at.is_none_or(|n| s.first_line == n)
         });
-        let sym = matches
-            .next()
-            .ok_or_else(|| format!("no declaration in selection {id}, use ?literal or lines"))?;
+        let sym = matches.next().ok_or_else(|| {
+            if let Some(java) = path.strip_suffix(".java")
+                && let Some(owner) = scope.or_else(||java.rsplit('/').next())
+                && let Some(parent) = engram::source::parser::java_superclass(src,owner)
+                && [parent,name].iter().all(|s| !s.is_empty() && s.len()<=64 &&
+                    s.bytes().all(|b|b.is_ascii_alphanumeric() || b == b'_') && detect_secret(s).is_none())
+            {
+                return format!("no declaration in selection {id}, possibly inherited. Try myelum brief {parent}.{name}");
+            }
+            format!("no declaration in selection {id}, use ?literal or lines")
+        })?;
         if let Some(other) = matches.next() {
             return Err(format!(
                 "selection {id} ambiguous, use @{} or @{}",

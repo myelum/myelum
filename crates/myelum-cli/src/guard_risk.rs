@@ -278,7 +278,10 @@ fn run_with_spec(args: &[OsString], spec: CommandSpec) -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if !opts.use_stdin {
-        return emit_error(&format!("`{}` requires --stdin", spec.label));
+        return emit_error(&format!(
+            "`{0}` requires --stdin. Try git diff HEAD | {0} --stdin",
+            spec.label
+        ));
     }
     if let Some(ref p) = opts.root
         && !p.is_dir()
@@ -314,11 +317,12 @@ fn run_with_spec(args: &[OsString], spec: CommandSpec) -> ExitCode {
             Ok(pair) => pair,
             Err(err) => return emit_error(&format!("noci scoring failed: {err}")),
         };
+    let root = opts.root.or_else(crate::guard::default_git_cwd);
     let exp = explain_risk(
         &raw,
         &report,
         &attribution,
-        opts.root.as_deref(),
+        root.as_deref(),
         HostTarget::current(),
     );
     let elapsed_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
