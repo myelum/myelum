@@ -147,3 +147,43 @@ fn test_scope_ends_at_gaps_and_mid_line() {
         assert_eq!(hits["data"]["warningCount"], 1, "{hits}");
     }
 }
+
+#[test]
+fn nested_manifests_do_not_displace_root_cargo_selection() {
+    let tmp = fixture();
+    let r = tmp.path();
+    fs::create_dir(r.join(".config")).expect("dir");
+    fs::write(r.join(".config/nextest.toml"), "").expect("nextest");
+    fs::write(
+        r.join("Cargo.toml"),
+        "[package]\nname = \"root_app\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("cargo");
+    let patch = |path: &str| format!("+++ b/{path}\n@@ -0,0 +1 @@\n+fn new_feature() {{}}\n");
+    let cmd = |diff: &str| {
+        cli(r, &["noci", "--stdin"], diff)["verify_cmd"]
+            .as_str()
+            .expect("cmd")
+            .to_owned()
+    };
+    let mut diff = patch("apps/ui/service/src/main.rs");
+    let one = cmd(&diff);
+    assert!(one.contains("cargo nextest run -p service"), "{one}");
+    diff.push_str(&patch("src/lib.rs"));
+    let two = cmd(&diff);
+    assert!(
+        two.contains("-p root_app") && two.contains("-p service"),
+        "{two}"
+    );
+    for i in 0..5 {
+        let dir = r.join(format!("project{i}"));
+        fs::create_dir(&dir).expect("crate");
+        fs::write(
+            dir.join("Cargo.toml"),
+            format!("[package]\nname = \"package{i}\"\n"),
+        )
+        .expect("manifest");
+        diff.push_str(&patch(&format!("project{i}/src/lib.rs")));
+    }
+    assert!(cmd(&diff).contains("cargo nextest run --workspace"));
+}

@@ -286,6 +286,11 @@ fn fallback_factor(facts: &DiffFacts) -> RiskFactor {
 
 // Only emit bounded, safe relative paths for projects below the checkout root.
 fn nested_checks(root: &Path, facts: &DiffFacts) -> Option<String> {
+    // A root Cargo project already has package selection, workspace-wide
+    // escalation and nextest detection. Never replace those with a subset.
+    if facts.langs[0] > 0 && confined_file_exists(root, "Cargo.toml") {
+        return None;
+    }
     let mut commands = std::collections::BTreeSet::new();
     let mut seen = std::collections::BTreeSet::new();
     for file in facts.files.iter().take(128) {
@@ -322,8 +327,8 @@ fn nested_checks(root: &Path, facts: &DiffFacts) -> Option<String> {
             });
             break;
         }
-        if commands.len() >= 4 {
-            break;
+        if commands.len() > 4 {
+            return Some("myelum --offline verify --json".into());
         }
     }
     (!commands.is_empty()).then(|| commands.into_iter().collect::<Vec<_>>().join(" && "))
