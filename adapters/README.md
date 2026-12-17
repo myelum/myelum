@@ -6,6 +6,7 @@ engram error.
 
 | Adapter | Harness | What it does | Writes the ledger |
 | --- | --- | --- | --- |
+| [`live-sync.py`](../docs/SYNC.md) | Codex, Claude Code, Antigravity | New and revised decisions at tool or turn boundaries | no |
 | `claude-code/engram-context.sh`, `pi/engram-context.ts` | Claude Code, Pi | boot block at session start (Pi also: whole handoff) | only with `ENGRAM_AUTO_INIT=on` |
 | `claude-code/engram-elr-context.py` | Claude Code | standalone portable ELR boot hook (optional `decide rerank-engram`, zero-egress guards, verification rule) | only with `ENGRAM_AUTO_INIT=on` |
 | `claude-code/engram-handoff-start.sh` | Claude Code | whole latest handoff at session start | no |

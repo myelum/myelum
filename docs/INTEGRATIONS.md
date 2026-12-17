@@ -31,6 +31,10 @@ Start a local server over standard input and output. In a client configuration, 
 
 If a call returns `unregistered_root`, check the selected directory with `myelum doctor` and register the correct Git root.
 
+### Share decisions while working
+
+Use [incremental decision sync](SYNC.md) to receive new, revised and withdrawn decisions without repeating the boot packet. Any client can use the read-only `engram_sync` tool. For hands-free polling, register the optional hook or call `myelum sync --session ID` at the start of each turn.
+
 ### Linux hot reload
 
 Linux builds support hot reload starting with Myelum 2.4.2. Enable it **once** in the MCP server environment, then reconnect Myelum in the host. A process started before this change cannot upgrade itself.

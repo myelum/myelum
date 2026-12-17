@@ -51,6 +51,27 @@ pub(super) enum Command {
         #[arg(long)]
         allow_write: bool,
     },
+    /// Poll for decision changes or establish the starting snapshot.
+    Sync {
+        /// Checkpoint automatically for this unique session (local CLI only).
+        #[arg(long, conflicts_with_all = ["since", "cursor", "exclude_session", "read_only"])]
+        session: Option<String>,
+        /// Wait for "ack" followed by a newline on stdin before advancing the checkpoint.
+        #[arg(long, requires = "session")]
+        ack_stdin: bool,
+        /// Earlier snapshot from boot or sync.
+        #[arg(long)]
+        since: Option<String>,
+        /// Continue the same snapshot pair.
+        #[arg(long, requires = "since")]
+        cursor: Option<String>,
+        /// Hide decisions written with this exact session label.
+        #[arg(long)]
+        exclude_session: Option<String>,
+        /// Maximum decisions per page (default 4).
+        #[arg(long)]
+        limit: Option<usize>,
+    },
     /// Deterministic bounded boot packet.
     #[command(hide = true)]
     Boot {

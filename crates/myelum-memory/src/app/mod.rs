@@ -292,6 +292,7 @@ impl AppDispatcher {
             OperationV1::Rollback(a) => ledger.rollback(&a, &now_fn, budget),
             OperationV1::History(a) => ledger.history(&a, budget),
             OperationV1::Diff(a) => ledger.diff(&a, budget),
+            OperationV1::Sync(a) => ledger.sync(&a, now_fn(), budget),
             OperationV1::Inspect(a) => {
                 let source = &self.source;
                 ledger.inspect(&a, budget, |ev| source.probe_evidence(ev))

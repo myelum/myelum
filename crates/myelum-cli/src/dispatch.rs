@@ -137,11 +137,11 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
     if flags.tokenizer.is_some()
         && !matches!(
             subcmd,
-            "pack" | "context" | "boot" | "outline" | "impact" | "handoff" | "mcp"
+            "pack" | "context" | "sync" | "boot" | "outline" | "impact" | "handoff" | "mcp"
         )
     {
         return emit_cli_error(
-            "--tokenizer applies to tokens, focus, gather, brief, pack, context, boot, outline, impact, handoff or mcp",
+            "--tokenizer applies to tokens, focus, gather, brief, pack, context, sync, boot, outline, impact, handoff or mcp",
         );
     }
     let tokenizer = flags.tokenizer.unwrap_or_default();
@@ -277,8 +277,8 @@ fn dispatch_subcommand(subcmd: &str, subargs: &[OsString], ctx: &RuntimeContext)
         "doctor" => doctor::run_doctor(subargs, ctx),
 
         "memory" => run_memory_subcommand(subargs),
-        "boot" | "remember" | "outline" | "impact" | "handoff" | "handoff-save" | "admin"
-        | "mcp" => run_memory_direct(subcmd, subargs),
+        "sync" | "boot" | "remember" | "outline" | "impact" | "handoff" | "handoff-save"
+        | "admin" | "mcp" => run_memory_direct(subcmd, subargs),
 
         "lens" => run_lens_subcommand(subargs),
         "pack" | "ci-slice" | "read" => run_lens_direct(subcmd, subargs),
@@ -429,6 +429,7 @@ UNIFIED COMMANDS:
   doctor              Verify features, config, consent, no-egress sentinels, and SQLite
 
 MEMORY COMMANDS (myelum memory <...>):
+  sync [--session ID]  Get only changed project decisions
   boot, remember, outline, impact, handoff, handoff-save,
   admin, mcp, memory <...>
 

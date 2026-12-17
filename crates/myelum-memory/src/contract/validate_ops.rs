@@ -151,16 +151,7 @@ fn validate_put_v16_fields(change: &mut ChangeOp) -> Result<(), DomainError> {
         *exp = format_utc_timestamp(secs);
     }
     if let Some(sess) = session {
-        validate_text(sess, "memory.session", limits::SESSION_FIELD, false, true)?;
-        if !sess
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
-        {
-            return Err(DomainError::new(
-                ErrorCode::InvalidInput,
-                "memory.session must contain only portable ASCII [A-Za-z0-9_.:-]",
-            ));
-        }
+        validate_session(sess)?;
     }
     if *kind == MemoryKind::DeadEnd
         && expires_at.is_none()
@@ -204,6 +195,21 @@ pub(super) fn validate_rollback(a: &mut RollbackArgs) -> Result<(), DomainError>
     validate_sha256_hex(&a.target, "target")?;
     if let Some(actor) = &a.actor {
         validate_text(actor, "actor", limits::SHORT_LABEL, false, true)?;
+    }
+    Ok(())
+}
+
+/// Session labels use one grammar across reads and writes.
+pub(super) fn validate_session(sess: &str) -> Result<(), DomainError> {
+    validate_text(sess, "memory.session", limits::SESSION_FIELD, false, true)?;
+    if !sess
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+    {
+        return Err(DomainError::new(
+            ErrorCode::InvalidInput,
+            "memory.session must contain only portable ASCII [A-Za-z0-9_.:-]",
+        ));
     }
     Ok(())
 }

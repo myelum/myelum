@@ -10,6 +10,7 @@ Start with a [two-line file](USER-GUIDE.md#try-a-repeat-read) to see how Myelum 
 | --- | --- |
 | Install the CLI | [Linux](USER-GUIDE.md#linux) · [Windows](USER-GUIDE.md#windows-x86-64) · [Source](USER-GUIDE.md#from-source) |
 | Save work for another session | [Project memory](USER-GUIDE.md#project-memory) · [Resume](CONTEXT.md#resume-a-session) |
+| Share decisions with a running agent | [Live decision sync](SYNC.md) |
 | Connect an agent | [MCP](INTEGRATIONS.md#mcp) · [Codex](INTEGRATIONS.md#codex) · [Antigravity](INTEGRATIONS.md#antigravity) · [Claude Code](INTEGRATIONS.md#claude-code) · [Pi and Grok Build](INTEGRATIONS.md#pi-and-grok-build) |
 | Set a network policy | [Configuration and consent](USER-GUIDE.md#configuration) · [Network boundary](ARCHITECTURE.md#network-policy) |
 | Diagnose an unexpected result | [Troubleshooting](USER-GUIDE.md#troubleshooting) |

@@ -24,6 +24,7 @@ pub mod ledger_inspect;
 mod ledger_page;
 pub mod ledger_read;
 pub mod ledger_sets;
+mod ledger_sync;
 pub mod ledger_tx;
 mod link_graph;
 pub mod match_store;

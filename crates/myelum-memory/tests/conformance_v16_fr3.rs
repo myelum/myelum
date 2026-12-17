@@ -288,7 +288,7 @@ fn assert_unbound_params_and_calls(mcp: &mut Mcp) {
         let reply = mcp.call(payload);
         assert_eq!(
             reply["result"]["tools"].as_array().map(Vec::len),
-            Some(9),
+            Some(10),
             "case {i}: {reply}"
         );
     }
