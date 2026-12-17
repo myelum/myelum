@@ -28,4 +28,4 @@ Start with a [two-line file](USER-GUIDE.md#try-a-repeat-read) to see how Myelum 
 
 ## Release history
 
-[2.4.2](../release-notes/2.4.2.md) · [2.4.1](../release-notes/2.4.1.md) · [2.4.0](../release-notes/2.4.0.md) · [2.3.0](../release-notes/2.3.0.md) · [2.2.2](../release-notes/2.2.2.md) · [2.2.1](../release-notes/2.2.1.md) · [2.2.0](../release-notes/2.2.0.md) · [2.0.0](../release-notes/2.0.0.md) · [All notes](../release-notes/)
+[2.5.0](../release-notes/2.5.0.md) · [2.4.2](../release-notes/2.4.2.md) · [2.4.1](../release-notes/2.4.1.md) · [2.4.0](../release-notes/2.4.0.md) · [2.3.0](../release-notes/2.3.0.md) · [2.2.2](../release-notes/2.2.2.md) · [2.2.1](../release-notes/2.2.1.md) · [2.2.0](../release-notes/2.2.0.md) · [2.0.0](../release-notes/2.0.0.md) · [All notes](../release-notes/)
