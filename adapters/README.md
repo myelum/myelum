@@ -316,10 +316,16 @@ The tests use the `engram` on `PATH` unless `ENGRAM_BIN` is set. Point it at a r
 checkout; a debug build is too slow for the timing checks.
 
 ```sh
-cargo build --release
-export ENGRAM_BIN="$PWD/target/release/engram"
+cargo build --release --locked -p myelum-cli
+export MYELUM_BIN="$(realpath "${CARGO_TARGET_DIR:-target}/release/myelum")"
+adapter_bin="$(mktemp -d)"
+ln -s "$MYELUM_BIN" "$adapter_bin/engram"
+export ENGRAM_BIN="$adapter_bin/engram"
+python3 -B -m unittest discover -s adapters/meter
+python3 -B -m unittest discover -s adapters/codex
+python3 -B -m unittest discover -s adapters/antigravity
 shellcheck -x adapters/claude-code/*.sh adapters/lib/*.sh adapters/antigravity/hooks/*.sh adapters/grok-build/*.sh adapters/test-*.sh
 python3 -m unittest discover -s adapters/claude-code -p 'test_*.py' -v
-for t in adapters/test-*.sh; do "$t" || break; done
+for t in adapters/test-*.sh; do bash "$t" || exit 1; done
 bun test adapters/pi/engram-match.test.ts
 ```

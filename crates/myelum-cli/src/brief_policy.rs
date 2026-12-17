@@ -3,7 +3,7 @@ use crate::brief_rank::{Hit, Query};
 use clap::ValueEnum;
 use myelum_core::detect_secret;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(super) enum Policy {
@@ -117,4 +117,19 @@ pub(super) fn reason(empty: bool, expanded: bool, auto: bool) -> &'static str {
     } else {
         "explicit"
     }
+}
+
+pub(super) fn emit(stdin: bool, policy: Policy, text: &str) -> Result<(), String> {
+    if detect_secret(text).is_some() || (stdin && text.contains("</source>")) {
+        return Err("selection blocked by secret screening".into());
+    }
+    if text.is_empty() && !stdin && policy == Policy::Always {
+        return Err("no match fits the requested scope and budget".into());
+    }
+    let mut output = io::stdout().lock();
+    output
+        .write_all(text.as_bytes())
+        .and_then(|_| output.flush())
+        .map_err(|_| "cannot write response")?;
+    Ok(())
 }

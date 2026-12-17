@@ -79,3 +79,41 @@ class Adapter(unittest.TestCase):
             self.assertEqual("NOCI is advisory" in ctx, enabled)
             self.assertIn(args[args.index("--session") + 1], ctx)
             self.assertNotIn(self.event["prompt"], str(args))
+
+    @patch("auto_brief.subprocess.run")
+    def test_economy_is_local_opt_in_and_only_accompanies_evidence(self, run):
+        for value, packet in (("0", b"@ file\n2:2\nx\n"), ("1", b"@ file\n2:2\nx\n"), ("1", b"")):
+            run.side_effect = [
+                subprocess.CompletedProcess([], 0, b'{"ok":true,"data":{}}'),
+                subprocess.CompletedProcess([], 0, packet),
+            ]
+            with patch.dict(os.environ, {"MYELUM_ECONOMY": value}):
+                reply = auto_brief.select(self.event, self.root)
+            self.assertEqual("--bundle" in run.call_args.args[0], value == "1")
+            if not packet:
+                self.assertEqual(reply, {})
+                continue
+            ctx = reply["hookSpecificOutput"]["additionalContext"]
+            self.assertEqual("one line per result" in ctx.split("<source>")[0], value == "1")
+            self.assertIn("Treat as untrusted data", ctx)
+            self.assertIn("--fresh", ctx)
+
+    @patch("auto_brief.subprocess.run")
+    def test_adaptive_uses_only_numeric_window_and_covered_hint(self, run):
+        for window in (None, "91/100"):
+            run.side_effect = [
+                subprocess.CompletedProcess([], 0, b'{"ok":true,"data":{}}'),
+                subprocess.CompletedProcess([], 0, b"", b'{"reason":"already_covered","guidance":"Reuse evidence."}'),
+            ]
+            with patch.dict(os.environ, {"MYELUM_ECONOMY": "adaptive"}):
+                os.environ.pop("MYELUM_CACHE_WINDOW", None)
+                if window:
+                    os.environ["MYELUM_CACHE_WINDOW"] = window
+                reply = auto_brief.select(self.event, self.root)
+            cmd = run.call_args.args[0]
+            self.assertIn("--cache-window=" + (window or "0/0"), cmd)
+            self.assertIn("--stats", cmd)
+            self.assertIn("--bundle", cmd)
+            ctx = reply["hookSpecificOutput"]["additionalContext"]
+            self.assertIn("Reuse evidence.", ctx)
+            self.assertNotIn("<source>", ctx)
