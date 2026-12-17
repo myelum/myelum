@@ -2,7 +2,7 @@
 
 # Measure the cost of a task
 
-**The results on this page refer to historical versions.** A shorter prompt alone cannot predict the cost, speed or correctness of a new session. No percentage below is a savings claim for v2.4.0.
+**The results on this page refer to historical versions.** A shorter prompt alone cannot predict the cost, speed or correctness of a new session. No percentage below is a savings claim for the current release.
 
 ## Compare two runs
 
