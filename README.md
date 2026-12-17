@@ -23,13 +23,15 @@
 
 ```sh
 (
-  cd "$(mktemp -d)" || exit 1
-  cat > cart.py <<'PYTHON'
+  set -e
+  dir=$(mktemp -d)
+  cd "$dir"
+  cat > cart.py <<'PY'
 def total(p, q):
     return p * q
-PYTHON
-  for pass in 1 2; do
-    myelum --offline gather \
+PY
+  for i in 1 2; do
+    myelum gather \
       --session review \
       cart.py:total
   done
@@ -50,11 +52,11 @@ The first read returns the function with its file and line range. The second ret
 Run these commands from the root of your own Git repository. `init` registers the worktree and builds a local index. The handoff is an explicit note for the next session.
 
 ```sh
-myelum --offline init
-myelum --offline handoff-save \
-  --summary "Checked totals" \
-  --next-step "Test returns"
-myelum --offline resume
+myelum init
+myelum handoff-save \
+  --summary "Read cart" \
+  --next-step "Test tax"
+myelum resume
 ```
 
 `resume` shows the last open handoff and checks saved file evidence when available. Run `myelum --offline verify` to see which tests the current change may affect. It only plans the checks unless you request execution.
