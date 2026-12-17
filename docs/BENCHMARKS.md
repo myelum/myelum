@@ -1,8 +1,40 @@
-# myelum Benchmarks
+[myelum](../README.md) / [Documentation](README.md) / Benchmarks
 
-This document records verified offline CLI micro-benchmarks and isolated multi-model A/B coding evaluations for `myelum`, backed by machine-readable aggregates in [`benchmarks/results/`](../benchmarks/results/).
+# Measure the cost of a task
 
-## Reproducing CLI Micro-Benchmarks Locally
+**The results on this page refer to historical versions.** A shorter prompt alone cannot predict the cost, speed or correctness of a new session. No percentage below is a savings claim for v2.4.0.
+
+## Compare two runs
+
+1. Pin the repository revision, prompt, tests, model, reasoning level and tool permissions. Run a baseline and a Myelum-assisted session from equivalent working trees. Randomize their order across repetitions.
+2. Match cache conditions. Keep cold starts separate from warm sessions. Record any missing counters and unmatched runs.
+3. Collect the entire session, including calls to recover omitted code, retries, tool results and output. Use [the usage meter](../adapters/meter/README.md) with a dated rate table. Keep unknown prices unpriced.
+4. Apply the same independent checks to both results. Report attempts, accepted tasks, elapsed time and total cost. Divide all observed costs, including failed attempts, by the number of accepted tasks. If none pass, report that explicitly.
+
+| Measurement | What it establishes |
+| --- | --- |
+| `myelum tokens` | Count of a literal input using a selected bundled tokenizer |
+| `focus --stats` | Size of a local selection compared with the source |
+| Provider usage | Billed input, cached input and output categories for that model |
+| Matched, verified sessions | Whether the intervention helped for those tasks |
+
+Do not sum overlapping token categories. When cached input is included in total input, subtract it before applying the uncached rate. A subscription and an equivalent API charge answer different questions.
+
+## Historical replay · v2.0.0
+
+The [v2.0.0 release notes](../release-notes/2.0.0.md) describe the offline replay protocol. The split used 62 training commits and 28 held-out commits. These measures evaluate code selection and checks without a live model.
+
+| Metric | v1.3.1 (Holdout) | v2.0.0 (Holdout) | Delta |
+| --- | ---: | ---: | ---: |
+| Composite `J` | 0.1704 | 0.6522 | +0.4818 |
+| `impact_recall_at_10` | 0.2834 | 0.5095 | +0.2261 |
+| `fault_recall_at_5` | 0.1496 | 0.7446 | +0.5950 |
+| `pack_density_4k` (`fixed_4k`) | 0.2218 (0.3725) | 0.5516 (0.8080) | +0.3298 (+0.4355) |
+| `antibody_catch` (FP) | 0.0000 (0/0) | 0.7500 (0/0) | +0.7500 |
+| `doom_catch` (FP) | 0.0000 (0) | 1.0000 (0) | +1.0000 |
+| Linux x86_64 release binary | 39.65 MB | 34.96 MB | -4.70 MB (-11.8%) |
+
+## Reproduce the CLI measurements
 
 The offline CLI benchmark script runs directly against this repository with `DECIDE_OFFLINE=1`, zero API keys, and zero external repositories:
 
@@ -13,7 +45,9 @@ python3 benchmarks/micro.py --bin target/release/myelum --iters 20 --warmup 2
 
 ---
 
-## v1.3.0 Measured Results (Linux x86_64, `--release`, commit `1042585`)
+## Historical coding study · v1.3.0
+
+Linux x86_64 release build at `1042585`.
 
 Machine-readable source of truth: [`benchmarks/results/v1.3.0.json`](../benchmarks/results/v1.3.0.json)
 
@@ -56,7 +90,7 @@ Total offline preprocessing across all 4 A/B tasks (T1-T4): **31.91 ms** (T1 3.2
 | deepseek-v4.1-flash | 29.20 -> 28.35 | -0.85 | 3/4 | **-39.88%** | $0.0000 -> $0.0000 | 291.0s -> 359.8s |
 | subq-savant-1.4-free (4.2M) | 28.35 -> 26.77 | -1.58 | 3/4 | **-39.85%** | $0.0000 -> $0.0000 | 608.1s -> 522.8s |
 
-#### Honest Caveats & Engineering Takeaways
+### Limits of the comparison
 
 1. **Effective T4 ceiling is 9.15/10 in both arms**: no run scored higher, because the live target repo refactored `SidecarKeeper` into `SidecarConnection`, while the frozen grader still checks the legacy 0.85-point identifier. 13 of the 16 runs reached the ceiling; the others were `beam-contributor` Arm A (8.35), `subq-savant-1.4-free` Arm B (8.40) and `deepseek-v4.1-flash` Arm A (0.00: its answer could not be parsed as JSON).
 2. **Timeouts on 2 OpenCode Go models**: `deepseek-v4.1-flash` hit the 300s timeout on T2 Arm B; `subq-savant-1.4-free` hit the 300s timeout on T2 in both arms.

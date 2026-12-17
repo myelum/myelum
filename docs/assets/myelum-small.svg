@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="700" height="250" viewBox="0 0 700 250" role="img" aria-labelledby="title desc">
+<title id="title">myelum</title>
+<desc id="desc">Local context for coding agents.</desc>
+<defs>
+<radialGradient id="depth" cx="70%" cy="52%" r="67%"><stop stop-color="#113855"/><stop offset=".49" stop-color="#0b1c31"/><stop offset="1" stop-color="#070f1c"/></radialGradient>
+<linearGradient id="thread"><stop stop-color="#407bff" stop-opacity="0"/><stop offset=".21" stop-color="#5a9cff"/><stop offset=".52" stop-color="#82eeff"/><stop offset=".8" stop-color="#50f8cb"/><stop offset="1" stop-color="#39eecd" stop-opacity=".24"/></linearGradient>
+<linearGradient id="rim" x2="0.3" y2="1"><stop stop-color="#b6f9ff"/><stop offset=".55" stop-color="#55baff" stop-opacity=".2"/><stop offset="1" stop-color="#5ee3d6"/></linearGradient>
+<pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r="1.1" fill="#809bca" opacity=".22"/></pattern>
+</defs>
+<rect width="700" height="250" rx="18" fill="url(#depth)"/>
+<g transform="translate(-39 -5) scale(.71 .59)"><path d="M518 0H1260V306H518Z" fill="url(#grid)"/>
+<path d="M724 47a47 106 0 1 1 -0.1 0" fill="none" stroke="url(#rim)" stroke-width="1.5" opacity="0.6"/>
+<path d="M715 47a47 106 0 1 1 -0.1 0" fill="none" stroke="url(#rim)" stroke-width="0.9" opacity="0.51"/>
+<path d="M706 47a47 106 0 1 1 -0.1 0" fill="none" stroke="url(#rim)" stroke-width="0.9" opacity="0.42"/>
+<path d="M697 47a47 106 0 1 1 -0.1 0" fill="none" stroke="url(#rim)" stroke-width="0.9" opacity="0.33"/>
+<path d="M688 47a47 106 0 1 1 -0.1 0" fill="none" stroke="url(#rim)" stroke-width="0.9" opacity="0.24"/>
+<path d="M887 47a47 106 0 1 1 -0.1 0" fill="none" stroke="url(#rim)" stroke-width="1.5" opacity="0.6"/>
+<path d="M878 47a47 106 0 1 1 -0.1 0" fill="none" stroke="url(#rim)" stroke-width="0.9" opacity="0.51"/>
+<path d="M869 47a47 106 0 1 1 -0.1 0" fill="none" stroke="url(#rim)" stroke-width="0.9" opacity="0.42"/>
+<path d="M860 47a47 106 0 1 1 -0.1 0" fill="none" stroke="url(#rim)" stroke-width="0.9" opacity="0.33"/>
+<path d="M851 47a47 106 0 1 1 -0.1 0" fill="none" stroke="url(#rim)" stroke-width="0.9" opacity="0.24"/>
+<path d="M1050 47a47 106 0 1 1 -0.1 0" fill="none" stroke="url(#rim)" stroke-width="1.5" opacity="0.6"/>
+<path d="M1041 47a47 106 0 1 1 -0.1 0" fill="none" stroke="url(#rim)" stroke-width="0.9" opacity="0.51"/>
+<path d="M1032 47a47 106 0 1 1 -0.1 0" fill="none" stroke="url(#rim)" stroke-width="0.9" opacity="0.42"/>
+<path d="M1023 47a47 106 0 1 1 -0.1 0" fill="none" stroke="url(#rim)" stroke-width="0.9" opacity="0.33"/>
+<path d="M1014 47a47 106 0 1 1 -0.1 0" fill="none" stroke="url(#rim)" stroke-width="0.9" opacity="0.24"/>
+<path d="M510 18 C605 18 625 120 720 120 S818 223 885 137 S976 43 1047 129 S1174 48 1300 66" fill="none" stroke="url(#thread)" stroke-width="1.6" opacity="0.88"/>
+<path d="M510 25 C605 25 625 122 720 122 S818 216 885 138 S976 53 1047 131 S1174 53 1300 71" fill="none" stroke="url(#thread)" stroke-width="1.15" opacity="0.52"/>
+<path d="M510 32 C605 32 625 124 720 124 S818 209 885 139 S976 62 1047 132 S1174 58 1300 75" fill="none" stroke="url(#thread)" stroke-width="1.15" opacity="0.52"/>
+<path d="M510 39 C605 39 625 125 720 125 S818 200 885 140 S976 73 1047 133 S1174 63 1300 80" fill="none" stroke="url(#thread)" stroke-width="1.15" opacity="0.52"/>
+<path d="M510 46 C605 46 625 127 720 127 S818 190 885 141 S976 85 1047 134 S1174 68 1300 84" fill="none" stroke="url(#thread)" stroke-width="1.15" opacity="0.52"/>
+<path d="M510 53 C605 53 625 129 720 129 S818 178 885 141 S976 98 1047 135 S1174 73 1300 89" fill="none" stroke="url(#thread)" stroke-width="1.6" opacity="0.88"/>
+<path d="M510 60 C605 60 625 130 720 130 S818 167 885 142 S976 112 1047 137 S1174 78 1300 93" fill="none" stroke="url(#thread)" stroke-width="1.15" opacity="0.52"/>
+<path d="M510 66 C605 66 625 132 720 132 S818 155 885 143 S976 126 1047 138 S1174 82 1300 98" fill="none" stroke="url(#thread)" stroke-width="1.15" opacity="0.52"/>
+<path d="M510 73 C605 73 625 134 720 134 S818 144 885 144 S976 139 1047 139 S1174 87 1300 102" fill="none" stroke="url(#thread)" stroke-width="1.15" opacity="0.52"/>
+<path d="M510 80 C605 80 625 135 720 135 S818 132 885 145 S976 153 1047 140 S1174 92 1300 107" fill="none" stroke="url(#thread)" stroke-width="1.15" opacity="0.52"/>
+<path d="M510 87 C605 87 625 137 720 137 S818 119 885 145 S976 167 1047 141 S1174 97 1300 111" fill="none" stroke="url(#thread)" stroke-width="1.6" opacity="0.88"/>
+<path d="M510 94 C605 94 625 139 720 139 S818 108 885 146 S976 181 1047 143 S1174 102 1300 115" fill="none" stroke="url(#thread)" stroke-width="1.15" opacity="0.52"/>
+<path d="M510 101 C605 101 625 140 720 140 S818 97 885 147 S976 194 1047 144 S1174 107 1300 120" fill="none" stroke="url(#thread)" stroke-width="1.15" opacity="0.52"/>
+<path d="M510 108 C605 108 625 142 720 142 S818 87 885 148 S976 206 1047 145 S1174 112 1300 124" fill="none" stroke="url(#thread)" stroke-width="1.15" opacity="0.52"/>
+<path d="M510 114 C605 114 625 144 720 144 S818 79 885 149 S976 216 1047 146 S1174 116 1300 129" fill="none" stroke="url(#thread)" stroke-width="1.15" opacity="0.52"/>
+<path d="M510 121 C605 121 625 145 720 145 S818 70 885 149 S976 226 1047 147 S1174 121 1300 133" fill="none" stroke="url(#thread)" stroke-width="1.6" opacity="0.88"/>
+<path d="M510 128 C605 128 625 147 720 147 S818 64 885 150 S976 235 1047 149 S1174 126 1300 138" fill="none" stroke="url(#thread)" stroke-width="1.15" opacity="0.52"/>
+<path d="M510 135 C605 135 625 149 720 149 S818 59 885 151 S976 242 1047 150 S1174 131 1300 142" fill="none" stroke="url(#thread)" stroke-width="1.15" opacity="0.52"/>
+<path d="M510 142 C605 142 625 150 720 150 S818 56 885 152 S976 247 1047 151 S1174 136 1300 147" fill="none" stroke="url(#thread)" stroke-width="1.15" opacity="0.52"/>
+<path d="M510 149 C605 149 625 152 720 152 S818 54 885 153 S976 251 1047 152 S1174 141 1300 151" fill="none" stroke="url(#thread)" stroke-width="1.15" opacity="0.52"/>
+<path d="M510 155 C605 155 625 153 720 153 S818 53 885 153 S976 253 1047 153 S1174 145 1300 155" fill="none" stroke="url(#thread)" stroke-width="1.6" opacity="0.88"/>
+<path d="M510 161 C605 161 625 154 720 154 S818 54 885 153 S976 253 1047 154 S1174 149 1300 159" fill="none" stroke="url(#thread)" stroke-width="1.15" opacity="0.52"/>
+<path d="M510 168 C605 168 625 156 720 156 S818 58 885 154 S976 251 1047 155 S1174 154 1300 163" fill="none" stroke="url(#thread)" stroke-width="1.15" opacity="0.52"/>
+<path d="M510 175 C605 175 625 157 720 157 S818 63 885 155 S976 248 1047 156 S1174 159 1300 168" fill="none" stroke="url(#thread)" stroke-width="1.15" opacity="0.52"/>
+<path d="M510 182 C605 182 625 159 720 159 S818 70 885 156 S976 243 1047 157 S1174 164 1300 172" fill="none" stroke="url(#thread)" stroke-width="1.15" opacity="0.52"/>
+<path d="M510 189 C605 189 625 161 720 161 S818 78 885 157 S976 238 1047 159 S1174 169 1300 177" fill="none" stroke="url(#thread)" stroke-width="1.6" opacity="0.88"/>
+<path d="M510 196 C605 196 625 162 720 162 S818 87 885 157 S976 230 1047 160 S1174 174 1300 181" fill="none" stroke="url(#thread)" stroke-width="1.15" opacity="0.52"/>
+<path d="M510 202 C605 202 625 164 720 164 S818 97 885 158 S976 222 1047 161 S1174 178 1300 186" fill="none" stroke="url(#thread)" stroke-width="1.15" opacity="0.52"/>
+<path d="M510 209 C605 209 625 166 720 166 S818 109 885 159 S976 212 1047 162 S1174 183 1300 190" fill="none" stroke="url(#thread)" stroke-width="1.15" opacity="0.52"/>
+<path d="M510 216 C605 216 625 167 720 167 S818 122 885 160 S976 201 1047 163 S1174 188 1300 195" fill="none" stroke="url(#thread)" stroke-width="1.15" opacity="0.52"/>
+<path d="M510 223 C605 223 625 169 720 169 S818 135 885 161 S976 191 1047 165 S1174 193 1300 199" fill="none" stroke="url(#thread)" stroke-width="1.6" opacity="0.88"/>
+<path d="M510 230 C605 230 625 171 720 171 S818 148 885 161 S976 179 1047 166 S1174 198 1300 203" fill="none" stroke="url(#thread)" stroke-width="1.15" opacity="0.52"/>
+<path d="M510 237 C605 237 625 172 720 172 S818 162 885 162 S976 167 1047 167 S1174 203 1300 208" fill="none" stroke="url(#thread)" stroke-width="1.15" opacity="0.52"/>
+<path d="M510 244 C605 244 625 174 720 174 S818 175 885 163 S976 156 1047 168 S1174 208 1300 212" fill="none" stroke="url(#thread)" stroke-width="1.15" opacity="0.52"/>
+<path d="M510 250 C605 250 625 176 720 176 S818 189 885 164 S976 144 1047 169 S1174 212 1300 217" fill="none" stroke="url(#thread)" stroke-width="1.15" opacity="0.52"/>
+<path d="M510 257 C605 257 625 177 720 177 S818 202 885 165 S976 134 1047 171 S1174 217 1300 221" fill="none" stroke="url(#thread)" stroke-width="1.6" opacity="0.88"/>
+<path d="M510 264 C605 264 625 179 720 179 S818 214 885 165 S976 123 1047 172 S1174 222 1300 226" fill="none" stroke="url(#thread)" stroke-width="1.15" opacity="0.52"/>
+<path d="M510 271 C605 271 625 181 720 181 S818 226 885 166 S976 113 1047 173 S1174 227 1300 230" fill="none" stroke="url(#thread)" stroke-width="1.15" opacity="0.52"/>
+<path d="M510 278 C605 278 625 182 720 182 S818 237 885 167 S976 104 1047 174 S1174 232 1300 235" fill="none" stroke="url(#thread)" stroke-width="1.15" opacity="0.52"/>
+<path d="M510 285 C605 285 625 184 720 184 S818 246 885 168 S976 97 1047 175 S1174 237 1300 239" fill="none" stroke="url(#thread)" stroke-width="1.15" opacity="0.52"/>
+<path d="M510 292 C605 292 625 186 720 186 S818 255 885 169 S976 91 1047 177 S1174 242 1300 244" fill="none" stroke="url(#thread)" stroke-width="1.6" opacity="0.88"/>
+<path d="M724 47a47 106 0 0 0 0 212" fill="none" stroke="url(#rim)" stroke-width="2" opacity="0.96"/>
+<circle cx="724.0" cy="47.0" r="3" fill="#b3fafa" opacity="1"/>
+<circle cx="724.0" cy="259.0" r="3" fill="#b3fafa" opacity="1"/>
+<path d="M887 47a47 106 0 0 0 0 212" fill="none" stroke="url(#rim)" stroke-width="2" opacity="0.96"/>
+<circle cx="887.0" cy="47.0" r="3" fill="#b3fafa" opacity="1"/>
+<circle cx="887.0" cy="259.0" r="3" fill="#b3fafa" opacity="1"/>
+<path d="M1050 47a47 106 0 0 0 0 212" fill="none" stroke="url(#rim)" stroke-width="2" opacity="0.96"/>
+<circle cx="1050.0" cy="47.0" r="3" fill="#b3fafa" opacity="1"/>
+<circle cx="1050.0" cy="259.0" r="3" fill="#b3fafa" opacity="1"/>
+<path d="M582 56h12m-6 -6v12" fill="none" stroke="#6184ae" stroke-width="1.5" opacity="1"/>
+<path d="M582 251h12m-6 -6v12" fill="none" stroke="#6184ae" stroke-width="1.5" opacity="1"/>
+<path d="M1170 56h12m-6 -6v12" fill="none" stroke="#6184ae" stroke-width="1.5" opacity="1"/>
+<path d="M1170 251h12m-6 -6v12" fill="none" stroke="#6184ae" stroke-width="1.5" opacity="1"/>
+</g><text x="30" y="124" text-anchor="start" font-family="Inter,Arial,sans-serif" font-size="84" letter-spacing="-4" font-weight="700" fill="#eff8ff">myelum</text>
+<text x="33" y="203" text-anchor="start" font-family="Inter,Arial,sans-serif" font-size="31" letter-spacing="-0.6" font-weight="450" fill="#c6daed">Local context for coding agents</text>
+<path d="M35 41h33m7 0h15m7 0h7" fill="none" stroke="#66e4cd" stroke-width="5" opacity="1"/>
+
+</svg>

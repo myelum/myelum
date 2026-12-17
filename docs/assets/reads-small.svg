@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="620" height="725" viewBox="0 0 620 725" role="img" aria-labelledby="title desc">
+<title id="title">Verify a repeat read</title>
+<desc id="desc">The second read yields only = 1:2. An edit returns the new function.</desc>
+<rect width="620" height="725" rx="20" fill="#091422"/>
+<path d="M52 56V533" fill="none" stroke="#3d5a74" stroke-width="3" opacity="1"/>
+<circle cx="52.0" cy="52.0" r="19" fill="#091422" opacity="1"/>
+<circle cx="52.0" cy="52.0" r="10" fill="#77b6ff" opacity="1"/>
+<text x="96" y="62" text-anchor="start" font-family="Inter,Arial,sans-serif" font-size="36" letter-spacing="-0.5" font-weight="600" fill="#77b6ff">First read</text>
+<text x="96" y="116" text-anchor="start" font-family="monospace" font-size="30" letter-spacing="0" font-weight="400" fill="#c7daef">@ cart.py</text>
+<text x="96" y="156" text-anchor="start" font-family="monospace" font-size="30" letter-spacing="0" font-weight="400" fill="#c7daef">1:2</text>
+<text x="96" y="203" text-anchor="start" font-family="monospace" font-size="30" letter-spacing="0" font-weight="400" fill="#f1f5ff">def total(p, q):</text>
+<text x="132" y="247" text-anchor="start" font-family="monospace" font-size="30" letter-spacing="0" font-weight="400" fill="#77b6ff">return p * q</text>
+<circle cx="52.0" cy="320.0" r="19" fill="#091422" opacity="1"/>
+<circle cx="52.0" cy="320.0" r="10" fill="#63e0c3" opacity="1"/>
+<text x="96" y="330" text-anchor="start" font-family="Inter,Arial,sans-serif" font-size="36" letter-spacing="-0.5" font-weight="600" fill="#63e0c3">Same bytes</text>
+<text x="96" y="384" text-anchor="start" font-family="monospace" font-size="30" letter-spacing="0" font-weight="400" fill="#c7daef">@ cart.py</text>
+<text x="96" y="424" text-anchor="start" font-family="monospace" font-size="30" letter-spacing="0" font-weight="400" fill="#c7daef">= 1:2</text>
+<circle cx="52.0" cy="480.0" r="19" fill="#091422" opacity="1"/>
+<circle cx="52.0" cy="480.0" r="10" fill="#fac687" opacity="1"/>
+<text x="96" y="490" text-anchor="start" font-family="Inter,Arial,sans-serif" font-size="36" letter-spacing="-0.5" font-weight="600" fill="#fac687">After an edit</text>
+<text x="96" y="544" text-anchor="start" font-family="monospace" font-size="30" letter-spacing="0" font-weight="400" fill="#c7daef">@ cart.py</text>
+<text x="96" y="584" text-anchor="start" font-family="monospace" font-size="30" letter-spacing="0" font-weight="400" fill="#c7daef">1:2</text>
+<text x="96" y="631" text-anchor="start" font-family="monospace" font-size="30" letter-spacing="0" font-weight="400" fill="#f1f5ff">def total(p, q):</text>
+<text x="132" y="675" text-anchor="start" font-family="monospace" font-size="30" letter-spacing="0" font-weight="400" fill="#fac687">return p * max(0, q)</text>
+
+</svg>

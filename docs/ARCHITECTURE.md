@@ -1,43 +1,69 @@
-# myelum Architecture
+[myelum](../README.md) / [Documentation](README.md) / Architecture
 
-This document is the technical reference for the unified `myelum` Rust Cargo workspace (`edition = "2024"`, MSRV `1.99`, `MIT OR Apache-2.0`). It covers the crate dependency firewall, in-process execution flows, SQLite storage invariants, deterministic AST packaging, zero-egress enforcement, configuration precedence, and transport/adapter boundaries.
+# How Myelum works
 
-## 1. Crate Dependency Graph & Firewall
+The CLI joins two kinds of evidence. Engram stores project decisions and handoffs in a ledger. Source readers check the working tree for the code that exists now. A saved decision can explain a change, but its recorded checks still need verification.
 
-The workspace is structured around a strict compile-time dependency firewall:
+[Crates](#crate-boundaries) · [Repository map](#repository-map) · [Storage](#storage) · [Network policy](#network-policy) · [Configuration](#configuration-and-dispatch)
 
-- `myelum-core` is the pure shared foundation (`serde` only; zero SQL, zero HTTP, `#![forbid(unsafe_code)]`).
-- `myelum-memory` (`engram` bin/lib) handles local SQLite ledgers, L2 code outlines, impact blast analysis, session handoffs, and stdio MCP with zero HTTP dependencies.
-- `myelum-lens` (`engram-lens` bin / `engram_lens` lib) provides deterministic tree-sitter AST packaging, Stage-0 CI log slicing, and bounded local file reads (`#![forbid(unsafe_code)]`, zero HTTP crates in Rust).
-- `myelum-reflex` (`decide` bin / `engram_reflex` lib) is the **only** crate permitted to depend on `ureq` (`#![forbid(unsafe_code)]`).
-- `myelum-cli` (`myelum` bin) unifies all subsystems behind `default = ["reflex"]` (`#![forbid(unsafe_code)]`). Compiling with `--no-default-features` strips `myelum-reflex` and all HTTP/TLS crates (`ureq`, `rustls`, `webpki`, `reqwest`, `hyper`) out of the binary, enforced on every PR in `.github/workflows/ci.yml`.
+## Crate boundaries
+
+The workspace has seven crates. Arrows below follow direct dependencies in their Cargo manifests. The dashed edge exists only when the `reflex` feature is enabled.
 
 ```mermaid
 flowchart TD
-    CLI["myelum-cli (bin: myelum, default = reflex)"]
-    CORE["myelum-core (lib: config, egress, redact - serde only)"]
-    MEM["myelum-memory (bin/lib: engram - SQLite, tree-sitter, gix, bytes/4 budget)"]
-    LENS["myelum-lens (bin: engram-lens - tree-sitter, ci-slice, pack)"]
-    REFLEX["myelum-reflex (bin: decide - optional feature, sole ureq crate)"]
-
-    CLI --> CORE
-    CLI --> MEM
-    CLI --> LENS
-    CLI -. "optional feature: reflex" .-> REFLEX
+    CLI["myelum-cli"] --> MEM["myelum-memory"]
+    CLI --> LENS["myelum-lens"]
+    CLI --> NOCI["myelum-noci"]
+    CLI --> CORE["myelum-core"]
+    CLI -. optional .-> REF["myelum-reflex"]
+    MEM --> SYN["myelum-syntax"]
+    LENS --> SYN
+    MEM --> CORE
     LENS --> CORE
-    REFLEX --> CORE
-
-    subgraph AIRGAPPED["Zero-HTTP Air-Gapped Build (--no-default-features)"]
-        CLI
-        CORE
-        MEM
-        LENS
-    end
-
-    subgraph NETWORK["Optional Network Boundary"]
-        REFLEX
-    end
+    SYN --> CORE
+    REF --> CORE
 ```
+
+| Crate | Responsibility |
+| --- | --- |
+| [CLI](../crates/myelum-cli/) | Command dispatch, selection, verification and repository maps |
+| [Memory](../crates/myelum-memory/) | Engram ledger, per-worktree indexes, impact analysis and MCP |
+| [Lens](../crates/myelum-lens/) | Code packing, line reads and CI log slicing |
+| [Syntax](../crates/myelum-syntax/) | Shared language parsing and declaration extraction |
+| [NOCI](../crates/myelum-noci/) | Local diff risk scoring and triage |
+| [Core](../crates/myelum-core/) | Configuration, egress checks, redaction and token counting |
+| [Reflex](../crates/myelum-reflex/) | Optional model requests and ranking |
+
+The [dependency firewall](../tools/ci/check_firewall.py) checks the build without default features. The [unsafe boundary check](../tools/ci/check_unsafe_boundary.py) enforces the workspace rules for Rust code.
+
+## Repository map
+
+<a href="myelum-3d-map.html">
+  <picture>
+    <source media="(max-width: 640px)" srcset="assets/repository-small.svg">
+    <img width="100%" src="assets/repository.svg" alt="449 files in Myelum v2.4.0. Memory has 197, CLI 75 and Lens 49.">
+  </picture>
+</a>
+
+The [v2.4.0 source snapshot](https://github.com/myelum/myelum/tree/v2.4.0) produced 449 mapped files and 1,361 edges. The scanner skipped 30 shell files. Each spoke in the chart represents one mapped file. Its length scales with the square root of the line count, capped at 1,000 lines. Files are grouped by component, then ordered by path.
+
+Download [the HTML map](myelum-3d-map.html) and open it locally in a WebGL2 browser. GitHub displays the source. The HTML renderer can select a subset of edges to stay within its size budget. Use the JSON report for counts across the full scan.
+
+```sh
+myelum --offline map --root . --html project-map.html --json > project-map.json
+```
+
+The result contains project paths. Inspect it before sharing.
+
+## From task to source
+
+1. `brief` ranks candidate files and finds matching declarations. `--bundle` may add local helpers within the remaining budget.
+2. `--engine` can attach project memory and test suggestions. The optional cache window changes the allowance for speculative helpers.
+3. `gather` verifies requested intervals against the working files. The session ledger records delivered ranges. `--fresh` forces delivery when earlier output has been lost.
+4. `verify` uses NOCI on the tracked diff and builds a candidate test list. Only `--run` requests execution.
+
+See [context selection](CONTEXT.md) for precise limits, receipt lifetime and exit codes.
 
 ### Internal Module Boundaries (`myelum-memory`)
 
@@ -52,7 +78,7 @@ Inside `crates/myelum-memory/src/`, strict layer direction prevents storage or I
 | Application | `src/app/` | Single `RequestV1` dispatcher (`AppDispatcher`) with injected store, source reader, and `Clock` | Vendor harness types |
 | Transport | `src/transport/` | Thin CLI (`engram`) and stdio MCP (`2025-06-18`) decoders into `RequestV1` | Business logic |
 
-## 2. In-Process `myelum preflight` Execution Flow
+## Preflight execution
 
 `myelum preflight` executes entirely in-process with zero subprocess forks (`crates/myelum-cli/src/preflight.rs`). It combines a strict read-only `boot` packet, concurrent `impact --blast` analysis, and optional `rerank-engram` boot-packet reranking into one `myelum.preflight.v1` JSON envelope.
 
@@ -104,7 +130,7 @@ flowchart LR
     PACK --> CTX["Token-budgeted AST skeleton + full targets"]
 ```
 
-## 3. Storage & Confinement Architecture
+## Storage
 
 ### Private Data Directory & Database Separation
 
@@ -137,7 +163,7 @@ SQLite deletes `-wal` and `-shm` sidecar files when the last writable connection
 - **Context-aware boot scoping & snapshot purity**: `crates/myelum-memory/src/core/boot_scope.rs` and `boot_rank.rs` scope unpinned project-tagged memories against active session context (`latestHandoff`, `--focus`, `--tags`) while preserving pinned items, global/safety shields, and leading-preference invariants at full heat priority. `scopedOmitted` counts both scoped pins excluded from global boot and off-topic project-tagged memories omitted by active session scoping. `--snapshot` pinned boots preserve raw snapshot ordering without live `latestHandoff` scoping so historical reads stay reproducible.
 - **Commit-time pin admission**: `crates/myelum-memory/src/store/commit_memory.rs` bounds global pins to `1,536` `bytes/4` tokens / `12,288` bytes when adding or growing pins, while grandfathering existing over-cap v6 ledgers for non-pin, unpin, and shrink commits.
 
-## 4. Deterministic AST Packaging & Slicing (`myelum-lens`)
+## Source packing and log slicing
 
 All core transformation pipelines in `myelum-lens` run 100% in-process with zero ML and zero network access:
 
@@ -158,16 +184,18 @@ All core transformation pipelines in `myelum-lens` run 100% in-process with zero
 
 `myelum-lens` also provides bounded local file reading (`read`, `crates/myelum-lens/src/read.rs`) with line ranges and strict byte/line caps (`12,000` bytes / `100` lines default) and zero network or subprocess invocation.
 
-## 5. Reflex & Zero-Egress Boundary (`myelum-reflex` & `myelum-core`)
+## Network policy
 
 ### Compile-Time & Runtime Egress Firewalls
 
-Out-of-process network calls are isolated behind four layered defenses:
+Reflex requires explicit consent. The default is off. Local consent permits only `127.0.0.1`. Provider settings and a repository trust pin do not grant consent. Check the effective policy with `myelum doctor --explain-egress`.
+
+The following controls can further restrict access.
 
 1. **Cargo feature gate**: `myelum-cli` enables `reflex` by default (`default = ["reflex"]`). Building with `--no-default-features` omits `myelum-reflex` and all HTTP/TLS crates entirely.
 2. **Runtime opt-out**: Passing `--no-reflex`, setting `MYELUM_NO_REFLEX=1`, or setting `[reflex] enabled = false` in `myelum.toml` blocks reflex subcommands and switches `myelum preflight` to `local_fallback`.
 3. **Offline environment variables**: `MYELUM_OFFLINE`, `DECIDE_OFFLINE`, and `ENGRAM_RERANK_OFFLINE` accept truthy values (`1`, `true`, `yes`, `on`). Non-UTF-8 values fail closed into offline mode.
-4. **Per-repository `.engram/no-egress` sentinel**: Implemented in `myelum-core/src/egress.rs` and `myelum-reflex/src/egress.rs`. Checks:
+4. **Repository markers `.engram/no-egress` and `.myelum/no-egress`**: Implemented in `myelum-core/src/egress.rs` and `myelum-reflex/src/egress.rs`. Checks:
    - **Lexical normalized ancestry** up to `.git` (catches symlinks inside a protected repo pointing outside it).
    - **OS-accurate component-by-component resolution** following symlinks *before* collapsing `..`, up to 40 hops (`MAX_SYMLINK_HOPS`), walking ancestors of every intermediate symlink target and final resolved path up to `.git` (catches `/outside/link/../secret` where `link -> /protected/subdir`).
    - **Fail-closed indeterminate handling**: Any `current_dir`, `PWD` validation, symlink loop, or filesystem metadata error returns `SentinelCheck::Indeterminate`, which blocks egress.
@@ -183,7 +211,7 @@ Out-of-process network calls are isolated behind four layered defenses:
 - **Custom gateway protection**: Non-default remote HTTPS endpoints require explicit opt-in via `allow_custom_base_url = true` in `myelum.toml`, `DECIDE_ALLOW_CUSTOM_BASE_URL=1`, or `--allow-custom-base-url`, and resolve keys from `reflex.api_key_env` or `DECIDE_CUSTOM_API_KEY`.
 - **Slimmed Reflex surface**: `myelum-reflex` exposes `rerank-engram` only; removed legacy subcommands (`route`, `extract`, `batch-preflight`, `visual-check`) fail closed with exit code `2`.
 
-## 6. Configuration & Multi-Call Dispatch
+## Configuration and dispatch
 
 ### Unified Configuration (`myelum-core`)
 
@@ -232,14 +260,14 @@ Effective Reflex configuration merges in strict precedence order without env mut
 
 When invoked as `myelum`, subsystem commands are available both under explicit namespaces and as direct top-level shortcuts:
 
-- **Unified**: `context`, `hook <event>`, `preflight`, `config <show|init>`, `trust`, `doctor`
+- **Unified**: `init`, `tokens`, `brief`, `focus`, `gather`, `resume`, `verify`, `map`, `meter`, `guard`, `noci`, `consent`, `context`, `hook <event>`, `preflight`, `config <show|init>`, `trust`, `doctor`
 - **Memory**: `memory <...>`, or direct `boot`, `remember`, `outline`, `impact`, `handoff`, `handoff-save`, `admin`, `mcp`
 - **Lens**: `lens <read|log|pack|ci-slice>` (with `log` -> `ci-slice`), or direct `pack`, `ci-slice`, `read`
 - **Reflex**: `decide <rerank-engram>`, or direct `rerank` (maps to `rerank-engram`), `rerank-engram`
 
-## 7. Harness Adapters & Transport Layer
+## Transports and adapters
 
-Zero vendor harness types exist in the Rust crates. All harness-specific integration lives in `adapters/` or connects over standard CLI / stdio MCP:
+For deployment instructions, see [Connect an agent](INTEGRATIONS.md).
 
 - **CLI transport (`myelum` / `engram`)**: Recommended default for shell-capable coding agents. Decodes flags into `RequestV1`, runs through `AppDispatcher`, and prints one compact JSON envelope + LF.
 - **Stdio MCP server (`engram admin mcp` / `myelum mcp`)**: Implements MCP protocol `2025-06-18` over newline-delimited JSON-RPC (`MAX_MCP_FRAME_BYTES = 2 MiB`, `MAX_RPC_ID_BYTES = 64 bytes`, duplicate-key rejection, strict initialization handshake). Read-only by default; cache refresh requires `--allow-cache-refresh` and ledger mutation requires `--allow-write`. Explicit `--root` stays strictly confined to one root; without `--root`, runs in fail-closed dynamic multi-root mode, always advertising enabled tools (with optional `root`) and resolving registered roots via `arguments.root`, `initialize` `rootUri`/`workspaceFolders`, MCP `roots/list`, or startup `cwd`.
@@ -248,4 +276,4 @@ Zero vendor harness types exist in the Rust crates. All harness-specific integra
   - `adapters/antigravity/`: Symlinked plugin (`hooks.json`, `plugin.json`, and `adapters/antigravity/hooks/` scripts `post_tool.sh`, `pre_invocation.sh`, `stop.sh`) for file notes, auto-init, and auto-checkpoints.
   - `adapters/pi/`: TypeScript extensions (`engram-context.ts`, `engram-match.ts`).
   - `adapters/grok-build/`: Normalized Terminal UI (`hooks.tui.json`) and Agents Window (`hooks.agents.json`) hooks.
-  - **Codex**: CLI and MCP only (no custom adapter scripts required).
+  - **Codex**: CLI, MCP and an optional [prompt hook](../adapters/codex/README.md).
