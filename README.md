@@ -26,13 +26,13 @@
   set -e
   dir=$(mktemp -d)
   cd "$dir"
-  cat > cart.py <<'PY'
+  cat >cart.py <<PY
 def total(p, q):
     return p * q
 PY
   for i in 1 2; do
     myelum gather \
-      --session review \
+      --session r \
       cart.py:total
   done
 )
@@ -49,17 +49,15 @@ The first read returns the function with its file and line range. The second ret
 
 ## Pick up a task
 
-Run these commands from the root of your own Git repository. `init` registers the worktree and builds a local index. The handoff is an explicit note for the next session.
+Run these commands at the root of your Git repository. The first command registers the worktree and builds a local index. On subsequent visits, start with `resume`.
 
 ```sh
 myelum init
-myelum handoff-save \
-  --summary "Read cart" \
-  --next-step "Test tax"
 myelum resume
+myelum verify
 ```
 
-`resume` shows the last open handoff and checks saved file evidence when available. Run `myelum --offline verify` to see which tests the current change may affect. It only plans the checks unless you request execution.
+[Save a handoff](docs/USER-GUIDE.md#project-memory) to leave a decision and a next step for the next session. `resume` checks saved file evidence when available. `verify` suggests tests for the current change and runs them only when requested.
 
 ## Choose a workflow
 
