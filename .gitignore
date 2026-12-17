@@ -3,3 +3,22 @@
 __pycache__/
 *.pyc
 .ruff_cache/
+
+# Local credentials and agent state. Keep shareable templates visible.
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+auth.json
+credentials.json
+.netrc
+.npmrc
+.pypirc
+*.key
+*.pem
+*.p12
+*.pfx
+id_rsa
+id_ed25519
+engram.db*

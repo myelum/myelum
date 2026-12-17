@@ -5,6 +5,8 @@
   </picture>
 </p>
 
+**TL;DR** · [trykA123](https://github.com/trykA123) built Myelum with AI. [Claude](https://claude.com/product/claude-code), [Codex](https://openai.com/codex/) and [Gemini](https://antigravity.google/) helped write, test and review the code.
+
 <p align="center">
   <a href="docs/USER-GUIDE.md#install">Install</a> ·
   <a href="docs/README.md">Documentation</a> ·
@@ -92,7 +94,7 @@ Each spoke represents one mapped file. Longer spokes indicate more lines of code
 
 [Release notes](release-notes/2.4.0.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Benchmarks](docs/BENCHMARKS.md)
 
-The project is directed by [trykA123](https://github.com/trykA123), with AI-assisted implementation and review using Antigravity, Claude, Codex and Gemini. The name comes from myelin, the insulating sheath around nerve fibres.
+Myelum takes its name from myelin, the insulating sheath around nerve fibres.
 
 ## License
 
