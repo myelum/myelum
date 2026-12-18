@@ -282,7 +282,7 @@ fn format_session_start_packet(ctx: &BootRenderCtx<'_>, boot_stdout: &str) -> St
     let extra = build_source_brief(ctx.root, ctx.payload, &scope, ctx.codec);
 
     format!(
-        "Boot `{root_str}` ({mode_note}). Verification rule: verify paths/lines/symbols/tests in source before citing; never reuse generic memory test commands.\n\
+        "Engram Autopilot SessionStart boot packet for `{root_str}` ({mode_note}). Verification rule: verify paths/lines/symbols/tests in source before citing; never reuse generic memory test commands.\n\
          `myelum --offline`: `gather{reuse} --batch PATH:sym :a-b` (`--outline`/`--log`), `brief --policy auto{session_flag}` (`--resume`), `verify`, `memory` (sync/remember/handoff). `= unchanged`, retry only `!` misses, `--fresh` after compaction.\n\
          {boot_stdout}{extra}"
     )
@@ -407,8 +407,8 @@ mod tests {
         let old_tok = Tokenizer::Reference.count(&old_header);
         let new_tok = Tokenizer::Reference.count(header);
         assert!(
-            old_tok >= new_tok + 60,
-            "expected >=60 token savings: old={old_tok} new={new_tok}\n{header}"
+            old_tok >= new_tok + 90,
+            "expected >=90 token savings: old={old_tok} new={new_tok}\n{header}"
         );
         for req in [
             "Verification rule",
@@ -421,5 +421,58 @@ mod tests {
         ] {
             assert!(header.contains(req), "missing {req:?} in header: {header}");
         }
+    }
+
+    #[test]
+    fn session_start_packet_preserves_pulse_and_widget_contract() {
+        let root = Path::new("/tmp/sample-repo");
+        let payload = json!({});
+        let rr_meta = RerankMeta {
+            reranked: true,
+            rerank_ms: 12,
+            hot_kept: 3,
+            hot_total: 8,
+        };
+        let ctx = BootRenderCtx {
+            root,
+            payload: &payload,
+            conv_id: "abc-123",
+            budget: 4096,
+            codec: Tokenizer::Reference,
+            rr_meta: &rr_meta,
+        };
+        let packet = format_session_start_packet(&ctx, r#"{"ok":true}"#);
+        let exact_marker = "Engram Autopilot SessionStart boot packet for `";
+        let expected_prefix = format!("{exact_marker}{}`", root.display());
+        assert!(
+            packet.starts_with(&expected_prefix),
+            "packet must start with exact Pulse/widget boot prefix: {packet}"
+        );
+        let pfx = &packet[..packet.floor_char_boundary(512)];
+        for marker in [
+            "Engram Autopilot SessionStart boot packet",
+            "SessionStart boot packet",
+            exact_marker,
+        ] {
+            assert!(
+                pfx.contains(marker),
+                "missing parser marker {marker:?} in first 512 bytes: {pfx}"
+            );
+        }
+        let root_start = pfx.find(exact_marker).expect("boot marker") + exact_marker.len();
+        let root_end = pfx[root_start..].find('`').expect("closing backtick");
+        assert_eq!(&pfx[root_start..root_start + root_end], "/tmp/sample-repo");
+        let after_marker = &packet[packet
+            .find("Engram Autopilot SessionStart boot packet")
+            .expect("boot marker")..];
+        let json_rel = after_marker
+            .find("\n{")
+            .expect("newline immediately before outer boot JSON");
+        assert_eq!(
+            &after_marker[json_rel + 1..],
+            r#"{"ok":true}"#,
+            "header must not contain stray '\\n{{' before outer boot JSON"
+        );
+        assert!(packet.contains("offline-bm25-struct: 3/8 hot 12ms"));
     }
 }
