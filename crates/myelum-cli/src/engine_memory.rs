@@ -19,8 +19,7 @@ use crate::resume::{EngineRecall, MemoryItem};
 pub(super) struct MemoryCommit {
     entries: Vec<(String, String)>,
     evict_ids: Vec<String>,
-    roster_key: String,
-    roster_tags: Vec<String>,
+    roster: Option<(String, Vec<String>)>,
 }
 
 impl MemoryCommit {
@@ -29,7 +28,9 @@ impl MemoryCommit {
         for (key, value) in self.entries {
             ledger.remember_metadata(&key, &value);
         }
-        ledger.remember_roster(&self.roster_key, self.roster_tags);
+        if let Some((roster_key, roster_tags)) = self.roster {
+            ledger.remember_roster(&roster_key, roster_tags);
+        }
     }
 }
 
@@ -38,6 +39,16 @@ pub(super) struct PreparedMemory {
     pub text: String,
     pub reused_all: bool,
     pub commit: Option<MemoryCommit>,
+}
+
+impl PreparedMemory {
+    fn empty(reused_all: bool) -> Self {
+        Self {
+            text: String::new(),
+            reused_all,
+            commit: None,
+        }
+    }
 }
 
 fn scope_hashes(root: &Path, session: Option<&str>) -> (String, String) {
@@ -220,26 +231,13 @@ pub(super) fn prepare_memory(
     let (root_hash, session_hash) = scope_hashes(&recall.root_path, session);
     let rkey = roster_key(&root_hash, &session_hash);
     let part = partition_items(recall, &root_hash, &session_hash, &rkey, ledger);
-    if recall.is_suppressed() && part.deleted_count == 0 {
-        return PreparedMemory {
-            text: String::new(),
-            reused_all: false,
-            commit: None,
-        };
-    }
-    if part.eligible.is_empty() && part.prev_roster.is_empty() {
-        return PreparedMemory {
-            text: String::new(),
-            reused_all: false,
-            commit: None,
-        };
+    if (recall.is_suppressed() && part.deleted_count == 0)
+        || (part.eligible.is_empty() && part.prev_roster.is_empty())
+    {
+        return PreparedMemory::empty(false);
     }
     if part.req.is_empty() && part.opt.is_empty() && part.deleted_count == 0 {
-        return PreparedMemory {
-            text: String::new(),
-            reused_all: !part.eligible.is_empty(),
-            commit: None,
-        };
+        return PreparedMemory::empty(!part.eligible.is_empty());
     }
 
     let req: Vec<&PreparedItem<'_>> = part.req.iter().map(|&i| &part.eligible[i]).collect();
@@ -254,13 +252,8 @@ pub(super) fn prepare_memory(
         limit,
     );
     let Some((text, n_opt, del_included)) = fitted else {
-        return PreparedMemory {
-            text:
-                "@ [memory]\nMemory exceeds allocation. Use myelum resume with a larger budget.\n"
-                    .into(),
-            reused_all: false,
-            commit: None,
-        };
+        let key = format!("\0engine/mem-overflow\0{root_hash}\0{session_hash}\0{limit}");
+        return prepare_overflow(key, &req, &opt, del_note.as_deref(), ledger);
     };
 
     let commit = ledger
@@ -336,8 +329,36 @@ fn build_commit(
     MemoryCommit {
         entries,
         evict_ids,
-        roster_key,
-        roster_tags,
+        roster: Some((roster_key, roster_tags)),
+    }
+}
+
+fn prepare_overflow(
+    key: String,
+    req: &[&PreparedItem<'_>],
+    opt: &[&PreparedItem<'_>],
+    del_note: Option<&str>,
+    ledger: &Ledger,
+) -> PreparedMemory {
+    let mut sig = String::new();
+    for item in req.iter().chain(opt.iter()) {
+        sig.extend([item.tag.as_str(), "\0", item.val.as_str(), "\0"]);
+    }
+    sig.push_str(del_note.unwrap_or(""));
+    let fp = sha256_hex(sig.as_bytes());
+    if ledger.enabled() && ledger.matches_metadata(&key, &fp) {
+        return PreparedMemory::empty(false);
+    }
+    let commit = ledger.enabled().then(|| MemoryCommit {
+        entries: vec![(key, fp)],
+        evict_ids: Vec::new(),
+        roster: None,
+    });
+    PreparedMemory {
+        text: "@ [memory]\nMemory exceeds allocation. Use myelum resume with a larger budget.\n"
+            .into(),
+        reused_all: false,
+        commit,
     }
 }
 
@@ -790,6 +811,38 @@ mod tests {
             Tokenizer::O200kBase,
             800,
         );
+        assert!(p4.text.is_empty() && p4.reused_all && p4.commit.is_none());
+    }
+
+    #[test]
+    fn overflow_notice_emits_once_per_budget_and_recovers_on_larger_budget() {
+        let mut ledger = Ledger::new_in_memory(1_000);
+        let big_pin = format!("pin INV-BIG {}", "policy_token ".repeat(120));
+        let recall = mk_recall(vec![
+            item("pin:INV-BIG", "r1", &big_pin, true),
+            item("handoff:current", "1|ts", "handoff #1 main Ready", true),
+        ]);
+
+        // Turn 1 at tight budget 40: overflows once and returns a commit for the overflow notice.
+        let p1 = prepare_memory(&recall, Some("s-ov"), &ledger, Tokenizer::O200kBase, 40);
+        assert!(p1.text.contains("Memory exceeds allocation"));
+        p1.commit
+            .expect("overflow notice should carry dedup receipt")
+            .record(&mut ledger);
+
+        // Turn 2 at the same budget 40: suppresses repeated overflow bloat cleanly without
+        // falsely claiming memory items were delivered (`reused_all` MUST be false).
+        let p2 = prepare_memory(&recall, Some("s-ov"), &ledger, Tokenizer::O200kBase, 40);
+        assert!(p2.text.is_empty() && !p2.reused_all && p2.commit.is_none());
+
+        // Turn 3 at ample budget 800: real pinned memory items were never marked delivered, so they emit!
+        let p3 = prepare_memory(&recall, Some("s-ov"), &ledger, Tokenizer::O200kBase, 800);
+        assert!(p3.text.contains("pin INV-BIG"));
+        assert!(p3.text.contains("handoff #1 main Ready"));
+        p3.commit.expect("real commit").record(&mut ledger);
+
+        // Turn 4 at ample budget 800: now fully reused.
+        let p4 = prepare_memory(&recall, Some("s-ov"), &ledger, Tokenizer::O200kBase, 800);
         assert!(p4.text.is_empty() && p4.reused_all && p4.commit.is_none());
     }
 }

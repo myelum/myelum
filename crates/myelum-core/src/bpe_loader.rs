@@ -332,24 +332,16 @@ fn verify_dir_stat(
     euid: u32,
     strict_no_sticky: bool,
 ) -> Result<(), MbtError> {
-    use rustix::fs::FileType;
-    if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
-        return Err(MbtError::UntrustedPath("ancestor is not a directory"));
-    }
-    if st.st_uid != 0 && st.st_uid != euid {
-        return Err(MbtError::InsecurePermissions(
-            "ancestor directory not owned by root or current user",
-        ));
-    }
-    if (st.st_mode & 0o022) != 0 {
-        let allowed_sticky = !strict_no_sticky && st.st_uid == 0 && (st.st_mode & 0o1000) != 0;
-        if !allowed_sticky {
-            return Err(MbtError::InsecurePermissions(
-                "ancestor directory is group/world-writable",
-            ));
+    use crate::private_fs::{AncestorDirError, verify_ancestor_dir_stat};
+    verify_ancestor_dir_stat(st, euid, !strict_no_sticky).map_err(|err| match err {
+        AncestorDirError::NotDirectory => MbtError::UntrustedPath("ancestor is not a directory"),
+        AncestorDirError::UntrustedOwner => {
+            MbtError::InsecurePermissions("ancestor directory not owned by root or current user")
         }
-    }
-    Ok(())
+        AncestorDirError::WritableByOthers => {
+            MbtError::InsecurePermissions("ancestor directory is group/world-writable")
+        }
+    })
 }
 
 #[cfg(unix)]
@@ -631,5 +623,24 @@ mod tests {
             "FIFO rejection must complete well under 1s"
         );
         assert!(matches!(res, Err(MbtError::UntrustedPath(_))));
+    }
+
+    #[test]
+    fn leaf_file_always_rejects_overflowuid_even_with_strict_mode() {
+        let dir = TempDir::new().expect("tempdir");
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).expect("chmod 700");
+        let target = dir.path().join("gemma4.mbt");
+        write_atomic_private_mbt(&target, &sample_gemma4_bytes()).expect("write");
+
+        let f = fs::File::open(&target).expect("open mbt");
+        let mut st = rustix::fs::fstat(&f).expect("fstat mbt");
+        let euid = rustix::process::geteuid().as_raw();
+        assert!(verify_regular_file_stat(&st, euid).is_ok());
+
+        st.st_uid = crate::private_fs::DEFAULT_OVERFLOW_UID;
+        assert!(matches!(
+            verify_regular_file_stat(&st, euid),
+            Err(MbtError::InsecurePermissions(_))
+        ));
     }
 }

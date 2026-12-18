@@ -9,6 +9,13 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::egress::is_truthy_flag;
+#[cfg(unix)]
+pub use crate::unix_ancestor::verify_ancestor_dir_stat;
+pub use crate::unix_ancestor::{
+    AncestorDirError, AncestorDirStat, DEFAULT_OVERFLOW_UID, DirDevIno, UnmappedRootTrust,
+    check_ancestor_dir_policy, mountinfo_has_mountpoint, parse_overflow_uid,
+    parse_passwd_home_for_uid, parse_uid_map_maps_root, unmapped_root_overflow_uid,
+};
 
 /// Environment variable that disables local automatic `brief --engine` context injection.
 pub const MYELUM_BRIEF_DISABLE_ENV: &str = "MYELUM_BRIEF_DISABLE";
@@ -343,7 +350,7 @@ fn open_verified_dir_nofollow(
         }
         let is_leaf = idx + 1 == parts.len();
         if is_leaf && require_private_leaf {
-            if st.st_uid != euid || (st.st_mode & 0o077) != 0 {
+            if !is_private_dir_stat(&st, euid) {
                 return Err(io::Error::from(io::ErrorKind::PermissionDenied));
             }
         } else {
@@ -356,21 +363,15 @@ fn open_verified_dir_nofollow(
 
 #[cfg(unix)]
 fn verify_ancestor_stat(st: &rustix::fs::Stat, euid: u32) -> io::Result<()> {
-    use rustix::fs::FileType;
+    verify_ancestor_dir_stat(st, euid, true)
+        .map_err(|_| io::Error::from(io::ErrorKind::PermissionDenied))
+}
 
-    if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
-        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
-    }
-    if st.st_uid != 0 && st.st_uid != euid {
-        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
-    }
-    if (st.st_mode & 0o022) != 0 {
-        let sticky_root = st.st_uid == 0 && (st.st_mode & 0o1000) != 0;
-        if !sticky_root {
-            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
-        }
-    }
-    Ok(())
+#[cfg(unix)]
+fn is_private_dir_stat(st: &rustix::fs::Stat, euid: u32) -> bool {
+    rustix::fs::FileType::from_raw_mode(st.st_mode) == rustix::fs::FileType::Directory
+        && st.st_uid == euid
+        && (st.st_mode & 0o077) == 0
 }
 
 #[cfg(test)]
@@ -435,5 +436,16 @@ mod tests {
         let sym = r.join("sym");
         symlink(&sub, &sym).expect("sym");
         assert!(verify_private_dir_nofollow(&sym).is_err());
+
+        // Leaf private 0700 directory check MUST ALWAYS reject overflowuid (65534).
+        let f = fs::File::open(&sub).expect("open sub");
+        let mut st = rustix::fs::fstat(&f).expect("fstat sub");
+        let euid = current_euid();
+        assert!(is_private_dir_stat(&st, euid));
+        st.st_uid = DEFAULT_OVERFLOW_UID;
+        assert!(
+            !is_private_dir_stat(&st, euid),
+            "private 0700 leaf dir must always reject overflowuid"
+        );
     }
 }

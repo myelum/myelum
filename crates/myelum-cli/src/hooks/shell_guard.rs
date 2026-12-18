@@ -14,7 +14,15 @@ use crate::hooks::shell_scope::ScopeOp;
 use crate::hooks::shell_secrets::{any_secret_input_redir, is_secret_read_cmd};
 
 pub(crate) fn is_shell_tool(name: &str) -> bool {
-    matches!(name, "Bash" | "run_command" | "shell" | "exec_command")
+    matches!(
+        name,
+        "Bash"
+            | "run_command"
+            | "shell"
+            | "shell_command"
+            | "exec_command"
+            | "functions.exec_command"
+    )
 }
 
 pub(crate) fn is_ask_tool(name: &str) -> bool {

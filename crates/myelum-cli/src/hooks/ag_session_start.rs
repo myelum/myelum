@@ -147,6 +147,7 @@ fn record_boot_state(
     write_boot_state(
         &safe_id,
         &json!({
+            "myelum_version": env!("CARGO_PKG_VERSION"),
             "repo": repo_name,
             "boot_tokens": boot_tokens,
             "tokenizer": ctx.codec.name(),

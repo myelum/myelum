@@ -49,6 +49,9 @@ pub(crate) fn build_telemetry_record(
     json!({
         "ts": format_utc_iso8601(now_unix_secs()),
         "event": "session_stop",
+        "myelum_version": env!("CARGO_PKG_VERSION"),
+        "tokenizer": boot_meta.get("tokenizer").cloned().unwrap_or(Value::Null),
+        "tokenizer_rev": boot_meta.get("tokenizer_rev").cloned().unwrap_or(Value::Null),
         "conversationId": conv_id,
         "role": if is_subagent { "subagent" } else { "main" },
         "parentConversationId": if parent_id.is_empty() { Value::Null } else { json!(parent_id) },

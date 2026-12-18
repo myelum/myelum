@@ -41,6 +41,7 @@ mod state_prune_scan;
 pub mod tokens;
 pub mod trust;
 mod trust_json;
+pub mod unix_ancestor;
 
 pub use cfg_platform::{
     CfgActivity, HostTarget, PlatformSpan, detect_platform_ffi_import, eval_cfg_expr,

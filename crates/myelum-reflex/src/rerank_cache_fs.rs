@@ -185,18 +185,16 @@ fn verify_stat_owner_and_mode(st: &Stat, expected_euid: u32, expect_dir: bool) -
 
 #[cfg(unix)]
 fn verify_ancestor_stat(st: &Stat, expected_euid: u32) -> io::Result<()> {
-    if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
-        return Err(perm_denied("cache ancestor path is not a directory"));
-    }
-    if st.st_uid != expected_euid && st.st_uid != 0 {
-        return Err(perm_denied("cache ancestor directory has unexpected owner"));
-    }
-    if (st.st_mode & 0o022) != 0 && !(st.st_uid == 0 && (st.st_mode & 0o1000) != 0) {
-        return Err(perm_denied(
-            "cache ancestor directory is writable by others",
-        ));
-    }
-    Ok(())
+    use myelum_core::private_fs::{AncestorDirError, verify_ancestor_dir_stat};
+    verify_ancestor_dir_stat(st, expected_euid, true).map_err(|err| match err {
+        AncestorDirError::NotDirectory => perm_denied("cache ancestor path is not a directory"),
+        AncestorDirError::UntrustedOwner => {
+            perm_denied("cache ancestor directory has unexpected owner")
+        }
+        AncestorDirError::WritableByOthers => {
+            perm_denied("cache ancestor directory is writable by others")
+        }
+    })
 }
 
 #[cfg(unix)]
@@ -513,6 +511,23 @@ mod tests {
         let file_uid_err = verify_stat_owner_and_mode(&file_st, wrong_uid, false)
             .expect_err("mismatched file uid must fail closed");
         assert_eq!(file_uid_err.kind(), io::ErrorKind::PermissionDenied);
+
+        let mut ov_dir_st = dir_st;
+        ov_dir_st.st_uid = myelum_core::private_fs::DEFAULT_OVERFLOW_UID;
+        assert_eq!(
+            verify_stat_owner_and_mode(&ov_dir_st, euid, true)
+                .expect_err("private cache dir must always reject overflowuid")
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        let mut ov_file_st = file_st;
+        ov_file_st.st_uid = myelum_core::private_fs::DEFAULT_OVERFLOW_UID;
+        assert_eq!(
+            verify_stat_owner_and_mode(&ov_file_st, euid, false)
+                .expect_err("private cache file must always reject overflowuid")
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
 
         let wrong_type_err = verify_stat_owner_and_mode(&dir_st, euid, false)
             .expect_err("dir must fail regular-file check");

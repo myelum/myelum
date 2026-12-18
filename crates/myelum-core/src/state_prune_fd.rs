@@ -106,19 +106,7 @@ pub(crate) fn open_verified_target(path: &Path) -> Option<VerifiedTarget> {
 }
 
 pub(crate) fn is_valid_ancestor(st: &Stat, euid: u32) -> bool {
-    if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
-        return false;
-    }
-    if st.st_uid != 0 && st.st_uid != euid {
-        return false;
-    }
-    if (st.st_mode & 0o022) != 0 {
-        let sticky_root = st.st_uid == 0 && (st.st_mode & 0o1000) != 0;
-        if !sticky_root {
-            return false;
-        }
-    }
-    true
+    crate::private_fs::verify_ancestor_dir_stat(st, euid, true).is_ok()
 }
 
 fn flock_retry_intr(fd: &OwnedFd, op: FlockOperation) -> Result<(), Errno> {

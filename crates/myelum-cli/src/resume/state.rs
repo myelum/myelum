@@ -218,11 +218,13 @@ fn compute_state(inp: &EvalInput<'_>) -> ResumeState {
                 .zip(snapshot)
                 .is_none_or(|(saved, head)| saved != head));
     let head_unborn = inp.in_git && inp.current_head.is_none();
+    let saved_head = h["gitHead"].as_str().filter(|s| !s.is_empty());
     let head_changed = !h.is_null()
         && !matches!(
-            (h["gitHead"].as_str().filter(|s| !s.is_empty()), inp.current_head),
-            (Some(saved), Some(now)) if saved == now
-        );
+            (saved_head, inp.current_head),
+            (Some(s), Some(n)) if s == n
+        )
+        && !(saved_head.is_none() && inp.current_head.is_none() && !inp.in_git);
     let boot_hint = &inp.boot["latestHandoff"];
     let hint_mismatch = if h.is_null() {
         !boot_hint.is_null()
@@ -728,5 +730,41 @@ mod tests {
             Some("s-boot"),
             None
         ));
+    }
+
+    #[test]
+    fn non_git_clean_handoff_suppresses_boot_supplied_without_false_head_drift() {
+        let (boot, mut h) = clean_boot_and_handoff();
+        h.as_object_mut().unwrap().remove("gitHead");
+        let empty_ev = Evidence::from_states(BTreeMap::new(), "unknown");
+        let clean_non_git = evaluate_engine_recall(EvalInput {
+            root_path: PathBuf::from("/standalone"),
+            boot: &boot,
+            handoff: &h,
+            files: &empty_ev,
+            in_git: false,
+            current_head: None,
+            boot_truncated: false,
+            boot_supplied: true,
+            session_handoff_changed: false,
+        });
+        assert!(!clean_non_git.state.head_changed);
+        assert!(!clean_non_git.state.head_unborn);
+        assert!(clean_non_git.is_suppressed());
+
+        let (_, h_with_git) = clean_boot_and_handoff();
+        let lost_git = evaluate_engine_recall(EvalInput {
+            root_path: PathBuf::from("/standalone"),
+            boot: &boot,
+            handoff: &h_with_git,
+            files: &empty_ev,
+            in_git: false,
+            current_head: None,
+            boot_truncated: false,
+            boot_supplied: true,
+            session_handoff_changed: false,
+        });
+        assert!(lost_git.state.head_changed);
+        assert!(!lost_git.is_suppressed());
     }
 }

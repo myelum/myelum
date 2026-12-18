@@ -291,7 +291,9 @@ pub(crate) fn build_user_prompt_brief(payload: &Value) -> Option<String> {
     if env::var("MYELUM_BRIEF_DISABLE").as_deref() == Ok("1") {
         return None;
     }
-    if payload.get("hook_event_name").and_then(Value::as_str) != Some("UserPromptSubmit") {
+    if let Some(ev) = payload.get("hook_event_name")
+        && ev.as_str() != Some("UserPromptSubmit")
+    {
         return None;
     }
     let prompt = payload.get("prompt").and_then(Value::as_str)?;

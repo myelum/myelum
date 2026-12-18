@@ -365,3 +365,127 @@ fn gemma4_brief_pack_enforces_exact_codec_ceiling() {
     );
     assert!(!below.status.success() && below.stdout.is_empty());
 }
+
+#[cfg(target_os = "linux")]
+fn run_unshare_gemma4(root: &Path, tok_dir: &str, args: &[&str]) -> Output {
+    Command::new("unshare")
+        .args([
+            "-U",
+            "--map-current-user",
+            env!("CARGO_BIN_EXE_myelum"),
+            "--offline",
+            "--tokenizer",
+            "gemma4",
+        ])
+        .args(args)
+        .current_dir(root)
+        .env("HOME", root)
+        .env("ENGRAM_DATA_DIR", root.join("data"))
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("MYELUM_GEMMA4_SHA256")
+        .env("MYELUM_TOKENIZER_DIR", tok_dir)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run myelum inside unshare")
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn gemma4_loads_inside_unmapped_root_user_namespace() {
+    let Ok(status) = Command::new("unshare")
+        .args(["-U", "--map-current-user", "true"])
+        .status()
+    else {
+        return;
+    };
+    if !status.success() {
+        return;
+    }
+
+    // 1. Fixture under /tmp (TempDir::new()) has attested `/` + exact sticky `/tmp` -> MUST SUCCEED.
+    let dir = TempDir::new().expect("tempdir in /tmp");
+    let root = dir.path();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).expect("chmod root");
+    let tok_dir = root.join("toks");
+    fs::create_dir(&tok_dir).expect("mkdir toks");
+    fs::set_permissions(&tok_dir, fs::Permissions::from_mode(0o700)).expect("chmod toks");
+    fs::write(root.join("msg.txt"), "hi hi").expect("write msg");
+
+    let hf_json = root.join("tokenizer.json");
+    write_minimal_hf_tokenizer(&hf_json);
+    let mbt_path = tok_dir.join("gemma4.mbt");
+    let comp = run_cli(
+        root,
+        &[],
+        &[
+            "tokens",
+            "--compile-vocab",
+            hf_json.to_str().unwrap(),
+            "--out",
+            mbt_path.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        comp.status.success(),
+        "compile failed: {}",
+        String::from_utf8_lossy(&comp.stderr)
+    );
+
+    let out = run_unshare_gemma4(
+        root,
+        tok_dir.to_str().unwrap(),
+        &["tokens", "msg.txt", "--json"],
+    );
+    assert!(
+        out.status.success(),
+        "gemma4 failed under /tmp in unmapped-root userns: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&out.stdout).expect("tokens json");
+    assert_eq!(parsed["tokenizer"], "gemma4");
+    assert_eq!(parsed["tokens"], 2);
+
+    // 2. Direct /tmp/gemma4.mbt (sticky /tmp as immediate parent) MUST FAIL CLOSED.
+    let direct_tmp_fail = run_unshare_gemma4(root, "/tmp", &["tokens", "msg.txt"]);
+    assert!(
+        !direct_tmp_fail.status.success(),
+        "direct /tmp immediate parent must fail closed under unmapped-root userns"
+    );
+
+    // 3. If workspace target/ sits under an unattested overflowuid ancestor (e.g. /mnt),
+    //    unmapped-root userns MUST reject it fail-closed.
+    assert_unattested_ancestor_rejected(root, &mbt_path);
+}
+
+#[cfg(target_os = "linux")]
+fn assert_unattested_ancestor_rejected(root: &Path, mbt_path: &Path) {
+    let target_base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates")
+        .parent()
+        .expect("workspace")
+        .join("target/test-tmp-unattested");
+    let under_home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .is_some_and(|h| target_base.starts_with(&h));
+    if under_home || target_base.starts_with("/tmp") {
+        return;
+    }
+    fs::create_dir_all(&target_base).expect("mkdir unattested base");
+    let unatt = tempfile::tempdir_in(&target_base).expect("tempdir unattested");
+    let u_toks = unatt.path().join("toks");
+    fs::create_dir(&u_toks).expect("mkdir u_toks");
+    fs::set_permissions(unatt.path(), fs::Permissions::from_mode(0o700)).expect("chmod");
+    fs::set_permissions(&u_toks, fs::Permissions::from_mode(0o700)).expect("chmod");
+    fs::copy(mbt_path, u_toks.join("gemma4.mbt")).expect("copy mbt");
+    fs::set_permissions(u_toks.join("gemma4.mbt"), fs::Permissions::from_mode(0o600))
+        .expect("chmod 600");
+
+    let unatt_out = run_unshare_gemma4(root, u_toks.to_str().unwrap(), &["tokens", "msg.txt"]);
+    assert!(
+        !unatt_out.status.success(),
+        "unattested overflowuid ancestor ({}) must fail closed under unmapped-root userns",
+        u_toks.display()
+    );
+}

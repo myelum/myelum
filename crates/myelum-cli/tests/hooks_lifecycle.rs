@@ -267,6 +267,10 @@ fn ag_session_start_regression_ee1dabdf423f09a7_and_no_egress_brief() {
     let tok = boot_meta["tokenizer"].as_str().unwrap();
     assert!(matches!(tok, "gemma4" | "o200k_base"), "tokenizer={tok}");
     assert!(!boot_meta["tokenizer_rev"].as_str().unwrap_or("").is_empty());
+    assert_eq!(
+        boot_meta["myelum_version"].as_str(),
+        Some(env!("CARGO_PKG_VERSION"))
+    );
 
     // 2. Real cross-file prompt under `.engram/no-egress` -> succeeds locally with `<source>` brief!
     let p_prompt = json!({
@@ -1073,6 +1077,18 @@ fn ag_stop_unregistered_skip_incremental_telemetry_and_codex_lifecycle() {
     assert_eq!(r1["engramVerdict"], "helped");
     assert_eq!(r1["engramNote"], "fast local boot");
     assert_eq!(r1["role"], "main");
+    assert_eq!(
+        r1["myelum_version"].as_str(),
+        Some(env!("CARGO_PKG_VERSION"))
+    );
+    assert!(
+        r1["tokenizer"].is_null(),
+        "absent boot_meta -> null tokenizer"
+    );
+    assert!(
+        r1["tokenizer_rev"].is_null(),
+        "absent boot_meta -> null tokenizer_rev"
+    );
 
     // Complete the trailing line and run Stop a second time -> incremental scan advances to turns=2!
     OpenOptions::new()
@@ -1315,4 +1331,215 @@ fn ag_context_guard_strict_lineage_and_worker_with_main_id_never_rolls_over() {
         .as_str()
         .unwrap();
     assert!(msg.contains("ENGRAM AUTOPILOT CONTEXT GUARD"));
+}
+
+#[test]
+fn ag_stop_telemetry_forwards_boot_tokenizer_rev_and_version() {
+    let td = non_temp_dir();
+    let home = td.path().join("home");
+    let repo = td.path().join("repo");
+    fs::create_dir_all(home.join("plugin-data/state")).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+
+    let conv_id = "conv-boot-tok-forward";
+    fs::write(
+        home.join(format!("plugin-data/state/{conv_id}.boot.json")),
+        serde_json::to_vec(&json!({
+            "myelum_version": env!("CARGO_PKG_VERSION"),
+            "repo": "repo",
+            "boot_tokens": 120,
+            "raw_boot_tokens": 200,
+            "reranked": true,
+            "rerank_ms": 4,
+            "hot_kept": 2,
+            "hot_total": 4,
+            "tokenizer": "gemma4",
+            "tokenizer_rev": "eb3da753b31b"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let ag_data = home.join(".gemini/antigravity");
+    create_summary_db(&ag_data, &[(conv_id, "", "", "Boot Tok Forward")]);
+    let tp = ag_data.join(format!(
+        "brain/{conv_id}/.system_generated/logs/transcript.jsonl"
+    ));
+    fs::create_dir_all(tp.parent().unwrap()).unwrap();
+    fs::write(&tp, planner_line(1, 500, 1000, 100, "")).unwrap();
+
+    let stop_payload = json!({
+        "fullyIdle": true,
+        "conversationId": conv_id,
+        "cwd": repo.to_str().unwrap(),
+        "workspacePaths": [repo.to_str().unwrap()],
+        "transcriptPath": tp.to_str().unwrap()
+    });
+    let out = run_hook(&home, &repo, &["antigravity", "stop"], &stop_payload, &[]);
+    assert!(out.status.success());
+
+    let tel_path = home.join(".local/share/engram-autopilot/telemetry.jsonl");
+    let raw = fs::read_to_string(&tel_path).expect("telemetry.jsonl written");
+    let rec: Value = serde_json::from_str(raw.lines().last().expect("record")).unwrap();
+    assert_eq!(
+        rec["myelum_version"].as_str(),
+        Some(env!("CARGO_PKG_VERSION"))
+    );
+    assert_eq!(rec["tokenizer"].as_str(), Some("gemma4"));
+    assert_eq!(rec["tokenizer_rev"].as_str(), Some("eb3da753b31b"));
+}
+
+#[test]
+fn codex_non_git_standalone_optional_event_name_and_exec_aliases() {
+    // Use TempDir::new() (outside the workspace git tree) so `proj` is genuinely non-git.
+    let td = TempDir::new().expect("tempdir");
+    let home = td.path().join("home");
+    let proj = td.path().join("standalone-proj");
+    fs::create_dir_all(home.join(".config/myelum")).unwrap();
+    fs::create_dir_all(proj.join("src")).unwrap();
+    fs::create_dir_all(proj.join(".engram")).unwrap();
+    fs::write(proj.join(".myelum-project"), "").unwrap();
+    fs::write(proj.join(".engram/no-egress"), "").unwrap();
+    fs::write(
+        proj.join("src/alpha.rs"),
+        "pub fn compute_alpha_metric(v: u64) -> u64 {\n    v + 1\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        proj.join("src/beta.rs"),
+        "pub fn aggregate_beta_metric(v: u64) -> u64 {\n    v * 2\n}\n",
+    )
+    .unwrap();
+    fs::write(home.join(".config/myelum/brief-roots"), "@registered\n").unwrap();
+    fs::write(home.join(".config/myelum/engine-roots"), "@registered\n").unwrap();
+
+    // Register standalone non-git project and save an open handoff with no gitHead.
+    let inited = run_cli(
+        &home,
+        &proj,
+        &["memory", "init", "--root", proj.to_str().unwrap()],
+    );
+    assert!(
+        inited.status.success(),
+        "memory init standalone failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&inited.stdout),
+        String::from_utf8_lossy(&inited.stderr)
+    );
+    let saved = run_cli(
+        &home,
+        &proj,
+        &[
+            "memory",
+            "handoff-save",
+            "--root",
+            proj.to_str().unwrap(),
+            "--summary",
+            "Standalone ready",
+        ],
+    );
+    assert!(
+        saved.status.success(),
+        "handoff-save failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&saved.stdout),
+        String::from_utf8_lossy(&saved.stderr)
+    );
+
+    // 1. Codex UserPromptSubmit works on non-git standalone repo even when hook_event_name is omitted.
+    let omit_event = json!({
+        "session_id": "codex-standalone-1",
+        "cwd": proj.to_str().unwrap(),
+        "prompt": "Inspect compute_alpha_metric and aggregate_beta_metric in alpha.rs and beta.rs"
+    });
+    let out = run_hook(
+        &home,
+        &proj,
+        &["codex", "user-prompt-submit"],
+        &omit_event,
+        &[],
+    );
+    assert!(out.status.success());
+    let val: Value = serde_json::from_slice(&out.stdout).expect("codex ups json");
+    let ctx = val["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("expected additionalContext without hook_event_name");
+    assert!(
+        ctx.contains("compute_alpha_metric") && ctx.contains("aggregate_beta_metric"),
+        "expected cross-file brief on non-git standalone project: {ctx}"
+    );
+
+    // 2. Explicit mismatched hook_event_name still stays rejected.
+    let wrong_event = json!({
+        "hook_event_name": "PreToolUse",
+        "session_id": "codex-standalone-2",
+        "cwd": proj.to_str().unwrap(),
+        "prompt": "Inspect compute_alpha_metric and aggregate_beta_metric in alpha.rs and beta.rs"
+    });
+    let out_wrong = run_hook(
+        &home,
+        &proj,
+        &["codex", "user-prompt-submit"],
+        &wrong_event,
+        &[],
+    );
+    assert_eq!(String::from_utf8_lossy(&out_wrong.stdout).trim(), "{}");
+
+    // 3. Clean non-git standalone repo with no prompt does NOT emit spurious <source> drift/checks on AG SessionStart.
+    let ag_start = run_hook(
+        &home,
+        &proj,
+        &["antigravity", "session-start"],
+        &json!({
+            "conversationId": "ag-standalone-clean",
+            "cwd": proj.to_str().unwrap(),
+            "workspacePaths": [proj.to_str().unwrap()]
+        }),
+        &[],
+    );
+    assert!(ag_start.status.success());
+    let ag_val: Value = serde_json::from_slice(&ag_start.stdout).expect("ag start json");
+    let ag_msg = ag_val["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .expect("systemMessage");
+    assert!(
+        !ag_msg.contains("<source>"),
+        "clean non-git repo with no prompt must not emit spurious <source>: {ag_msg}"
+    );
+
+    // 4. Codex PreToolUse screens shell aliases (`functions.exec_command`, `shell_command`)
+    //    and does NOT misclassify Codex code-mode JS `functions.exec` as a shell tool.
+    for tool_name in ["functions.exec_command", "shell_command"] {
+        let p = json!({
+            "session_id": "codex-alias-1",
+            "cwd": proj.to_str().unwrap(),
+            "tool_name": tool_name,
+            "tool_input": { "command": "cat .env" }
+        });
+        let res = run_hook(&home, &proj, &["codex", "pre-tool-use"], &p, &[]);
+        assert!(res.status.success());
+        let v: Value = serde_json::from_slice(&res.stdout)
+            .unwrap_or_else(|_| panic!("expected deny JSON for tool_name={tool_name}"));
+        assert_eq!(
+            v["hookSpecificOutput"]["permissionDecision"], "deny",
+            "tool_name={tool_name} must be denied on cat .env"
+        );
+    }
+    let js_exec = json!({
+        "session_id": "codex-alias-2",
+        "cwd": proj.to_str().unwrap(),
+        "tool_name": "functions.exec",
+        "tool_input": { "code": "console.log(1 + 1)" }
+    });
+    let js_res = run_hook(
+        &home,
+        &proj,
+        &["codex", "pre-tool-use"],
+        &js_exec,
+        &[("MYELUM_GUARD_ON_ERROR", "closed")],
+    );
+    assert!(js_res.status.success());
+    assert!(
+        js_res.stdout.is_empty(),
+        "functions.exec (JS code mode) must not be misclassified as a shell tool: {}",
+        String::from_utf8_lossy(&js_res.stdout)
+    );
 }

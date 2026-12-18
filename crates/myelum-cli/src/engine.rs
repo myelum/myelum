@@ -137,7 +137,7 @@ impl Engine {
                 );
                 self.checks = self.delta(CHECKS, checks);
             }
-        } else {
+        } else if !scope.is_empty() || !self.memory.is_empty() {
             self.checks = self.delta(
                 CHECKS,
                 "@ [checks]\nNOCI advisory and test plan unavailable\n".into(),
