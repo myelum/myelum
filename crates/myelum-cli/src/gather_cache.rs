@@ -36,13 +36,24 @@ pub(super) struct Verified {
     pub original: usize,
 }
 
+fn hash_lines_sha256(lines: &[&str]) -> String {
+    let mut hasher = myelum_core::Sha256::new();
+    for (i, line) in lines.iter().enumerate() {
+        if i > 0 {
+            hasher.update_u8(b'\n');
+        }
+        hasher.update(line.as_bytes());
+    }
+    hasher.finish_hex()
+}
+
 impl Seen {
     fn ttl(&self) -> u64 {
         if self.meta { METADATA_TTL } else { SOURCE_TTL }
     }
 
     fn matches(&self, lines: &[&str]) -> bool {
-        sha256_hex(lines.join("\n").as_bytes()) == self.digest
+        hash_lines_sha256(lines) == self.digest
     }
 
     // Length only filters candidates. Verify every byte of a unique whole
@@ -328,13 +339,15 @@ impl Ledger {
         let stride = (to - from).div_ceil(16).max(8);
         for start in (from..to).step_by(stride) {
             let end = (start + stride).min(to);
-            let block = lines[start..end].join("\n");
+            let slice = &lines[start..end];
+            let bytes =
+                slice.iter().map(|s| s.len()).sum::<usize>() + slice.len().saturating_sub(1);
             self.seen.push(Seen {
                 path: path.clone(),
                 from: start,
                 to: end,
-                digest: sha256_hex(block.as_bytes()),
-                bytes: Some(block.len()),
+                digest: hash_lines_sha256(slice),
+                bytes: Some(bytes),
                 at: self.now,
                 meta,
                 tags: Vec::new(),

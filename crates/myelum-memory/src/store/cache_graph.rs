@@ -1,7 +1,9 @@
 //! Bounded one-hop graph queries (callers, test callers, test declarations, and siblings)
 //! over the worktree `cache.db` (v1.6 RT1).
 
-use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::BTreeSet;
+
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 
 use crate::contract::{DomainError, ErrorCode, SymbolHit};
 use crate::store::cache::{CachedSymbolRow, WorktreeCache};
@@ -152,6 +154,48 @@ impl WorktreeCache {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| DomainError::new(ErrorCode::Corrupt, "graph symbols decode failed"))?;
         Ok(Some(rows))
+    }
+
+    /// Returns distinct relative file paths declaring any symbol in `names`, ordered
+    /// lexicographically and bounded by `limit` (strictly read-only).
+    pub fn lookup_declaration_paths(
+        &self,
+        names: &[&str],
+        limit: usize,
+    ) -> Result<Vec<String>, DomainError> {
+        if names.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut found = BTreeSet::new();
+        let cap = i64::try_from(limit).unwrap_or(i64::MAX);
+        for chunk in names.chunks(64) {
+            let placeholders = (1..=chunk.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT DISTINCT f.path_key FROM symbols s JOIN files f ON f.file_id = s.file_id \
+                 WHERE s.name IN ({placeholders}) ORDER BY f.path_key ASC LIMIT ?{}",
+                chunk.len() + 1
+            );
+            let mut stmt = self
+                .conn
+                .prepare(&sql)
+                .map_err(|_| DomainError::new(ErrorCode::Corrupt, "graph lookup prepare failed"))?;
+            let bound = chunk
+                .iter()
+                .map(|s| rusqlite::types::Value::Text((*s).to_owned()))
+                .chain(std::iter::once(rusqlite::types::Value::Integer(cap)));
+            let rows = stmt
+                .query_map(params_from_iter(bound), |r| r.get::<_, String>(0))
+                .map_err(|_| DomainError::new(ErrorCode::Corrupt, "graph lookup query failed"))?;
+            for row in rows {
+                found.insert(
+                    row.map_err(|_| DomainError::new(ErrorCode::Corrupt, "graph lookup decode"))?,
+                );
+            }
+        }
+        Ok(found.into_iter().take(limit).collect())
     }
 }
 

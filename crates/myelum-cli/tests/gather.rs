@@ -480,3 +480,42 @@ fn java_lookup_hints_actual_parent_without_claiming_an_implementation() {
     assert!(!err.contains("Wrong"));
     assert!(ok(r, &["Display.java:local"]).contains("void local"));
 }
+
+#[test]
+fn gather_resolves_dot_qualified_methods_on_generic_rust_impls() {
+    let dir = fixture();
+    let r = dir.path();
+    fs::create_dir_all(r.join("src")).expect("mkdir");
+    fs::write(
+        r.join("src/foo.rs"),
+        "\
+pub struct Owner<'a, T> {
+    item: &'a T,
+}
+
+impl<'a, T> Owner<'a, T> {
+    pub fn method(&self) -> usize {
+        77
+    }
+}
+
+pub struct Other;
+
+impl Other {
+    pub fn method(&self) -> usize {
+        99
+    }
+}
+",
+    )
+    .expect("write");
+    let out = ok(r, &["src/foo.rs:Owner.method"]);
+    assert!(out.contains("77"), "{out}");
+    assert!(!out.contains("99"), "{out}");
+    // Double-colon syntax must keep working identically for generic owners.
+    let out_colon = ok(r, &["--fresh", "src/foo.rs:Owner::method"]);
+    assert!(
+        out_colon.contains("77") && !out_colon.contains("99"),
+        "{out_colon}"
+    );
+}

@@ -421,3 +421,70 @@ fn twenty_unique_cwds_share_one_lock_inode_and_long_xdg_and_home_work() {
     assert_eq!(st["compute"]["worker"], true);
     assert!(!long_xdg.join("myelum").exists());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn compute_worker_exits_quickly_when_tempdir_socket_is_unlinked() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Short /tmp dir so XDG_RUNTIME_DIR/myelum/a-*.sock fits AF_UNIX sun_path (<= 96 bytes).
+    let rt_dir = tempfile::Builder::new()
+        .prefix("mw-")
+        .tempdir_in("/tmp")
+        .expect("short rt dir");
+    let rt_path = rt_dir.path().to_path_buf();
+    fs::set_permissions(&rt_path, fs::Permissions::from_mode(0o700)).expect("chmod 700");
+    let work = fixture();
+    let out = Command::new(env!("CARGO_BIN_EXE_myelum"))
+        .current_dir(work.path())
+        .env("HOME", &rt_path)
+        .env("XDG_RUNTIME_DIR", &rt_path)
+        .env("XDG_STATE_HOME", work.path().join("state"))
+        .env_remove("MYELUM_READ_SESSION")
+        .env("MYELUM_ACCELERATE", "1")
+        .env("MYELUM_ACCELERATE_IDLE_MS", "180000")
+        .args(["--offline", "gather", "--stats", "a.py:join_alpha"])
+        .output()
+        .expect("gather");
+    let st = stats(&out);
+    assert_eq!(st["compute"]["worker"], true, "must spawn worker for test");
+
+    let needle = format!("XDG_RUNTIME_DIR={}", rt_path.display());
+    let find_worker_pids = || -> Vec<u32> {
+        let Ok(entries) = fs::read_dir("/proc") else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+            .filter(|pid| {
+                let Ok(cmd) = fs::read(format!("/proc/{pid}/cmdline")) else {
+                    return false;
+                };
+                if !cmd.windows(14).any(|w| w == b"compute-worker") {
+                    return false;
+                }
+                let Ok(env_bytes) = fs::read(format!("/proc/{pid}/environ")) else {
+                    return false;
+                };
+                env_bytes
+                    .split(|&b| b == 0)
+                    .any(|entry| entry == needle.as_bytes())
+            })
+            .collect()
+    };
+
+    let before = find_worker_pids();
+    assert!(!before.is_empty(), "expected live worker for {needle}");
+    drop(rt_dir);
+    let start = std::time::Instant::now();
+    let mut alive = find_worker_pids();
+    while !alive.is_empty() && start.elapsed() < std::time::Duration::from_millis(800) {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        alive = find_worker_pids();
+    }
+    assert!(
+        alive.is_empty(),
+        "worker PIDs {alive:?} must exit quickly after TempDir socket unlink"
+    );
+}

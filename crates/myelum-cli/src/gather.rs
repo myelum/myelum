@@ -208,11 +208,16 @@ fn resolve_one(
             .unwrap_or((spec, None));
         let (scope, name) = query
             .rsplit_once("::")
+            .or_else(|| query.rsplit_once('.'))
             .map_or((None, query), |(p, n)| (Some(p), n));
         let mut matches = symbols.iter().filter(|s| {
             !s.is_call
                 && s.name == name
-                && scope.is_none_or(|p| s.enclosing_symbol.as_deref() == Some(p))
+                && scope.is_none_or(|p| {
+                    s.enclosing_symbol
+                        .as_deref()
+                        .is_some_and(|enc| enc == p || crate::brief_rank::owner_name(enc) == p)
+                })
                 && at.is_none_or(|n| s.first_line == n)
         });
         let sym = matches.next().ok_or_else(|| {

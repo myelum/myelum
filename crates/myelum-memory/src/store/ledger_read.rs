@@ -16,11 +16,13 @@ use crate::store::ledger::{
 };
 use crate::store::ledger_boot::load_live_memories;
 use crate::store::ledger_fts::{
-    bm25_sort_key, query_memory_fts_ids, query_memory_fts_phrase_ids, snapshot_bm25_scores,
+    bm25_sort_key, build_hybrid_query_terms, query_memory_fts_hybrid_ids,
+    query_memory_fts_phrase_ids, snapshot_bm25_scores,
 };
 pub(crate) use crate::store::ledger_fts::{query_memory_fts_relaxed_ids, unicode61_tokens};
 pub use crate::store::ledger_page::{
     digest_filter, pack_paged_list, pack_paged_list_with_tail, validate_cursor_if_present,
+    validate_cursor_pinning_as_of,
 };
 use crate::store::ledger_sets::{
     IdSetKind, StoredMemoryRev, load_id_set_map, load_memory_revs_by_hash,
@@ -49,16 +51,19 @@ impl LedgerStore {
             args.status.as_str(),
         ]);
 
-        let after_key = validate_cursor_if_present(
+        let cursor_info = validate_cursor_pinning_as_of(
             args.cursor.as_deref(),
             "memory_search",
             &filter_hash,
             Some(&snap_hex),
-            None,
         )?;
+        let after_key = cursor_info.as_ref().map(|(k, _)| k.as_str());
+        let eval_now = cursor_info
+            .as_ref()
+            .and_then(|(_, ts)| *ts)
+            .unwrap_or(now_secs);
 
-        let mut pairs =
-            rank_memory_search_matches(&tx, &snap, args, now_secs, after_key.as_deref(), None)?;
+        let mut pairs = rank_memory_search_matches(&tx, &snap, args, eval_now, after_key, None)?;
         // FR2b: one labeled relaxed retry when the literal first page has zero hits and no
         // cursor; `relaxed_terms` is None when the retry would add nothing over the literal.
         let mut relaxed_query = None;
@@ -66,7 +71,7 @@ impl LedgerStore {
             && args.cursor.is_none()
             && let Some(terms) = crate::core::query::relaxed_terms(&args.query)
         {
-            pairs = rank_memory_search_matches(&tx, &snap, args, now_secs, None, Some(&terms))?;
+            pairs = rank_memory_search_matches(&tx, &snap, args, eval_now, None, Some(&terms))?;
             relaxed_query = Some(terms.join(" "));
         }
         let relaxed = relaxed_query.is_some();
@@ -79,7 +84,7 @@ impl LedgerStore {
                 op: "memory_search".to_owned(),
                 filter_hash: filter_hash.clone(),
                 snapshot: Some(snap_hex.clone()),
-                as_of: None,
+                as_of: Some(eval_now),
                 incarnation: None,
                 generation: None,
                 epoch: None,
@@ -161,17 +166,22 @@ fn rank_memory_search_matches(
     after_key: Option<&str>,
     relaxed_terms: Option<&[String]>,
 ) -> Result<Vec<(String, MemorySearchItem)>, DomainError> {
-    let query_tokens = unicode61_tokens(&args.query);
+    let hybrid = build_hybrid_query_terms(&args.query);
     let matching_ids = match relaxed_terms {
         Some(terms) => query_memory_fts_relaxed_ids(conn, terms)?,
-        None => query_memory_fts_ids(conn, &query_tokens)?,
+        None => query_memory_fts_hybrid_ids(conn, &hybrid.literal_tokens, &hybrid.groups)?,
     };
     if matching_ids.is_empty() {
         return Ok(Vec::new());
     }
-    let phrase_ids = query_memory_fts_phrase_ids(conn, &query_tokens)?;
+    let phrase_ids = query_memory_fts_phrase_ids(conn, &hybrid.literal_tokens)?;
     let candidates = load_search_candidates(conn, snap, args.status, now_secs)?;
-    let bm25_keys = snapshot_bm25_scores(&candidates, relaxed_terms.unwrap_or(&query_tokens));
+    let bm25_keys = snapshot_bm25_scores(
+        &candidates,
+        relaxed_terms.unwrap_or(&hybrid.literal_tokens),
+        &hybrid.subwords,
+        &hybrid.raw_terms,
+    );
     let zero_key = bm25_sort_key(0.0);
 
     let mut ranked: Vec<(u8, u64, i64, String, MemorySearchItem)> = Vec::new();
@@ -183,7 +193,7 @@ fn rank_memory_search_matches(
             continue;
         }
         let phrase_flag = u8::from(phrase_ids.contains(&m.text_id));
-        let bm25_key = bm25_keys.get(&m.text_id).copied().unwrap_or(zero_key);
+        let bm25_key = bm25_keys.get(&m.rev).copied().unwrap_or(zero_key);
         let sort_key = format!(
             "{}:{:020}:{:020}:{}",
             1 - phrase_flag,
