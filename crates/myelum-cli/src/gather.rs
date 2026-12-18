@@ -1,8 +1,7 @@
 //! Gather multiple focused source intervals in a single bounded local call.
-use crate::{
-    focus,
-    gather_cache::{Ledger, Verified},
-};
+use crate::gather_guard::{self};
+use crate::gather_seg::{FileBundle, Segment};
+use crate::{focus, gather_cache::Ledger};
 use clap::Parser;
 use myelum_core::{detect_secret, tokens::Tokenizer};
 use serde_json::json;
@@ -292,56 +291,59 @@ pub(crate) struct Packet {
 }
 
 impl Packet {
-    fn emit(&mut self, lines: &[&str], a: usize, b: usize, original: Option<usize>) {
-        if a >= b {
-            return;
-        }
-        if let Some(old) = original {
-            if old == a {
-                let _ = writeln!(self.text, "= {}:{b}", a + 1);
-            } else {
-                let _ = writeln!(
-                    self.text,
-                    "= {}:{b} <- {}:{}",
-                    a + 1,
-                    old + 1,
-                    old + (b - a)
-                );
-                self.shifted += b - a;
+    fn record_seg(&mut self, seg: &Segment) {
+        seg.render_into(&mut self.text);
+        match seg {
+            Segment::Marker { shifted, .. } => {
+                self.reused += seg.line_count();
+                if *shifted {
+                    self.shifted += seg.line_count();
+                }
             }
-            self.reused += b - a;
-        } else {
-            let _ = writeln!(self.text, "{}:{b}", a + 1);
-            for (i, line) in lines[a..b].iter().enumerate() {
-                let _ = writeln!(self.text, "{}|{line}", a + 1 + i);
-            }
-            self.sent += b - a;
+            Segment::Lines { .. } => self.sent += seg.line_count(),
         }
     }
 
-    fn window(&mut self, lines: &[&str], known: &[Verified], start: usize, end: usize) {
-        let mut at = start;
-        for &Verified {
-            start: a,
-            end: b,
-            original,
-        } in known
-        {
-            if a >= end {
-                break;
-            }
-            if b <= at {
-                continue;
-            }
-            let next = a.max(at);
-            self.emit(lines, at, next, None);
-            self.emit(lines, next, b.min(end), Some(original + (next - a)));
-            at = b.min(end);
-            if at == end {
-                break;
+    fn append_inner(
+        &mut self,
+        group: &Group<'_>,
+        label: &str,
+        args: &Args,
+        ledger: &mut Ledger,
+        save_bundle: bool,
+    ) -> Result<Option<FileBundle>> {
+        let src = focus::read_text(group.path)?;
+        self.bytes += src.len();
+        if self.bytes > 8 * 1024 * 1024 {
+            return Err("combined sources exceed 8 MiB".into());
+        }
+        let lines = src.lines().collect::<Vec<_>>();
+        let spans = resolve(group, &src, &lines, args, &mut self.misses)?;
+        if spans.is_empty() {
+            return Ok(None);
+        }
+        let known = if args.fresh {
+            Vec::new()
+        } else {
+            ledger.verified(group.path, &lines, &spans)
+        };
+        let _ = writeln!(self.text, "@ {label}");
+        let mut segments = Vec::new();
+        for (start, end) in spans {
+            let segs = crate::gather_seg::window_segments(&lines, &known, start, end);
+            segs.iter().for_each(|seg| self.record_seg(seg));
+            if save_bundle {
+                segments.extend(segs);
+            } else {
+                ledger.remember(group.path, &lines, start, end);
             }
         }
-        self.emit(lines, at, end, None);
+        Ok(save_bundle.then(|| FileBundle {
+            path: group.path.to_owned(),
+            label: label.to_owned(),
+            lines: lines.into_iter().map(str::to_owned).collect(),
+            segments,
+        }))
     }
 
     pub(crate) fn append(
@@ -351,26 +353,7 @@ impl Packet {
         args: &Args,
         ledger: &mut Ledger,
     ) -> Result<()> {
-        let src = focus::read_text(group.path)?;
-        self.bytes += src.len();
-        if self.bytes > 8 * 1024 * 1024 {
-            return Err("combined sources exceed 8 MiB".into());
-        }
-        let lines = src.lines().collect::<Vec<_>>();
-        let spans = resolve(group, &src, &lines, args, &mut self.misses)?;
-        if spans.is_empty() {
-            return Ok(());
-        }
-        let known = if args.fresh {
-            Vec::new()
-        } else {
-            ledger.verified(group.path, &lines, &spans)
-        };
-        let _ = writeln!(self.text, "@ {label}");
-        for (start, end) in spans {
-            self.window(&lines, &known, start, end);
-            ledger.remember(group.path, &lines, start, end);
-        }
+        let _ = self.append_inner(group, label, args, ledger, false)?;
         Ok(())
     }
 }
@@ -388,13 +371,19 @@ fn execute(args: Args, global: Option<Tokenizer>, explicit_budget: bool) -> Resu
     let paths = args.suffix.then(source_paths).transpose()?;
     let groups = groups(&args.selectors, paths.as_deref())?;
     let mut packet = Packet::default();
+    let ag_pack = gather_guard::ag_cap_active(explicit_budget);
+    let mut bundles = Vec::new();
+    let mut query_ledger = ag_pack.then(|| ledger.clone());
     for group in &groups {
-        let header = if args.suffix {
+        let hdr = if args.suffix {
             group.path
         } else {
             label(group.path, &groups)
         };
-        packet.append(group, header, &args, &mut ledger)?;
+        let q = query_ledger.as_mut().unwrap_or(&mut ledger);
+        if let Some(b) = packet.append_inner(group, hdr, &args, q, ag_pack)? {
+            bundles.push(b);
+        }
     }
     if packet.text.is_empty() {
         return Err(packet.misses.join("\n"));
@@ -405,7 +394,9 @@ fn execute(args: Args, global: Option<Tokenizer>, explicit_budget: bool) -> Resu
     if detect_secret(&packet.text).is_some() {
         return Err("selection blocked by secret screening".into());
     }
-    crate::gather_guard::check_ag_slice_cap(&packet.text, explicit_budget)?;
+    if ag_pack {
+        gather_guard::finalize_ag_packet(&mut packet, &bundles, &mut ledger)?;
+    }
     let measured = crate::compute::check_budget(codec, &packet.text, args.budget, args.stats)?;
     let mut output = io::stdout().lock();
     output

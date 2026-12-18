@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 use crate::hooks::ag_lineage::{data_dir_of, is_top_level_interactive};
 use crate::hooks::ag_tail_scan::{MAX_LINE_BYTES, read_tail_state};
 use crate::hooks::common::{
-    atomic_write_private, autopilot_state_dir, format_with_commas, home_dir, live_hud_path,
-    now_secs_f64, sanitize_id,
+    atomic_write_private, autopilot_state_dir, format_with_commas, live_hud_path, now_secs_f64,
+    sanitize_id,
 };
 
 pub(crate) const DEFAULT_THRESHOLD: i64 = 250_000;
@@ -292,19 +292,9 @@ fn find_registered_engram_root(payload: &Value) -> Option<String> {
     None
 }
 
-fn rollover_script_path() -> String {
-    let plugin_root = env::var_os("PLUGIN_ROOT")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home_dir().join(".gemini/config/plugins/engram-autopilot"));
-    plugin_root
-        .join("scripts/rollover.py")
-        .to_string_lossy()
-        .into_owned()
-}
+const ROLLOVER_BIN: &str = "~/.local/bin/engram-rollover";
 
 fn build_unknown_message(threshold: i64, engram_root: Option<&str>) -> String {
-    let rollover = rollover_script_path();
     let cap = format_with_commas(MAX_LINE_BYTES as i64);
     let thr = format_with_commas(threshold);
     match engram_root {
@@ -312,7 +302,7 @@ fn build_unknown_message(threshold: i64, engram_root: Option<&str>) -> String {
             "ENGRAM AUTOPILOT CONTEXT GUARD: Active context token count is unknown because the \
              newest PLANNER_RESPONSE entry exceeded the {cap}-byte bounded scan cap \
              (threshold {thr} tokens). Check context size and consider `/compact` or a \
-             clean rollover via `python3 {rollover} --force --title \"<short title>\"` \
+             clean rollover via `{ROLLOVER_BIN} --force --title \"<short title>\"` \
              at the next safe break."
         ),
         Some(root) => format!(
@@ -324,7 +314,7 @@ fn build_unknown_message(threshold: i64, engram_root: Option<&str>) -> String {
              2. Save a checkpoint via `engram --root {root} handoff-save --supersede-latest \
              --session \"$ANTIGRAVITY_CONVERSATION_ID\" --summary \"...\" --next-step \"...\" --notes \"...\"`.\n\
              3. Launch a fresh continuation session via:\n\
-                `python3 {rollover} --root {root} --handoff-id <id> --title \"<short title>\"`\n\
+                `{ROLLOVER_BIN} --root {root} --handoff-id <id> --title \"<short title>\"`\n\
              4. Give the user the returned `[<title>](conversation://<new-id>)` link and end the turn cleanly."
         ),
     }
@@ -336,7 +326,6 @@ fn build_rollover_message(
     model: &str,
     engram_root: Option<&str>,
 ) -> String {
-    let rollover = rollover_script_path();
     let tok = format_with_commas(tokens);
     let thr = format_with_commas(threshold);
     let model_label = if model.is_empty() { "current" } else { model };
@@ -344,7 +333,7 @@ fn build_rollover_message(
         None => format!(
             "ENGRAM AUTOPILOT CONTEXT GUARD: Active context is {tok} tokens \
              (>= {thr} threshold). Suggest `/compact` or a clean rollover via \
-             `python3 {rollover} --force --title \"<short title>\"` at the next safe break."
+             `{ROLLOVER_BIN} --force --title \"<short title>\"` at the next safe break."
         ),
         Some(root) => format!(
             "ENGRAM AUTOPILOT CONTEXT GUARD: Active context is {tok} tokens \
@@ -355,7 +344,7 @@ fn build_rollover_message(
              --session \"$ANTIGRAVITY_CONVERSATION_ID\" --token-count {tokens} \
              --summary \"...\" --next-step \"...\" --notes \"...\"`.\n\
              3. Launch a fresh continuation session via:\n\
-                `python3 {rollover} --root {root} --handoff-id <id> --title \"<short title>\"`\n\
+                `{ROLLOVER_BIN} --root {root} --handoff-id <id> --title \"<short title>\"`\n\
              4. Give the user the returned `[<title>](conversation://<new-id>)` link and end the turn cleanly."
         ),
     }
@@ -366,10 +355,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rollover_and_unknown_messages_include_supersede_latest_flag() {
+    fn rollover_and_unknown_messages_include_supersede_latest_flag_and_rust_rollover_bin() {
         let msg = build_rollover_message(260_000, 250_000, "gemini-3", Some("/tmp/repo"));
         assert!(msg.contains("handoff-save --supersede-latest"), "{msg}");
+        assert!(
+            msg.contains("~/.local/bin/engram-rollover --root /tmp/repo"),
+            "{msg}"
+        );
+        assert!(
+            !msg.contains("rollover.py") && !msg.contains("python3"),
+            "{msg}"
+        );
         let unk = build_unknown_message(250_000, Some("/tmp/repo"));
         assert!(unk.contains("handoff-save --supersede-latest"), "{unk}");
+        assert!(
+            unk.contains("~/.local/bin/engram-rollover --root /tmp/repo"),
+            "{unk}"
+        );
+        assert!(
+            !unk.contains("rollover.py") && !unk.contains("python3"),
+            "{unk}"
+        );
+        let bare = build_rollover_message(260_000, 250_000, "gemini-3", None);
+        assert!(
+            bare.contains("~/.local/bin/engram-rollover --force"),
+            "{bare}"
+        );
+        assert!(
+            !bare.contains("rollover.py") && !bare.contains("python3"),
+            "{bare}"
+        );
     }
 }

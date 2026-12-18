@@ -6,13 +6,21 @@ use std::process::ExitCode;
 
 use crate::dispatch::{emit_cli_error, run_memory_direct};
 use crate::dispatch_canonical::flag_in;
-use crate::gather_guard::{ag_cap_active, check_ag_outline_cap, has_explicit_budget_flag};
+use crate::gather_guard::{AG_RUN_COMMAND_MAX_BYTES, ag_cap_active, has_explicit_budget_flag};
+use crate::gather_outline_pack::pack_ag_outline;
 
 const OUTLINE_VAL_FLAGS: &str =
     "--root --budget --max-tokens --budget-bytes --max-bytes --limit --cursor";
 const OUTLINE_BUDGET_FLAGS: &[&str] =
     &["--budget", "--max-tokens", "--budget-bytes", "--max-bytes"];
-const OUTLINE_NON_BUDGET_VALS: &[&str] = &["--root", "--path", "--file", "--limit", "--cursor"];
+const OUTLINE_NON_BUDGET_VALS: &[&str] = &[
+    "--root",
+    "--path",
+    "--file",
+    "--limit",
+    "--cursor",
+    "--session",
+];
 
 fn run_outline_captured(subargs: &[OsString]) -> (ExitCode, Option<String>) {
     let mut argv = Vec::with_capacity(subargs.len() + 2);
@@ -37,6 +45,15 @@ pub(super) fn run_gather_outline(args: &[OsString]) -> ExitCode {
                 i += 1;
             }
             Some("--json") => {
+                i += 1;
+            }
+            Some("--session") => {
+                if args.get(i + 1).is_none() {
+                    return emit_cli_error("--session requires a value");
+                }
+                i += 2;
+            }
+            Some(t) if t.starts_with("--session=") => {
                 i += 1;
             }
             Some("--path" | "--file") => {
@@ -88,34 +105,38 @@ pub(super) fn run_gather_outline(args: &[OsString]) -> ExitCode {
             "--cursor cannot be combined with multiple paths in `myelum gather --outline`",
         );
     }
-    let invocations = build_invocations(shared, cleaned, targets);
+    let invocations = build_invocations(shared, cleaned, &targets);
     if !ag_cap_active(explicit_budget) {
         return run_outline_uncapped(&invocations);
     }
-    run_outline_capped(&invocations, explicit_budget)
+    run_outline_capped(&invocations)
 }
 
 fn build_invocations(
     shared: Vec<OsString>,
     cleaned: Vec<OsString>,
-    targets: Vec<OsString>,
-) -> Vec<Vec<OsString>> {
+    targets: &[OsString],
+) -> Vec<(String, Vec<OsString>)> {
     if targets.len() <= 1 {
-        return vec![cleaned];
+        let lbl = targets
+            .first()
+            .map(|t| t.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "outline".into());
+        return vec![(lbl, cleaned)];
     }
     targets
-        .into_iter()
+        .iter()
         .map(|target| {
             let mut per_file = shared.clone();
             per_file.push(OsString::from("--"));
-            per_file.push(target);
-            per_file
+            per_file.push(target.clone());
+            (target.to_string_lossy().into_owned(), per_file)
         })
         .collect()
 }
 
-fn run_outline_uncapped(invocations: &[Vec<OsString>]) -> ExitCode {
-    for inv in invocations {
+fn run_outline_uncapped(invocations: &[(String, Vec<OsString>)]) -> ExitCode {
+    for (_, inv) in invocations {
         let code = run_memory_direct("outline", inv);
         if code != ExitCode::SUCCESS {
             return code;
@@ -124,23 +145,28 @@ fn run_outline_uncapped(invocations: &[Vec<OsString>]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn run_outline_capped(invocations: &[Vec<OsString>], explicit_budget: bool) -> ExitCode {
-    let mut buf = String::new();
-    for inv in invocations {
+fn run_outline_capped(invocations: &[(String, Vec<OsString>)]) -> ExitCode {
+    let mut chunks = Vec::with_capacity(invocations.len());
+    for (lbl, inv) in invocations {
         let (code, captured) = run_outline_captured(inv);
         if code != ExitCode::SUCCESS {
             return code;
         }
         if let Some(chunk) = captured {
-            buf.push_str(&chunk);
+            chunks.push((lbl.clone(), chunk));
         }
     }
-    if let Err(msg) = check_ag_outline_cap(&buf, explicit_budget) {
-        return emit_cli_error(&msg);
-    }
+    let refs: Vec<(&str, &str)> = chunks
+        .iter()
+        .map(|(l, c)| (l.as_str(), c.as_str()))
+        .collect();
+    let packed = match pack_ag_outline(&refs, AG_RUN_COMMAND_MAX_BYTES) {
+        Ok(text) => text,
+        Err(msg) => return emit_cli_error(&msg),
+    };
     let mut stdout = io::stdout().lock();
     if stdout
-        .write_all(buf.as_bytes())
+        .write_all(packed.as_bytes())
         .and_then(|_| stdout.flush())
         .is_err()
     {

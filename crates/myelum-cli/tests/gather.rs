@@ -531,7 +531,7 @@ impl Other {
 }
 
 #[test]
-fn ag_run_command_cap_fails_closed_without_saving_receipts_and_allows_explicit_budget() {
+fn ag_run_command_cap_autopacks_oversized_span_without_poisoning_tail_receipts() {
     let dir = fixture();
     let root = dir.path();
     let big = (1..=260)
@@ -552,27 +552,55 @@ fn ag_run_command_cap_fails_closed_without_saving_receipts_and_allows_explicit_b
             .expect("ag gather")
     };
 
-    let blocked = run_ag(&["big.rs:1-260"]);
-    let err = String::from_utf8_lossy(&blocked.stderr);
-    assert!(!blocked.status.success(), "{err}");
-    assert!(blocked.stdout.is_empty());
-    assert!(
-        err.contains("run_command limit") && err.contains("<=~180 lines"),
-        "{err}"
+    let packed = run_ag(&["big.rs:1-260"]);
+    let err = String::from_utf8_lossy(&packed.stderr);
+    assert!(packed.status.success(), "{err}");
+    let out = String::from_utf8(packed.stdout).expect("utf-8");
+    assert!(out.len() <= 9_200, "len={}", out.len());
+    let mut lines = out.lines();
+    assert_eq!(lines.next(), Some("@ big.rs"));
+    let hdr = lines.next().expect("span header");
+    let (s_s, e_s) = hdr.split_once(':').expect("start:end");
+    let (start_l, end_l): (usize, usize) = (s_s.parse().expect("s"), e_s.parse().expect("e"));
+    assert_eq!(start_l, 1);
+    assert!(end_l > 100 && end_l < 260, "end_l={end_l}");
+    for expected_no in 1..=end_l {
+        let got = lines.next().expect("source line");
+        let want = format!(
+            "{expected_no}|let value_{expected_no:03} = \"payload_padding_{expected_no:03}_abcdefghij\";"
+        );
+        assert_eq!(got, want);
+    }
+    let footer = lines.next().expect("continuation footer");
+    assert_eq!(
+        footer,
+        format!(
+            "[ag-cap: omitted {}L; next: big.rs:{}-260]",
+            260 - end_l,
+            end_l + 1
+        )
     );
+    assert!(lines.next().is_none(), "unexpected trailing line");
 
-    // Failed capped call must not save a receipt: a smaller follow-up must return source.
-    let small = run_ag(&["big.rs:100-120"]);
+    // Tail was NOT emitted, so requesting it next must return verbatim source (not `=`).
+    let tail_sel = format!("big.rs:{}-260", end_l + 1);
+    let tail = run_ag(&[&tail_sel]);
     assert!(
-        small.status.success(),
+        tail.status.success(),
         "{}",
-        String::from_utf8_lossy(&small.stderr)
+        String::from_utf8_lossy(&tail.stderr)
     );
-    let small_out = String::from_utf8(small.stdout).expect("utf-8");
-    assert!(small_out.contains("100|let value_100"), "{small_out}");
-    assert!(!small_out.contains("= 100:120"), "{small_out}");
+    let tail_out = String::from_utf8(tail.stdout).expect("utf-8");
+    assert!(
+        tail_out.contains(&format!("{}|let value_{:03}", end_l + 1, end_l + 1)),
+        "{tail_out}"
+    );
+    assert!(
+        !tail_out.contains(&format!("= {}:260", end_l + 1)),
+        "{tail_out}"
+    );
 
-    // Explicit --budget bypasses the implicit AG stdout cap.
+    // Explicit --budget bypasses the implicit AG stdout cap and reuses both emitted halves.
     let explicit = run_ag(&["--budget", "4096", "big.rs:1-260"]);
     assert!(
         explicit.status.success(),
@@ -580,12 +608,61 @@ fn ag_run_command_cap_fails_closed_without_saving_receipts_and_allows_explicit_b
         String::from_utf8_lossy(&explicit.stderr)
     );
     let explicit_out = String::from_utf8(explicit.stdout).expect("utf-8");
-    assert!(explicit_out.contains("1|let value_001"), "{explicit_out}");
-    assert!(explicit_out.contains("= 100:120"), "{explicit_out}");
+    assert!(explicit_out.contains("= 1:260"), "{explicit_out}");
 }
 
 #[test]
-fn ag_run_command_cap_applies_to_gather_outline_and_honors_budget_bytes() {
+fn ag_run_command_cap_autopacks_multi_target_without_receipt_poisoning() {
+    let dir = fixture();
+    let root = dir.path();
+    let mk = |tag: &str, n: usize| {
+        (1..=n)
+            .map(|i| format!("let {tag}_{i:03} = \"payload_{tag}_{i:03}_abcdefghij\";"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    fs::write(root.join("alpha.rs"), mk("a", 80)).expect("alpha");
+    fs::write(root.join("beta.rs"), mk("b", 180)).expect("beta");
+    let run_ag = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_myelum"))
+            .current_dir(root)
+            .env("XDG_STATE_HOME", root.join("state"))
+            .env("HOME", root)
+            .env_remove("MYELUM_READ_SESSION")
+            .env("ANTIGRAVITY_CONVERSATION_ID", "ag-multi-pack")
+            .args(["--offline", "gather"])
+            .args(args)
+            .output()
+            .expect("ag gather")
+    };
+
+    let first = run_ag(&["alpha.rs:1-80", "beta.rs:1-180"]);
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let first_out = String::from_utf8(first.stdout).expect("utf-8");
+    assert!(first_out.len() <= 9_200, "len={}", first_out.len());
+    assert!(first_out.contains("@ alpha.rs\n1:80\n"), "{first_out}");
+    assert!(!first_out.contains("@ beta.rs"), "{first_out}");
+    assert!(first_out.contains("next: beta.rs:1-180]"), "{first_out}");
+
+    // Omitted beta.rs must NOT be recorded as seen; alpha.rs MUST be reused.
+    let retry_beta = run_ag(&["beta.rs:1-20"]);
+    assert!(retry_beta.status.success());
+    let beta_out = String::from_utf8(retry_beta.stdout).expect("utf-8");
+    assert!(beta_out.contains("1|let b_001"), "{beta_out}");
+    assert!(!beta_out.contains("= 1:20"), "{beta_out}");
+
+    let retry_alpha = run_ag(&["alpha.rs:1-80"]);
+    assert!(retry_alpha.status.success());
+    let alpha_out = String::from_utf8(retry_alpha.stdout).expect("utf-8");
+    assert!(alpha_out.contains("= 1:80"), "{alpha_out}");
+}
+
+#[test]
+fn ag_run_command_cap_autopacks_gather_outline_and_accepts_session_flag() {
     let dir = fixture();
     let root = dir.path();
     let funcs = (1..=120)
@@ -618,13 +695,25 @@ fn ag_run_command_cap_applies_to_gather_outline_and_honors_budget_bytes() {
             .output()
             .expect("outline")
     };
-    let blocked = run_outline(&["many.rs"]);
-    let err = String::from_utf8_lossy(&blocked.stderr);
-    assert!(!blocked.status.success(), "{err}");
-    assert!(blocked.stdout.is_empty());
+    let packed = run_outline(&["--session", "abc-123", "many.rs"]);
     assert!(
-        err.contains("outline output is") && err.contains("run_command limit"),
-        "{err}"
+        packed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&packed.stderr)
+    );
+    let packed_out = String::from_utf8(packed.stdout).expect("utf-8");
+    assert!(packed_out.len() <= 9_200, "len={}", packed_out.len());
+    let (json_line, footer) = packed_out.trim_end().split_once('\n').expect("two lines");
+    let parsed: serde_json::Value = serde_json::from_str(json_line).expect("valid json");
+    assert_eq!(parsed["truncated"], true);
+    assert!(footer.contains("[ag-cap: omitted "), "{footer}");
+    assert!(footer.contains("next line "), "{footer}");
+
+    let eq_session = run_outline(&["--session=abc-123", "many.rs"]);
+    assert!(
+        eq_session.status.success(),
+        "{}",
+        String::from_utf8_lossy(&eq_session.stderr)
     );
 
     let explicit = run_outline(&["--budget-bytes", "32768", "many.rs"]);
@@ -635,7 +724,11 @@ fn ag_run_command_cap_applies_to_gather_outline_and_honors_budget_bytes() {
     );
     let out = String::from_utf8(explicit.stdout).expect("utf-8");
     assert!(
-        out.contains("generated_function_with_long_name_001"),
-        "{out}"
+        out.len() > 9_200
+            && out.contains("generated_function_with_long_name_001")
+            && out.contains("generated_function_with_long_name_064")
+            && !out.contains("[ag-cap:"),
+        "len={} {out}",
+        out.len()
     );
 }

@@ -39,6 +39,8 @@ mod focus;
 mod gather;
 mod gather_cache;
 mod gather_guard;
+mod gather_outline_pack;
+mod gather_seg;
 mod guard;
 mod guard_antibodies;
 mod guard_diff_header;

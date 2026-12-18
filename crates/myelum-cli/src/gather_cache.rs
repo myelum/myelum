@@ -95,7 +95,7 @@ impl Seen {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 enum Backing {
     #[default]
     Disabled,
@@ -103,7 +103,7 @@ enum Backing {
     Memory,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Ledger {
     backing: Backing,
     seen: Vec<Seen>,
