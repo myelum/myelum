@@ -19,7 +19,7 @@ use crate::transport::mcp_roots::{McpRouter, RouteError};
 
 static HOST_VERSION: OnceLock<&'static str> = OnceLock::new();
 
-/// Sets the host CLI package version (e.g. `myelum-cli`'s `"3.0.0"`) advertised in
+/// Sets the host CLI package version (e.g. `myelum-cli`'s `"3.1.0"`) advertised in
 /// MCP `serverInfo.version` and `engram_status.myelumVersion`.
 pub fn set_host_version(version: &'static str) {
     let _ = HOST_VERSION.set(version);

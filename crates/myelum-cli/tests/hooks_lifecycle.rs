@@ -1632,7 +1632,7 @@ fn ag_session_start_wide_pool_rerank_promotes_beyond_budget_cutoff_and_reports_c
         "wide pool must include all 11 hot items: {meta}"
     );
 
-    // Also verify `myelum mcp` advertises host CLI version (3.0.0) in serverInfo and engram_status!
+    // Also verify `myelum mcp` advertises host CLI version (3.1.0) in serverInfo and engram_status!
     let mut child = Command::new(bin())
         .env("HOME", &home)
         .env("ENGRAM_DATA_DIR", home.join("engram-data"))

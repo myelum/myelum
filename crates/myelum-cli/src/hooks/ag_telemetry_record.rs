@@ -363,9 +363,18 @@ mod tests {
         assert_eq!(PULSE_RATES.len(), expected.len());
         for &(id, fresh, cached, out, limit) in expected {
             let rate = lookup_pulse_rate(id).unwrap_or_else(|| panic!("missing {id}"));
-            assert!((rate.fresh_trillionths as f64 / 1e6 - fresh).abs() < 1e-12, "{id}");
-            assert!((rate.cached_trillionths as f64 / 1e6 - cached).abs() < 1e-12, "{id}");
-            assert!((rate.output_trillionths as f64 / 1e6 - out).abs() < 1e-12, "{id}");
+            assert!(
+                (rate.fresh_trillionths as f64 / 1e6 - fresh).abs() < 1e-12,
+                "{id}"
+            );
+            assert!(
+                (rate.cached_trillionths as f64 / 1e6 - cached).abs() < 1e-12,
+                "{id}"
+            );
+            assert!(
+                (rate.output_trillionths as f64 / 1e6 - out).abs() < 1e-12,
+                "{id}"
+            );
             assert_eq!(rate.max_req_input, limit, "{id}");
             for suffix in ["", "-low", "-medium", "-high", "-xhigh"] {
                 let full = format!("{id}{suffix}");
@@ -404,15 +413,38 @@ mod tests {
         let terra = pulse_cost_usd("gpt-6.1-terra-high", 10_000, 90_000, 5_000).unwrap();
         assert!((terra - 0.0395).abs() < 1e-12, "terra: {terra}");
         // Active AG Claude & Carbon & Flash models:
-        assert!((pulse_cost_usd("claude-opus-5-5-high", 100_000, 100_000, 10_000).unwrap() - 0.62).abs() < 1e-12);
-        assert!((pulse_cost_usd("claude-sonnet-5-5-high", 100_000, 100_000, 10_000).unwrap() - 0.31).abs() < 1e-12);
-        assert!((pulse_cost_usd("gemini-4-carbon-high", 100_000, 100_000, 10_000).unwrap() - 0.62).abs() < 1e-12);
-        assert!((pulse_cost_usd("gemini-3.8-flash-medium", 100_000, 100_000, 10_000).unwrap() - 0.12).abs() < 1e-12);
+        assert!(
+            (pulse_cost_usd("claude-opus-5-5-high", 100_000, 100_000, 10_000).unwrap() - 0.62)
+                .abs()
+                < 1e-12
+        );
+        assert!(
+            (pulse_cost_usd("claude-sonnet-5-5-high", 100_000, 100_000, 10_000).unwrap() - 0.31)
+                .abs()
+                < 1e-12
+        );
+        assert!(
+            (pulse_cost_usd("gemini-4-carbon-high", 100_000, 100_000, 10_000).unwrap() - 0.62)
+                .abs()
+                < 1e-12
+        );
+        assert!(
+            (pulse_cost_usd("gemini-3.8-flash-medium", 100_000, 100_000, 10_000).unwrap() - 0.12)
+                .abs()
+                < 1e-12
+        );
 
         // Catalog override wins over fallback when pricing is configured.
         let configured = json!({"pricing": "configured", "cost_usd": 1.25});
         assert_eq!(
-            resolve_model_cost("gemini-helium-xhigh", 18_605, 14_203, 245, true, Some(&configured)),
+            resolve_model_cost(
+                "gemini-helium-xhigh",
+                18_605,
+                14_203,
+                245,
+                true,
+                Some(&configured)
+            ),
             Some(1.25)
         );
         // Combined Helium + Neon stop record prices both and sums them cleanly.
@@ -425,11 +457,20 @@ mod tests {
             model: "gemini-helium-xhigh".into(),
             ..TelemetryStats::default()
         };
-        stats.by_model.insert("gemini-helium-xhigh".into(), [18_605, 14_203, 245]);
-        stats.by_model.insert("gemini-4-neon-high".into(), [668_198, 5_829_865, 17_863]);
+        stats
+            .by_model
+            .insert("gemini-helium-xhigh".into(), [18_605, 14_203, 245]);
+        stats
+            .by_model
+            .insert("gemini-4-neon-high".into(), [668_198, 5_829_865, 17_863]);
         let rec = build_telemetry_record("conv-hn", &json!({}), &stats, &json!({}), false, "");
-        let est = rec["estimatedCostUsd"].as_f64().expect("non-null combined cost");
-        assert!((est - (0.030810225 + 3.14701875)).abs() < 1e-12, "got {est}");
+        let est = rec["estimatedCostUsd"]
+            .as_f64()
+            .expect("non-null combined cost");
+        assert!(
+            (est - (0.030810225 + 3.14701875)).abs() < 1e-12,
+            "got {est}"
+        );
     }
 
     #[test]
@@ -465,7 +506,14 @@ mod tests {
         assert!(pulse_cost_usd("gpt-6.3-astra", 272_000, 0, 0).is_some());
         assert!(pulse_cost_usd("claude-haiku-5-5", 100_000, 0, 0).is_some());
         assert_eq!(
-            resolve_model_cost("gemini-helium-xhigh", 1000, 500, 100, false, Some(&unavailable)),
+            resolve_model_cost(
+                "gemini-helium-xhigh",
+                1000,
+                500,
+                100,
+                false,
+                Some(&unavailable)
+            ),
             None
         );
         assert_eq!(
