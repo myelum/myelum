@@ -47,7 +47,7 @@ fn owner_for<'a>(path: &'a str, owner: Option<&'a str>) -> &'a str {
     }
 }
 
-fn owner_name(raw: &str) -> &str {
+pub(super) fn owner_name(raw: &str) -> &str {
     let head = raw.split('<').next().unwrap_or(raw).trim();
     let trim_wrap = |c: char| matches!(c, '(' | ')' | '&' | '*') || c.is_whitespace();
     let mut s = head.trim_matches(trim_wrap);
@@ -136,6 +136,11 @@ impl Query {
             if name.len() >= 4 {
                 self.words.insert(name.to_lowercase());
             }
+            self.words.extend(
+                engram::core::ident::split_identifier(name)
+                    .into_iter()
+                    .filter(|sub| sub.len() >= 4),
+            );
         }
     }
 
@@ -154,12 +159,49 @@ impl Query {
         self.names.values().filter(|&&w| w >= 7).count()
     }
 
+    pub fn symbol_names(&self) -> Vec<&str> {
+        self.names.keys().map(String::as_str).collect()
+    }
+
+    pub fn matches_raw_bytes(&self, haystack: &[u8]) -> bool {
+        self.names
+            .keys()
+            .any(|name| contains_subslice(haystack, name.as_bytes()))
+    }
+
+    pub fn record_defined_names(&self, text: &str, out: &mut BTreeSet<String>) {
+        for (name, &w) in &self.names {
+            if w >= 7 && !out.contains(name) && text_defines_symbol(text, name) {
+                out.insert(name.clone());
+            }
+        }
+    }
+
+    pub fn has_all_strong_definitions(&self, defined: &BTreeSet<String>) -> bool {
+        let strong = self.names.iter().filter(|&(_, &w)| w >= 7).count();
+        strong > 0
+            && self
+                .names
+                .iter()
+                .all(|(k, &w)| w < 7 || defined.contains(k))
+    }
+
     pub fn affinity(&self, path: &str) -> u16 {
         if self.files.contains(base(path)) {
-            80
-        } else {
-            self.names.get(stem(path)).copied().unwrap_or_default() * 5
+            return 80;
         }
+        let exact = self.names.get(stem(path)).copied().unwrap_or_default() * 5;
+        let mut matched = BTreeSet::new();
+        for part in engram::core::ident::split_identifier(path) {
+            let skip = matches!(
+                part.as_str(),
+                "crates" | "tests" | "test" | "main" | "core" | "util" | "utils" | "common"
+            );
+            if part.len() >= 4 && !skip && self.words.contains(&part) {
+                matched.insert(part);
+            }
+        }
+        exact.max((matched.len().min(2) as u16) * 25)
     }
 
     pub fn file_score(&self, path: &str, text: &str) -> u16 {
@@ -167,22 +209,7 @@ impl Query {
         let matches = words(text)
             .filter_map(|s| self.names.get_key_value(s))
             .collect::<BTreeMap<_, _>>();
-        let definition = matches.keys().any(|k| {
-            [
-                "class ",
-                "struct ",
-                "enum ",
-                "type ",
-                "interface ",
-                "def ",
-                "fn ",
-                "fun ",
-                "func ",
-                "function ",
-            ]
-            .iter()
-            .any(|prefix| text.contains(&format!("{prefix}{k}")))
-        });
+        let definition = matches.keys().any(|k| text_defines_symbol(text, k));
         if definition {
             score += 45;
         }
@@ -204,6 +231,48 @@ impl Query {
             .take(5)
             .sum()
     }
+}
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    let Some((&first, rest)) = needle.split_first() else {
+        return false;
+    };
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    let last_start = haystack.len() - needle.len();
+    let mut i = 0;
+    while i <= last_start {
+        if haystack[i] == first && haystack[i + 1..i + needle.len()] == *rest {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn text_defines_symbol(text: &str, name: &str) -> bool {
+    const PREFIXES: [&str; 10] = [
+        "class ",
+        "struct ",
+        "enum ",
+        "type ",
+        "interface ",
+        "def ",
+        "fn ",
+        "fun ",
+        "func ",
+        "function ",
+    ];
+    PREFIXES.iter().any(|prefix| {
+        let pat = format!("{prefix}{name}");
+        text.match_indices(&pat).any(|(idx, _)| {
+            text[idx + pat.len()..]
+                .chars()
+                .next()
+                .is_none_or(|c| !ident(c))
+        })
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

@@ -71,13 +71,15 @@ mod unix {
         },
         path::{Path, PathBuf},
         process::{Command, Stdio},
-        sync::mpsc,
         time::{Duration, Instant},
     };
 
     const MAX: usize = 4 * 1024 * 1024;
     const MAX_SOCK_PATH_BYTES: usize = 96;
     const IDLE_TIMEOUT: Duration = Duration::from_secs(180);
+    const LIVENESS_POLL: Duration = Duration::from_millis(200);
+    const MIN_IDLE_MS: u64 = 50;
+    const MAX_IDLE_MS: u64 = 180_000;
 
     fn invalid() -> io::Error {
         ErrorKind::InvalidData.into()
@@ -145,7 +147,7 @@ mod unix {
         }
         let mut cmd = Command::new(std::env::current_exe()?);
         cmd.env_clear();
-        for name in ["HOME", "XDG_RUNTIME_DIR"] {
+        for name in ["HOME", "XDG_RUNTIME_DIR", "MYELUM_ACCELERATE_IDLE_MS"] {
             if let Some(v) = std::env::var_os(name) {
                 cmd.env(name, v);
             }
@@ -261,12 +263,21 @@ mod unix {
         put(&mut s, &serde_json::to_vec(&res)?)
     }
 
-    fn accept(listener: UnixListener, tx: mpsc::SyncSender<UnixStream>) {
-        for stream in listener.incoming().map_while(Result::ok) {
-            if tx.send(stream).is_err() {
-                break;
-            }
-        }
+    fn effective_idle_timeout(default: Duration) -> Duration {
+        std::env::var("MYELUM_ACCELERATE_IDLE_MS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .map(|ms| Duration::from_millis(ms.clamp(MIN_IDLE_MS, MAX_IDLE_MS)))
+            .unwrap_or(default)
+    }
+
+    fn sock_alive(addr: &Path, dev: u64, ino: u64) -> bool {
+        fs::symlink_metadata(addr)
+            .is_ok_and(|m| m.file_type().is_socket() && m.dev() == dev && m.ino() == ino)
+    }
+
+    fn exe_alive(exe_path: &Path, dev: u64, ino: u64) -> bool {
+        fs::metadata(exe_path).is_ok_and(|m| m.dev() == dev && m.ino() == ino && m.nlink() > 0)
     }
 
     fn acquire_stable_lock(addr: &Path) -> io::Result<Option<fs::File>> {
@@ -295,6 +306,75 @@ mod unix {
         Ok(None)
     }
 
+    fn poll_sleep_step(idle: Duration) -> Duration {
+        if idle < Duration::from_millis(100) {
+            Duration::from_millis(1)
+        } else if idle < Duration::from_secs(2) {
+            Duration::from_millis(5)
+        } else {
+            Duration::from_millis(25)
+        }
+    }
+
+    struct WorkerLiveness<'a> {
+        addr: &'a Path,
+        sock_id: (u64, u64),
+        exe_path: &'a Path,
+        exe_id: (u64, u64),
+        idle_timeout: Duration,
+        liveness_every: Duration,
+        last_active: Instant,
+        last_check: Instant,
+    }
+
+    impl WorkerLiveness<'_> {
+        fn alive(&self) -> bool {
+            sock_alive(self.addr, self.sock_id.0, self.sock_id.1)
+                && exe_alive(self.exe_path, self.exe_id.0, self.exe_id.1)
+        }
+
+        fn wait_on_error(&mut self, kind: ErrorKind) -> bool {
+            let idle = self.last_active.elapsed();
+            if idle >= self.idle_timeout {
+                return false;
+            }
+            if kind != ErrorKind::WouldBlock && !self.alive() {
+                return false;
+            }
+            if kind != ErrorKind::WouldBlock {
+                std::thread::sleep(Duration::from_millis(5));
+                return true;
+            }
+            let check_due = self.last_check.elapsed() >= self.liveness_every;
+            if check_due && !self.alive() {
+                return false;
+            }
+            if check_due {
+                self.last_check = Instant::now();
+            }
+            let rem = self.idle_timeout.saturating_sub(idle);
+            std::thread::sleep(poll_sleep_step(idle).min(rem).min(self.liveness_every));
+            true
+        }
+    }
+
+    fn serve_loop(listener: &UnixListener, guard: &mut WorkerLiveness<'_>) {
+        let mut index = crate::compute::Index::default();
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = handle(stream, &mut index);
+                    let now = Instant::now();
+                    guard.last_active = now;
+                    guard.last_check = now;
+                }
+                Err(err) if guard.wait_on_error(err.kind()) => {}
+                Err(_) => break,
+            }
+        }
+    }
+
     pub(super) fn listen_with(addr: &Path, idle_timeout: Duration) -> io::Result<()> {
         let Some(lock) = acquire_stable_lock(addr)? else {
             return Ok(());
@@ -311,20 +391,31 @@ mod unix {
         }
         let listener = UnixListener::bind(addr)?;
         let _ = fs::set_permissions(addr, fs::Permissions::from_mode(0o600));
-        let (tx, rx) = mpsc::sync_channel(1);
-        std::thread::spawn(move || accept(listener, tx));
-        let mut index = crate::compute::Index::default();
-        while let Ok(s) = rx.recv_timeout(idle_timeout) {
-            let _ = handle(s, &mut index);
+        listener.set_nonblocking(true)?;
+        let sock_meta = fs::symlink_metadata(addr)?;
+        let exe_path = std::env::current_exe()?;
+        let exe_meta = fs::metadata(&exe_path)?;
+        let now = Instant::now();
+        let mut guard = WorkerLiveness {
+            addr,
+            sock_id: (sock_meta.dev(), sock_meta.ino()),
+            exe_path: &exe_path,
+            exe_id: (exe_meta.dev(), exe_meta.ino()),
+            idle_timeout,
+            liveness_every: idle_timeout.min(LIVENESS_POLL),
+            last_active: now,
+            last_check: now,
+        };
+        serve_loop(&listener, &mut guard);
+        if sock_alive(addr, guard.sock_id.0, guard.sock_id.1) {
+            let _ = fs::remove_file(addr);
         }
-        drop(rx);
-        let _ = fs::remove_file(addr);
         drop(lock);
         Ok(())
     }
 
     pub(super) fn listen() -> io::Result<()> {
-        listen_with(&socket()?, IDLE_TIMEOUT)
+        listen_with(&socket()?, effective_idle_timeout(IDLE_TIMEOUT))
     }
 }
 

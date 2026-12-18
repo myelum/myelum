@@ -28,6 +28,29 @@ pub fn validate_cursor_if_present(
     expected_snapshot: Option<&str>,
     expected_as_of: Option<i64>,
 ) -> Result<Option<String>, DomainError> {
+    let Some((key, parsed_as_of)) =
+        validate_cursor_pinning_as_of(cursor, expected_op, expected_filter, expected_snapshot)?
+    else {
+        return Ok(None);
+    };
+    if parsed_as_of != expected_as_of {
+        return Err(DomainError::new(
+            ErrorCode::StaleCursor,
+            "cursor does not match operation, filters, snapshot, or timestamp",
+        ));
+    }
+    Ok(Some(key))
+}
+
+/// Validates an optional opaque cursor against expected operation, filters, and snapshot while
+/// returning the cursor's pinned `as_of` timestamp (if any) so callers like `memory_search` can
+/// evaluate every page against the exact timestamp encoded on page 1.
+pub fn validate_cursor_pinning_as_of(
+    cursor: Option<&str>,
+    expected_op: &str,
+    expected_filter: &str,
+    expected_snapshot: Option<&str>,
+) -> Result<Option<(String, Option<i64>)>, DomainError> {
     let Some(tok) = cursor else {
         return Ok(None);
     };
@@ -36,14 +59,13 @@ pub fn validate_cursor_if_present(
     if parsed.op != expected_op
         || parsed.filter_hash != expected_filter
         || parsed.snapshot.as_deref() != expected_snapshot
-        || parsed.as_of != expected_as_of
     {
         return Err(DomainError::new(
             ErrorCode::StaleCursor,
             "cursor does not match operation, filters, snapshot, or timestamp",
         ));
     }
-    Ok(Some(parsed.key))
+    Ok(Some((parsed.key, parsed.as_of)))
 }
 
 /// Packs a bounded keyset-paginated list envelope, honoring exact full-envelope token/byte ceilings

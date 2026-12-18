@@ -301,7 +301,7 @@ pub(crate) const TRIG_GENERIC: u32 = 1 << 1;
 
 const fn build_antibody_anchor_table() -> [bool; 256] {
     let mut t = [false; 256];
-    let anchors = b"!.: \"qyfvgGtT|hBjxKz";
+    let anchors = b"!.: \"qyfvgGtT|hBjxKzkpS";
     let mut i = 0;
     while i < anchors.len() {
         if anchors[i] != b' ' {
@@ -313,6 +313,15 @@ const fn build_antibody_anchor_table() -> [bool; 256] {
 }
 
 const ANTIBODY_ANCHORS: [bool; 256] = build_antibody_anchor_table();
+
+/// Fast whole-file over-approximating anchor check; exits on the first possible trigger byte.
+#[must_use]
+pub(crate) fn file_has_antibody_anchor(text: &str) -> bool {
+    let b = text.as_bytes();
+    b.iter()
+        .enumerate()
+        .any(|(i, &ch)| ANTIBODY_ANCHORS[ch as usize] && match_antibody_anchor(b, i, ch) != 0)
+}
 
 /// Single-pass sound over-approximating trigger scan for all Rust and generic antibody rules.
 ///
@@ -346,19 +355,31 @@ fn match_antibody_anchor(b: &[u8], i: usize, ch: u8) -> u32 {
         b'.' => match_dot_anchor(b, i),
         b':' => match_colon_anchor(b, i),
         b'"' if b[i..].starts_with(b"\"0.0.0.0:") || b[i..].starts_with(b"\"[::]:") => TRIG_RUST,
-        b'q' if (i >= 3 && &b[i - 3..=i] == b"ureq")
-            || (i >= 2 && b[i - 2..].starts_with(b"reqwest"))
-            || (i >= 3 && b[i - 3..].starts_with(b"rusqlite")) =>
-        {
-            TRIG_RUST
+        b'q' => {
+            let rust = (i >= 3 && &b[i - 3..=i] == b"ureq")
+                || (i >= 2 && b[i - 2..].starts_with(b"reqwest"))
+                || (i >= 3 && b[i - 3..].starts_with(b"rusqlite"));
+            let sec = i >= 1 && b[i - 1] == b's' && b[i..].starts_with(b"q0csp-");
+            (u32::from(rust) * TRIG_RUST) | (u32::from(sec) * TRIG_GENERIC)
         }
-        b'y' if i >= 1 && b[i - 1..].starts_with(b"hyper") => TRIG_RUST,
+        b'y' => {
+            let rust = i >= 1 && b[i - 1..].starts_with(b"hyper");
+            let sec = i >= 1
+                && ((b[i - 1] == b'e' && b[i..].starts_with(b"yJ"))
+                    || (b[i - 1] == b'p' && b[i..].starts_with(b"ypi-")));
+            (u32::from(rust) * TRIG_RUST) | (u32::from(sec) * TRIG_GENERIC)
+        }
         b'f' if i >= 4 && b[i - 4..].starts_with(b"unsafe") => TRIG_RUST,
         b'v' => match_v_anchor(b, i),
-        b'g' | b'G' if has_ci_at(b, i, 3, b"pragma ") => TRIG_RUST,
+        b'g' | b'G' => {
+            (u32::from(has_ci_at(b, i, 3, b"pragma ")) * TRIG_RUST)
+                | (u32::from(ch == b'g' && b[i..].starts_with(b"glpat-")) * TRIG_GENERIC)
+        }
         b't' | b'T' if has_ci_at(b, i, 1, b"attach") => TRIG_RUST,
         b'|' => TRIG_GENERIC,
-        b'h' | b'B' | b'j' | b'x' | b'K' | b'z' => match_secret_anchor(b, i, ch),
+        b'h' | b'B' | b'j' | b'x' | b'K' | b'z' | b'k' | b'p' | b'S' => {
+            match_secret_anchor(b, i, ch)
+        }
         _ => 0,
     }
 }
@@ -393,7 +414,17 @@ fn match_dot_anchor(b: &[u8], i: usize) -> u32 {
 
 #[inline]
 fn match_colon_anchor(b: &[u8], i: usize) -> u32 {
-    if b.get(i + 1) != Some(&b':') {
+    let Some(&next) = b.get(i + 1) else {
+        return 0;
+    };
+    if next == b'/' && b.get(i + 2) == Some(&b'/') {
+        let auth = b[i + 3..]
+            .split(|&c| matches!(c, b'/' | b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\''))
+            .next()
+            .unwrap_or(&[]);
+        return u32::from(auth.contains(&b'@')) * TRIG_GENERIC;
+    }
+    if next != b':' {
         return 0;
     }
     let after = &b[i + 2..];
@@ -430,12 +461,37 @@ fn match_v_anchor(b: &[u8], i: usize) -> u32 {
 fn match_secret_anchor(b: &[u8], i: usize, ch: u8) -> u32 {
     let hit = match ch {
         b'h' => {
-            (i >= 1 && b[i - 1..].starts_with(b"ghp_"))
+            b[i..].starts_with(b"hf_")
+                || (i >= 1
+                    && b[i - 1] == b'g'
+                    && matches!(b.get(i + 1), Some(b'p' | b'o' | b'u' | b's' | b'r'))
+                    && b.get(i + 2) == Some(&b'_'))
                 || (i >= 3 && b[i - 3..].starts_with(b"github_pat_"))
         }
-        b'B' => i >= 5 && b[i - 5..].starts_with(b"-----BEGIN "),
+        b'B' => {
+            (i >= 5 && b[i - 5..].starts_with(b"-----BEGIN "))
+                || (i >= 12 && b[i - 12..].starts_with(b"EAACEdEose0cBA"))
+        }
+        b'k' => {
+            i >= 1
+                && matches!(b[i - 1], b's' | b'r' | b'p')
+                && matches!(b.get(i + 1), Some(b'-' | b'_'))
+        }
+        b'p' => {
+            (i >= 1 && b[i - 1] == b'n' && b[i..].starts_with(b"pm_"))
+                || b[i..].starts_with(b"pypi-")
+        }
+        b'S' => {
+            b[i..].starts_with(b"SG.") || (i >= 1 && b[i - 1] == b'A' && b[i..].starts_with(b"SIA"))
+        }
         b'j' => i >= 6 && b[i - 6..].starts_with(b"sk-proj-"),
-        b'x' => i >= 2 && b[i - 2..].starts_with(b"xoxb-"),
+        b'x' => {
+            i >= 2
+                && b[i - 2] == b'x'
+                && b[i - 1] == b'o'
+                && matches!(b.get(i + 1), Some(b'b' | b'a' | b'r' | b's' | b'p'))
+                && b.get(i + 2) == Some(&b'-')
+        }
         b'K' => i >= 1 && b[i - 1..].starts_with(b"AKIA"),
         b'z' => i >= 2 && b[i - 2..].starts_with(b"AIza"),
         _ => false,

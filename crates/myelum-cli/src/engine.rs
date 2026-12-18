@@ -10,7 +10,6 @@ use crate::{
 };
 use myelum_core::tokens::Tokenizer;
 use std::collections::BTreeSet;
-use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub(super) struct Engine {
@@ -53,6 +52,10 @@ impl Engine {
 
     pub fn relevant(&self, path: &str) -> bool {
         self.scope.contains(path)
+    }
+
+    pub fn git_files(&self) -> Option<&BTreeSet<String>> {
+        self.changes.as_ref().map(|c| &c.files)
     }
 
     pub(crate) fn start_boot_supplied(
@@ -203,11 +206,7 @@ fn preview(
             return;
         }
         attempts += 1;
-        let Ok(names) = engram_lens::pack::declaration_names(
-            path,
-            body,
-            Instant::now() + Duration::from_millis(30),
-        ) else {
+        let Ok(decls) = compute::declarations(path, body, true) else {
             return;
         };
         let valid = |s: &String| {
@@ -215,7 +214,12 @@ fn preview(
                 && !s.is_empty()
                 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
         };
-        let mut names: Vec<_> = names.into_iter().filter(valid).collect();
+        let mut names: Vec<_> = decls
+            .into_iter()
+            .filter(|d| !d.is_call)
+            .map(|d| d.name)
+            .filter(valid)
+            .collect();
         names.sort_by_key(|s| !s.to_lowercase().contains("test"));
         if let Some(name) = names.first() {
             hints.push(format!("Lens {path}:{name}\n"));

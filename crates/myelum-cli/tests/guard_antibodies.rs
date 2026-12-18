@@ -225,3 +225,110 @@ fn rust_style_vs_security_severities_across_modes_and_strict() {
     );
     assert_eq!(diff_secret_resp["data"]["hits"][0]["severity"], "blocker");
 }
+
+#[test]
+fn cfg_test_array_signature_with_semicolon_emits_zero_hits() {
+    let mut diff = String::from(
+        "+++ b/src/crypto.rs\n@@ -1,1 +1,4 @@\n+#[cfg(test)]\n+fn helper(a: &[u8; 32]) {\n+    let _ = a.first().",
+    );
+    diff.push_str("unwrap");
+    diff.push_str("();\n+}\n");
+    let resp = run_guard_antibodies(&["--stdin", "--json"], Some(diff.as_bytes()));
+    assert_eq!(resp["data"]["blockerCount"], 0, "resp={resp}");
+    assert_eq!(resp["data"]["warningCount"], 0, "resp={resp}");
+}
+
+#[test]
+fn expanded_secrets_multiline_sql_shell_todo_and_rustls_firewall() {
+    // Build synthetic fixtures at runtime so static secret scanners never false-match the test file.
+    let pkcs8 = format!("{}BEGIN PRIVATE {}{}", "-----", "KEY", "-----");
+    let sk_ant = format!("{}{}{}", "sk-", "ant-", "0123456789abcdef0123456789");
+    let sql_diff = format!(
+        "+++ b/src/db.rs\n@@ -1,1 +1,4 @@\n+let q = {}(\n+    \"SELECT id FROM items\n+     WHERE id = '{{x}}'\"\n+);\n",
+        "format!"
+    );
+    let shell_diff = format!(
+        "+++ b/src/sh.rs\n@@ -1,1 +1,4 @@\n+let mut c = Command::new(\"/bin/sh\");\n+c.arg(\"-c\");\n+c.arg({}(\"echo {{x}}\"));\n",
+        "format!"
+    );
+    let todo_diff = format!(
+        "+++ b/src/app.rs\n@@ -1,1 +1,2 @@\n+pub fn pending() {{ {}(); }}\n",
+        "todo!"
+    );
+    let rustls_diff = "+++ b/crates/myelum-core/Cargo.toml\n@@ -1,1 +1,2 @@\n+rustls = \"0.23\"\n";
+
+    for (diff, rule) in [
+        (
+            format!("+++ b/src/k1.rs\n@@ -1,1 +1,2 @@\n+const K: &str = \"{pkcs8}\";\n"),
+            "hardcoded_secret",
+        ),
+        (
+            format!("+++ b/src/k2.rs\n@@ -1,1 +1,2 @@\n+const K: &str = \"{sk_ant}\";\n"),
+            "hardcoded_secret",
+        ),
+        (sql_diff, "sql_format_injection"),
+        (shell_diff, "shell_command_injection"),
+        (todo_diff, "store_unwrap"),
+        (rustls_diff.to_owned(), "ureq_firewall_breach"),
+    ] {
+        let resp = run_guard_antibodies(&["--stdin", "--json"], Some(diff.as_bytes()));
+        let hits = resp["data"]["hits"].as_array().expect("hits");
+        assert!(
+            hits.iter().any(|h| h["rule"] == rule),
+            "expected rule {rule} for diff:\n{diff}\ngot: {resp}"
+        );
+    }
+}
+
+#[test]
+fn adapters_allow_canonical_myelum_brief_and_resume_while_blocking_engram_resume() {
+    let ok_diff =
+        "+++ b/adapters/codex/hook.sh\n@@ -1,1 +1,3 @@\n+myelum brief --engine\n+myelum resume\n";
+    let ok = run_guard_antibodies(&["--stdin", "--json"], Some(ok_diff.as_bytes()));
+    assert_eq!(ok["data"]["blocked"], false, "ok={ok}");
+    assert_eq!(ok["data"]["warningCount"], 0, "ok={ok}");
+
+    let bad_diff = "+++ b/adapters/codex/hook.sh\n@@ -1,1 +1,2 @@\n+engram resume\n";
+    let bad = run_guard_antibodies(&["--stdin", "--json"], Some(bad_diff.as_bytes()));
+    assert_eq!(bad["data"]["blocked"], true, "bad={bad}");
+    assert_eq!(bad["data"]["hits"][0]["rule"], "removed_cli_adapter");
+}
+
+#[test]
+fn repo_root_skips_pycache_and_bench_unwrap_while_diff_keeps_bench_security() {
+    let tmp = TempDir::new().expect("tempdir");
+    let pyc = tmp.path().join("adapters/__pycache__/mod.pyc");
+    fs::create_dir_all(pyc.parent().expect("parent")).expect("mkdir");
+    fs::write(&pyc, [0xff, 0xfe, 0x00, 0x80]).expect("write invalid utf8 pyc");
+    write_file(
+        tmp.path(),
+        "tools/bench/noci.rs",
+        &format!("fn main() {{ let _ = Some(1).{}(); }}\n", "unwrap"),
+    );
+    write_file(
+        tmp.path(),
+        "src/clean.rs",
+        "pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+    );
+
+    let root_str = tmp.path().to_str().expect("utf-8 root");
+    let root_resp = run_guard_antibodies(&["--root", root_str, "--json"], None);
+    assert_eq!(root_resp["data"]["incomplete"], false, "{root_resp}");
+    assert_eq!(root_resp["data"]["blockerCount"], 0, "{root_resp}");
+    assert_eq!(root_resp["data"]["warningCount"], 0, "{root_resp}");
+
+    let bench_unwrap = format!(
+        "+++ b/tools/bench/noci.rs\n@@ -1,1 +1,2 @@\n+let _ = Some(1).{}();\n",
+        "unwrap"
+    );
+    let bu = run_guard_antibodies(&["--stdin", "--json"], Some(bench_unwrap.as_bytes()));
+    assert_eq!(bu["data"]["warningCount"], 0, "{bu}");
+
+    let bench_sec = format!(
+        "+++ b/tools/bench/noci.rs\n@@ -1,1 +1,2 @@\n+const K: &str = \"{}{}{}\";\n",
+        "sk-", "ant-", "0123456789abcdef0123456789"
+    );
+    let bs = run_guard_antibodies(&["--stdin", "--json"], Some(bench_sec.as_bytes()));
+    assert_eq!(bs["data"]["blocked"], true, "{bs}");
+    assert_eq!(bs["data"]["hits"][0]["rule"], "hardcoded_secret");
+}

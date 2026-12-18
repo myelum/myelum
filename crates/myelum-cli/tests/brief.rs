@@ -449,3 +449,130 @@ fn token_alias_and_unknown_flags_without_their_values() {
         );
     }
 }
+
+fn index_all_fixture_files(root: &Path, data_dir: &Path) -> u64 {
+    let init = Command::new(env!("CARGO_BIN_EXE_myelum"))
+        .env("HOME", root)
+        .env("ENGRAM_DATA_DIR", data_dir)
+        .args([
+            "--offline",
+            "memory",
+            "init",
+            "--root",
+            root.to_str().expect("root"),
+        ])
+        .output()
+        .expect("init");
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let mut cursor: Option<String> = None;
+    let mut indexed_total = 0u64;
+    loop {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_myelum"));
+        cmd.env("HOME", root)
+            .env("ENGRAM_DATA_DIR", data_dir)
+            .args([
+                "--offline",
+                "memory",
+                "index",
+                "--root",
+                root.to_str().expect("root"),
+            ]);
+        if let Some(c) = cursor.as_deref() {
+            cmd.args(["--cursor", c]);
+        }
+        let idx = cmd.output().expect("index");
+        assert!(
+            idx.status.success(),
+            "{}",
+            String::from_utf8_lossy(&idx.stderr)
+        );
+        let body: Value = serde_json::from_slice(&idx.stdout).expect("index json");
+        indexed_total += body["data"]["indexed"].as_u64().unwrap_or(0);
+        cursor = body["data"]["nextCursor"].as_str().map(str::to_owned);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    indexed_total
+}
+
+fn find_cache_db(data_dir: &Path) -> std::path::PathBuf {
+    fs::read_dir(data_dir.join("projects"))
+        .expect("projects")
+        .flatten()
+        .filter_map(|proj| fs::read_dir(proj.path().join("worktrees")).ok())
+        .flatten()
+        .flatten()
+        .map(|wt| wt.path().join("cache.db"))
+        .find(|p| p.exists())
+        .expect("cache.db must exist")
+}
+
+#[test]
+fn brief_finds_symbols_past_384_files_with_and_without_cache_db() {
+    let dir = tempfile::tempdir().expect("dir");
+    let r = dir.path();
+    for i in 0..420 {
+        fs::write(
+            r.join(format!("a_pad_{i:03}.rs")),
+            format!("pub fn filler_{i}() -> usize {{ {i} }}\n"),
+        )
+        .expect("pad");
+    }
+    fs::write(
+        r.join("z_target.rs"),
+        "pub fn report_similar() -> bool { true }\n",
+    )
+    .expect("target");
+    fs::create_dir_all(r.join("crates/myelum-noci/src")).expect("mkdir");
+    fs::write(
+        r.join("crates/myelum-noci/src/triage.rs"),
+        "pub fn triage_features_q10() -> usize { 42 }\n",
+    )
+    .expect("triage");
+
+    let data_dir = dir.path().join("engram-data");
+    let run_with_data = |extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_myelum"))
+            .current_dir(r)
+            .env("HOME", r)
+            .env("XDG_STATE_HOME", r.join("cache"))
+            .env("ENGRAM_DATA_DIR", &data_dir)
+            .env("DECIDE_OFFLINE", "1")
+            .args(["--offline", "brief", "--stats"])
+            .args(extra)
+            .output()
+            .expect("brief")
+    };
+
+    // 1. Without cache.db: raw-byte pre-filter + subword affinity finds both past index 384.
+    let no_cache = run_with_data(&["report_similar", "triage_features_q10"]);
+    let text_cold = checked(&no_cache);
+    assert!(text_cold.contains("fn report_similar"), "{text_cold}");
+    assert!(text_cold.contains("fn triage_features_q10"), "{text_cold}");
+
+    // 2. With cache.db initialized and indexed: L2 pre-seeding finds both scanning <= 8 files
+    //    and leaves cache.db completely untouched (strict zero-write).
+    assert_eq!(index_all_fixture_files(r, &data_dir), 422);
+    let cache_db = find_cache_db(&data_dir);
+    let before_meta = fs::metadata(&cache_db).expect("before meta");
+    let before_sig = (before_meta.len(), before_meta.modified().expect("mtime"));
+
+    let warm = run_with_data(&["report_similar", "triage_features_q10"]);
+    let text_warm = checked(&warm);
+    assert!(text_warm.contains("fn report_similar"), "{text_warm}");
+    assert!(text_warm.contains("fn triage_features_q10"), "{text_warm}");
+    let stats: Value = serde_json::from_slice(&warm.stderr).expect("stats");
+    let scanned = stats["scanned"].as_u64().expect("scanned");
+    assert!(
+        scanned <= 8,
+        "L2-seeded brief must scan <= 8 files, scanned {scanned}: {stats}"
+    );
+    let after_meta = fs::metadata(&cache_db).expect("after meta");
+    let after_sig = (after_meta.len(), after_meta.modified().expect("mtime"));
+    assert_eq!(before_sig, after_sig, "brief must not modify cache.db");
+}

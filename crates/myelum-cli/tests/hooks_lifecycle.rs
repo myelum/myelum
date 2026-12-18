@@ -1738,3 +1738,102 @@ fn ag_session_start_emits_packet_for_multiline_and_long_multibyte_prompt() {
         "expected boot memory in packet: {msg}"
     );
 }
+
+#[test]
+fn ag_edit_loop_parses_live_check_failure_counts_and_trips_cbf_barrier() {
+    let td = non_temp_dir();
+    let home = td.path().join("home");
+    let repo = td.path().join("loop-repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    let target = repo.join("src/lib.rs");
+    git_init_with_files(
+        &repo,
+        &[(
+            "src/lib.rs",
+            "pub fn calc(x: i32) -> i32 {\n    let v = x + 1;\n    v\n}\n",
+        )],
+    );
+    let conv_id = "conv-cbf-live-1";
+    let ag_data = home.join(".gemini/antigravity");
+    create_summary_db(&ag_data, &[(conv_id, "", "", "CBF Test")]);
+    let tp = ag_data.join(format!(
+        "brain/{conv_id}/.system_generated/logs/transcript.jsonl"
+    ));
+    fs::create_dir_all(tp.parent().unwrap()).unwrap();
+    fs::write(&tp, planner_line(1, 1000, 1000, 100, "")).unwrap();
+
+    for (idx, (old_s, new_s, fail_n)) in [
+        ("let v = x + 1;", "let v = x + 2;", 1u32),
+        ("let v = x + 2;", "let v = x * 3 + 7;", 2u32),
+        ("let v = x * 3 + 7;", "let v = (x - 4) * 5;", 3u32),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let edit_payload = json!({
+            "conversationId": conv_id,
+            "cwd": repo.to_str().unwrap(),
+            "workspacePaths": [repo.to_str().unwrap()],
+            "toolCall": {
+                "name": "replace_file_content",
+                "args": {
+                    "TargetFile": target.to_str().unwrap(),
+                    "TargetContent": old_s,
+                    "ReplacementContent": new_s
+                }
+            }
+        });
+        let edit_out = run_hook(
+            &home,
+            &repo,
+            &["antigravity", "post-tool-use"],
+            &edit_payload,
+            &[],
+        );
+        assert!(edit_out.status.success(), "edit step {idx} failed");
+
+        let check_payload = json!({
+            "conversationId": conv_id,
+            "cwd": repo.to_str().unwrap(),
+            "workspacePaths": [repo.to_str().unwrap()],
+            "toolCall": {
+                "name": "run_command",
+                "args": { "CommandLine": "cargo test --lib" }
+            },
+            "result": {
+                "output": format!("test result: FAILED. 2 passed; {fail_n} failed; 0 ignored")
+            }
+        });
+        let check_out = run_hook(
+            &home,
+            &repo,
+            &["antigravity", "post-tool-use"],
+            &check_payload,
+            &[],
+        );
+        assert!(check_out.status.success(), "check step {idx} failed");
+    }
+
+    let pre = run_hook(
+        &home,
+        &repo,
+        &["antigravity", "pre-invocation"],
+        &json!({
+            "conversationId": conv_id,
+            "invocationNum": 2,
+            "transcriptPath": tp.to_str().unwrap(),
+            "workspacePaths": [repo.to_str().unwrap()]
+        }),
+        &[],
+    );
+    assert!(pre.status.success());
+    let val: Value = serde_json::from_slice(&pre.stdout).expect("pre-invocation json");
+    let msg = val["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .expect("expected cbf warning message");
+    assert!(
+        msg.contains("cbf_barrier_tripped"),
+        "expected cbf_barrier_tripped in warning: {msg}"
+    );
+}

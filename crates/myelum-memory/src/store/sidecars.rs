@@ -12,7 +12,7 @@ use rusqlite::{Connection, OpenFlags};
 use crate::contract::{DomainError, ErrorCode};
 use crate::store::ledger_init::sidecar_path;
 pub(crate) use crate::store::sidecar_restore::{
-    best_effort_wal_checkpoint_passive, enable_persist_wal, keep_sidecars, keep_sidecars_until,
+    best_effort_wal_checkpoint_on_close, enable_persist_wal, keep_sidecars, keep_sidecars_until,
     missing_sidecars_error,
 };
 pub(crate) use crate::store::sqlite_deadline::{bounded_busy_timeout, lock_exclusive_until};
@@ -260,7 +260,7 @@ where
         std::mem::forget(conn);
         return WritableCloseOutcome::LeakedConnection;
     }
-    let _ = best_effort_wal_checkpoint_passive(&conn, close_deadline);
+    let _ = best_effort_wal_checkpoint_on_close(&conn, db, close_deadline);
     drop(conn);
     #[cfg(test)]
     tests::notify_writer_mid_close(db);

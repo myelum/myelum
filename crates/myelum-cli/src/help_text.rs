@@ -28,9 +28,9 @@ Usage: myelum [FLAGS] <COMMAND> [ARGS...]
 Flags: --config PATH, --tokenizer NAME, --offline, --no-reflex, --reflex MODE, -V/--version, -h/--help, --help-all
 
 Commands:
-  brief   Orient: symbol/dep context (--engine, --resume, --pack, --rerank, --map)
+  brief   Orient: symbol/dep context (--engine, --resume, --pack, --rerank, --map, --cards)
   gather  Read: bounded spans + receipts (--batch, --outline, --log, --count)
-  verify  Check: diff risk & tests (--run, --antibodies, --risk/--triage, --loop-check, --blast)
+  verify  Check: diff risk, tests & evals (--run, --antibodies, --risk/--triage, --loop-check, --blast, --eval[-init|-release])
   memory  Persist: ledger (init [--ensure], sync, remember, handoff, status, admin)
 
 More: myelum --help-all for setup/diagnostics (init, doctor, config, trust, consent, meter) and legacy aliases.
@@ -60,6 +60,7 @@ CANONICAL 4-VERB COMMANDS:
                       --pack         AST-packed target + blast callers + memory (context / pack)
                       --rerank       Rerank boot candidates via reflex engine (rerank-engram)
                       --map          Offline 3D repository map (--html) (map)
+                      --cards        Shift-left Evalkit invariant cards [--budget N]
   gather PATH:QUERY.. Read: bounded file/symbol spans with session dedup receipts
                       --batch        Keep resolvable queries on lookup misses
                       --outline      Verified symbol outline for one or more files (outline)
@@ -71,6 +72,9 @@ CANONICAL 4-VERB COMMANDS:
                       --triage       Fast exact BnB ODT diff triage (noci --triage)
                       --loop-check   Detect edit doom loops from trajectory JSON (guard loop-check)
                       --blast        Blast-radius callers for changed paths (impact --blast)
+                      --eval         Run Evalkit check and verify report_sha256
+                      --eval-init    Scaffold eval.toml from repo structure (--force, --dry-run)
+                      --eval-release Run Evalkit release gate (--record to persist verdict)
   memory <SUBCMD>     Persist: project ledger (init [--ensure], sync, remember, handoff, status, admin)
 
 SETUP, DIAGNOSTICS & PLUMBING:
@@ -135,7 +139,8 @@ Canonical modes (delegate remaining args):
   --resume   Recall latest handoff, pins and live file status (`myelum resume`)
   --pack     AST-packed target + blast callers + memory (`myelum context` / `pack`)
   --rerank   Rerank boot candidates via reflex engine (`myelum rerank-engram`)
-  --map      Offline 3D repository map (`myelum map`)";
+  --map      Offline 3D repository map (`myelum map`)
+  --cards    Shift-left Evalkit invariant cards (`myelum brief --cards [PACK]`)";
 
 pub(crate) const GATHER_CANONICAL_MODES: &str = "\
 Canonical modes (delegate remaining args):
@@ -149,4 +154,7 @@ Canonical modes (delegate remaining args):
   --risk        Score diff defect risk offline with Noci (`myelum noci`)
   --triage      Fast exact BnB ODT diff triage (`myelum noci --triage`)
   --loop-check  Detect edit doom loops from trajectory JSON (`myelum guard loop-check`)
-  --blast       Blast-radius callers for changed paths (`myelum impact --blast`)";
+  --blast       Blast-radius callers for changed paths (`myelum impact --blast`)
+  --eval        Run Evalkit check and verify report_sha256 (`evalkit check`)
+  --eval-init   Synthesize strict eval.toml from live repo signals (`--force`, `--dry-run`)
+  --eval-release Run Evalkit release gate with sabotage verification (`--record`)";

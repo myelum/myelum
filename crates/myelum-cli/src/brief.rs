@@ -1,5 +1,6 @@
 //! Prepare a bounded task-specific first read from local files, without an inference call.
 mod adaptive;
+mod discover;
 pub(crate) mod in_process;
 use crate::brief_policy::{self, Policy};
 use crate::brief_rank::{self, Hit, Query};
@@ -7,11 +8,7 @@ use crate::predict::gaps;
 use crate::{engine::Engine, gather_cache::Ledger};
 use adaptive::{CacheWindow, bundle};
 use clap::Parser;
-use engram::source::{
-    discovery::enumerate_eligible_files,
-    git::inspect_git_worktree,
-    paths::{RootHandle, read_confined_file},
-};
+use discover::{Scan, Source, discover};
 pub(crate) use in_process::{
     BriefRequest, active_cwd, run_boot_supplied_drift_only, run_in_process,
 };
@@ -78,77 +75,8 @@ struct Args {
 }
 
 type Result<T> = std::result::Result<T, String>;
-struct Source {
-    path: String,
-    text: String,
-    score: u16,
-}
-#[derive(Default)]
-struct Scan {
-    visited: usize,
-    bytes: usize,
-    limited: bool,
-    sources: Vec<Source>,
-}
 
 pub(crate) use brief_policy::{eligible, safe};
-
-fn discover(q: &Query, files: &[String], engine: Option<&Engine>) -> Result<Scan> {
-    let cwd = active_cwd().map_err(|_| "working directory unavailable")?;
-    let identity =
-        engram::store::path_fs_identity(&cwd).map_err(|_| "cannot verify working directory")?;
-    let git = inspect_git_worktree(&cwd);
-    let root = RootHandle::open(cwd, &identity).map_err(|_| "cannot open working directory")?;
-    let mut paths: Vec<String> = if files.is_empty() {
-        enumerate_eligible_files(&root, &git)
-            .into_iter()
-            .map(|(p, _)| p)
-            .filter(|p| safe(p))
-            .collect()
-    } else {
-        if files.len() > 48 || !files.iter().all(|p| safe(p) && p.match_indices('/').all(|(i,_)|
-            matches!(std::fs::symlink_metadata(root.path().join(&p[..i]).join(".git")),Err(e) if e.kind()==io::ErrorKind::NotFound))) {
-            return Err("invalid --file scope".into());
-        }
-        files.to_vec()
-    };
-    // Exact prompt affinity still wins. Prefer files with live changes on ties.
-    paths.sort_by_cached_key(|p| {
-        (
-            Reverse(q.affinity(p)),
-            !engine.is_some_and(|e| e.relevant(p)),
-            p.clone(),
-        )
-    });
-    paths.dedup();
-    let mut scan = Scan::default();
-    for path in paths {
-        if scan.visited >= 384 || scan.bytes >= 12 * 1024 * 1024 {
-            scan.limited = true;
-            break;
-        }
-        scan.visited += 1;
-        let Ok(read) = read_confined_file(&root, &path, true, Some(git.common_dir.as_deref()))
-        else {
-            continue;
-        };
-        scan.bytes += read.bytes.len();
-        let Ok(text) = String::from_utf8(read.bytes) else {
-            continue;
-        };
-        if text.contains('\0') {
-            continue;
-        }
-        let score = q.file_score(&path, &text);
-        if score > 0 && eligible(&text) {
-            scan.sources.push(Source { path, text, score });
-        }
-    }
-    scan.sources.sort_by_key(|src| Reverse(src.score));
-    scan.limited |= scan.sources.len() > 24;
-    scan.sources.truncate(24);
-    Ok(scan)
-}
 
 pub(crate) type Windows = BTreeMap<usize, Vec<(usize, usize)>>;
 fn insert(windows: &mut Windows, h: Hit) -> bool {

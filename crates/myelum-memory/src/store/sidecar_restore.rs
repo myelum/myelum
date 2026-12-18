@@ -21,6 +21,36 @@ use crate::store::sqlite_deadline::DeadlineProgressGuard;
 const KEEP_SIDECARS_BUDGET: Duration = Duration::from_millis(250);
 /// Maximum budget spent on best-effort passive WAL checkpointing during writable close.
 const CLOSE_CHECKPOINT_BUDGET: Duration = Duration::from_millis(50);
+/// Maximum budget spent truncating an oversized (`>= 4 MiB`) WAL during writable close.
+const CLOSE_TRUNCATE_BUDGET: Duration = Duration::from_millis(250);
+/// WAL size threshold above which writable close attempts `PRAGMA wal_checkpoint(TRUNCATE)`.
+pub(crate) const WAL_TRUNCATE_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Runs a deadline-bounded WAL checkpoint on writable close under `LOCK_EX`:
+/// when `<db>-wal` is at least [`WAL_TRUNCATE_THRESHOLD_BYTES`], attempts
+/// `PRAGMA wal_checkpoint(TRUNCATE)` first to reclaim disk bloat, falling back to `PASSIVE`
+/// when smaller or busy. Never fails close.
+pub(crate) fn best_effort_wal_checkpoint_on_close(
+    conn: &Connection,
+    db: &Path,
+    close_deadline: Option<Instant>,
+) -> Option<(i64, i64, i64)> {
+    let wal_path = crate::store::ledger_init::sidecar_path(db, "-wal");
+    if crate::store::file_size_or_zero(&wal_path) >= WAL_TRUNCATE_THRESHOLD_BYTES {
+        let now = Instant::now();
+        let limit = match close_deadline {
+            Some(limit) if now >= limit => return None,
+            Some(limit) => limit.min(now + CLOSE_TRUNCATE_BUDGET),
+            None => now + CLOSE_TRUNCATE_BUDGET,
+        };
+        if let Some(res) = run_wal_checkpoint(conn, "PRAGMA wal_checkpoint(TRUNCATE)", limit)
+            && res.0 == 0
+        {
+            return Some(res);
+        }
+    }
+    best_effort_wal_checkpoint_passive(conn, close_deadline)
+}
 
 /// Runs a best-effort, deadline-bounded `PRAGMA wal_checkpoint(PASSIVE)` on a writable connection
 /// before close. Inspects `(busy, log, checkpointed)` without blocking readers or failing close.
@@ -34,12 +64,18 @@ pub(crate) fn best_effort_wal_checkpoint_passive(
         Some(limit) => limit.min(now + CLOSE_CHECKPOINT_BUDGET),
         None => now + CLOSE_CHECKPOINT_BUDGET,
     };
+    run_wal_checkpoint(conn, "PRAGMA wal_checkpoint(PASSIVE)", limit)
+}
+
+fn run_wal_checkpoint(conn: &Connection, pragma: &str, limit: Instant) -> Option<(i64, i64, i64)> {
+    let now = Instant::now();
+    if now >= limit {
+        return None;
+    }
     let _ = conn.busy_timeout(limit.saturating_duration_since(now));
     let _progress = DeadlineProgressGuard::install(conn, Some(limit));
-    conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
-        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-    })
-    .ok()
+    conn.query_row(pragma, [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .ok()
 }
 /// Pause before retrying a lock that SQLite reported without waiting on it.
 const RETRY_PAUSE: Duration = Duration::from_millis(5);
