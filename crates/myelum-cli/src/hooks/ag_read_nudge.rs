@@ -12,7 +12,7 @@ use crate::hooks::shell_parse::ParsedShell;
 
 const MAX_STATE_BYTES: usize = 256;
 const NUDGE_THRESHOLD: u32 = 3;
-pub(crate) const NUDGE_MESSAGE: &str = "Read tip: use MCP `engram_gather`/`engram_brief` (or `myelum --offline gather --batch PATH:sym :a-b`) instead of sequential `read_file` calls.";
+pub(crate) const NUDGE_MESSAGE: &str = "Read tip: use MCP `engram_gather`/`engram_brief` (if no MCP `call_mcp_tool`, e.g. subagents/workers, run `myelum --offline gather --batch PATH:sym :a-b`) instead of repeated `read_file` calls.";
 
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct ReadNudgeState {
@@ -141,6 +141,8 @@ mod tests {
 
         let first = take_nudge_in_dir(dir, id, false).expect("nudge on 3rd raw read");
         assert!(first.contains("myelum --offline gather --batch"));
+        assert!(first.contains("call_mcp_tool"));
+        assert!(first.contains("subagents/workers"));
         assert_eq!(first, NUDGE_MESSAGE);
 
         // 4th raw read and subsequent PreInvocation stay silent.

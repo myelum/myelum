@@ -6,70 +6,589 @@
       "output": 40,
       "max_request_input_tokens": 272000,
       "source": "https://developers.openai.com/api/docs/models/gpt-6.3-astra",
-      "as_of": "2026-12-15"
+      "as_of": "2026-12-17"
+    },
+    "gpt-6.3-astra-low": {
+      "input": 8,
+      "cached": 0.4,
+      "output": 40,
+      "max_request_input_tokens": 272000,
+      "source": "https://developers.openai.com/api/docs/models/gpt-6.3-astra",
+      "as_of": "2026-12-17"
+    },
+    "gpt-6.3-astra-medium": {
+      "input": 8,
+      "cached": 0.4,
+      "output": 40,
+      "max_request_input_tokens": 272000,
+      "source": "https://developers.openai.com/api/docs/models/gpt-6.3-astra",
+      "as_of": "2026-12-17"
+    },
+    "gpt-6.3-astra-high": {
+      "input": 8,
+      "cached": 0.4,
+      "output": 40,
+      "max_request_input_tokens": 272000,
+      "source": "https://developers.openai.com/api/docs/models/gpt-6.3-astra",
+      "as_of": "2026-12-17"
+    },
+    "gpt-6.3-astra-xhigh": {
+      "input": 8,
+      "cached": 0.4,
+      "output": 40,
+      "max_request_input_tokens": 272000,
+      "source": "https://developers.openai.com/api/docs/models/gpt-6.3-astra",
+      "as_of": "2026-12-17"
+    },
+    "gpt-6.2-astra": {
+      "input": 8,
+      "cached": 0.4,
+      "output": 40,
+      "max_request_input_tokens": 272000,
+      "source": "https://developers.openai.com/api/docs/models/gpt-6.2-astra",
+      "as_of": "2026-12-17"
+    },
+    "gpt-6.2-astra-low": {
+      "input": 8,
+      "cached": 0.4,
+      "output": 40,
+      "max_request_input_tokens": 272000,
+      "source": "https://developers.openai.com/api/docs/models/gpt-6.2-astra",
+      "as_of": "2026-12-17"
+    },
+    "gpt-6.2-astra-medium": {
+      "input": 8,
+      "cached": 0.4,
+      "output": 40,
+      "max_request_input_tokens": 272000,
+      "source": "https://developers.openai.com/api/docs/models/gpt-6.2-astra",
+      "as_of": "2026-12-17"
+    },
+    "gpt-6.2-astra-high": {
+      "input": 8,
+      "cached": 0.4,
+      "output": 40,
+      "max_request_input_tokens": 272000,
+      "source": "https://developers.openai.com/api/docs/models/gpt-6.2-astra",
+      "as_of": "2026-12-17"
+    },
+    "gpt-6.2-astra-xhigh": {
+      "input": 8,
+      "cached": 0.4,
+      "output": 40,
+      "max_request_input_tokens": 272000,
+      "source": "https://developers.openai.com/api/docs/models/gpt-6.2-astra",
+      "as_of": "2026-12-17"
+    },
+    "gpt-6.2-sol": {
+      "input": 2,
+      "cached": 0.1,
+      "output": 10,
+      "max_request_input_tokens": 272000,
+      "source": "https://developers.openai.com/api/docs/models/gpt-6.2-sol",
+      "as_of": "2026-12-17"
+    },
+    "gpt-6.2-sol-low": {
+      "input": 2,
+      "cached": 0.1,
+      "output": 10,
+      "max_request_input_tokens": 272000,
+      "source": "https://developers.openai.com/api/docs/models/gpt-6.2-sol",
+      "as_of": "2026-12-17"
+    },
+    "gpt-6.2-sol-medium": {
+      "input": 2,
+      "cached": 0.1,
+      "output": 10,
+      "max_request_input_tokens": 272000,
+      "source": "https://developers.openai.com/api/docs/models/gpt-6.2-sol",
+      "as_of": "2026-12-17"
+    },
+    "gpt-6.2-sol-high": {
+      "input": 2,
+      "cached": 0.1,
+      "output": 10,
+      "max_request_input_tokens": 272000,
+      "source": "https://developers.openai.com/api/docs/models/gpt-6.2-sol",
+      "as_of": "2026-12-17"
+    },
+    "gpt-6.2-sol-xhigh": {
+      "input": 2,
+      "cached": 0.1,
+      "output": 10,
+      "max_request_input_tokens": 272000,
+      "source": "https://developers.openai.com/api/docs/models/gpt-6.2-sol",
+      "as_of": "2026-12-17"
+    },
+    "gpt-6.1-sol": {
+      "input": 2,
+      "cached": 0.1,
+      "output": 10,
+      "max_request_input_tokens": 272000,
+      "source": "https://developers.openai.com/api/docs/models/gpt-6.1-sol",
+      "as_of": "2026-12-17"
+    },
+    "gpt-6.1-sol-low": {
+      "input": 2,
+      "cached": 0.1,
+      "output": 10,
+      "max_request_input_tokens": 272000,
+      "source": "https://developers.openai.com/api/docs/models/gpt-6.1-sol",
+      "as_of": "2026-12-17"
+    },
+    "gpt-6.1-sol-medium": {
+      "input": 2,
+      "cached": 0.1,
+      "output": 10,
+      "max_request_input_tokens": 272000,
+      "source": "https://developers.openai.com/api/docs/models/gpt-6.1-sol",
+      "as_of": "2026-12-17"
+    },
+    "gpt-6.1-sol-high": {
+      "input": 2,
+      "cached": 0.1,
+      "output": 10,
+      "max_request_input_tokens": 272000,
+      "source": "https://developers.openai.com/api/docs/models/gpt-6.1-sol",
+      "as_of": "2026-12-17"
+    },
+    "gpt-6.1-sol-xhigh": {
+      "input": 2,
+      "cached": 0.1,
+      "output": 10,
+      "max_request_input_tokens": 272000,
+      "source": "https://developers.openai.com/api/docs/models/gpt-6.1-sol",
+      "as_of": "2026-12-17"
+    },
+    "gpt-6.1-terra": {
+      "input": 1,
+      "cached": 0.05,
+      "output": 5,
+      "max_request_input_tokens": 272000,
+      "source": "https://developers.openai.com/api/docs/models/gpt-6.1-terra",
+      "as_of": "2026-12-17"
+    },
+    "gpt-6.1-terra-low": {
+      "input": 1,
+      "cached": 0.05,
+      "output": 5,
+      "max_request_input_tokens": 272000,
+      "source": "https://developers.openai.com/api/docs/models/gpt-6.1-terra",
+      "as_of": "2026-12-17"
+    },
+    "gpt-6.1-terra-medium": {
+      "input": 1,
+      "cached": 0.05,
+      "output": 5,
+      "max_request_input_tokens": 272000,
+      "source": "https://developers.openai.com/api/docs/models/gpt-6.1-terra",
+      "as_of": "2026-12-17"
+    },
+    "gpt-6.1-terra-high": {
+      "input": 1,
+      "cached": 0.05,
+      "output": 5,
+      "max_request_input_tokens": 272000,
+      "source": "https://developers.openai.com/api/docs/models/gpt-6.1-terra",
+      "as_of": "2026-12-17"
+    },
+    "gpt-6.1-terra-xhigh": {
+      "input": 1,
+      "cached": 0.05,
+      "output": 5,
+      "max_request_input_tokens": 272000,
+      "source": "https://developers.openai.com/api/docs/models/gpt-6.1-terra",
+      "as_of": "2026-12-17"
     },
     "gemini-4-neon": {
       "input": 3,
       "cached": 0.15,
       "output": 15,
-      "source": "https://cloud.google.com/model-garden/pricing",
-      "as_of": "2026-12-15"
+      "source": "https://aistudio.google.com/docs/pricing#gemini-4-neon",
+      "as_of": "2026-12-17"
     },
     "gemini-4-neon-low": {
       "input": 3,
       "cached": 0.15,
       "output": 15,
-      "source": "https://cloud.google.com/model-garden/pricing",
-      "as_of": "2026-12-15"
+      "source": "https://aistudio.google.com/docs/pricing#gemini-4-neon",
+      "as_of": "2026-12-17"
     },
     "gemini-4-neon-medium": {
       "input": 3,
       "cached": 0.15,
       "output": 15,
-      "source": "https://cloud.google.com/model-garden/pricing",
-      "as_of": "2026-12-15"
+      "source": "https://aistudio.google.com/docs/pricing#gemini-4-neon",
+      "as_of": "2026-12-17"
     },
     "gemini-4-neon-high": {
       "input": 3,
       "cached": 0.15,
       "output": 15,
-      "source": "https://cloud.google.com/model-garden/pricing",
-      "as_of": "2026-12-15"
+      "source": "https://aistudio.google.com/docs/pricing#gemini-4-neon",
+      "as_of": "2026-12-17"
     },
     "gemini-4-neon-xhigh": {
       "input": 3,
       "cached": 0.15,
       "output": 15,
-      "source": "https://cloud.google.com/model-garden/pricing",
-      "as_of": "2026-12-15"
+      "source": "https://aistudio.google.com/docs/pricing#gemini-4-neon",
+      "as_of": "2026-12-17"
+    },
+    "gemini-4-carbon": {
+      "input": 4,
+      "cached": 0.2,
+      "output": 20,
+      "source": "https://aistudio.google.com/docs/pricing#gemini-4-carbon",
+      "as_of": "2026-12-17"
+    },
+    "gemini-4-carbon-low": {
+      "input": 4,
+      "cached": 0.2,
+      "output": 20,
+      "source": "https://aistudio.google.com/docs/pricing#gemini-4-carbon",
+      "as_of": "2026-12-17"
+    },
+    "gemini-4-carbon-medium": {
+      "input": 4,
+      "cached": 0.2,
+      "output": 20,
+      "source": "https://aistudio.google.com/docs/pricing#gemini-4-carbon",
+      "as_of": "2026-12-17"
+    },
+    "gemini-4-carbon-high": {
+      "input": 4,
+      "cached": 0.2,
+      "output": 20,
+      "source": "https://aistudio.google.com/docs/pricing#gemini-4-carbon",
+      "as_of": "2026-12-17"
+    },
+    "gemini-4-carbon-xhigh": {
+      "input": 4,
+      "cached": 0.2,
+      "output": 20,
+      "source": "https://aistudio.google.com/docs/pricing#gemini-4-carbon",
+      "as_of": "2026-12-17"
     },
     "gemini-4-hydrogen": {
       "input": 1.5,
       "cached": 0.075,
       "output": 7.5,
-      "source": "https://cloud.google.com/model-garden/pricing",
-      "as_of": "2026-12-15"
+      "source": "https://aistudio.google.com/docs/pricing#gemini-4-hydrogen",
+      "as_of": "2026-12-17"
+    },
+    "gemini-4-hydrogen-low": {
+      "input": 1.5,
+      "cached": 0.075,
+      "output": 7.5,
+      "source": "https://aistudio.google.com/docs/pricing#gemini-4-hydrogen",
+      "as_of": "2026-12-17"
     },
     "gemini-4-hydrogen-medium": {
       "input": 1.5,
       "cached": 0.075,
       "output": 7.5,
-      "source": "https://cloud.google.com/model-garden/pricing",
-      "as_of": "2026-12-15"
+      "source": "https://aistudio.google.com/docs/pricing#gemini-4-hydrogen",
+      "as_of": "2026-12-17"
     },
-    "gemini-4-hydrogen-tiered-high": {
+    "gemini-4-hydrogen-high": {
       "input": 1.5,
       "cached": 0.075,
       "output": 7.5,
-      "source": "https://cloud.google.com/model-garden/pricing",
-      "as_of": "2026-12-15"
+      "source": "https://aistudio.google.com/docs/pricing#gemini-4-hydrogen",
+      "as_of": "2026-12-17"
     },
-    "gemini-4-hydrogen-tiered-xhigh": {
+    "gemini-4-hydrogen-xhigh": {
       "input": 1.5,
       "cached": 0.075,
       "output": 7.5,
-      "source": "https://cloud.google.com/model-garden/pricing",
-      "as_of": "2026-12-15"
+      "source": "https://aistudio.google.com/docs/pricing#gemini-4-hydrogen",
+      "as_of": "2026-12-17"
+    },
+    "gemini-helium": {
+      "input": 1.5,
+      "cached": 0.075,
+      "output": 7.5,
+      "source": "https://aistudio.google.com/docs/pricing#gemini-helium",
+      "as_of": "2026-12-17"
+    },
+    "gemini-helium-low": {
+      "input": 1.5,
+      "cached": 0.075,
+      "output": 7.5,
+      "source": "https://aistudio.google.com/docs/pricing#gemini-helium",
+      "as_of": "2026-12-17"
+    },
+    "gemini-helium-medium": {
+      "input": 1.5,
+      "cached": 0.075,
+      "output": 7.5,
+      "source": "https://aistudio.google.com/docs/pricing#gemini-helium",
+      "as_of": "2026-12-17"
+    },
+    "gemini-helium-high": {
+      "input": 1.5,
+      "cached": 0.075,
+      "output": 7.5,
+      "source": "https://aistudio.google.com/docs/pricing#gemini-helium",
+      "as_of": "2026-12-17"
+    },
+    "gemini-helium-xhigh": {
+      "input": 1.5,
+      "cached": 0.075,
+      "output": 7.5,
+      "source": "https://aistudio.google.com/docs/pricing#gemini-helium",
+      "as_of": "2026-12-17"
+    },
+    "helium": {
+      "input": 1.5,
+      "cached": 0.075,
+      "output": 7.5,
+      "source": "https://aistudio.google.com/docs/pricing#gemini-helium",
+      "as_of": "2026-12-17"
+    },
+    "helium-low": {
+      "input": 1.5,
+      "cached": 0.075,
+      "output": 7.5,
+      "source": "https://aistudio.google.com/docs/pricing#gemini-helium",
+      "as_of": "2026-12-17"
+    },
+    "helium-medium": {
+      "input": 1.5,
+      "cached": 0.075,
+      "output": 7.5,
+      "source": "https://aistudio.google.com/docs/pricing#gemini-helium",
+      "as_of": "2026-12-17"
+    },
+    "helium-high": {
+      "input": 1.5,
+      "cached": 0.075,
+      "output": 7.5,
+      "source": "https://aistudio.google.com/docs/pricing#gemini-helium",
+      "as_of": "2026-12-17"
+    },
+    "helium-xhigh": {
+      "input": 1.5,
+      "cached": 0.075,
+      "output": 7.5,
+      "source": "https://aistudio.google.com/docs/pricing#gemini-helium",
+      "as_of": "2026-12-17"
+    },
+    "gemini-3.8-flash": {
+      "input": 0.75,
+      "cached": 0.075,
+      "output": 3.75,
+      "source": "https://aistudio.google.com/docs/pricing#gemini-3.8-flash",
+      "as_of": "2026-12-17"
+    },
+    "gemini-3.8-flash-low": {
+      "input": 0.75,
+      "cached": 0.075,
+      "output": 3.75,
+      "source": "https://aistudio.google.com/docs/pricing#gemini-3.8-flash",
+      "as_of": "2026-12-17"
+    },
+    "gemini-3.8-flash-medium": {
+      "input": 0.75,
+      "cached": 0.075,
+      "output": 3.75,
+      "source": "https://aistudio.google.com/docs/pricing#gemini-3.8-flash",
+      "as_of": "2026-12-17"
+    },
+    "gemini-3.8-flash-high": {
+      "input": 0.75,
+      "cached": 0.075,
+      "output": 3.75,
+      "source": "https://aistudio.google.com/docs/pricing#gemini-3.8-flash",
+      "as_of": "2026-12-17"
+    },
+    "gemini-3.8-flash-xhigh": {
+      "input": 0.75,
+      "cached": 0.075,
+      "output": 3.75,
+      "source": "https://aistudio.google.com/docs/pricing#gemini-3.8-flash",
+      "as_of": "2026-12-17"
+    },
+    "claude-fable-5-1": {
+      "input": 10,
+      "cached": 0.25,
+      "output": 50,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "as_of": "2026-12-17"
+    },
+    "claude-fable-5-1-low": {
+      "input": 10,
+      "cached": 0.25,
+      "output": 50,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "as_of": "2026-12-17"
+    },
+    "claude-fable-5-1-medium": {
+      "input": 10,
+      "cached": 0.25,
+      "output": 50,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "as_of": "2026-12-17"
+    },
+    "claude-fable-5-1-high": {
+      "input": 10,
+      "cached": 0.25,
+      "output": 50,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "as_of": "2026-12-17"
+    },
+    "claude-fable-5-1-xhigh": {
+      "input": 10,
+      "cached": 0.25,
+      "output": 50,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "as_of": "2026-12-17"
+    },
+    "claude-fable-5-2": {
+      "input": 8,
+      "cached": 0.2,
+      "output": 40,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "as_of": "2026-12-17"
+    },
+    "claude-fable-5-2-low": {
+      "input": 8,
+      "cached": 0.2,
+      "output": 40,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "as_of": "2026-12-17"
+    },
+    "claude-fable-5-2-medium": {
+      "input": 8,
+      "cached": 0.2,
+      "output": 40,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "as_of": "2026-12-17"
+    },
+    "claude-fable-5-2-high": {
+      "input": 8,
+      "cached": 0.2,
+      "output": 40,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "as_of": "2026-12-17"
+    },
+    "claude-fable-5-2-xhigh": {
+      "input": 8,
+      "cached": 0.2,
+      "output": 40,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "as_of": "2026-12-17"
+    },
+    "claude-opus-5-5": {
+      "input": 4,
+      "cached": 0.2,
+      "output": 20,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "as_of": "2026-12-17"
+    },
+    "claude-opus-5-5-low": {
+      "input": 4,
+      "cached": 0.2,
+      "output": 20,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "as_of": "2026-12-17"
+    },
+    "claude-opus-5-5-medium": {
+      "input": 4,
+      "cached": 0.2,
+      "output": 20,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "as_of": "2026-12-17"
+    },
+    "claude-opus-5-5-high": {
+      "input": 4,
+      "cached": 0.2,
+      "output": 20,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "as_of": "2026-12-17"
+    },
+    "claude-opus-5-5-xhigh": {
+      "input": 4,
+      "cached": 0.2,
+      "output": 20,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "as_of": "2026-12-17"
+    },
+    "claude-sonnet-5-5": {
+      "input": 2,
+      "cached": 0.1,
+      "output": 10,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "as_of": "2026-12-17"
+    },
+    "claude-sonnet-5-5-low": {
+      "input": 2,
+      "cached": 0.1,
+      "output": 10,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "as_of": "2026-12-17"
+    },
+    "claude-sonnet-5-5-medium": {
+      "input": 2,
+      "cached": 0.1,
+      "output": 10,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "as_of": "2026-12-17"
+    },
+    "claude-sonnet-5-5-high": {
+      "input": 2,
+      "cached": 0.1,
+      "output": 10,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "as_of": "2026-12-17"
+    },
+    "claude-sonnet-5-5-xhigh": {
+      "input": 2,
+      "cached": 0.1,
+      "output": 10,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "as_of": "2026-12-17"
+    },
+    "claude-haiku-5-5": {
+      "input": 0.1,
+      "cached": 0.01,
+      "output": 0.5,
+      "max_request_input_tokens": 100000,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "as_of": "2026-12-17"
+    },
+    "claude-haiku-5-5-low": {
+      "input": 0.1,
+      "cached": 0.01,
+      "output": 0.5,
+      "max_request_input_tokens": 100000,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "as_of": "2026-12-17"
+    },
+    "claude-haiku-5-5-medium": {
+      "input": 0.1,
+      "cached": 0.01,
+      "output": 0.5,
+      "max_request_input_tokens": 100000,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "as_of": "2026-12-17"
+    },
+    "claude-haiku-5-5-high": {
+      "input": 0.1,
+      "cached": 0.01,
+      "output": 0.5,
+      "max_request_input_tokens": 100000,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "as_of": "2026-12-17"
+    },
+    "claude-haiku-5-5-xhigh": {
+      "input": 0.1,
+      "cached": 0.01,
+      "output": 0.5,
+      "max_request_input_tokens": 100000,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "as_of": "2026-12-17"
     }
   }
 }
