@@ -6,17 +6,21 @@
 //! zero process-environment reads, and bounded `2 MiB` UTF-8-safe diff truncation.
 
 pub mod batch;
+pub mod codec;
 pub mod compat;
 pub mod diff;
 pub mod explain;
 pub mod infer;
 pub mod intern;
 pub mod math;
+pub mod mlp;
 pub mod model;
 pub mod novel;
+pub mod odt;
 pub mod s4;
 mod simd_x86;
 pub mod tables;
+pub mod triage;
 pub mod v05;
 pub mod weights;
 

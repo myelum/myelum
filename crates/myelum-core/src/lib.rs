@@ -3,6 +3,14 @@
 //!
 //! Zero SQL, zero HTTP, zero `unsafe`.
 
+pub mod bpe_build;
+mod bpe_engine;
+mod bpe_engine_mode1;
+pub mod bpe_loader;
+mod bpe_pretok;
+pub mod bpe_table;
+mod bpe_validate;
+mod bpe_validate_mode1;
 pub mod cfg_platform;
 mod cfg_platform_scan;
 pub mod config;
@@ -18,10 +26,18 @@ mod egress_git_config;
 pub mod egress_policy;
 pub mod language;
 pub mod memory_tags;
+pub mod private_fs;
 pub mod redact;
 pub mod rule_types;
 pub mod secrets;
 pub mod sha256;
+pub mod state_prune;
+#[cfg(unix)]
+mod state_prune_fd;
+#[cfg(unix)]
+mod state_prune_marker;
+#[cfg(unix)]
+mod state_prune_scan;
 pub mod tokens;
 pub mod trust;
 mod trust_json;

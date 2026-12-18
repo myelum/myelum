@@ -34,7 +34,7 @@ impl Postimage {
         }
     }
 
-    pub(crate) fn check(&mut self, unit: &ScanUnit, hits: &mut Vec<AntibodyHit>) {
+    pub(crate) fn check(&mut self, unit: &ScanUnit<'_>, hits: &mut Vec<AntibodyHit>) {
         if !unit.is_diff
             || !unit.path.ends_with(".rs")
             || self.attempts == 0
@@ -65,7 +65,7 @@ impl Postimage {
             .enumerate()
             .map(|(i, raw)| ScanLine {
                 line_no: i + 1,
-                raw: raw.to_owned(),
+                raw,
                 is_added: false,
             })
             .collect();
@@ -82,7 +82,7 @@ impl Postimage {
         });
     }
 }
-fn hunk_matches_live(hunk: &[ScanLine], live: &[ScanLine]) -> bool {
+fn hunk_matches_live(hunk: &[ScanLine<'_>], live: &[ScanLine<'_>]) -> bool {
     !hunk.is_empty()
         && hunk
             .iter()

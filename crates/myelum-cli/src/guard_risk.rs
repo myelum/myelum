@@ -170,7 +170,7 @@ fn parse_args(args: &[OsString], label: &str) -> Result<RiskOptions, String> {
 
 fn read_bounded_stdin_bytes(limit: usize) -> Result<Vec<u8>, String> {
     let cap = (limit as u64).saturating_add(1);
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(64 * 1024);
     io::stdin()
         .lock()
         .take(cap)

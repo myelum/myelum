@@ -1,7 +1,10 @@
 //! Deterministic rule matchers and Rust lexical stripper for Thymic Antibodies.
 
+use std::borrow::Cow;
+
 use crate::guard_antibodies::{AntibodyHit, ScanLine, ScanUnit};
-use crate::guard_lexer::{hunk_test_flags, is_ident, is_test_path, strip_rust_lines};
+use crate::guard_diff_parse::contains_ascii_ci;
+use crate::guard_lexer::is_ident;
 
 struct RustScreenCtx {
     is_reflex: bool,
@@ -10,14 +13,13 @@ struct RustScreenCtx {
     is_self_scanner: bool,
 }
 
-pub(crate) fn screen_rust_unit(unit: &ScanUnit, hits: &mut Vec<AntibodyHit>) {
-    if is_test_path(&unit.path) {
-        return;
-    }
-    screen_diff_removals(unit, hits);
-
-    let stripped = strip_rust_lines(&unit.lines);
-    let in_test_flags = hunk_test_flags(&unit.lines, &stripped);
+pub(crate) fn screen_rust_flagged_lines(
+    unit: &ScanUnit<'_>,
+    stripped: &[Cow<'_, str>],
+    in_test_flags: &[bool],
+    flagged_indices: &[usize],
+    hits: &mut Vec<AntibodyHit>,
+) {
     let ctx = RustScreenCtx {
         is_reflex: unit.path.contains("myelum-reflex/"),
         is_core_layer: unit.path.contains("/src/core/") || unit.path.starts_with("src/core/"),
@@ -27,9 +29,9 @@ pub(crate) fn screen_rust_unit(unit: &ScanUnit, hits: &mut Vec<AntibodyHit>) {
             || unit.path.ends_with("guard_antibodies.rs"),
     };
 
-    for (idx, line) in unit.lines.iter().enumerate() {
-        if line.is_added && !in_test_flags[idx] {
-            screen_rust_line(unit, &stripped, idx, &ctx, hits);
+    for &idx in flagged_indices {
+        if unit.lines[idx].is_added && !in_test_flags[idx] {
+            screen_rust_line(unit, stripped, idx, &ctx, hits);
         }
     }
 }
@@ -51,7 +53,7 @@ impl HitSink<'_> {
     }
 }
 
-fn screen_diff_removals(unit: &ScanUnit, hits: &mut Vec<AntibodyHit>) {
+pub(crate) fn screen_diff_removals(unit: &ScanUnit<'_>, hits: &mut Vec<AntibodyHit>) {
     if !unit.is_diff {
         return;
     }
@@ -83,14 +85,14 @@ fn screen_diff_removals(unit: &ScanUnit, hits: &mut Vec<AntibodyHit>) {
 }
 
 fn screen_rust_line(
-    unit: &ScanUnit,
-    stripped: &[String],
+    unit: &ScanUnit<'_>,
+    stripped: &[Cow<'_, str>],
     idx: usize,
     ctx: &RustScreenCtx,
     hits: &mut Vec<AntibodyHit>,
 ) {
     let line = &unit.lines[idx];
-    let (code, raw) = (&stripped[idx], &line.raw);
+    let (code, raw) = (stripped[idx].as_ref(), line.raw);
     let mut sink = HitSink {
         hits,
         path: &unit.path,
@@ -148,13 +150,13 @@ fn screen_rust_line(
 }
 
 fn screen_rust_extended(
-    unit: &ScanUnit,
-    stripped: &[String],
+    unit: &ScanUnit<'_>,
+    stripped: &[Cow<'_, str>],
     idx: usize,
     ctx: &RustScreenCtx,
     sink: &mut HitSink<'_>,
 ) {
-    let (code, raw) = (&stripped[idx], &unit.lines[idx].raw);
+    let (code, raw) = (stripped[idx].as_ref(), unit.lines[idx].raw);
 
     if has_sqlite_attach(raw, code) {
         sink.add(
@@ -200,7 +202,7 @@ fn screen_rust_extended(
     }
 }
 
-fn has_prod_unwrap(code: &str, lines: &[ScanLine], idx: usize, is_store: bool) -> bool {
+fn has_prod_unwrap(code: &str, lines: &[ScanLine<'_>], idx: usize, is_store: bool) -> bool {
     let bad_call = code.contains(".unwrap()")
         || (is_store
             && (code.contains(".expect(")
@@ -247,7 +249,7 @@ fn is_unsafe_item_at(code: &str, pos: usize) -> bool {
         || after.starts_with("extern ")
 }
 
-fn has_documented_unsafe_justification(lines: &[ScanLine], idx: usize, is_diff: bool) -> bool {
+fn has_documented_unsafe_justification(lines: &[ScanLine<'_>], idx: usize, is_diff: bool) -> bool {
     if is_diff {
         return false;
     }
@@ -259,7 +261,7 @@ fn has_documented_unsafe_justification(lines: &[ScanLine], idx: usize, is_diff: 
     })
 }
 
-fn has_unscrubbed_git_command(raw: &str, lines: &[ScanLine], idx: usize) -> bool {
+fn has_unscrubbed_git_command(raw: &str, lines: &[ScanLine<'_>], idx: usize) -> bool {
     if raw.trim_start().starts_with("//") || !raw.contains("Command::new(\"git\")") {
         return false;
     }
@@ -281,7 +283,12 @@ fn has_unscrubbed_git_command(raw: &str, lines: &[ScanLine], idx: usize) -> bool
     !(has_clear || has_git_loop || (has_git_dir && has_git_wt))
 }
 
-fn has_unconfined_fs_read(code: &str, lines: &[ScanLine], stripped: &[String], idx: usize) -> bool {
+fn has_unconfined_fs_read(
+    code: &str,
+    lines: &[ScanLine<'_>],
+    stripped: &[Cow<'_, str>],
+    idx: usize,
+) -> bool {
     let calls_fs = code.contains("std::fs::read(")
         || code.contains("std::fs::read_to_string(")
         || code.contains("fs::read(")
@@ -293,7 +300,7 @@ fn has_unconfined_fs_read(code: &str, lines: &[ScanLine], stripped: &[String], i
     let end = (idx + 2).min(stripped.len());
     let has_dynamic_join = lines[start..end]
         .iter()
-        .any(|l| has_dynamic_path_join(&l.raw));
+        .any(|l| has_dynamic_path_join(l.raw));
     if !has_dynamic_join {
         return false;
     }
@@ -317,7 +324,7 @@ fn has_dynamic_path_join(raw: &str) -> bool {
     !arg.starts_with('"')
 }
 
-fn has_unbounded_read_to_end(code: &str, stripped: &[String], idx: usize) -> bool {
+fn has_unbounded_read_to_end(code: &str, stripped: &[Cow<'_, str>], idx: usize) -> bool {
     if !code.contains(".read_to_end(") && !code.contains(".read_to_string(") {
         return false;
     }
@@ -374,32 +381,32 @@ fn has_sqlite_attach(raw: &str, code: &str) -> bool {
     if raw.trim_start().starts_with("//") || code.trim().is_empty() {
         return false;
     }
-    let upper = raw.to_ascii_uppercase();
-    upper.contains("ATTACH DATABASE ") || upper.contains("ATTACH '")
+    contains_ascii_ci(raw, "ATTACH DATABASE ") || contains_ascii_ci(raw, "ATTACH '")
 }
 
 fn has_unsafe_sqlite_pragma(raw: &str, code: &str) -> bool {
-    if raw.trim_start().starts_with("//") || code.trim().is_empty() {
+    if raw.trim_start().starts_with("//")
+        || code.trim().is_empty()
+        || !contains_ascii_ci(raw, "PRAGMA ")
+    {
         return false;
     }
-    let upper = raw.to_ascii_uppercase();
-    upper.contains("PRAGMA SYNCHRONOUS = OFF")
-        || upper.contains("PRAGMA SYNCHRONOUS=OFF")
-        || upper.contains("PRAGMA FOREIGN_KEYS = OFF")
-        || upper.contains("PRAGMA FOREIGN_KEYS=OFF")
-        || upper.contains("PRAGMA JOURNAL_MODE = OFF")
-        || upper.contains("PRAGMA IGNORE_CHECK_CONSTRAINTS = ON")
+    contains_ascii_ci(raw, "PRAGMA SYNCHRONOUS = OFF")
+        || contains_ascii_ci(raw, "PRAGMA SYNCHRONOUS=OFF")
+        || contains_ascii_ci(raw, "PRAGMA FOREIGN_KEYS = OFF")
+        || contains_ascii_ci(raw, "PRAGMA FOREIGN_KEYS=OFF")
+        || contains_ascii_ci(raw, "PRAGMA JOURNAL_MODE = OFF")
+        || contains_ascii_ci(raw, "PRAGMA IGNORE_CHECK_CONSTRAINTS = ON")
 }
 
 fn has_sql_format_injection(raw: &str, code: &str) -> bool {
     if !code.contains("format!(") {
         return false;
     }
-    let upper = raw.to_ascii_uppercase();
-    let is_sql = upper.contains("SELECT ")
-        || upper.contains("INSERT INTO ")
-        || upper.contains("UPDATE ")
-        || upper.contains("DELETE FROM ");
+    let is_sql = contains_ascii_ci(raw, "SELECT ")
+        || contains_ascii_ci(raw, "INSERT INTO ")
+        || contains_ascii_ci(raw, "UPDATE ")
+        || contains_ascii_ci(raw, "DELETE FROM ");
     is_sql && (raw.contains("'{}'") || raw.contains("'{") || raw.contains("LIKE '%{"))
 }
 
@@ -409,7 +416,7 @@ fn has_tls_verify_disabled(code: &str) -> bool {
         || code.contains("disable_verification(true)")
 }
 
-fn has_shell_command_injection(raw: &str, lines: &[ScanLine], idx: usize) -> bool {
+fn has_shell_command_injection(raw: &str, lines: &[ScanLine<'_>], idx: usize) -> bool {
     if !raw.contains("Command::new(\"sh\")") && !raw.contains("Command::new(\"bash\")") {
         return false;
     }

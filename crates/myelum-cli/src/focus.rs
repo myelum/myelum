@@ -7,7 +7,7 @@ use serde_json::json;
 use std::{
     ffi::OsString,
     io::{self, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::ExitCode,
 };
 
@@ -27,6 +27,22 @@ struct Count {
     worker: bool,
     #[arg(long)]
     tokenizer: Option<Tokenizer>,
+    /// Compile an offline HuggingFace tokenizer.json into a validated .mbt v1 table.
+    #[arg(
+        long,
+        value_name = "TOKENIZER_JSON",
+        requires = "out",
+        conflicts_with = "worker"
+    )]
+    compile_vocab: Option<PathBuf>,
+    /// Output path for --compile-vocab (written atomically with 0600 permissions).
+    #[arg(
+        long,
+        value_name = "MBT_OUT",
+        requires = "compile_vocab",
+        conflicts_with = "worker"
+    )]
+    out: Option<PathBuf>,
 }
 
 #[derive(Parser)]
@@ -113,7 +129,7 @@ pub(crate) fn read_text(path: &str) -> Result<String, String> {
         }
         data
     } else {
-        let cwd = std::env::current_dir().map_err(|_| "working directory unavailable")?;
+        let cwd = crate::brief::active_cwd().map_err(|_| "working directory unavailable")?;
         let rel = Path::new(path)
             .strip_prefix(&cwd)
             .unwrap_or(Path::new(path));
@@ -142,10 +158,18 @@ pub(crate) fn choose(
     if local.is_some() && global.is_some() {
         return Err("specify --tokenizer only once".into());
     }
-    Ok(local.or(global).unwrap_or(Tokenizer::O200kBase))
+    let codec = local.or(global).unwrap_or(Tokenizer::O200kBase);
+    codec.ensure_available().map_err(|err| err.to_string())?;
+    Ok(codec)
 }
 
 fn count(opt: Count, global: Option<Tokenizer>) -> Result<String, String> {
+    if let (Some(vocab), Some(out)) = (&opt.compile_vocab, &opt.out) {
+        if opt.path != "-" || opt.tokenizer.is_some() || global.is_some() {
+            return Err("--compile-vocab cannot be combined with a path or --tokenizer".into());
+        }
+        return crate::tokens_compile::compile_hf_vocab(vocab, out, opt.json);
+    }
     let tokenizer = choose(opt.tokenizer, global)?;
     if opt.worker {
         if opt.path != "-" {

@@ -62,18 +62,6 @@ pub(crate) fn stats() -> serde_json::Value {
 }
 
 pub(crate) fn count(codec: Tokenizer, text: &str) -> usize {
-    if codec != Tokenizer::Reference
-        && let Some(Reply::Count(n)) = worker_request(Request::Count {
-            codec: codec.name(),
-            text,
-        })
-    {
-        STATS.set(Stats {
-            warm: true,
-            ..STATS.get()
-        });
-        return n;
-    }
     codec.count(text)
 }
 
@@ -86,7 +74,7 @@ pub(crate) fn check_budget(
     limit: usize,
     stats: bool,
 ) -> Result<Option<usize>, String> {
-    if !stats && text.len() <= limit {
+    if !stats && codec != Tokenizer::Gemma4 && text.len() <= limit {
         return Ok(None);
     }
     let used = count(codec, text);

@@ -20,8 +20,8 @@ use crate::transport::mcp_roots::{
     AdvertisedRoots, MAX_MCP_CLIENT_ROOTS, RouteError, relativize_confined_abs_path,
 };
 use crate::transport::mcp_schemas::{
-    bound_instructions, enabled_tool_specs, pinned_unbound_instructions, resolve_enabled_tool_op,
-    unbound_instructions,
+    bound_instructions, enabled_tool_specs, parse_tools_cursor, pinned_unbound_instructions,
+    resolve_enabled_tool_op, unbound_instructions,
 };
 
 /// Optional request metadata key clients may attach to any params object.
@@ -385,8 +385,11 @@ fn handle_tools_call(
         let CanonicalValue::String(name) = value else {
             return rpc_error(id, -32602, "expected a tokenizer name");
         };
-        tokenizer = match name.parse() {
-            Ok(choice) => choice,
+        tokenizer = match name.parse::<Tokenizer>() {
+            Ok(choice) => match choice.ensure_available() {
+                Ok(()) => choice,
+                Err(err) => return rpc_error(id, -32602, &err.to_string()),
+            },
             Err(msg) => return rpc_error(id, -32602, msg),
         };
     }
@@ -436,26 +439,4 @@ fn tool_result(id: Value, text_no_lf: &str, is_error: bool) -> Value {
             "isError": is_error
         }
     })
-}
-
-/// Reads the optional numeric offset cursor kept for clients that paged before v1.5.
-fn parse_tools_cursor(params: Option<CanonicalValue>) -> Result<usize, &'static str> {
-    let Some(val) = params else {
-        return Ok(0);
-    };
-    let CanonicalValue::Object(mut map) = val else {
-        return Err("tools/list params must be an object");
-    };
-    let cursor = map.remove("cursor");
-    map.remove(META_KEY);
-    if !map.is_empty() {
-        return Err("unknown field in tools/list params");
-    }
-    match cursor {
-        None => Ok(0),
-        Some(CanonicalValue::String(s)) => {
-            s.parse::<usize>().map_err(|_| "invalid tools/list cursor")
-        }
-        _ => Err("tools/list cursor must be a string"),
-    }
 }

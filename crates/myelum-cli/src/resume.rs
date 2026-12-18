@@ -1,6 +1,7 @@
 //! Read a single Engram checkpoint and verify its saved evidence against disk.
 //! No changes to the ledger or source receipts. Historical checks never run.
 mod checkout;
+mod state;
 use crate::context::dispatch_on;
 use checkout::Checkout;
 use clap::Parser;
@@ -11,9 +12,13 @@ use engram::contract::{
 };
 use myelum_core::{detect_secret, scrub_home_paths, tokens::Tokenizer};
 use serde_json::{Value, json};
+#[cfg(test)]
+pub(crate) use state::ResumeState;
+pub(crate) use state::{EngineRecall, MemoryItem, handoff_item_value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::{self, Write};
+use std::path::Path;
 use std::process::ExitCode;
 
 #[derive(Parser)]
@@ -99,7 +104,12 @@ struct Evidence<'a> {
 
 impl<'a> Evidence<'a> {
     fn read(src: &Checkout, h: &'a Value) -> Self {
-        let head = match (h["gitHead"].as_str(), src.current_git_head()) {
+        let head = src.current_git_head();
+        Self::read_with_head(src, h, head.as_deref())
+    }
+
+    fn read_with_head(src: &Checkout, h: &'a Value, current_head: Option<&str>) -> Self {
+        let head = match (h["gitHead"].as_str(), current_head) {
             (Some(saved), Some(now)) if saved == now => "same",
             (Some(_), Some(_)) => "changed",
             _ => "unknown",
@@ -306,7 +316,7 @@ fn fit(
     Ok(best)
 }
 
-fn recall(focus: Option<String>, require_root: bool) -> Result<(Checkout, Value, Value)> {
+fn recall(focus: Option<String>, require_root: bool) -> Result<(Checkout, Value, Value, bool)> {
     let (mut db, checkout) = checkout::open(require_root)?;
     let mut reply = dispatch_on(
         &mut db,
@@ -322,54 +332,40 @@ fn recall(focus: Option<String>, require_root: bool) -> Result<(Checkout, Value,
     if reply["ok"] != true {
         return Err("memory boot unavailable".into());
     }
+    let boot_truncated = reply["truncated"] == true;
     let boot = &reply["data"];
-    if reply["truncated"] == true && boot["latestHandoff"].is_null() {
+    if boot_truncated && boot["latestHandoff"].is_null() {
         return Err("boot incomplete, use memory boot with a larger budget".into());
     }
     let h = checkpoint(&mut db, boot)?;
-    Ok((checkout, reply["data"].take(), h))
+    Ok((checkout, reply["data"].take(), h, boot_truncated))
 }
 
-pub(super) fn for_engine(
-    codec: Tokenizer,
-    limit: usize,
+pub(super) fn for_engine_structured(
     boot_supplied: bool,
-) -> Result<(String, BTreeSet<String>)> {
-    let (checkout, boot, h) = recall(None, true)?;
-    let files = Evidence::read(&checkout, &h);
-    let drift = files
-        .states
-        .iter()
-        .filter(|(_, v)| **v == EvidenceFreshness::Changed)
-        .map(|(p, _)| (*p).to_owned())
-        .collect();
-    let mut base = base_packet(&boot, &h, &files, false);
-    let mut optional = details(&boot, &h, &files);
-    if boot_supplied {
-        base.retain(|s| s.starts_with("ledger "));
-        optional.retain(|s| {
-            !["next ", "decision ", "blocker "]
-                .iter()
-                .any(|p| s.starts_with(p))
-        });
-    }
-    let empty =
-        h.is_null() && !base.iter().any(|row| row.starts_with("pin ")) && optional.is_empty();
-    let text = if empty {
-        String::new()
-    } else {
-        fit(&base, &optional, limit, codec, false)
-            .map(|p| p.text)
-            .unwrap_or_else(|_| {
-                "Memory exceeds allocation. Use myelum resume with a larger budget.\n".into()
-            })
-    };
-    Ok((text, drift))
+    handoff_changed: impl FnOnce(&Path, Option<&str>) -> bool,
+) -> Result<EngineRecall> {
+    let (checkout, boot, h, boot_truncated) = recall(None, true)?;
+    let current_head = checkout.current_git_head();
+    let files = Evidence::read_with_head(&checkout, &h, current_head.as_deref());
+    let handoff_val = handoff_item_value(&h);
+    let session_handoff_changed = handoff_changed(checkout.root_path(), handoff_val.as_deref());
+    Ok(state::evaluate_engine_recall(state::EvalInput {
+        root_path: checkout.root_path().to_path_buf(),
+        boot: &boot,
+        handoff: &h,
+        files: &files,
+        in_git: checkout.is_git_repo(),
+        current_head: current_head.as_deref(),
+        boot_truncated,
+        boot_supplied,
+        session_handoff_changed,
+    }))
 }
 
 fn execute(args: Args, global: Option<Tokenizer>) -> Result<()> {
     let codec = crate::focus::choose(args.tokenizer, global)?;
-    let (checkout, boot, h) = recall(args.focus, args.risk)?;
+    let (checkout, boot, h, _) = recall(args.focus, args.risk)?;
     let files = Evidence::read(&checkout, &h);
     let base = base_packet(&boot, &h, &files, args.risk);
     let optional = details(&boot, &h, &files);

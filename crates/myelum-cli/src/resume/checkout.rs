@@ -28,6 +28,14 @@ impl Checkout {
         read_git_head_hex(self.root.path())
     }
 
+    pub(super) fn is_git_repo(&self) -> bool {
+        self.git.git_dir.is_some()
+    }
+
+    pub(super) fn root_path(&self) -> &Path {
+        self.root.path()
+    }
+
     pub(super) fn verify_evidence(&self, path: &str, blob: &str) -> EvidenceFreshness {
         verify_worktree_evidence(&self.root, &self.git, path, blob)
     }
@@ -61,7 +69,7 @@ fn linked_main(root: &Path) -> Option<PathBuf> {
 pub(super) fn open(require_root: bool) -> Result<(AppDispatcher, Checkout)> {
     const UNAVAILABLE: &str = "registered memory unavailable";
     const ROOT: &str = "run at a registered project root or its linked worktree root";
-    let cwd = std::env::current_dir()
+    let cwd = crate::brief::active_cwd()
         .and_then(|p| p.canonicalize())
         .map_err(|_| UNAVAILABLE)?;
     let (paths, live) = match resolve_bound_paths(Some(&cwd)) {

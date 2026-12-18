@@ -2,7 +2,6 @@
 //!
 //! Strictly read-only, zero-egress, zero-unsafe, bounded input reads.
 
-use std::borrow::Cow;
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
@@ -12,6 +11,7 @@ use myelum_core::HostTarget;
 use serde_json::json;
 
 use crate::guard_antibodies::{parse_unified_diff, scan_repo_root_report, scan_units};
+pub(crate) use crate::guard_diff_header::normalize_mnemonic_diff_headers;
 use crate::guard_loop::{LoopVerdict, evaluate_trajectory, parse_trajectory};
 use crate::guard_platform::{PlatformAdvisory, scan_diff_platform_advisories};
 use crate::guard_severity::{AntibodyEvaluation, ScanMode, evaluate_hits};
@@ -233,113 +233,4 @@ pub(crate) fn emit_error(message: &str) -> ExitCode {
     });
     let _ = writeln!(io::stderr(), "{payload}");
     ExitCode::from(2)
-}
-
-/// Normalizes git `diff.mnemonicPrefix=true` (`c/`, `i/`, `w/`, `o/`) file headers outside hunks
-/// to standard `a/` / `b/` headers so path-prefix rules (`.github/workflows/`, `adapters/`) match
-/// regardless of user git config.
-pub(crate) fn normalize_mnemonic_diff_headers(diff: &str) -> Cow<'_, str> {
-    if !diff.contains("diff --git ") {
-        return Cow::Borrowed(diff);
-    }
-    let mut out = String::with_capacity(diff.len());
-    let mut rem_old = 0usize;
-    let mut rem_new = 0usize;
-    let mut saw_mnemonic_git_header = false;
-    let mut changed = false;
-
-    for line in diff.split_inclusive('\n') {
-        let bare = line.trim_end_matches(['\r', '\n']);
-        let ending = &line[bare.len()..];
-        if bare.starts_with("diff --git ") {
-            rem_old = 0;
-            rem_new = 0;
-            saw_mnemonic_git_header = has_mnemonic_diff_git_header(bare);
-            out.push_str(line);
-            continue;
-        }
-        if let Some((old_cnt, new_cnt)) = parse_hunk_counts(bare) {
-            rem_old = old_cnt;
-            rem_new = new_cnt;
-            saw_mnemonic_git_header = false;
-            out.push_str(line);
-            continue;
-        }
-        let in_hunk = rem_old > 0 || rem_new > 0;
-        if !in_hunk && saw_mnemonic_git_header {
-            if let Some(rest) = strip_mnemonic_header_prefix(bare, "+++ ") {
-                out.push_str("+++ b/");
-                out.push_str(rest);
-                out.push_str(ending);
-                changed = true;
-                continue;
-            }
-            if let Some(rest) = strip_mnemonic_header_prefix(bare, "--- ") {
-                out.push_str("--- a/");
-                out.push_str(rest);
-                out.push_str(ending);
-                changed = true;
-                continue;
-            }
-        }
-        if in_hunk {
-            if bare.starts_with('+') {
-                rem_new = rem_new.saturating_sub(1);
-            } else if bare.starts_with('-') {
-                rem_old = rem_old.saturating_sub(1);
-            } else if bare.starts_with(' ') {
-                rem_old = rem_old.saturating_sub(1);
-                rem_new = rem_new.saturating_sub(1);
-            }
-        }
-        out.push_str(line);
-    }
-
-    if changed {
-        Cow::Owned(out)
-    } else {
-        Cow::Borrowed(diff)
-    }
-}
-
-fn has_mnemonic_diff_git_header(line: &str) -> bool {
-    let Some(rest) = line.strip_prefix("diff --git ") else {
-        return false;
-    };
-    let unquoted_first = rest.trim_start_matches('"');
-    let first_is_mnemonic = matches!(
-        unquoted_first.as_bytes().get(0..2),
-        Some(b"c/" | b"i/" | b"w/" | b"o/")
-    );
-    first_is_mnemonic
-        && [
-            " c/", " i/", " w/", " o/", " \"c/", " \"i/", " \"w/", " \"o/",
-        ]
-        .iter()
-        .any(|needle| rest.contains(needle))
-}
-
-fn strip_mnemonic_header_prefix<'a>(line: &'a str, marker: &str) -> Option<&'a str> {
-    let rest = line.strip_prefix(marker)?;
-    if matches!(
-        rest.as_bytes().get(0..2),
-        Some(b"c/" | b"i/" | b"w/" | b"o/")
-    ) {
-        Some(&rest[2..])
-    } else {
-        None
-    }
-}
-
-fn parse_hunk_counts(line: &str) -> Option<(usize, usize)> {
-    let rest = line.strip_prefix("@@ -")?;
-    let (old_part, after_old) = rest.split_once(" +")?;
-    let new_part = after_old.split_once(" @@")?.0;
-    let old_cnt = old_part
-        .split_once(',')
-        .map_or(Some(1), |(_, c)| c.parse().ok())?;
-    let new_cnt = new_part
-        .split_once(',')
-        .map_or(Some(1), |(_, c)| c.parse().ok())?;
-    Some((old_cnt, new_cnt))
 }

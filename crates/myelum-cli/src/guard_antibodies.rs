@@ -3,17 +3,19 @@
 //! Parses unified diffs (`--stdin`) or walks a canonicalized repository root (`--root`)
 //! strictly without following symlinks and delegates line screening to [`crate::guard_rules`].
 
+use std::borrow::Cow;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
+use crate::guard_diff_parse::{TRIG_GENERIC, TRIG_RUST, line_antibody_mask};
 use crate::guard_lexer::{
-    is_test_path, screen_adapter_unit, screen_cargo_toml_unit, screen_generic_unit,
-    screen_workflow_unit,
+    RustLexState, hunk_test_flags_from, is_generic_skip_path, is_test_path, screen_generic_line,
+    screen_generic_unit, strip_rust_lines_from,
 };
-use crate::guard_rules::screen_rust_unit;
+use crate::guard_rules::{screen_diff_removals, screen_rust_flagged_lines};
 
 /// Maximum files walked during `--root` repository screening.
 const MAX_REPO_SCAN_FILES: usize = 2_048;
@@ -33,18 +35,19 @@ pub struct AntibodyHit {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct ScanLine {
+pub(crate) struct ScanLine<'a> {
     pub(crate) line_no: usize,
-    pub(crate) raw: String,
+    pub(crate) raw: &'a str,
     pub(crate) is_added: bool,
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct ScanUnit {
-    pub(crate) path: String,
-    pub(crate) lines: Vec<ScanLine>,
-    pub(crate) removed_lines: Vec<String>,
+pub(crate) struct ScanUnit<'a> {
+    pub(crate) path: Cow<'a, str>,
+    pub(crate) lines: Vec<ScanLine<'a>>,
+    pub(crate) removed_lines: Vec<&'a str>,
     pub(crate) is_diff: bool,
+    pub(crate) initial_rust_state: Option<RustLexState>,
 }
 
 #[cfg(test)]
@@ -54,7 +57,7 @@ pub fn scan_unified_diff(diff: &str) -> Vec<AntibodyHit> {
     scan_units(&parse_unified_diff(diff), None)
 }
 
-pub(crate) fn scan_units(units: &[ScanUnit], root: Option<&Path>) -> Vec<AntibodyHit> {
+pub(crate) fn scan_units(units: &[ScanUnit<'_>], root: Option<&Path>) -> Vec<AntibodyHit> {
     let mut hits = Vec::new();
     let mut context = crate::guard_postimage::Postimage::new(root);
     let mut current = Vec::new();
@@ -93,25 +96,31 @@ pub fn scan_repo_root_report(root: &Path) -> Result<RepoScanReport, String> {
     files.sort();
 
     let mut hits = Vec::new();
+    // Owned buffer arena reused across `--root` file reads so ScanLine<'_> borrows zero-copy.
+    let mut arena: Vec<String> = Vec::with_capacity(1);
     for (rel, full) in files {
         let Some(text) = read_bounded_utf8(&full, MAX_SCAN_FILE_BYTES) else {
             incomplete = true;
             continue;
         };
-        let lines = text
+        arena.clear();
+        arena.push(text);
+        let borrowed = arena[0].as_str();
+        let lines = borrowed
             .lines()
             .enumerate()
             .map(|(idx, l)| ScanLine {
                 line_no: idx + 1,
-                raw: l.to_owned(),
+                raw: l,
                 is_added: true,
             })
             .collect();
         let unit = ScanUnit {
-            path: rel,
+            path: Cow::Borrowed(&rel),
             lines,
             removed_lines: Vec::new(),
             is_diff: false,
+            initial_rust_state: None,
         };
         screen_unit(&unit, &mut hits);
     }
@@ -119,10 +128,43 @@ pub fn scan_repo_root_report(root: &Path) -> Result<RepoScanReport, String> {
     Ok(RepoScanReport { hits, incomplete })
 }
 
-fn screen_unit(unit: &ScanUnit, hits: &mut Vec<AntibodyHit>) {
+fn screen_unit(unit: &ScanUnit<'_>, hits: &mut Vec<AntibodyHit>) {
     if unit.path.ends_with(".rs") {
-        screen_rust_unit(unit, hits);
-    } else if unit.path.ends_with("Cargo.toml") {
+        if is_test_path(&unit.path) {
+            return;
+        }
+        screen_diff_removals(unit, hits);
+        let skip_generic = is_generic_skip_path(&unit.path);
+        let mut rust_flagged: Vec<usize> = Vec::new();
+        let mut generic_flagged: Vec<usize> = Vec::new();
+        for (idx, line) in unit.lines.iter().enumerate() {
+            if !line.is_added {
+                continue;
+            }
+            let mask = line_antibody_mask(line.raw);
+            if (mask & TRIG_RUST) != 0 {
+                rust_flagged.push(idx);
+            }
+            if !skip_generic && (mask & TRIG_GENERIC) != 0 {
+                generic_flagged.push(idx);
+            }
+        }
+        if rust_flagged.is_empty() && generic_flagged.is_empty() {
+            return;
+        }
+        let stripped = strip_rust_lines_from(&unit.lines, unit.initial_rust_state);
+        let in_test_flags = hunk_test_flags_from(&unit.lines, &stripped, unit.initial_rust_state);
+        if !rust_flagged.is_empty() {
+            screen_rust_flagged_lines(unit, &stripped, &in_test_flags, &rust_flagged, hits);
+        }
+        for idx in generic_flagged {
+            if !in_test_flags[idx] {
+                screen_generic_line(&unit.path, &unit.lines[idx], hits);
+            }
+        }
+        return;
+    }
+    if unit.path.ends_with("Cargo.toml") {
         screen_cargo_toml_unit(unit, hits);
     } else if unit.path.starts_with("adapters/") {
         screen_adapter_unit(unit, hits);
@@ -131,7 +173,7 @@ fn screen_unit(unit: &ScanUnit, hits: &mut Vec<AntibodyHit>) {
     {
         screen_workflow_unit(unit, hits);
     }
-    screen_generic_unit(unit, hits);
+    screen_generic_unit(unit, None, hits);
 }
 
 fn collect_repo_files(
@@ -257,104 +299,107 @@ fn same_file_identity(a: &fs::Metadata, b: &fs::Metadata) -> bool {
     }
 }
 
-pub(crate) fn parse_unified_diff(diff: &str) -> Vec<ScanUnit> {
-    let mut units: Vec<ScanUnit> = Vec::new();
-    let mut cur_path: Option<String> = None;
-    let mut cur_lines: Vec<ScanLine> = Vec::new();
-    let mut cur_removed: Vec<String> = Vec::new();
-    let mut cur_line_no = 1usize;
-    let mut rem_old = 0usize;
-    let mut rem_new = 0usize;
+pub(crate) use crate::guard_diff_parse::parse_unified_diff;
 
-    for raw in diff.lines() {
-        if raw.starts_with("diff --git ") {
-            rem_old = 0;
-            rem_new = 0;
+fn screen_cargo_toml_unit(unit: &ScanUnit<'_>, hits: &mut Vec<AntibodyHit>) {
+    if unit.path.contains("myelum-reflex/") {
+        return;
+    }
+    const NET_CRATES: &[&str] = &["ureq", "reqwest", "hyper", "surf", "isahc", "curl"];
+    for line in &unit.lines {
+        if !line.is_added {
             continue;
         }
-        if let Some((new_start, old_cnt, new_cnt)) = parse_hunk_header(raw) {
-            cur_line_no = new_start;
-            rem_old = old_cnt;
-            rem_new = new_cnt;
+        let trimmed = line.raw.trim_start();
+        if trimmed.starts_with('#') {
             continue;
         }
-        let in_hunk = rem_old > 0 || rem_new > 0;
-        if !in_hunk && let Some(rest) = raw.strip_prefix("+++ ") {
-            flush_unit(&mut cur_path, &mut cur_lines, &mut cur_removed, &mut units);
-            let trimmed = rest.split('\t').next().unwrap_or(rest).trim();
-            if trimmed != "/dev/null" {
-                cur_path = Some(trimmed.strip_prefix("b/").unwrap_or(trimmed).to_owned());
-                cur_line_no = 1;
-            }
-            continue;
-        }
-        if !in_hunk && (raw.starts_with("--- ") || raw.starts_with("index ")) {
-            continue;
-        }
-        if cur_path.is_none() {
-            continue;
-        }
-        if let Some(added) = raw.strip_prefix('+') {
-            cur_lines.push(ScanLine {
-                line_no: cur_line_no,
-                raw: added.to_owned(),
-                is_added: true,
+        let lhs = trimmed.split('=').next().unwrap_or("").trim();
+        let renamed_net =
+            extract_toml_package_alias(trimmed).is_some_and(|pkg| NET_CRATES.contains(&pkg));
+        if NET_CRATES.contains(&lhs) || renamed_net {
+            hits.push(AntibodyHit {
+                rule: "ureq_firewall_breach",
+                path: unit.path.as_ref().to_owned(),
+                line: line.line_no,
+                detail: "outbound HTTP crate added to air-gapped Cargo.toml",
             });
-            cur_line_no += 1;
-            rem_new = rem_new.saturating_sub(1);
-        } else if let Some(ctx) = raw.strip_prefix(' ') {
-            cur_lines.push(ScanLine {
-                line_no: cur_line_no,
-                raw: ctx.to_owned(),
-                is_added: false,
-            });
-            cur_line_no += 1;
-            rem_old = rem_old.saturating_sub(1);
-            rem_new = rem_new.saturating_sub(1);
-        } else if let Some(rem) = raw.strip_prefix('-') {
-            cur_removed.push(rem.to_owned());
-            rem_old = rem_old.saturating_sub(1);
         }
     }
-    flush_unit(&mut cur_path, &mut cur_lines, &mut cur_removed, &mut units);
-    units
 }
 
-fn flush_unit(
-    path: &mut Option<String>,
-    lines: &mut Vec<ScanLine>,
-    removed: &mut Vec<String>,
-    out: &mut Vec<ScanUnit>,
-) {
-    if let Some(p) = path.take()
-        && (!lines.is_empty() || !removed.is_empty())
-    {
-        out.push(ScanUnit {
-            path: p,
-            lines: std::mem::take(lines),
-            removed_lines: std::mem::take(removed),
-            is_diff: true,
+fn extract_toml_package_alias(line: &str) -> Option<&str> {
+    let pos = line.find("package")?;
+    let after = line[pos + 7..].trim_start().strip_prefix('=')?.trim_start();
+    let quote = after.as_bytes().first().copied()?;
+    if quote != b'"' && quote != b'\'' {
+        return None;
+    }
+    let rest = &after[1..];
+    let end = rest.find(quote as char)?;
+    Some(&rest[..end])
+}
+
+fn screen_adapter_unit(unit: &ScanUnit<'_>, hits: &mut Vec<AntibodyHit>) {
+    const REMOVED: &str = "engram telemetry|myelum telemetry|engram resume|myelum resume|\
+        engram brief|myelum brief|engram lease|myelum lease|engram recall|myelum recall|\
+        engram graph|myelum graph|decide route|decide serve|--enable-visual";
+    for line in &unit.lines {
+        if !line.is_added {
+            continue;
+        }
+        let trimmed = line.raw.trim_start();
+        if trimmed.starts_with('#') || trimmed.starts_with("//") {
+            continue;
+        }
+        if REMOVED.split('|').any(|p| trimmed.contains(p))
+            || (trimmed.contains("boot ") && trimmed.contains("--story"))
+        {
+            hits.push(AntibodyHit {
+                rule: "removed_cli_adapter",
+                path: unit.path.as_ref().to_owned(),
+                line: line.line_no,
+                detail: "adapter invokes removed/legacy CLI subcommand or flag",
+            });
+        }
+    }
+}
+
+fn screen_workflow_unit(unit: &ScanUnit<'_>, hits: &mut Vec<AntibodyHit>) {
+    for line in &unit.lines {
+        if !line.is_added {
+            continue;
+        }
+        let trimmed = line.raw.trim_start();
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        let Some(after) = trimmed
+            .strip_prefix("uses:")
+            .or_else(|| trimmed.strip_prefix("- uses:"))
+        else {
+            continue;
+        };
+        let target = after
+            .split('#')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_matches(['\'', '"']);
+        if target.is_empty() || target.starts_with("./") || target.starts_with("docker://") {
+            continue;
+        }
+        let pinned = target.split_once('@').is_some_and(|(_, git_ref)| {
+            git_ref.len() == 40 && git_ref.bytes().all(|b| b.is_ascii_hexdigit())
         });
-    } else {
-        lines.clear();
-        removed.clear();
-    }
-}
-
-fn parse_hunk_header(line: &str) -> Option<(usize, usize, usize)> {
-    let rest = line.strip_prefix("@@ -")?;
-    let (old_part, after_old) = rest.split_once(" +")?;
-    let new_part = after_old.split_once(" @@")?.0;
-    let (_, old_cnt) = parse_range(old_part)?;
-    let (new_start, new_cnt) = parse_range(new_part)?;
-    Some((new_start, old_cnt, new_cnt))
-}
-
-fn parse_range(spec: &str) -> Option<(usize, usize)> {
-    if let Some((a, b)) = spec.split_once(',') {
-        Some((a.parse().ok()?, b.parse().ok()?))
-    } else {
-        Some((spec.parse().ok()?, 1))
+        if !pinned {
+            hits.push(AntibodyHit {
+                rule: "gha_unpinned_action",
+                path: unit.path.as_ref().to_owned(),
+                line: line.line_no,
+                detail: "third-party GitHub Action is not pinned to a 40-hex commit SHA",
+            });
+        }
     }
 }
 
@@ -495,5 +540,38 @@ mod tests {
             "curl | sha256sum falsely triggered: {:?}",
             scan_unified_diff(checksum)
         );
+    }
+
+    #[test]
+    fn workflow_uses_without_at_sign_is_rejected_while_empty_and_local_allow() {
+        for bad in [
+            "      - uses: actions/checkout\n",
+            "      - uses: \"actions/checkout\" # no pin\n",
+            "      - uses: a/b # short unpinned\n",
+            "      - uses: \"  \"\n",
+        ] {
+            let diff = format!("+++ b/.github/workflows/ci.yml\n@@ -1,0 +1,1 @@\n+{bad}");
+            assert!(
+                scan_unified_diff(&diff)
+                    .iter()
+                    .any(|h| h.rule == "gha_unpinned_action"),
+                "unpinned uses line missed: {bad:?}"
+            );
+        }
+        for ok in [
+            "      - uses:\n",
+            "      - uses:   # empty comment\n",
+            "      - uses: \"\"   \n",
+            "      - uses: ./local-action\n",
+            "      - uses: docker://alpine:3.18\n",
+            "      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9b6839\n",
+        ] {
+            let diff = format!("+++ b/.github/workflows/ci.yml\n@@ -1,0 +1,1 @@\n+{ok}");
+            assert!(
+                scan_unified_diff(&diff).is_empty(),
+                "valid/empty uses line falsely rejected: {ok:?} -> {:?}",
+                scan_unified_diff(&diff)
+            );
+        }
     }
 }

@@ -40,8 +40,133 @@ pub(crate) struct StructInfo {
     pub syms: HashSet<String>,
 }
 
-pub(crate) fn is_stopword(word: &str) -> bool {
-    STOPWORDS.binary_search(&word).is_ok()
+const STOPWORD_SLOTS: usize = 256;
+
+const fn pack_ascii_lower_le6(raw: &[u8]) -> u64 {
+    let mut packed = (raw.len() as u64) << 48;
+    let mut i = 0;
+    while i < raw.len() {
+        let mut b = raw[i];
+        if b >= b'A' && b <= b'Z' {
+            b += 32;
+        }
+        packed |= (b as u64) << (i * 8);
+        i += 1;
+    }
+    packed
+}
+
+const fn build_stopword_table() -> [u64; STOPWORD_SLOTS] {
+    let mut table = [0u64; STOPWORD_SLOTS];
+    let mask = STOPWORD_SLOTS - 1;
+    let mut idx = 0;
+    while idx < STOPWORDS.len() {
+        let key = pack_ascii_lower_le6(STOPWORDS[idx].as_bytes());
+        let mut slot = ((key.wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 56) as usize & mask;
+        while table[slot] != 0 {
+            slot = (slot + 1) & mask;
+        }
+        table[slot] = key;
+        idx += 1;
+    }
+    table
+}
+
+const STOPWORD_TABLE: [u64; STOPWORD_SLOTS] = build_stopword_table();
+
+/// Zero-allocation O(1) stopword check for ASCII slices (all `STOPWORDS` have length `3..=6`).
+#[inline]
+pub(crate) fn is_stopword_ascii(raw: &[u8]) -> bool {
+    if raw.len() < 3 || raw.len() > 6 {
+        return false;
+    }
+    let key = pack_ascii_lower_le6(raw);
+    let mask = STOPWORD_SLOTS - 1;
+    let mut slot = ((key.wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 56) as usize & mask;
+    loop {
+        let entry = STOPWORD_TABLE[slot];
+        if entry == key {
+            return true;
+        }
+        if entry == 0 {
+            return false;
+        }
+        slot = (slot + 1) & mask;
+    }
+}
+
+/// Streams exact non-stopword word and camelCase subword byte slices in one pass with zero allocs.
+pub(crate) fn stream_words_and_subwords(
+    text: &str,
+    mut on_word: impl FnMut(&[u8]),
+    mut on_subword: impl FnMut(&[u8]),
+) {
+    for_each_word_token(text, |raw| {
+        let trimmed = raw.trim_matches(['.', '_', '/', '-']);
+        if trimmed.len() >= 2 && !is_stopword_ascii(trimmed.as_bytes()) {
+            on_word(trimmed.as_bytes());
+        }
+        for part in raw.split(['_', '.', '/', '-']) {
+            if part.len() >= 2 {
+                stream_camel_subwords(part.as_bytes(), &mut on_subword);
+            }
+        }
+    });
+}
+
+fn stream_camel_subwords(part: &[u8], on_subword: &mut impl FnMut(&[u8])) {
+    let mut i = 0;
+    while i < part.len() {
+        let end = next_camel_run(part, i);
+        let sub = &part[i..end];
+        if sub.len() >= 2 && !is_stopword_ascii(sub) {
+            on_subword(sub);
+        }
+        i = end;
+    }
+}
+
+/// Streams raw candidate symbol slices from `title`, `text`, and structured JSON fields.
+pub(crate) fn stream_candidate_symbols(
+    title: &str,
+    text: &str,
+    item: &Value,
+    mut on_sym: impl FnMut(&[u8]),
+) {
+    for src in [title, text] {
+        stream_symbols_in(src, &mut on_sym);
+    }
+    for sym in [
+        item.get("evidence_symbol").and_then(Value::as_str),
+        item.get("evidenceSymbol").and_then(Value::as_str),
+        item.pointer("/evidence/symbol").and_then(Value::as_str),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let trimmed = sym.trim();
+        if trimmed.len() >= 4 {
+            on_sym(trimmed.as_bytes());
+        }
+    }
+}
+
+fn stream_symbols_in(text: &str, on_sym: &mut impl FnMut(&[u8])) {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && !(bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+        }
+        let start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+        }
+        let chunk = &bytes[start..i];
+        if chunk.len() >= 5 && (is_snake_symbol(chunk) || is_camel_symbol(chunk)) {
+            on_sym(chunk);
+        }
+    }
 }
 
 #[inline]
@@ -49,7 +174,7 @@ fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'-')
 }
 
-fn for_each_word_token(text: &str, mut f: impl FnMut(&str)) {
+pub(crate) fn for_each_word_token(text: &str, mut f: impl FnMut(&str)) {
     let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -70,11 +195,8 @@ pub(crate) fn tokenize_words(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for_each_word_token(text, |raw| {
         let trimmed = raw.trim_matches(['.', '_', '/', '-']);
-        if trimmed.len() >= 2 {
-            let lower = trimmed.to_ascii_lowercase();
-            if !is_stopword(&lower) {
-                out.push(lower);
-            }
+        if trimmed.len() >= 2 && !is_stopword_ascii(trimmed.as_bytes()) {
+            out.push(trimmed.to_ascii_lowercase());
         }
     });
     out
@@ -85,28 +207,17 @@ pub(crate) fn tokenize_subwords(text: &str) -> Vec<String> {
     for_each_word_token(text, |raw| {
         for part in raw.split(['_', '.', '/', '-']) {
             if part.len() >= 2 {
-                push_camel_subwords(part.as_bytes(), &mut out);
+                stream_camel_subwords(part.as_bytes(), &mut |sub| {
+                    out.push(
+                        sub.iter()
+                            .map(|b| char::from(b.to_ascii_lowercase()))
+                            .collect(),
+                    );
+                });
             }
         }
     });
     out
-}
-
-fn push_camel_subwords(part: &[u8], out: &mut Vec<String>) {
-    let mut i = 0;
-    while i < part.len() {
-        let end = next_camel_run(part, i);
-        if end - i >= 2 {
-            let lower: String = part[i..end]
-                .iter()
-                .map(|b| char::from(b.to_ascii_lowercase()))
-                .collect();
-            if !is_stopword(&lower) {
-                out.push(lower);
-            }
-        }
-        i = end;
-    }
 }
 
 fn next_camel_run(part: &[u8], i: usize) -> usize {
@@ -143,50 +254,29 @@ fn next_camel_run(part: &[u8], i: usize) -> usize {
 
 pub(crate) fn extract_struct_info(text: &str, item: Option<&Value>) -> StructInfo {
     let mut info = StructInfo::default();
-    for_each_word_token(text, |raw| {
-        if let Some(path) = extract_known_path(raw) {
-            insert_path(&mut info, path);
-        }
-    });
-    extract_symbols(text, &mut info.syms);
     if let Some(obj) = item {
-        extract_item_struct_fields(obj, &mut info);
+        crate::offline_query::stream_candidate_paths("", text, obj, |p| insert_path(&mut info, p));
+        stream_candidate_symbols("", text, obj, |s| {
+            if let Ok(st) = std::str::from_utf8(s) {
+                info.syms.insert(st.to_ascii_lowercase());
+            }
+        });
+    } else {
+        for_each_word_token(text, |raw| {
+            if let Some(path) = extract_known_path(raw) {
+                insert_path(&mut info, path);
+            }
+        });
+        stream_symbols_in(text, &mut |s| {
+            if let Ok(st) = std::str::from_utf8(s) {
+                info.syms.insert(st.to_ascii_lowercase());
+            }
+        });
     }
     info
 }
 
-fn extract_item_struct_fields(obj: &Value, info: &mut StructInfo) {
-    for key in ["path", "evidence_path", "evidencePath"] {
-        if let Some(p) = obj.get(key).and_then(Value::as_str) {
-            insert_path(info, p);
-        }
-    }
-    if let Some(p) = obj.pointer("/evidence/path").and_then(Value::as_str) {
-        insert_path(info, p);
-    }
-    for key in ["scope_paths", "scopePaths"] {
-        if let Some(arr) = obj.get(key).and_then(Value::as_array) {
-            for p in arr.iter().filter_map(Value::as_str) {
-                insert_path(info, p);
-            }
-        }
-    }
-    for sym in [
-        obj.get("evidence_symbol").and_then(Value::as_str),
-        obj.get("evidenceSymbol").and_then(Value::as_str),
-        obj.pointer("/evidence/symbol").and_then(Value::as_str),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        let trimmed = sym.trim();
-        if trimmed.len() >= 4 {
-            info.syms.insert(trimmed.to_ascii_lowercase());
-        }
-    }
-}
-
-fn extract_known_path(raw: &str) -> Option<&str> {
+pub(crate) fn extract_known_path(raw: &str) -> Option<&str> {
     let trimmed = raw.trim_end_matches(['.', '/']);
     if !trimmed.contains('/') {
         return None;
@@ -209,45 +299,17 @@ fn extract_known_path(raw: &str) -> Option<&str> {
 }
 
 fn insert_path(info: &mut StructInfo, raw: &str) {
-    let mut s = raw.trim();
-    while let Some(rest) = s.strip_prefix("./") {
-        s = rest;
-    }
-    s = s.trim_end_matches(['.', '/']);
-    if s.is_empty() {
+    let Some(np) = crate::offline_query::split_normalized_path(raw) else {
         return;
+    };
+    if let Ok(s) = std::str::from_utf8(np.full) {
+        info.paths.insert(s.to_ascii_lowercase());
     }
-    let lower = s.to_ascii_lowercase();
-    if let Some((_, base)) = lower.rsplit_once('/') {
-        if !base.is_empty() {
-            info.basenames.insert(base.to_owned());
-        }
-        let mut segs = lower.split('/');
-        if let (Some(a), Some(b)) = (segs.next(), segs.next())
-            && !a.is_empty()
-            && !b.is_empty()
-        {
-            info.dirs.insert(format!("{a}/{b}"));
-        }
+    if let Some(b) = np.basename.and_then(|x| std::str::from_utf8(x).ok()) {
+        info.basenames.insert(b.to_ascii_lowercase());
     }
-    info.paths.insert(lower);
-}
-
-fn extract_symbols(text: &str, syms: &mut HashSet<String>) {
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        while i < bytes.len() && !(bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-            i += 1;
-        }
-        let start = i;
-        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-            i += 1;
-        }
-        let chunk = &bytes[start..i];
-        if chunk.len() >= 5 && (is_snake_symbol(chunk) || is_camel_symbol(chunk)) {
-            syms.insert(text[start..i].to_ascii_lowercase());
-        }
+    if let Some(d) = np.dir.and_then(|x| std::str::from_utf8(x).ok()) {
+        info.dirs.insert(d.to_ascii_lowercase());
     }
 }
 
@@ -285,35 +347,14 @@ fn is_camel_symbol(b: &[u8]) -> bool {
     j > 1 && j + 1 < b.len() && b[j].is_ascii_uppercase()
 }
 
+#[cfg(test)]
 pub(crate) fn extract_tags(item: &Value, text: &str) -> HashSet<String> {
     let mut tags = HashSet::new();
-    if let Some(arr) = item.get("tags").and_then(Value::as_array) {
-        for raw in arr.iter().filter_map(Value::as_str) {
-            let norm = raw.trim().to_ascii_lowercase();
-            if !norm.is_empty() {
-                tags.insert(norm);
-            }
+    crate::offline_query::stream_candidate_tags(item, text, |raw| {
+        if let Ok(s) = std::str::from_utf8(raw) {
+            tags.insert(s.to_ascii_lowercase());
         }
-    }
-    let mut rest = text;
-    while let Some(open) = rest.find('[') {
-        let after = &rest[open + 1..];
-        let Some(close) = after.find(']') else {
-            break;
-        };
-        let inner = &after[..close];
-        if let Some((label, raw_tags)) = inner.split_once(':')
-            && label.trim().eq_ignore_ascii_case("tags")
-        {
-            for raw in raw_tags.split(',') {
-                let norm = raw.trim().to_ascii_lowercase();
-                if !norm.is_empty() {
-                    tags.insert(norm);
-                }
-            }
-        }
-        rest = &after[close + 1..];
-    }
+    });
     tags
 }
 

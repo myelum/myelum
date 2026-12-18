@@ -1,7 +1,7 @@
 //! In-process `gix` repository inspection, worktree common-dir resolution, and working-byte
 //! Git blob hashing (SHA-1 or SHA-256) without invoking any external `git` executable.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -136,6 +136,66 @@ pub fn read_git_head_hex(canonical_root: &Path) -> Option<String> {
         return None;
     }
     repo.head_id().ok().map(|id| id.to_hex().to_string())
+}
+
+/// Result of inspecting a canonical path as a Git worktree root in-process via `gix`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorktreeRootInspect {
+    /// Path is outside Git, a bare repo, or a subdirectory rather than the worktree root.
+    NotWorktreeRoot,
+    /// Path is the exact canonical worktree root.
+    WorktreeRoot {
+        /// Lowercase hex HEAD commit OID, or `None` on an unborn HEAD.
+        head_oid: Option<String>,
+        /// `Some(Ok(paths))` when all tracked index entries decoded as UTF-8,
+        /// `Some(Err(()))` when any tracked index entry had non-UTF-8 bytes,
+        /// `None` if `gix` could not read the index (caller may fall back to `git ls-files`).
+        tracked_paths: Option<Result<BTreeSet<String>, ()>>,
+    },
+}
+
+/// Inspects `canonical_root` in a single in-process `gix` open: verifies exact worktree root,
+/// resolves `HEAD` (handling unborn HEAD), and enumerates tracked index paths up to `max_files + 1`.
+#[must_use]
+pub fn inspect_worktree_root_and_tracked(
+    canonical_root: &Path,
+    max_files: usize,
+) -> WorktreeRootInspect {
+    let Some(repo) = discover_root_bound(canonical_root) else {
+        return WorktreeRootInspect::NotWorktreeRoot;
+    };
+    let is_worktree_root = repo
+        .workdir()
+        .and_then(|w| fs::canonicalize(w).ok())
+        .as_deref()
+        == Some(canonical_root);
+    if !is_worktree_root {
+        return WorktreeRootInspect::NotWorktreeRoot;
+    }
+    let head_oid = repo.head_id().ok().map(|id| id.to_hex().to_string());
+    let tracked_paths = match repo.index_or_empty() {
+        Ok(index) => Some(collect_all_tracked_paths(&index, max_files)),
+        Err(_) => None,
+    };
+    WorktreeRootInspect::WorktreeRoot {
+        head_oid,
+        tracked_paths,
+    }
+}
+
+fn collect_all_tracked_paths(
+    index: &gix::index::State,
+    max_files: usize,
+) -> Result<BTreeSet<String>, ()> {
+    let mut out = BTreeSet::new();
+    for entry in index.entries() {
+        let path_bytes = entry.path(index);
+        let rel = std::str::from_utf8(path_bytes.as_ref()).map_err(|_| ())?;
+        if out.insert(rel.to_owned()) && out.len() > max_files {
+            break;
+        }
+    }
+    Ok(out)
 }
 
 /// Computes a lightweight baseline identifier for the current Git HEAD + index file state

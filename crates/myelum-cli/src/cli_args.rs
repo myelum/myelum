@@ -286,6 +286,55 @@ pub(crate) fn parse_top_flags(raw: &[OsString]) -> Result<(TopFlags, Vec<OsStrin
     Ok((flags, Vec::new()))
 }
 
+pub(crate) const HELP_TEXT: &str = "\
+myelum - Unified local project memory, AST context packer, and optional System-1 reflex CLI
+
+USAGE:
+  myelum [TOP-LEVEL FLAGS] <COMMAND> [ARGS...]
+
+TOP-LEVEL FLAGS:
+  --config <PATH>     Load configuration from explicit myelum.toml path
+  --tokenizer <NAME>  Read budgets in o200k_base, cl100k_base or gemma4 (before command)
+  --offline           Enforce zero-egress offline mode (no outbound HTTP)
+  --no-reflex         Disable System-1 reflex commands (fail closed)
+  --reflex=<MODE>     Per-invocation reflex consent: off, local (127.0.0.1), or remote
+  -V, --version       Print version
+  -h, --help          Print this help message
+
+UNIFIED COMMANDS:
+  init                Initialize project ledger and build the initial L2 code index
+  ensure [PATH]       Register the enclosing eligible project locally (multicall myelum-ensure)
+  tokens [PATH|-]     Count literal UTF-8 tokens offline (default o200k_base)
+  focus PATH          Select a symbol, line range or literal with an exact token budget
+  resume [--risk]     Recall the latest handoff, pins and live file status in one packet
+  brief [SYMBOL…]     Select definitions, adjacent dependencies and usage within a token cap
+  brief --engine      Join live memory, handoff, source, NOCI and Lens test hints
+  gather PATH:QUERY…  Merge selections across files, optionally reuse verified source spans
+  verify [--run]      Assess the tracked diff with NOCI and select affected local tests
+  context             Byte-stable prelude + blast callers + AST-packed target context
+  hook <event>        Native in-process Claude Code / Antigravity hook handler
+  preflight           Concurrent in-process boot + impact --blast + reflex rerank [--pack]
+  config <show|init>  Inspect effective config or write starter myelum.toml
+  consent [set|revoke] Inspect or set explicit reflex consent (separate from config.toml)
+  meter               Account for measured tokens, cached input and priced A/B comparisons
+  guard               Offline safety antibodies and edit doom-loop governor
+  noci                Offline pure-integer diff defect risk & exact BnB triage (--triage)
+  map                 Offline Poincare D^2 x altitude 3D repository map (--html)
+  trust               Pin, inspect (--status), or revoke (--revoke) project myelum.toml trust
+  doctor              Verify features, config, consent, no-egress sentinels, and SQLite
+
+MEMORY COMMANDS (myelum memory <...>):
+  sync [--session ID]  Get only changed project decisions
+  boot, remember, outline, impact, handoff, handoff-save,
+  admin, mcp, memory <...>
+
+LENS COMMANDS (myelum lens <...>):
+  pack, ci-slice, read, lens <read|log|pack|ci-slice>
+
+REFLEX COMMANDS (myelum decide <...>; optional 'reflex' feature):
+  rerank, rerank-engram, decide <rerank-engram>
+";
+
 #[cfg(test)]
 mod tests {
     use super::*;

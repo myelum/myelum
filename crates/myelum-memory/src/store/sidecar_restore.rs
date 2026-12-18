@@ -19,6 +19,28 @@ use crate::store::sqlite_deadline::DeadlineProgressGuard;
 
 /// Total time one restore may take, across the open, every retry and the read.
 const KEEP_SIDECARS_BUDGET: Duration = Duration::from_millis(250);
+/// Maximum budget spent on best-effort passive WAL checkpointing during writable close.
+const CLOSE_CHECKPOINT_BUDGET: Duration = Duration::from_millis(50);
+
+/// Runs a best-effort, deadline-bounded `PRAGMA wal_checkpoint(PASSIVE)` on a writable connection
+/// before close. Inspects `(busy, log, checkpointed)` without blocking readers or failing close.
+pub(crate) fn best_effort_wal_checkpoint_passive(
+    conn: &Connection,
+    close_deadline: Option<Instant>,
+) -> Option<(i64, i64, i64)> {
+    let now = Instant::now();
+    let limit = match close_deadline {
+        Some(limit) if now >= limit => return None,
+        Some(limit) => limit.min(now + CLOSE_CHECKPOINT_BUDGET),
+        None => now + CLOSE_CHECKPOINT_BUDGET,
+    };
+    let _ = conn.busy_timeout(limit.saturating_duration_since(now));
+    let _progress = DeadlineProgressGuard::install(conn, Some(limit));
+    conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+    })
+    .ok()
+}
 /// Pause before retrying a lock that SQLite reported without waiting on it.
 const RETRY_PAUSE: Duration = Duration::from_millis(5);
 /// Databases remembered for the once-per-process warning; any beyond that stay silent.

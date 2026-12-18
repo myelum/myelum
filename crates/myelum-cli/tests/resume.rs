@@ -386,8 +386,44 @@ fn engine_bounds_privacy_and_supplied_boot() {
     let guard = r.join(".engram");
     fs::create_dir_all(&guard).expect("guard");
     fs::write(guard.join("no-egress"), "").expect("sentinel");
+    let allowed = run(r, &["brief", "--engine", "route_user", "build_index"]);
+    assert!(
+        allowed.status.success() && !allowed.stdout.is_empty(),
+        "offline brief --engine must succeed under .engram/no-egress: {}",
+        String::from_utf8_lossy(&allowed.stderr)
+    );
+
+    let env_blocked = Command::new(env!("CARGO_BIN_EXE_myelum"))
+        .current_dir(r)
+        .env("ENGRAM_DATA_DIR", r.join(".data"))
+        .env("HOME", r)
+        .env("DECIDE_OFFLINE", "1")
+        .env("MYELUM_BRIEF_DISABLE", "1")
+        .args([
+            "--offline",
+            "brief",
+            "--engine",
+            "route_user",
+            "build_index",
+        ])
+        .output()
+        .expect("env disable");
+    assert!(env_blocked.stdout.is_empty() && !env_blocked.status.success());
+
+    let myelum_dir = r.join(".myelum");
+    fs::create_dir_all(&myelum_dir).expect("myelum dir");
+    let opt_out = myelum_dir.join("no-auto-brief");
+    fs::write(&opt_out, "").expect("opt out");
     let blocked = run(r, &["brief", "--engine", "route_user", "build_index"]);
     assert!(blocked.stdout.is_empty() && !blocked.status.success());
+
+    #[cfg(unix)]
+    {
+        fs::remove_file(&opt_out).expect("rm opt out");
+        std::os::unix::fs::symlink(r.join("nonexistent-target"), &opt_out).expect("symlink");
+        let sym_blocked = run(r, &["brief", "--engine", "route_user", "build_index"]);
+        assert!(sym_blocked.stdout.is_empty() && !sym_blocked.status.success());
+    }
 }
 
 #[test]
@@ -464,4 +500,307 @@ fn linked_checkout_reads_main_memory_but_verifies_its_own_files() {
     assert!(local.status.success());
     // Registered worktrees share project memory but keep their own live files.
     assert!(String::from_utf8_lossy(&local.stdout).contains("changed edited.rs"));
+}
+
+fn run_boot_supplied_stdin(root: &Path, session: &str, input: &str) -> String {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_myelum"))
+        .current_dir(root)
+        .env("ENGRAM_DATA_DIR", root.join(".data"))
+        .env("HOME", root)
+        .env("DECIDE_OFFLINE", "1")
+        .args([
+            "--offline",
+            "brief",
+            "--engine",
+            "--boot-supplied",
+            "--policy",
+            "auto",
+            "--task-stdin",
+            "--session",
+            session,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(input.as_bytes())
+        .expect("write");
+    let out = child.wait_with_output().expect("wait");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).expect("utf8")
+}
+
+#[test]
+fn boot_supplied_suppresses_clean_zero_drift_and_empty_checks() {
+    let dir = project();
+    let r = dir.path();
+    fs::write(
+        r.join(".gitignore"),
+        ".data/\n.local/\n.config/\n.engram/\n.myelum/\n",
+    )
+    .expect("ignore");
+    git(r, &["add", ".gitignore"]);
+    git(r, &["commit", "-qm", "ignore"]);
+    assert!(
+        run(
+            r,
+            &[
+                "memory",
+                "handoff-save",
+                "--summary",
+                "Clean ready",
+                "--branch",
+                "main",
+                "--file",
+                "stable.rs",
+                "--next-step",
+                "Keep going",
+                "--verification",
+                "cargo test"
+            ]
+        )
+        .status
+        .success()
+    );
+
+    let clean = run_boot_supplied_stdin(r, "s-clean", "resume");
+    assert!(
+        clean.is_empty(),
+        "expected 0 bytes on clean repo, got: {clean:?}"
+    );
+
+    fs::write(r.join("notes.txt"), "scratch\n").expect("untracked");
+    let with_untracked = run_boot_supplied_stdin(r, "s-untracked", "resume");
+    assert!(
+        with_untracked.is_empty(),
+        "expected empty @ [checks] omitted, got: {with_untracked:?}"
+    );
+    fs::remove_file(r.join("notes.txt")).expect("rm notes");
+
+    git(r, &["commit", "--allow-empty", "-qm", "empty bump"]);
+    let moved_head = run_boot_supplied_stdin(r, "s-head", "resume");
+    assert!(
+        moved_head.contains("HEAD changed"),
+        "expected HEAD changed emission, got: {moved_head:?}"
+    );
+}
+
+#[test]
+fn boot_supplied_emits_on_missing_unreadable_handoff_and_unborn_head() {
+    let dir = project();
+    let r = dir.path();
+    fs::write(
+        r.join(".gitignore"),
+        ".data/\n.local/\n.config/\n.engram/\n.myelum/\n",
+    )
+    .expect("ignore");
+    git(r, &["add", ".gitignore"]);
+    git(r, &["commit", "-qm", "ignore"]);
+    assert!(
+        run(
+            r,
+            &[
+                "memory",
+                "handoff-save",
+                "--summary",
+                "Clean ready 2",
+                "--branch",
+                "main",
+                "--file",
+                "stable.rs"
+            ]
+        )
+        .status
+        .success()
+    );
+    assert!(run_boot_supplied_stdin(r, "s-clean2", "resume").is_empty());
+
+    let saved_body = fs::read_to_string(r.join("stable.rs")).expect("read");
+    fs::remove_file(r.join("stable.rs")).expect("rm stable");
+    let removed = run_boot_supplied_stdin(r, "s-removed", "resume");
+    assert!(removed.contains("missing stable.rs"), "got: {removed:?}");
+    fs::write(r.join("stable.rs"), &saved_body).expect("restore");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(r.join("stable.rs"), fs::Permissions::from_mode(0o000))
+            .expect("chmod 000");
+        let unreadable = run_boot_supplied_stdin(r, "s-unreadable", "resume");
+        fs::set_permissions(r.join("stable.rs"), fs::Permissions::from_mode(0o644))
+            .expect("restore mode");
+        assert!(
+            unreadable.contains("unknown stable.rs"),
+            "got: {unreadable:?}"
+        );
+    }
+
+    assert!(
+        run(
+            r,
+            &[
+                "memory",
+                "handoff-save",
+                "--summary",
+                "Many steps",
+                "--branch",
+                "main",
+                "--next-step",
+                "One",
+                "--next-step",
+                "Two",
+                "--next-step",
+                "Three",
+                "--next-step",
+                "Four"
+            ]
+        )
+        .status
+        .success()
+    );
+    let extra_step = run_boot_supplied_stdin(r, "s-handoff", "resume");
+    assert!(extra_step.contains("next Four"), "got: {extra_step:?}");
+
+    let unborn_dir = tempfile::tempdir().expect("unborn");
+    let u = unborn_dir.path();
+    git(u, &["init", "-q", "-b", "main"]);
+    assert!(run(u, &["memory", "init"]).status.success());
+    let unborn_out = run_boot_supplied_stdin(u, "s-unborn", "resume");
+    assert!(unborn_out.contains("HEAD unborn"), "got: {unborn_out:?}");
+}
+
+#[test]
+fn five_handoff_bumps_emit_unchanged_pins_and_decisions_once() {
+    let dir = engine_project();
+    let r = dir.path();
+    assert!(
+        run(
+            r,
+            &[
+                "memory",
+                "remember",
+                "--kind",
+                "decision",
+                "--title",
+                "BPE",
+                "--text",
+                "Use zero-copy flat BPE tables"
+            ]
+        )
+        .status
+        .success()
+    );
+
+    let mut pin_count = 0usize;
+    let mut dec_count = 0usize;
+    for bump in 1..=5 {
+        let summary = format!("Bump checkpoint #{bump}");
+        assert!(
+            run(
+                r,
+                &[
+                    "memory",
+                    "handoff-save",
+                    "--summary",
+                    &summary,
+                    "--branch",
+                    "main"
+                ]
+            )
+            .status
+            .success()
+        );
+        let (packet, _) = engine(r, "five-bumps", &[]);
+        assert!(
+            packet.contains(&summary),
+            "expected {summary} in turn {bump}: {packet}"
+        );
+        if packet.contains("Keep outputs deterministic") {
+            pin_count += 1;
+        }
+        if packet.contains("Use zero-copy flat BPE tables") {
+            dec_count += 1;
+        }
+    }
+    assert_eq!(
+        pin_count, 1,
+        "unchanged pin must be emitted once across 5 bumps"
+    );
+    assert_eq!(
+        dec_count, 1,
+        "unchanged decision must be emitted once across 5 bumps"
+    );
+}
+
+#[test]
+fn closing_last_handoff_emits_deletion_notice_then_suppresses_subsequent_recall() {
+    let dir = tempfile::tempdir().expect("project");
+    let r = dir.path();
+    git(r, &["init", "-q", "-b", "main"]);
+    fs::write(r.join(".gitignore"), ".*\n").expect("ignore");
+    fs::write(r.join("route.py"), "def route_user():\n    return 17\n").expect("route");
+    fs::write(r.join("index.py"), "def build_index():\n    return 18\n").expect("index");
+    git(r, &["add", "."]);
+    git(r, &["commit", "-qm", "seed"]);
+    assert!(run(r, &["memory", "init"]).status.success());
+
+    // Save a single handoff with NO pins and NO hot decisions/optional items.
+    let saved = run(
+        r,
+        &[
+            "memory",
+            "handoff-save",
+            "--summary",
+            "Only handoff item",
+            "--branch",
+            "main",
+        ],
+    );
+    assert!(saved.status.success());
+    let saved_val: Value = serde_json::from_slice(&saved.stdout).expect("handoff json");
+    let hid = saved_val["data"]["handoffId"]
+        .as_str()
+        .expect("handoffId")
+        .to_owned();
+
+    // 1. First non-boot-supplied engine recall delivers the handoff.
+    let (first, _) = engine(r, "close-last", &[]);
+    assert!(
+        first.contains("Only handoff item"),
+        "expected handoff in first packet: {first}"
+    );
+
+    // 2. Close the handoff: no open handoff, no pins, no optional items remain.
+    let closed = run(r, &["memory", "handoff-resolve", "--id", &hid]);
+    assert!(
+        closed.status.success(),
+        "handoff-resolve failed: {}",
+        String::from_utf8_lossy(&closed.stderr)
+    );
+
+    // 3. Next non-boot-supplied recall must emit deletion notice and clear the old receipt.
+    let (second, _) = engine(r, "close-last", &[]);
+    assert!(
+        second.contains("prior item") && second.contains("removed"),
+        "expected deletion notice after closing last handoff, got: {second:?}"
+    );
+
+    // 4. Subsequent recall must emit nothing (0 bytes).
+    let (third, _) = engine(r, "close-last", &[]);
+    assert!(
+        third.is_empty(),
+        "expected empty output after deletion notice committed, got: {third:?}"
+    );
 }

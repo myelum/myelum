@@ -161,6 +161,7 @@ impl WorktreeCache {
         match recheck_existing_cache_locked(db_path, &lock_path, project_id, root_id, deep_verify)?
         {
             LockedRecheck::Healthy => {
+                let _ = lock_file.unlock();
                 drop(lock_file);
                 return Self::open_existing(db_path, project_id, root_id, false);
             }
@@ -179,6 +180,7 @@ impl WorktreeCache {
         drop(_pre);
 
         create_cache_db(db_path, project_id, root_id)?;
+        let _ = lock_file.unlock();
         drop(lock_file);
 
         Self::open_existing(db_path, project_id, root_id, false)
@@ -317,6 +319,8 @@ fn open_and_check_inner(
         return Err(OpenCheckErr::Rebuild);
     }
     conn.execute_batch(pragmas).map_err(OpenCheckErr::Sqlite)?;
+    // Best-effort 64 MiB mmap on both writable and read-only handles (non-fatal if unsupported).
+    let _ = conn.execute_batch("PRAGMA mmap_size = 67108864;");
     let app_id: Result<i32, _> = conn.pragma_query_value(None, "application_id", |r| r.get(0));
     match app_id {
         Ok(id) if id == CACHE_APPLICATION_ID => {}

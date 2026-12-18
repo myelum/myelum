@@ -1,5 +1,6 @@
 //! Prepare a bounded task-specific first read from local files, without an inference call.
 mod adaptive;
+pub(crate) mod in_process;
 use crate::brief_policy::{self, Policy};
 use crate::brief_rank::{self, Hit, Query};
 use crate::predict::gaps;
@@ -10,6 +11,9 @@ use engram::source::{
     discovery::enumerate_eligible_files,
     git::inspect_git_worktree,
     paths::{RootHandle, read_confined_file},
+};
+pub(crate) use in_process::{
+    BriefRequest, active_cwd, run_boot_supplied_drift_only, run_in_process,
 };
 use myelum_core::tokens::Tokenizer;
 use serde_json::json;
@@ -89,7 +93,7 @@ struct Scan {
 pub(crate) use brief_policy::{eligible, safe};
 
 fn discover(q: &Query, files: &[String], engine: Option<&Engine>) -> Result<Scan> {
-    let cwd = std::env::current_dir().map_err(|_| "working directory unavailable")?;
+    let cwd = active_cwd().map_err(|_| "working directory unavailable")?;
     let identity =
         engram::store::path_fs_identity(&cwd).map_err(|_| "cannot verify working directory")?;
     let git = inspect_git_worktree(&cwd);
@@ -296,9 +300,8 @@ fn pack(
             continue;
         }
         let next_text = print_windows(sources, lines, &next);
-        if next_text.len() > budget * 14
-            || (next_text.len() > budget && crate::compute::count(codec, &next_text) > budget)
-        {
+        let max_bytes = budget.saturating_mul(codec.max_bytes_per_token());
+        if next_text.len() > max_bytes || crate::compute::count(codec, &next_text) > budget {
             continue;
         }
         text = next_text;
@@ -329,6 +332,7 @@ fn remember(
 }
 
 fn execute(mut args: Args, codec: Tokenizer) -> Result<()> {
+    codec.ensure_available().map_err(|err| err.to_string())?;
     if (args.session_env || args.engine) && args.session.is_none() {
         args.session = crate::gather_cache::environment_scope();
     }
@@ -437,5 +441,134 @@ pub(crate) fn run(args: &[OsString], global: Option<Tokenizer>) -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(msg) => crate::dispatch::emit_cli_error(&msg),
         },
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pack_accepts_high_compression_64_space_lines_at_budget_300() {
+        let line = " ".repeat(64);
+        let body = (0..100)
+            .map(|_| line.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let sources = vec![Source {
+            path: "pad.txt".into(),
+            text: body,
+            score: 200,
+        }];
+        let lines: Vec<Vec<&str>> = sources.iter().map(|s| s.text.lines().collect()).collect();
+        let hits = vec![Hit {
+            file: 0,
+            start: 0,
+            end: 100,
+            score: 200,
+        }];
+        let (text, chosen) = pack(
+            &sources,
+            &lines,
+            hits,
+            300,
+            Tokenizer::O200kBase,
+            Windows::new(),
+        );
+        assert!(text.len() > 6_400, "candidate should exceed 6400 bytes");
+        assert!(
+            chosen.contains_key(&0),
+            "high-compression block must be accepted"
+        );
+        assert!(Tokenizer::O200kBase.count(&text) <= 300);
+    }
+
+    #[test]
+    fn pack_enforces_exact_ceilings_and_overflow_safety() {
+        for codec in [
+            Tokenizer::Reference,
+            Tokenizer::O200kBase,
+            Tokenizer::Gemma4,
+        ] {
+            let body = "pub fn alpha_one() -> usize {\n    let x = 42;\n    x + 1\n}\n".to_owned();
+            let sources = vec![Source {
+                path: "a.rs".into(),
+                text: body,
+                score: 200,
+            }];
+            let lines: Vec<Vec<&str>> = sources.iter().map(|s| s.text.lines().collect()).collect();
+            let hit = Hit {
+                file: 0,
+                start: 0,
+                end: 4,
+                score: 200,
+            };
+            let rendered = print_windows(&sources, &lines, &Windows::from([(0, vec![(0, 4)])]));
+            let exact = crate::compute::count(codec, &rendered);
+            assert!(exact > 1);
+
+            let (ok_text, ok_win) = pack(&sources, &lines, vec![hit], exact, codec, Windows::new());
+            assert_eq!(ok_text, rendered, "exact budget must accept for {codec:?}");
+            assert_eq!(ok_win.len(), 1);
+
+            let (rej_text, rej_win) = pack(
+                &sources,
+                &lines,
+                vec![hit],
+                exact - 1,
+                codec,
+                Windows::new(),
+            );
+            assert!(
+                rej_text.is_empty() && rej_win.is_empty(),
+                "exact - 1 must reject for {codec:?}"
+            );
+
+            let (max_text, _) = pack(
+                &sources,
+                &lines,
+                vec![hit],
+                usize::MAX,
+                codec,
+                Windows::new(),
+            );
+            assert_eq!(max_text, rendered);
+        }
+    }
+
+    #[test]
+    fn pack_counts_newline_adjacent_bpe_merges_exactly() {
+        let body = "fn a() {}\n\n\nfn b() {}\n".to_owned();
+        let sources = vec![Source {
+            path: "m.rs".into(),
+            text: body,
+            score: 200,
+        }];
+        let lines: Vec<Vec<&str>> = sources.iter().map(|s| s.text.lines().collect()).collect();
+        let h1 = Hit {
+            file: 0,
+            start: 0,
+            end: 2,
+            score: 200,
+        };
+        let h2 = Hit {
+            file: 0,
+            start: 2,
+            end: 4,
+            score: 190,
+        };
+        let merged = print_windows(&sources, &lines, &Windows::from([(0, vec![(0, 4)])]));
+        let exact_merged = Tokenizer::O200kBase.count(&merged);
+        let (got, _) = pack(
+            &sources,
+            &lines,
+            vec![h1, h2],
+            exact_merged,
+            Tokenizer::O200kBase,
+            Windows::new(),
+        );
+        assert_eq!(got, merged);
+        assert!(Tokenizer::O200kBase.count(&got) <= exact_merged);
     }
 }

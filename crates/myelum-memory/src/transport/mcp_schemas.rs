@@ -7,6 +7,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::app::Capabilities;
+use crate::contract::CanonicalValue;
 
 /// MCP tool descriptor emitted by `tools/list`.
 #[derive(Debug, Clone, Serialize)]
@@ -110,7 +111,7 @@ pub fn enabled_tool_specs(caps: Capabilities) -> Vec<McpToolSpec> {
     let mut tools = read_tool_specs();
     for spec in &mut tools {
         spec.input_schema["properties"]["budget"]["properties"]["tokenizer"] = json!({
-            "enum":["o200k_base","cl100k_base"]
+            "enum":["o200k_base","cl100k_base","gemma4"]
         });
     }
     if caps.allow_cache_refresh {
@@ -326,6 +327,28 @@ fn obj(properties: Value, required: &[&str]) -> Value {
         json!({"type": "object", "additionalProperties": false, "properties": properties})
     } else {
         json!({"type": "object", "additionalProperties": false, "properties": properties, "required": required})
+    }
+}
+
+/// Reads the optional numeric offset cursor kept for clients that paged before v1.5.
+pub(crate) fn parse_tools_cursor(params: Option<CanonicalValue>) -> Result<usize, &'static str> {
+    let Some(val) = params else {
+        return Ok(0);
+    };
+    let CanonicalValue::Object(mut map) = val else {
+        return Err("tools/list params must be an object");
+    };
+    let cursor = map.remove("cursor");
+    map.remove("_meta");
+    if !map.is_empty() {
+        return Err("unknown field in tools/list params");
+    }
+    match cursor {
+        None => Ok(0),
+        Some(CanonicalValue::String(s)) => {
+            s.parse::<usize>().map_err(|_| "invalid tools/list cursor")
+        }
+        _ => Err("tools/list cursor must be a string"),
     }
 }
 

@@ -335,3 +335,89 @@ fn verify_uses_the_same_declarations_as_gather_and_local_fallback() {
         fs::write(path, contents.replace("join_alpha", "join_gamma")).expect("edit");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn twenty_unique_cwds_share_one_lock_inode_and_long_xdg_and_home_work() {
+    use std::collections::BTreeSet;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let runtime = TempDir::new().expect("runtime");
+    let rt = runtime.path();
+    fs::set_permissions(rt, fs::Permissions::from_mode(0o700)).expect("chmod 700");
+
+    let work = TempDir::new().expect("work");
+    let mut lock_inodes = BTreeSet::new();
+    for i in 0..20 {
+        let cwd = work.path().join(format!("repo-{i:02}"));
+        fs::create_dir(&cwd).expect("mkdir cwd");
+        let func = format!("fn_cwd_{i:02}");
+        fs::write(
+            cwd.join("mod.py"),
+            format!("def {func}():\n    return {i}\n"),
+        )
+        .expect("write");
+        let out = Command::new(env!("CARGO_BIN_EXE_myelum"))
+            .current_dir(&cwd)
+            .env("HOME", rt)
+            .env("XDG_RUNTIME_DIR", rt)
+            .env("XDG_STATE_HOME", rt.join("state"))
+            .env_remove("MYELUM_READ_SESSION")
+            .env("MYELUM_ACCELERATE", "1")
+            .args(["--offline", "gather", "--stats", &format!("mod.py:{func}")])
+            .output()
+            .expect("gather");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let st = stats(&out);
+        assert_eq!(st["compute"]["worker"], true, "cwd {i} must use worker");
+
+        for entry in fs::read_dir(rt.join("myelum"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".lock"))
+        {
+            lock_inodes.insert(fs::symlink_metadata(entry.path()).expect("lock meta").ino());
+        }
+    }
+    assert!(
+        lock_inodes.len() <= 1,
+        "20 unique CWDs must share <= 1 lock inode, found {}",
+        lock_inodes.len()
+    );
+
+    // Works with 100-char XDG_RUNTIME_DIR and 80-char HOME via short private /tmp fallback.
+    let long_base = TempDir::new().expect("long base");
+    let long_xdg = long_base.path().join("x".repeat(100));
+    let long_home = long_base.path().join("h".repeat(80));
+    fs::create_dir_all(&long_xdg).expect("mkdir xdg");
+    fs::create_dir_all(&long_home).expect("mkdir home");
+    fs::set_permissions(&long_xdg, fs::Permissions::from_mode(0o700)).expect("chmod xdg");
+    fs::set_permissions(&long_home, fs::Permissions::from_mode(0o700)).expect("chmod home");
+    let cwd = long_base.path().join("proj");
+    fs::create_dir(&cwd).expect("mkdir proj");
+    fs::write(cwd.join("a.py"), "def long_path_fn():\n    return 99\n").expect("write");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_myelum"))
+        .current_dir(&cwd)
+        .env("HOME", &long_home)
+        .env("XDG_RUNTIME_DIR", &long_xdg)
+        .env("XDG_STATE_HOME", long_base.path().join("state"))
+        .env_remove("MYELUM_READ_SESSION")
+        .env("MYELUM_ACCELERATE", "1")
+        .args(["--offline", "gather", "--stats", "a.py:long_path_fn"])
+        .output()
+        .expect("long path gather");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let st = stats(&out);
+    assert_eq!(st["compute"]["worker"], true);
+    assert!(!long_xdg.join("myelum").exists());
+}

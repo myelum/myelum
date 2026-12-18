@@ -1,5 +1,15 @@
 //! Optional same-user computation over a private Unix socket. No file queries,
 //! commands or project operations in the service. Fall back to the local path.
+//!
+//! Security audit of `compute.rs` requests:
+//! - `Request::Index` and `Request::TestNames` are pure functions of `(path, text)` with zero
+//!   CWD, env, repo-root, or filesystem dependence (`detect_secret` screens inputs before IPC and
+//!   cache hits require full SHA-256 content equality).
+//! - `Request::Count` runs directly in-process in `compute.rs`.
+//!
+//! Therefore keying the socket by `(uid, bin_dev, bin_ino, bin_mtime_ns)` safely shares one
+//! accelerator daemon across CWDs without leaking cross-repo state.
+
 use crate::compute::{Reply, Request};
 use std::process::ExitCode;
 
@@ -46,13 +56,16 @@ pub(crate) fn serve() -> ExitCode {
 #[cfg(unix)]
 mod unix {
     use super::*;
-    use engram::store::{ensure_private_dir, verify_private_path};
+    use myelum_core::private_fs::{
+        current_euid, ensure_private_subdir_nofollow, open_private_lock_nofollow,
+        verify_private_dir_nofollow,
+    };
     use myelum_core::sha256_hex;
     use std::{
         fs,
-        io::{self, Read, Write},
+        io::{self, ErrorKind, Read, Write},
         os::unix::{
-            fs::{FileTypeExt, MetadataExt},
+            fs::{FileTypeExt, MetadataExt, PermissionsExt},
             net::{UnixListener, UnixStream},
             process::CommandExt,
         },
@@ -61,47 +74,71 @@ mod unix {
         sync::mpsc,
         time::{Duration, Instant},
     };
+
     const MAX: usize = 4 * 1024 * 1024;
+    const MAX_SOCK_PATH_BYTES: usize = 96;
+    const IDLE_TIMEOUT: Duration = Duration::from_secs(180);
+
     fn invalid() -> io::Error {
-        io::ErrorKind::InvalidData.into()
+        ErrorKind::InvalidData.into()
     }
-    fn socket() -> io::Result<PathBuf> {
-        let base = std::env::var_os("XDG_RUNTIME_DIR")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .map(PathBuf::from)
-                    .map(|p| p.join(".cache"))
-            })
-            .ok_or_else(invalid)?;
-        if !base.is_absolute() || base.canonicalize()? != base {
-            return Err(invalid());
+
+    fn default_tmp_root() -> &'static Path {
+        if cfg!(target_os = "macos") {
+            Path::new("/private/tmp")
+        } else {
+            Path::new("/tmp")
         }
-        verify_private_path(&base, true).map_err(|_| invalid())?;
-        let dir = base.join("myelum-v1");
-        ensure_private_dir(&dir).map_err(|_| invalid())?;
+    }
+
+    fn socket_filename(uid: u32) -> io::Result<String> {
         let bin = fs::metadata(std::env::current_exe()?)?;
-        let root = fs::metadata(".")?;
         let id = sha256_hex(
             format!(
-                "{}:{}:{}:{}:{}:{}:{}",
+                "{uid}:{}:{}:{}:{}",
                 bin.dev(),
                 bin.ino(),
                 bin.mtime(),
                 bin.mtime_nsec(),
-                root.dev(),
-                root.ino(),
-                std::env::current_dir()?.display()
             )
             .as_bytes(),
         );
-        let addr = dir.join(format!("{}.sock", &id[..28]));
-        if addr.as_os_str().len() > 102 {
+        Ok(format!("a-{}.sock", &id[..16]))
+    }
+
+    pub(super) fn resolve_socket_with(
+        xdg_runtime_dir: Option<&Path>,
+        tmp_root: &Path,
+        uid: u32,
+        sock_name: &str,
+    ) -> io::Result<PathBuf> {
+        if let Some(base) = xdg_runtime_dir
+            && base.is_absolute()
+        {
+            let candidate = base.join("myelum").join(sock_name);
+            if candidate.as_os_str().as_encoded_bytes().len() <= MAX_SOCK_PATH_BYTES
+                && verify_private_dir_nofollow(base).is_ok()
+                && let Ok(dir) = ensure_private_subdir_nofollow(base, "myelum", false)
+            {
+                return Ok(dir.join(sock_name));
+            }
+        }
+        let fallback_name = format!("myelum-{uid}");
+        let fallback_dir = ensure_private_subdir_nofollow(tmp_root, &fallback_name, true)?;
+        let addr = fallback_dir.join(sock_name);
+        if addr.as_os_str().as_encoded_bytes().len() > MAX_SOCK_PATH_BYTES {
             return Err(invalid());
         }
         Ok(addr)
     }
+
+    fn socket() -> io::Result<PathBuf> {
+        let uid = current_euid();
+        let sock_name = socket_filename(uid)?;
+        let xdg = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+        resolve_socket_with(xdg.as_deref(), default_tmp_root(), uid, &sock_name)
+    }
+
     fn connect(addr: &Path) -> io::Result<UnixStream> {
         if let Ok(stream) = UnixStream::connect(addr) {
             return Ok(stream);
@@ -134,10 +171,12 @@ mod unix {
         }
         Err(invalid())
     }
+
     fn bounds(s: &UnixStream) -> io::Result<()> {
         s.set_read_timeout(Some(Duration::from_secs(2)))?;
         s.set_write_timeout(Some(Duration::from_secs(2)))
     }
+
     fn put(s: &mut UnixStream, data: &[u8]) -> io::Result<()> {
         if data.len() > MAX {
             return Err(invalid());
@@ -145,6 +184,7 @@ mod unix {
         s.write_all(&(data.len() as u32).to_le_bytes())?;
         s.write_all(data)
     }
+
     fn get(s: &mut UnixStream) -> io::Result<Vec<u8>> {
         let mut h = [0; 4];
         s.read_exact(&mut h)?;
@@ -156,7 +196,8 @@ mod unix {
         s.read_exact(&mut data)?;
         Ok(data)
     }
-    pub(super) fn send(req: &Request<'_>) -> io::Result<Reply> {
+
+    pub(super) fn send_to(addr: &Path, req: &Request<'_>, spawn: bool) -> io::Result<Reply> {
         let (op, attr, text) = match *req {
             Request::Count { codec, text } => (0, codec, text),
             Request::Index { path, text } => (1, path, text),
@@ -165,13 +206,40 @@ mod unix {
         if text.len() > MAX || attr.len() > 1024 {
             return Err(invalid());
         }
-        let mut stream = connect(&socket()?)?;
-        bounds(&stream)?;
-        stream.write_all(&[op])?;
-        put(&mut stream, attr.as_bytes())?;
-        put(&mut stream, text.as_bytes())?;
-        Ok(serde_json::from_slice(&get(&mut stream)?)?)
+        let attempt = || -> io::Result<Reply> {
+            let mut stream = if spawn {
+                connect(addr)?
+            } else {
+                UnixStream::connect(addr)?
+            };
+            bounds(&stream)?;
+            stream.write_all(&[op])?;
+            put(&mut stream, attr.as_bytes())?;
+            put(&mut stream, text.as_bytes())?;
+            Ok(serde_json::from_slice(&get(&mut stream)?)?)
+        };
+        match attempt() {
+            Ok(reply) => Ok(reply),
+            Err(err)
+                if spawn
+                    && matches!(
+                        err.kind(),
+                        ErrorKind::UnexpectedEof
+                            | ErrorKind::ConnectionReset
+                            | ErrorKind::BrokenPipe
+                            | ErrorKind::ConnectionRefused
+                    ) =>
+            {
+                attempt()
+            }
+            Err(err) => Err(err),
+        }
     }
+
+    pub(super) fn send(req: &Request<'_>) -> io::Result<Reply> {
+        send_to(&socket()?, req, true)
+    }
+
     fn handle(mut s: UnixStream, index: &mut crate::compute::Index) -> io::Result<()> {
         bounds(&s)?;
         let mut op = [0];
@@ -192,6 +260,7 @@ mod unix {
         body.fill(0);
         put(&mut s, &serde_json::to_vec(&res)?)
     }
+
     fn accept(listener: UnixListener, tx: mpsc::SyncSender<UnixStream>) {
         for stream in listener.incoming().map_while(Result::ok) {
             if tx.send(stream).is_err() {
@@ -200,26 +269,182 @@ mod unix {
         }
     }
 
-    pub(super) fn listen() -> io::Result<()> {
-        let addr = socket()?;
-        let lock = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(addr.with_extension("lock"))?;
-        if lock.try_lock().is_err() {
+    fn acquire_stable_lock(addr: &Path) -> io::Result<Option<fs::File>> {
+        let parent = addr.parent().ok_or_else(invalid)?;
+        let lock_path = addr.with_extension("lock");
+        let lock_name = lock_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(invalid)?;
+        let lock = open_private_lock_nofollow(parent, lock_name)?;
+        if lock.try_lock().is_ok() {
+            return Ok(Some(lock));
+        }
+        // Handle startup/exit handoff race: wait briefly in case an exiting daemon is unlinking
+        // its stale socket before releasing the stable lock inode.
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(40) {
+            if lock.try_lock().is_ok() {
+                return Ok(Some(lock));
+            }
+            if UnixStream::connect(addr).is_ok() {
+                return Ok(None);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Ok(None)
+    }
+
+    pub(super) fn listen_with(addr: &Path, idle_timeout: Duration) -> io::Result<()> {
+        let Some(lock) = acquire_stable_lock(addr)? else {
             return Ok(());
+        };
+        // Hold exclusive `lock` across stale socket cleanup, bind, serve, and idle `.sock` unlink.
+        // NEVER unlink the `.lock` file so its inode remains stable across daemon lifetimes.
+        match fs::symlink_metadata(addr) {
+            Ok(meta) if meta.file_type().is_socket() => {
+                fs::remove_file(addr)?;
+            }
+            Ok(_) => return Err(invalid()),
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
         }
-        if fs::symlink_metadata(&addr).is_ok_and(|v| v.file_type().is_socket()) {
-            fs::remove_file(&addr)?;
-        }
-        let listener = UnixListener::bind(&addr)?;
+        let listener = UnixListener::bind(addr)?;
+        let _ = fs::set_permissions(addr, fs::Permissions::from_mode(0o600));
         let (tx, rx) = mpsc::sync_channel(1);
         std::thread::spawn(move || accept(listener, tx));
         let mut index = crate::compute::Index::default();
-        while let Ok(s) = rx.recv_timeout(Duration::from_secs(180)) {
+        while let Ok(s) = rx.recv_timeout(idle_timeout) {
             let _ = handle(s, &mut index);
         }
-        fs::remove_file(addr)
+        drop(rx);
+        let _ = fs::remove_file(addr);
+        drop(lock);
+        Ok(())
+    }
+
+    pub(super) fn listen() -> io::Result<()> {
+        listen_with(&socket()?, IDLE_TIMEOUT)
+    }
+}
+
+#[cfg(all(test, unix))]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use super::unix::{listen_with, resolve_socket_with, send_to};
+    use crate::compute::{Reply, Request};
+    use myelum_core::private_fs::current_euid;
+    use std::fs;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+    use std::path::PathBuf;
+    use std::sync::{Arc, Barrier};
+    use std::time::Duration;
+    use tempfile::TempDir;
+
+    #[test]
+    fn long_xdg_runtime_dir_and_public_dir_fall_back_to_short_verified_tmp_path() {
+        let tmp_base = TempDir::new().expect("tmp base");
+        fs::set_permissions(tmp_base.path(), fs::Permissions::from_mode(0o700)).expect("chmod 700");
+
+        // 100+ char XDG_RUNTIME_DIR exceeds 96-byte cap -> falls back to private tmp subdir.
+        let long_xdg = tmp_base.path().join("x".repeat(100));
+        fs::create_dir(&long_xdg).expect("mkdir long");
+        fs::set_permissions(&long_xdg, fs::Permissions::from_mode(0o700)).expect("chmod");
+        let uid = current_euid();
+        let resolved = resolve_socket_with(
+            Some(&long_xdg),
+            tmp_base.path(),
+            uid,
+            "a-0123456789abcdef.sock",
+        )
+        .expect("fallback socket");
+        assert!(resolved.starts_with(tmp_base.path().join(format!("myelum-{uid}"))));
+        assert!(resolved.as_os_str().as_encoded_bytes().len() <= 96);
+        assert!(!long_xdg.join("myelum").exists());
+
+        // Public 0755 XDG_RUNTIME_DIR is rejected -> falls back without touching it.
+        let pub_xdg = tmp_base.path().join("pub");
+        fs::create_dir(&pub_xdg).expect("mkdir pub");
+        fs::set_permissions(&pub_xdg, fs::Permissions::from_mode(0o755)).expect("chmod 755");
+        let resolved2 = resolve_socket_with(
+            Some(&pub_xdg),
+            tmp_base.path(),
+            uid,
+            "a-0123456789abcdef.sock",
+        )
+        .expect("fallback socket 2");
+        assert!(!pub_xdg.join("myelum").exists());
+        assert_eq!(resolved, resolved2);
+
+        // Tampered (0755 or symlink) fallback dir fails closed.
+        let bad_tmp = TempDir::new().expect("bad tmp");
+        fs::set_permissions(bad_tmp.path(), fs::Permissions::from_mode(0o700)).expect("chmod");
+        let poisoned = bad_tmp.path().join(format!("myelum-{uid}"));
+        fs::create_dir(&poisoned).expect("poisoned");
+        fs::set_permissions(&poisoned, fs::Permissions::from_mode(0o755)).expect("chmod 755");
+        assert!(resolve_socket_with(None, bad_tmp.path(), uid, "a-0123456789abcdef.sock").is_err());
+        fs::remove_dir(&poisoned).expect("rm");
+        let decoy = bad_tmp.path().join("decoy");
+        fs::create_dir(&decoy).expect("decoy");
+        symlink(&decoy, &poisoned).expect("symlink poisoned");
+        assert!(resolve_socket_with(None, bad_tmp.path(), uid, "a-0123456789abcdef.sock").is_err());
+    }
+
+    #[test]
+    fn stable_lock_inode_survives_idle_exit_and_concurrent_startup_exit_race() {
+        let dir = TempDir::new().expect("dir");
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).expect("chmod 700");
+        let sock: PathBuf = dir.path().join("a-0123456789abcdef.sock");
+        let lock = sock.with_extension("lock");
+
+        // Cycle 1: start daemon with short idle timeout, serve request, wait for graceful idle exit.
+        let sock1 = sock.clone();
+        let t1 = std::thread::spawn(move || listen_with(&sock1, Duration::from_millis(60)));
+        let mut served = false;
+        for _ in 0..40 {
+            if let Ok(Reply::Index { decls, .. }) = send_to(
+                &sock,
+                &Request::Index {
+                    path: "a.rs",
+                    text: "pub fn alpha() {}",
+                },
+                false,
+            ) {
+                assert_eq!(decls.len(), 1);
+                served = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(served, "daemon must serve request");
+        let ino1 = fs::symlink_metadata(&lock).expect("lock meta 1").ino();
+        t1.join().expect("join 1").expect("listen 1");
+
+        // After graceful idle exit: .sock is removed, .lock is STILL present with same inode!
+        assert!(!sock.exists(), ".sock must be unlinked on idle exit");
+        assert!(lock.is_file(), ".lock must NEVER be unlinked");
+        let ino_after_exit = fs::symlink_metadata(&lock).expect("lock meta exit").ino();
+        assert_eq!(ino1, ino_after_exit);
+
+        // Concurrent startup/exit race: 6 threads race to start daemons while previous exits.
+        let barrier = Arc::new(Barrier::new(6));
+        let mut handles = Vec::new();
+        for _ in 0..6 {
+            let s = sock.clone();
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                listen_with(&s, Duration::from_millis(40))
+            }));
+        }
+        for h in handles {
+            h.join().expect("race join").expect("race ok");
+        }
+        assert!(!sock.exists(), ".sock must be cleaned up after race exit");
+        let ino_after_race = fs::symlink_metadata(&lock).expect("lock meta race").ino();
+        assert_eq!(
+            ino1, ino_after_race,
+            "lock inode must stay stable across races"
+        );
     }
 }

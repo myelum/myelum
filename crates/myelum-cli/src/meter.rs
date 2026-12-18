@@ -251,6 +251,13 @@ fn evaluate(reader: impl Read, compare: bool, prices: &Prices) -> Result<Value> 
     }))
 }
 
+/// In-process numeric-only usage metering against `~/.config/myelum/pricing.json`.
+pub(crate) fn measure_usage_json(payload: &Value) -> Option<Value> {
+    let prices = load(None).ok()?;
+    let usage: Usage = serde_json::from_value(payload.clone()).ok()?;
+    usage.measure(&prices).ok().map(|(val, _)| val)
+}
+
 pub(crate) fn run(args: &[OsString]) -> ExitCode {
     let argv = std::iter::once(OsString::from("meter")).chain(args.iter().cloned());
     let opts = match Args::try_parse_from(argv) {

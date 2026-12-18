@@ -34,7 +34,7 @@ pub(super) fn cmd_init_auto(root_arg: Option<PathBuf>) -> ExitCode {
 }
 
 /// Registers the Git worktree enclosing the target, or reports why it was skipped.
-fn init_auto(root_arg: Option<PathBuf>) -> Result<Value, DomainError> {
+pub(super) fn init_auto(root_arg: Option<PathBuf>) -> Result<Value, DomainError> {
     let target = init_target(root_arg)?;
     let Some((top, common_dir)) = discover_worktree_top(&target) else {
         return Ok(json!({"auto": true, "skipped": "not_git"}));

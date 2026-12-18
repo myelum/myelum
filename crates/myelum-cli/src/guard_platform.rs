@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use myelum_core::{
-    HostTarget, PlatformSpan, find_submodule_cfg_in_parent, scan_rust_platform_spans,
+    HostTarget, PlatformSpan, find_submodule_cfg_in_parent, infer_path_platform,
+    is_platform_active, scan_rust_platform_spans,
 };
 use serde::Serialize;
 
@@ -30,10 +31,59 @@ pub struct PlatformAdvisory {
     pub verify_cmd: String,
 }
 
+/// Returns `true` if `text` contains any Rust content signal inspected by `scan_rust_platform_spans`.
+#[must_use]
+pub(crate) fn has_rust_platform_signal(text: &str) -> bool {
+    let has_cfg = text.contains("cfg") && (text.contains("cfg(") || text.contains("cfg!("));
+    if has_cfg {
+        return true;
+    }
+    if !text.contains("::") {
+        return false;
+    }
+    text.contains("windows::")
+        || text.contains("windows_sys::")
+        || text.contains("winapi::")
+        || text.contains("std::os::")
+        || text.contains("objc2::")
+        || text.contains("core_foundation::")
+        || text.contains("cocoa::")
+}
+
+/// Provably sound fast pre-check for `advisory_band` (`root == None`): returns `false` ONLY when
+/// NO `+++ ` header carries an inactive path platform AND `diff` contains ZERO Rust platform content
+/// signals inspected by `scan_rust_platform_spans`.
+#[must_use]
+pub(crate) fn diff_may_have_platform_advisory(diff: &str, host: HostTarget) -> bool {
+    if has_rust_platform_signal(diff) {
+        return true;
+    }
+    for (pos, _) in diff.match_indices("+++ ") {
+        if pos > 0 && diff.as_bytes()[pos - 1] != b'\n' {
+            continue;
+        }
+        let rest = &diff[pos + 4..];
+        let line = rest
+            .split('\n')
+            .next()
+            .unwrap_or(rest)
+            .trim_end_matches('\r');
+        let trimmed = line.split('\t').next().unwrap_or(line).trim();
+        if trimmed == "/dev/null" {
+            continue;
+        }
+        let path = trimmed.strip_prefix("b/").unwrap_or(trimmed);
+        if infer_path_platform(path).is_some_and(|p| !is_platform_active(p, host)) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Scans unified diff units for edits landing inside host-inactive platform gates (`UNTESTED_PLATFORM`).
 #[must_use]
 pub(crate) fn scan_diff_platform_advisories(
-    units: &[ScanUnit],
+    units: &[ScanUnit<'_>],
     root: Option<&Path>,
     host: HostTarget,
 ) -> Vec<PlatformAdvisory> {
@@ -65,22 +115,26 @@ fn insert_preferred_advisory(
 }
 
 fn analyze_unit_platform(
-    unit: &ScanUnit,
+    unit: &ScanUnit<'_>,
     canon_root: Option<&Path>,
     host: HostTarget,
 ) -> Vec<PlatformAdvisory> {
-    let added_lines: Vec<usize> = unit
+    let first_added = unit
         .lines
         .iter()
-        .filter(|l| l.is_added)
-        .map(|l| l.line_no)
-        .collect();
-    let first_added = added_lines.first().copied().unwrap_or(1);
+        .find(|l| l.is_added)
+        .map_or(1, |l| l.line_no);
 
     let mut inactive: Vec<(usize, String, String)> = Vec::new();
     if let Some(root) = canon_root
         && let Some(live) = read_confined_rel(root, &unit.path, MAX_CONTEXT_FILE_BYTES)
     {
+        let added_lines: Vec<usize> = unit
+            .lines
+            .iter()
+            .filter(|l| l.is_added)
+            .map(|l| l.line_no)
+            .collect();
         collect_matching_spans(
             &scan_rust_platform_spans(&unit.path, &live, host),
             &added_lines,
@@ -94,21 +148,32 @@ fn analyze_unit_platform(
     }
 
     // Also inspect hunk lines directly (covers --stdin without --root or newly added #[cfg] lines).
-    let hunk_text: String = unit
-        .lines
-        .iter()
-        .map(|l| l.raw.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    for span in scan_rust_platform_spans(&unit.path, &hunk_text, host) {
-        if span.active_on_host {
-            continue;
+    let needs_rust_hunk_scan =
+        unit.path.ends_with(".rs") && unit.lines.iter().any(|l| has_rust_platform_signal(l.raw));
+    if needs_rust_hunk_scan {
+        let total_bytes: usize = unit.lines.iter().map(|l| l.raw.len() + 1).sum();
+        let mut hunk_text = String::with_capacity(total_bytes);
+        for (idx, line) in unit.lines.iter().enumerate() {
+            if idx > 0 {
+                hunk_text.push('\n');
+            }
+            hunk_text.push_str(line.raw);
         }
-        let line_no = unit
-            .lines
-            .get(span.start_line.saturating_sub(1))
-            .map_or(first_added, |l| l.line_no);
-        inactive.push((line_no, span.target_platform, span.gate));
+        for span in scan_rust_platform_spans(&unit.path, &hunk_text, host) {
+            if span.active_on_host {
+                continue;
+            }
+            let line_no = unit
+                .lines
+                .get(span.start_line.saturating_sub(1))
+                .map_or(first_added, |l| l.line_no);
+            inactive.push((line_no, span.target_platform, span.gate));
+        }
+    } else if let Some(plat) = infer_path_platform(&unit.path)
+        && !is_platform_active(plat, host)
+    {
+        let line_no = unit.lines.first().map_or(first_added, |l| l.line_no);
+        inactive.push((line_no, plat.to_owned(), format!("path({plat})")));
     }
 
     if inactive.is_empty() {
@@ -122,7 +187,7 @@ fn analyze_unit_platform(
                 discover_cross_verify_cmd(canon_root, crate_name.as_deref(), &target_platform);
             PlatformAdvisory {
                 code: "UNTESTED_PLATFORM",
-                path: unit.path.clone(),
+                path: unit.path.as_ref().to_owned(),
                 line,
                 host_os: host.os,
                 target_platform,

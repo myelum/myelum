@@ -6,6 +6,9 @@ use std::io::{self, Read, Write};
 const MAX_FRAME: usize = 4 * 1024 * 1024;
 
 pub(super) fn serve(codec: Tokenizer) -> io::Result<()> {
+    codec
+        .ensure_available()
+        .map_err(|err| io::Error::other(err.to_string()))?;
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     writeln!(output, "{}/1", codec.name())?;

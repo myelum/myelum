@@ -13,6 +13,9 @@ path = "src/lib.rs"
 
 [dependencies]
 
+[dev-dependencies]
+proptest = "1.12.0"
+
 [lints.rust]
 unsafe_code = "forbid"
 unused_must_use = "deny"

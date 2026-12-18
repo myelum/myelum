@@ -40,6 +40,46 @@ const CONTROL_TAGS: &[&str] = &[
     "pasted_content",
 ];
 
+/// Direct in-process match lookup for an already-verified registered `root` and relative path.
+pub(crate) fn match_file_for_root(root: &Path, session_id: &str, rel_path: &str) -> Option<String> {
+    if env_non_empty("ENGRAM_MATCH").as_deref() == Some("off")
+        || rel_path.is_empty()
+        || !is_valid_session_id(session_id)
+    {
+        return None;
+    }
+    let state_dir = open_match_state_dir()?;
+    let seen_path = state_dir.join(format!("{session_id}.seen"));
+    let lock_path = state_dir.join(format!("{session_id}.lock"));
+    if seen_path.exists() && verify_private_path(&seen_path, false).is_err() {
+        return None;
+    }
+    let _lock = acquire_file_lock(&lock_path, LOCK_WAIT)?;
+
+    let old_lines = load_seen_lines(&seen_path);
+    let exclude = extract_exclude_revs(&old_lines);
+    let mut dispatcher = open_gated_ro_dispatcher(Some(root)).ok()?;
+    let resp = dispatch_on(
+        &mut dispatcher,
+        OperationV1::Match(MatchArgs {
+            path: rel_path.to_owned(),
+            exclude,
+        }),
+        RequestBudget::default(),
+    );
+    if resp.get("ok").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+
+    let seen_revs: BTreeSet<&str> = old_lines
+        .iter()
+        .filter_map(|line| line.split_once(' ').map(|(_, rev)| rev))
+        .collect();
+    let (block, newly_shown) = render_match_block(rel_path, &resp, &seen_revs)?;
+    save_seen_lines(&seen_path, &old_lines, &newly_shown)?;
+    Some(block)
+}
+
 /// Run in-process match lookup with per-session seen-state deduplication.
 /// Returns the bounded plain-text block to inject as `additionalContext`, or `None`.
 pub(super) fn run_match_hook(input: &HookInput) -> Option<String> {
@@ -57,39 +97,8 @@ pub(super) fn run_match_hook(input: &HookInput) -> Option<String> {
     let cwd = cwd_raw.canonicalize().ok()?;
     let paths = resolve_bound_paths(Some(&cwd)).ok()?;
     let root = paths.root_path.canonicalize().ok()?;
-
     let rel_path = resolve_confined_rel_path(&cwd, &root, &input.file_path)?;
-    let state_dir = open_match_state_dir()?;
-    let seen_path = state_dir.join(format!("{}.seen", input.session_id));
-    let lock_path = state_dir.join(format!("{}.lock", input.session_id));
-    if seen_path.exists() && verify_private_path(&seen_path, false).is_err() {
-        return None;
-    }
-    let _lock = acquire_file_lock(&lock_path, LOCK_WAIT)?;
-
-    let old_lines = load_seen_lines(&seen_path);
-    let exclude = extract_exclude_revs(&old_lines);
-    let mut dispatcher = open_gated_ro_dispatcher(Some(&root)).ok()?;
-    let resp = dispatch_on(
-        &mut dispatcher,
-        OperationV1::Match(MatchArgs {
-            path: rel_path.clone(),
-            exclude,
-        }),
-        RequestBudget::default(),
-    );
-    if resp.get("ok").and_then(Value::as_bool) != Some(true) {
-        return None;
-    }
-
-    let seen_revs: BTreeSet<&str> = old_lines
-        .iter()
-        .filter_map(|line| line.split_once(' ').map(|(_, rev)| rev))
-        .collect();
-    let (block, newly_shown) = render_match_block(&rel_path, &resp, &seen_revs)?;
-    // Record BEFORE showing: a block that cannot be remembered would repeat on every tool call.
-    save_seen_lines(&seen_path, &old_lines, &newly_shown)?;
-    Some(block)
+    match_file_for_root(&root, &input.session_id, &rel_path)
 }
 
 fn resolve_confined_rel_path(cwd: &Path, root: &Path, raw_file: &str) -> Option<String> {
@@ -111,6 +120,7 @@ fn open_match_state_dir() -> Option<PathBuf> {
     let dir = base.join("engram").join("match");
     ensure_private_dir(&dir).ok()?;
     verify_private_path(&dir, true).ok()?;
+    let _ = myelum_core::state_prune::prune_opportunistic(&dir);
     Some(dir)
 }
 
@@ -193,6 +203,9 @@ fn save_seen_lines(path: &Path, old: &[String], added: &[String]) -> Option<()> 
     }
     file.flush().ok()?;
     drop(file);
+    let _write_guard = path
+        .parent()
+        .and_then(myelum_core::state_prune::lock_dir_writer);
     if fs::rename(&tmp, path).is_err() {
         let _ = fs::remove_file(&tmp);
         return None;

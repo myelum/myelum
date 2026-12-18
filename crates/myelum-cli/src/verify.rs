@@ -1,9 +1,11 @@
 //! Aggregate NOCI risk and a previewable local test plan. Execution is explicit.
+use crate::verify_git::Result;
+pub(crate) use crate::verify_git::resume_risk;
+pub(super) use crate::verify_git::{Changes, changes, tracked_risk_for};
 use crate::verify_plan::{self, Plan};
 use clap::Parser;
 use myelum_noci::{
-    DEFAULT_WARN_THRESHOLD_BPS, MAX_GUARD_STDIN_BYTES, NociProfile, RiskBand, TriageBand,
-    TriageMode, triage_unified_diff,
+    DEFAULT_WARN_THRESHOLD_BPS, NociProfile, RiskBand, TriageBand, TriageMode, triage_unified_diff,
 };
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -28,46 +30,7 @@ struct Args {
     json: bool,
 }
 
-type Result<T> = std::result::Result<T, &'static str>;
-
-fn git(args: &[&str], limit: usize) -> Result<Vec<u8>> {
-    let mut proc = Command::new("git")
-        .args(["-c", "core.fsmonitor=false"])
-        .args(args)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| "cannot start git")?;
-    let mut data = Vec::new();
-    let result = proc
-        .stdout
-        .take()
-        .ok_or("missing git output")?
-        .take(limit as u64 + 1)
-        .read_to_end(&mut data);
-    if data.len() > limit || result.is_err() {
-        let _ = proc.kill();
-        let _ = proc.wait();
-        return Err("git data unavailable or over limit");
-    }
-    if !proc.wait().is_ok_and(|s| s.success()) {
-        return Err("git query failed");
-    }
-    Ok(data)
-}
-fn paths(args: &[&str]) -> Result<BTreeSet<String>> {
-    let bytes = git(args, 4 * 1024 * 1024)?;
-    let names = std::str::from_utf8(&bytes).map_err(|_| "non-UTF8 paths")?;
-    let files: BTreeSet<_> = names.split_terminator('\0').map(str::to_owned).collect();
-    if files.len() > 50_000 {
-        return Err("too many files");
-    }
-    Ok(files)
-}
-
-fn risk(diff: &[u8]) -> Result<&'static str> {
+pub(crate) fn compute_risk_band(diff: &[u8]) -> Result<&'static str> {
     if diff.is_empty() {
         return Ok("no_tracked_diff");
     }
@@ -207,59 +170,6 @@ fn execute(plan: &Plan) -> Result<Vec<Option<bool>>> {
     Ok(passed)
 }
 
-pub(crate) fn resume_risk() -> &'static str {
-    if !git(&["rev-parse", "--show-prefix"], 4096).is_ok_and(|s| s == b"\n") {
-        return "unavailable";
-    }
-    let has_head = git(&["rev-parse", "--verify", "HEAD"], 160).is_ok();
-    tracked_risk(has_head).unwrap_or("unavailable")
-}
-
-pub(super) fn tracked_risk(has_head: bool) -> Result<&'static str> {
-    if !has_head {
-        return Ok("no_head");
-    }
-    match git(
-        &["diff", "--no-ext-diff", "--no-textconv", "HEAD", "--"],
-        MAX_GUARD_STDIN_BYTES,
-    ) {
-        Ok(raw) => risk(&raw),
-        Err(_) => Ok("unavailable"),
-    }
-}
-
-pub(super) struct Changes {
-    pub files: BTreeSet<String>,
-    pub changed: BTreeSet<String>,
-    pub new: BTreeSet<String>,
-    pub has_head: bool,
-}
-pub(super) fn changes() -> Result<Changes> {
-    if git(&["rev-parse", "--show-prefix"], 4096)? != b"\n" {
-        return Err("run at Git root");
-    }
-    let files = paths(&[
-        "ls-files",
-        "-z",
-        "--cached",
-        "--others",
-        "--exclude-standard",
-    ])?;
-    let new = paths(&["ls-files", "-z", "--others", "--exclude-standard"])?;
-    let has_head = git(&["rev-parse", "--verify", "HEAD"], 160).is_ok();
-    let mut changed = if has_head {
-        paths(&["diff", "--name-only", "--no-renames", "-z", "HEAD", "--"])?
-    } else {
-        files.clone()
-    };
-    changed.extend(new.iter().cloned());
-    Ok(Changes {
-        files,
-        changed,
-        new,
-        has_head,
-    })
-}
 pub(super) const CLEAN_RUST_NOTE: &str =
     "Clean tree: last commit and dependent crates not traced. Use full suite";
 
@@ -286,9 +196,10 @@ fn inspect(opts: Args) -> Result<ExitCode> {
         changed,
         new,
         has_head,
+        has_tracked_diff,
     } = changes()?;
     let scope = selected_paths(opts.files, &changed, &files)?;
-    let band = tracked_risk(has_head)?;
+    let band = tracked_risk_for(has_head, Some(has_tracked_diff))?;
     let plan = verify_plan::plan(&scope, &files);
     let status = if opts.run {
         execute(&plan)?
@@ -371,11 +282,11 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::evidence;
+    use super::{compute_risk_band, evidence};
 
     #[test]
     fn advisory_projection_matches_full_explanation_across_platforms() {
-        assert_eq!(super::risk(b""), Ok("no_tracked_diff"));
+        assert_eq!(compute_risk_band(b""), Ok("no_tracked_diff"));
         for gate in ["", "#[cfg(windows)]", "#[cfg(unix)]"] {
             for body in [
                 "pub fn f() {}",
@@ -389,10 +300,12 @@ mod tests {
 
     #[allow(clippy::expect_used)]
     fn check_projection(gate: &str, body: &str) {
-        use super::{DEFAULT_WARN_THRESHOLD_BPS, NociProfile, RiskBand, risk};
+        use super::compute_risk_band as risk;
         use crate::guard_risk_explain::{advisory_band, explain_risk};
         use myelum_core::HostTarget;
-        use myelum_noci::score_and_explain_diff;
+        use myelum_noci::{
+            DEFAULT_WARN_THRESHOLD_BPS, NociProfile, RiskBand, score_and_explain_diff,
+        };
 
         let diff = format!(
             "diff --git a/lib.rs b/lib.rs\n--- a/lib.rs\n+++ b/lib.rs\n@@ -0,0 +1,2 @@\n+{gate}\n+{body}\n"

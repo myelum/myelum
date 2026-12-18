@@ -6,8 +6,13 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const TTL: u64 = 1800;
-const LIMIT: usize = 128;
+const SOURCE_TTL: u64 = 1800;
+const METADATA_TTL: u64 = 14_400;
+const LIMIT: usize = 256;
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
 
 #[derive(Serialize, Deserialize)]
 struct Seen {
@@ -18,6 +23,10 @@ struct Seen {
     #[serde(default)]
     bytes: Option<usize>,
     at: u64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    meta: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tags: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -28,6 +37,10 @@ pub(super) struct Verified {
 }
 
 impl Seen {
+    fn ttl(&self) -> u64 {
+        if self.meta { METADATA_TTL } else { SOURCE_TTL }
+    }
+
     fn matches(&self, lines: &[&str]) -> bool {
         sha256_hex(lines.join("\n").as_bytes()) == self.digest
     }
@@ -104,7 +117,7 @@ fn path_for(session: &str) -> Option<PathBuf> {
         return None;
     }
     ensure_private_dir(&dir).ok()?;
-    let cwd = std::env::current_dir().ok()?;
+    let cwd = crate::brief::active_cwd().ok()?;
     let scope = format!("{}\0{}", cwd.to_str()?, session);
     Some(dir.join(sha256_hex(scope.as_bytes())))
 }
@@ -124,6 +137,17 @@ fn restore(path: &Path) -> Option<Vec<Seen>> {
     (entries.len() <= LIMIT).then_some(entries)
 }
 
+fn encode_bounded(seen: &[Seen]) -> Option<Vec<u8>> {
+    let mut start = 0usize;
+    loop {
+        let candidate = serde_json::to_vec(&seen[start..]).ok()?;
+        if candidate.len() <= 65536 || start >= seen.len() {
+            return Some(candidate);
+        }
+        start += 1;
+    }
+}
+
 impl Ledger {
     pub(super) fn open(session: Option<&str>) -> Self {
         let now = SystemTime::now()
@@ -132,12 +156,94 @@ impl Ledger {
             .as_secs();
         let path = session.and_then(path_for);
         let mut seen = path.as_deref().and_then(restore).unwrap_or_default();
-        seen.retain(|e| e.at <= now && now - e.at < TTL);
+        seen.retain(|e| e.at <= now && now - e.at < e.ttl());
         Self { path, seen, now }
+    }
+
+    #[cfg(test)]
+    pub(super) fn new_in_memory(now: u64) -> Self {
+        Self {
+            path: Some(PathBuf::from("/dev/null")),
+            seen: Vec::new(),
+            now,
+        }
     }
 
     pub(super) fn enabled(&self) -> bool {
         self.path.is_some()
+    }
+
+    pub(super) fn has_metadata_key(&self, key: &str) -> bool {
+        let id = sha256_hex(key.as_bytes());
+        self.seen.iter().any(|e| e.path == id)
+    }
+
+    pub(super) fn matches_metadata(&self, key: &str, value: &str) -> bool {
+        let id = sha256_hex(key.as_bytes());
+        let digest = sha256_hex(value.as_bytes());
+        self.seen
+            .iter()
+            .any(|e| e.path == id && e.from == 0 && e.to == 1 && e.digest == digest)
+    }
+
+    pub(super) fn roster_tags(&self, key: &str) -> Option<Vec<String>> {
+        let id = sha256_hex(key.as_bytes());
+        self.seen
+            .iter()
+            .rev()
+            .find(|e| e.path == id)
+            .map(|e| e.tags.clone())
+    }
+
+    pub(super) fn remember_metadata(&mut self, key: &str, value: &str) {
+        if self.path.is_none() {
+            return;
+        }
+        let id = sha256_hex(key.as_bytes());
+        self.seen.retain(|e| e.path != id);
+        self.seen.push(Seen {
+            path: id,
+            from: 0,
+            to: 1,
+            digest: sha256_hex(value.as_bytes()),
+            bytes: Some(value.len()),
+            at: self.now,
+            meta: true,
+            tags: Vec::new(),
+        });
+        let excess = self.seen.len().saturating_sub(LIMIT);
+        self.seen.drain(..excess);
+    }
+
+    pub(super) fn forget_metadata_ids(&mut self, ids: &[String]) {
+        if self.path.is_none() || ids.is_empty() {
+            return;
+        }
+        self.seen.retain(|e| !ids.iter().any(|id| id == &e.path));
+    }
+
+    pub(super) fn remember_roster(&mut self, key: &str, tags: Vec<String>) {
+        if self.path.is_none() {
+            return;
+        }
+        let id = sha256_hex(key.as_bytes());
+        self.seen.retain(|e| e.path != id);
+        if tags.is_empty() {
+            return;
+        }
+        let joined = tags.join(",");
+        self.seen.push(Seen {
+            path: id,
+            from: 0,
+            to: 1,
+            digest: sha256_hex(joined.as_bytes()),
+            bytes: Some(joined.len()),
+            at: self.now,
+            meta: true,
+            tags,
+        });
+        let excess = self.seen.len().saturating_sub(LIMIT);
+        self.seen.drain(..excess);
     }
 
     // A previous delivery can justify checking a helper again. This is
@@ -218,6 +324,7 @@ impl Ledger {
             .retain(|e| e.path != path || from > e.from || to < e.to);
         // Keep a small edit from invalidating the entire read. Cap a single
         // window at 16 receipts so large files cannot evict the whole session.
+        let meta = file.starts_with('\0');
         let stride = (to - from).div_ceil(16).max(8);
         for start in (from..to).step_by(stride) {
             let end = (start + stride).min(to);
@@ -229,6 +336,8 @@ impl Ledger {
                 digest: sha256_hex(block.as_bytes()),
                 bytes: Some(block.len()),
                 at: self.now,
+                meta,
+                tags: Vec::new(),
             });
         }
         let excess = self.seen.len().saturating_sub(LIMIT);
@@ -239,18 +348,51 @@ impl Ledger {
     // at worst forget receipts, which yields an extra read on the next request.
     pub(super) fn save(&self) -> Option<()> {
         let path = self.path.as_ref()?;
+        let dir = path.parent();
         let temp = path.with_extension(format!("{}.tmp", std::process::id()));
         let mut file = open_private_file_create(&temp, true).ok()?;
         let result = (|| {
-            let bytes = serde_json::to_vec(&self.seen).ok()?;
+            let bytes = encode_bounded(&self.seen)?;
             file.write_all(&bytes).ok()?;
             file.flush().ok()?;
             drop(file);
+            let _write_guard = dir.and_then(myelum_core::state_prune::lock_dir_writer);
             std::fs::rename(&temp, path).ok()
         })();
         if result.is_none() {
             let _ = std::fs::remove_file(temp);
+        } else if let Some(dir) = dir {
+            let _ = myelum_core::state_prune::prune_opportunistic(dir);
         }
         result
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metadata_ttl_is_four_hours_while_source_ttl_stays_thirty_minutes() {
+        let mut ledger = Ledger::new_in_memory(10_000);
+        ledger.remember("src/lib.rs", &["fn a() {}"], 0, 1);
+        ledger.remember_metadata("\0engine/checks", "ok");
+        assert_eq!(ledger.seen.len(), 2);
+
+        // At +3600s (1 hour): source receipt expired (>1800s), metadata receipt still valid (<14400s).
+        let at_1h = 13_600u64;
+        ledger
+            .seen
+            .retain(|e| e.at <= at_1h && at_1h - e.at < e.ttl());
+        assert_eq!(ledger.seen.len(), 1);
+        assert!(ledger.matches_metadata("\0engine/checks", "ok"));
+
+        // At +14400s (4 hours): metadata receipt expires too.
+        let at_4h = 24_400u64;
+        ledger
+            .seen
+            .retain(|e| e.at <= at_4h && at_4h - e.at < e.ttl());
+        assert!(ledger.seen.is_empty());
     }
 }

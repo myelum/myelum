@@ -1,5 +1,6 @@
 //! Single-pass diff telemetry and micro-deadline caller lookup for `myelum guard risk`.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -9,6 +10,7 @@ use engram::store::{resolve_data_dir, resolve_registered_root};
 use myelum_core::detect_secret;
 use myelum_noci::{FeatureSet, classify_file};
 
+pub(crate) use crate::guard_diff_parse::parse_and_collect_facts;
 use crate::guard_lexer::is_test_path;
 use crate::guard_platform::discover_crate_name;
 
@@ -56,8 +58,8 @@ impl DiffFacts {
 }
 
 #[derive(Default)]
-struct SymbolBucket {
-    items: Vec<String>,
+pub(crate) struct SymbolBucket {
+    pub(crate) items: Vec<String>,
     seen: BTreeSet<String>,
 }
 
@@ -70,49 +72,10 @@ impl SymbolBucket {
     }
 }
 
-/// Scans unified diff lines in a single linear pass to collect concrete grounding facts.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn scan_diff_facts(diff: &str) -> DiffFacts {
-    let mut facts = DiffFacts {
-        docs_only: true,
-        ..DiffFacts::default()
-    };
-    let mut cur_idx: Option<usize> = None;
-    let mut prod_syms = SymbolBucket::default();
-    let mut test_syms = SymbolBucket::default();
-    let mut file_map: BTreeMap<String, usize> = BTreeMap::new();
-
-    for line in diff.lines() {
-        if let Some(rest) = line.strip_prefix("+++ ") {
-            let trimmed = rest.split('\t').next().unwrap_or(rest).trim();
-            cur_idx = (trimmed != "/dev/null").then(|| {
-                let p = trimmed.strip_prefix("b/").unwrap_or(trimmed).to_owned();
-                register_file(&mut facts, &mut file_map, p)
-            });
-        } else if line.starts_with("@@ ") {
-            facts.hunks += 1;
-            if let Some(after) = line.strip_prefix("@@ ").and_then(|s| s.split_once(" @@"))
-                && let Some(sym) = extract_decl_symbol(after.1.trim())
-                && let Some(idx) = cur_idx
-            {
-                record_symbol(&facts.files[idx], sym, &mut prod_syms, &mut test_syms);
-            }
-        } else if !line.starts_with("--- ")
-            && !line.starts_with("diff --git ")
-            && let Some(idx) = cur_idx
-        {
-            ingest_body_line(line, idx, &mut facts, &mut prod_syms, &mut test_syms);
-        }
-    }
-    facts.symbols = if prod_syms.items.is_empty() {
-        test_syms.items
-    } else {
-        prod_syms.items
-    };
-    if facts.files.is_empty() {
-        facts.docs_only = false;
-    }
-    facts
+    parse_and_collect_facts(diff).0
 }
 
 fn has_test_dir(path: &str) -> bool {
@@ -163,21 +126,22 @@ pub(crate) fn is_risk_test_path(path: &str) -> bool {
     false
 }
 
-fn register_file(
+pub(crate) fn register_file<'a>(
     facts: &mut DiffFacts,
-    file_map: &mut BTreeMap<String, usize>,
-    path: String,
+    file_map: &mut BTreeMap<Cow<'a, str>, usize>,
+    path: Cow<'a, str>,
 ) -> usize {
-    if let Some(&idx) = file_map.get(&path) {
+    if let Some(&idx) = file_map.get(path.as_ref()) {
         return idx;
     }
-    let low = path.to_ascii_lowercase();
+    let p = path.as_ref();
+    let low = p.to_ascii_lowercase();
     let is_doc = low.ends_with(".md")
         || low.ends_with(".txt")
         || low.ends_with(".rst")
         || low.starts_with("docs/")
         || low.contains("/docs/");
-    let is_test = !is_doc && is_risk_test_path(&path);
+    let is_test = !is_doc && is_risk_test_path(p);
     if !is_doc {
         facts.docs_only = false;
         if !is_test {
@@ -195,9 +159,10 @@ fn register_file(
         facts.langs[2] += 1;
     }
     let idx = facts.files.len();
-    file_map.insert(path.clone(), idx);
+    let owned = path.as_ref().to_owned();
+    file_map.insert(path, idx);
     facts.files.push(FileStat {
-        path,
+        path: owned,
         add: 0,
         del: 0,
         is_test,
@@ -206,18 +171,29 @@ fn register_file(
     idx
 }
 
-fn ingest_body_line(
-    line: &str,
+pub(crate) fn needs_symbol(
+    file: &FileStat,
+    prod_syms: &SymbolBucket,
+    test_syms: &SymbolBucket,
+) -> bool {
+    if file.is_doc {
+        return false;
+    }
+    if file.is_test {
+        test_syms.items.len() < MAX_SYMBOLS
+    } else {
+        prod_syms.items.len() < MAX_SYMBOLS
+    }
+}
+
+pub(crate) fn ingest_body_line(
+    is_add: bool,
+    body: &str,
     idx: usize,
     facts: &mut DiffFacts,
     prod_syms: &mut SymbolBucket,
     test_syms: &mut SymbolBucket,
 ) {
-    let (is_add, body) = match line.as_bytes().first() {
-        Some(b'+') => (true, &line[1..]),
-        Some(b'-') => (false, &line[1..]),
-        _ => return,
-    };
     let is_test = facts.files[idx].is_test;
     let is_doc = facts.files[idx].is_doc;
     if is_add {
@@ -236,54 +212,119 @@ fn ingest_body_line(
     if is_test {
         facts.test_lines += 1;
     }
-    if let Some(sym) = extract_decl_symbol(body) {
+    if needs_symbol(&facts.files[idx], prod_syms, test_syms)
+        && let Some(sym) = extract_decl_symbol(body)
+    {
         record_symbol(&facts.files[idx], sym, prod_syms, test_syms);
     }
 }
+
+const HAZ_BRANCH: u8 = 1 << 0;
+const HAZ_UNSAFE: u8 = 1 << 1;
+const HAZ_UNWRAP: u8 = 1 << 2;
+const HAZ_CONC: u8 = 1 << 3;
+
+const fn build_hazard_anchor_table() -> [bool; 256] {
+    let mut t = [false; 256];
+    let anchors = b"fhwnEx*.!MRA:";
+    let mut i = 0;
+    while i < anchors.len() {
+        t[anchors[i] as usize] = true;
+        i += 1;
+    }
+    t
+}
+
+const HAZARD_ANCHORS: [bool; 256] = build_hazard_anchor_table();
 
 fn scan_added_hazards(body: &str, idx: usize, is_test: bool, facts: &mut DiffFacts) {
     let t = body.trim_start();
     if t.starts_with("//") || t.starts_with('#') {
         return;
     }
-    if has_branch_kw(t) {
+    let mask = scan_hazard_mask(t.as_bytes());
+    if (mask & HAZ_BRANCH) != 0 {
         facts.branch_ops.0 += 1;
     }
-    if [
-        "unsafe {",
-        "unsafe fn ",
-        "extern \"",
-        "as *const",
-        "as *mut",
-    ]
-    .iter()
-    .any(|n| t.contains(n))
-    {
+    if (mask & HAZ_UNSAFE) != 0 {
         facts.unsafe_or_ffi += 1;
-        facts.unsafe_files.insert(facts.files[idx].path.clone());
+        if !facts.unsafe_files.contains(&facts.files[idx].path) {
+            facts.unsafe_files.insert(facts.files[idx].path.clone());
+        }
     }
-    if !is_test
-        && [".unwrap()", ".expect(", "panic!("]
-            .iter()
-            .any(|n| t.contains(n))
-    {
+    if !is_test && (mask & HAZ_UNWRAP) != 0 {
         facts.unwrap_or_panic += 1;
     }
-    if ["Mutex", "RwLock", "Atomic", "tokio::spawn"]
-        .iter()
-        .any(|n| t.contains(n))
-    {
+    if (mask & HAZ_CONC) != 0 {
         facts.concurrency_ops += 1;
     }
 }
 
-fn has_branch_kw(s: &str) -> bool {
-    ["if ", "match ", "return ", "throw ", "catch ", "Err("]
-        .iter()
-        .any(|k| s.contains(k))
+fn scan_hazard_mask(b: &[u8]) -> u8 {
+    let all = HAZ_BRANCH | HAZ_UNSAFE | HAZ_UNWRAP | HAZ_CONC;
+    let mut mask = 0u8;
+    let mut i = 0usize;
+    while i < b.len() {
+        let ch = b[i];
+        if !HAZARD_ANCHORS[ch as usize] {
+            i += 1;
+            continue;
+        }
+        mask |= match_hazard_anchor(b, i, ch);
+        if mask == all {
+            break;
+        }
+        i += 1;
+    }
+    mask
 }
 
-fn extract_decl_symbol(line: &str) -> Option<String> {
+#[inline]
+fn match_hazard_anchor(b: &[u8], i: usize, ch: u8) -> u8 {
+    match ch {
+        b'f' => {
+            let mut m = 0u8;
+            if i >= 1 && b[i - 1] == b'i' && b.get(i + 1) == Some(&b' ') {
+                m |= HAZ_BRANCH;
+            }
+            if i >= 4
+                && (b[i - 4..].starts_with(b"unsafe {") || b[i - 4..].starts_with(b"unsafe fn "))
+            {
+                m |= HAZ_UNSAFE;
+            }
+            m
+        }
+        b'h' if b.get(i + 1) == Some(&b' ')
+            && i >= 4
+            && (&b[i - 4..=i] == b"match" || &b[i - 4..=i] == b"catch") =>
+        {
+            HAZ_BRANCH
+        }
+        b'w' if b.get(i + 1) == Some(&b' ') && i >= 4 && &b[i - 4..=i] == b"throw" => HAZ_BRANCH,
+        b'n' if b.get(i + 1) == Some(&b' ') && i >= 5 && &b[i - 5..=i] == b"return" => HAZ_BRANCH,
+        b'E' if b[i..].starts_with(b"Err(") => HAZ_BRANCH,
+        b'x' if i >= 1 && b[i - 1..].starts_with(b"extern \"") => HAZ_UNSAFE,
+        b'*' if i >= 3
+            && &b[i - 3..i] == b"as "
+            && (b[i..].starts_with(b"*const") || b[i..].starts_with(b"*mut")) =>
+        {
+            HAZ_UNSAFE
+        }
+        b'.' if b[i..].starts_with(b".unwrap()") || b[i..].starts_with(b".expect(") => HAZ_UNWRAP,
+        b'!' if i >= 5 && b.get(i + 1) == Some(&b'(') && &b[i - 5..i] == b"panic" => HAZ_UNWRAP,
+        b'M' if b[i..].starts_with(b"Mutex") => HAZ_CONC,
+        b'R' if b[i..].starts_with(b"RwLock") => HAZ_CONC,
+        b'A' if b[i..].starts_with(b"Atomic") => HAZ_CONC,
+        b':' if i >= 5 && b[i - 5..].starts_with(b"tokio::spawn") => HAZ_CONC,
+        _ => 0,
+    }
+}
+
+fn has_branch_kw(s: &str) -> bool {
+    (scan_hazard_mask(s.as_bytes()) & HAZ_BRANCH) != 0
+}
+
+pub(crate) fn extract_decl_symbol(line: &str) -> Option<String> {
     for kw in ["fn ", "def ", "function ", "struct ", "impl ", "class "] {
         if let Some(pos) = line.find(kw) {
             let ident: String = line[pos + kw.len()..]
@@ -305,7 +346,7 @@ pub(crate) fn has_any_secret(s: &str) -> bool {
             .any(|(i, _)| detect_secret(&s[i + 1..]).is_some())
 }
 
-fn record_symbol(
+pub(crate) fn record_symbol(
     file: &FileStat,
     sym: String,
     prod_syms: &mut SymbolBucket,

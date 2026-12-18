@@ -13,6 +13,7 @@ pub mod config;
 pub mod egress;
 pub mod envelope;
 mod offline_extract;
+mod offline_query;
 pub mod offline_rank;
 pub mod openai_compat;
 pub mod param_profiles;

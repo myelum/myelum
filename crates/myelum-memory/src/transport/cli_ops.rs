@@ -173,24 +173,38 @@ pub(super) fn init_root(
     }))
 }
 
+/// Registers the enclosing Git worktree when eligible, returning the `data` payload in-process.
+pub fn init_auto_value(root_arg: Option<PathBuf>) -> Result<serde_json::Value, DomainError> {
+    crate::transport::cli_init::init_auto(root_arg)
+}
+
+/// Initializes or registers `root_arg` in-process, returning the `data` payload.
+pub fn init_root_value(root_arg: Option<PathBuf>) -> Result<serde_json::Value, DomainError> {
+    plain_init(root_arg, resolve_data_dir())
+}
+
+/// Inspects live status for `root_arg` in-process (verifying actual DB accessibility).
+pub fn status_value(
+    root_arg: Option<&Path>,
+    read_only: bool,
+) -> Result<serde_json::Value, DomainError> {
+    let paths = resolve_bound_paths(root_arg)?;
+    let git = inspect_git_worktree(&paths.root_path);
+    let live_baseline = compute_worktree_baseline(&paths.root_path, &git);
+    let store = match LedgerStore::open_with_mode(paths.clone(), read_only) {
+        Err(err) if !read_only && is_data_dir_read_only(&err) => {
+            LedgerStore::open_with_mode(paths, true)?
+        }
+        other => other?,
+    };
+    let st = store.status_with_baseline(SystemClock.now_utc_secs(), Some(&live_baseline))?;
+    serde_json::to_value(st)
+        .map_err(|_| DomainError::new(ErrorCode::InternalError, "status serialize failed"))
+}
+
 /// Operator `engram status [--root DIR]`.
 pub fn cmd_status(root_arg: Option<&Path>, read_only: bool) -> ExitCode {
-    let res = (|| -> Result<serde_json::Value, DomainError> {
-        let paths = resolve_bound_paths(root_arg)?;
-        let git = inspect_git_worktree(&paths.root_path);
-        let live_baseline = compute_worktree_baseline(&paths.root_path, &git);
-        // A read-only data directory implies --read-only for this read command.
-        let store = match LedgerStore::open_with_mode(paths.clone(), read_only) {
-            Err(err) if !read_only && is_data_dir_read_only(&err) => {
-                LedgerStore::open_with_mode(paths, true)?
-            }
-            other => other?,
-        };
-        let st = store.status_with_baseline(SystemClock.now_utc_secs(), Some(&live_baseline))?;
-        serde_json::to_value(st)
-            .map_err(|_| DomainError::new(ErrorCode::InternalError, "status serialize failed"))
-    })();
-    match res {
+    match status_value(root_arg, read_only) {
         Ok(val) => emit_ok_json(val),
         Err(err) => emit_domain_error(&err),
     }

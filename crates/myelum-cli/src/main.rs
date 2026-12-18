@@ -13,6 +13,8 @@ mod activity;
 mod cli_args;
 mod compute;
 mod commands {
+    pub mod ensure;
+    pub mod ensure_detect;
     pub mod init;
 }
 mod brief;
@@ -30,11 +32,14 @@ mod context_pack;
 mod dispatch;
 mod doctor;
 mod engine;
+mod engine_memory;
 mod focus;
 mod gather;
 mod gather_cache;
 mod guard;
 mod guard_antibodies;
+mod guard_diff_header;
+mod guard_diff_parse;
 mod guard_lexer;
 mod guard_loop;
 mod guard_loop_lex;
@@ -49,6 +54,7 @@ mod hook;
 mod hook_match;
 mod hook_preflight;
 mod hook_state;
+mod hooks;
 mod map;
 mod map_diagnostics;
 mod map_html;
@@ -66,8 +72,10 @@ mod preflight_reflex;
 mod reflex_bridge;
 mod resume;
 mod token_worker;
+mod tokens_compile;
 mod trust;
 mod verify;
+mod verify_git;
 mod verify_plan;
 
 use std::ffi::OsString;
@@ -92,6 +100,7 @@ fn run_multicall(args: Vec<OsString>) -> ExitCode {
         "engram" => dispatch::run_engram_compat(args),
         "engram-lens" => dispatch::run_lens_compat(args),
         "decide" => dispatch::run_decide_compat(args),
+        "myelum-ensure" => commands::ensure::run(args.get(1..).unwrap_or_default(), false),
         _ => dispatch::run(args),
     };
     if result == ExitCode::SUCCESS

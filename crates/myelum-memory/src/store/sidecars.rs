@@ -12,7 +12,8 @@ use rusqlite::{Connection, OpenFlags};
 use crate::contract::{DomainError, ErrorCode};
 use crate::store::ledger_init::sidecar_path;
 pub(crate) use crate::store::sidecar_restore::{
-    enable_persist_wal, keep_sidecars, keep_sidecars_until, missing_sidecars_error,
+    best_effort_wal_checkpoint_passive, enable_persist_wal, keep_sidecars, keep_sidecars_until,
+    missing_sidecars_error,
 };
 pub(crate) use crate::store::sqlite_deadline::{bounded_busy_timeout, lock_exclusive_until};
 use crate::store::{open_lock_file, verify_private_path};
@@ -215,10 +216,12 @@ pub(crate) enum WritableCloseOutcome {
 /// 2. If `LOCK_EX` times out or fails, sets `SQLITE_FCNTL_PERSIST_WAL = 1` and closes `conn`
 ///    cleanly so zero FDs leak while SQLite leaves `-wal`/`-shm` intact for strict readers.
 /// 3. Only if `SQLITE_FCNTL_PERSIST_WAL` itself fails does it fall back to `mem::forget(conn)`.
-/// 4. Once `LOCK_EX` is held, drops `conn` and invokes `restore_fn(db)` before unlocking.
+/// 4. Once `LOCK_EX` is held, runs a best-effort bounded passive WAL checkpoint, drops `conn`,
+///    and invokes `restore_fn(db)` before unlocking.
 fn close_writable_connection<F, R>(
     conn: Connection,
     db: &Path,
+    close_deadline: Option<Instant>,
     lock_fn: F,
     restore_fn: R,
 ) -> WritableCloseOutcome
@@ -226,12 +229,20 @@ where
     F: FnMut() -> std::io::Result<()>,
     R: FnOnce(&Path),
 {
-    close_writable_connection_with(conn, db, lock_fn, enable_persist_wal, restore_fn)
+    close_writable_connection_with(
+        conn,
+        db,
+        close_deadline,
+        lock_fn,
+        enable_persist_wal,
+        restore_fn,
+    )
 }
 
 fn close_writable_connection_with<F, P, R>(
     conn: Connection,
     db: &Path,
+    close_deadline: Option<Instant>,
     lock_fn: F,
     persist_wal_fn: P,
     restore_fn: R,
@@ -249,6 +260,7 @@ where
         std::mem::forget(conn);
         return WritableCloseOutcome::LeakedConnection;
     }
+    let _ = best_effort_wal_checkpoint_passive(&conn, close_deadline);
     drop(conn);
     #[cfg(test)]
     tests::notify_writer_mid_close(db);
@@ -373,12 +385,14 @@ impl SidecarConnection {
             Some(limit) => close_writable_connection(
                 conn,
                 &fence.db,
+                Some(limit),
                 || lock_exclusive_until(&fence.lock_file, limit),
                 |db| restore_fn(db, Some(limit)),
             ),
             None => close_writable_connection(
                 conn,
                 &fence.db,
+                None,
                 || fence.lock_file.lock(),
                 |db| restore_fn(db, None),
             ),
@@ -709,6 +723,7 @@ mod tests {
         let outcome = close_writable_connection(
             conn,
             &db,
+            None,
             || {
                 lock_attempts += 1;
                 if lock_attempts < 3 {
@@ -743,6 +758,7 @@ mod tests {
         let outcome = close_writable_connection(
             conn,
             &db,
+            None,
             || Err(std::io::Error::other("injected OS lock failure")),
             |_| {
                 restore_called = true;
@@ -784,6 +800,7 @@ mod tests {
         let outcome = close_writable_connection_with(
             conn,
             &db,
+            None,
             || Err(std::io::Error::other("injected OS lock failure")),
             |_| false,
             |_| {
@@ -1034,5 +1051,159 @@ mod tests {
         );
         assert!(!has_missing_sidecars(&paths.ledger_db));
         drop(ledger_lock);
+    }
+
+    fn seed_1000_cache_rows(cache: &WorktreeCache, offset: usize) {
+        cache
+            .conn
+            .execute_batch("PRAGMA wal_autocheckpoint = 0; BEGIN IMMEDIATE;")
+            .unwrap();
+        {
+            let mut stmt = cache
+                .conn
+                .prepare(
+                    "INSERT OR REPLACE INTO files(\
+                        path_key, display_path, handle_identity, size, mtime_ns, index_oid, \
+                        blob_id, parser_version, state, file_gen, indexed_at, payload_bytes\
+                     ) VALUES (?1, ?2, 'id', 128, 1, NULL, 'blob', 1, 'ok', 1, 1795700000, 128)",
+                )
+                .unwrap();
+            for i in offset..(offset + 1000) {
+                let p = format!("src/f_{i:04}.rs");
+                stmt.execute(rusqlite::params![p, p]).unwrap();
+            }
+        }
+        cache.conn.execute_batch("COMMIT;").unwrap();
+    }
+
+    #[test]
+    fn solo_writer_1000_cache_rows_checkpoints_wal_and_readonly_status_and_mmap_succeed() {
+        let (_tmp, paths) = make_paths();
+        let project_id = LedgerStore::open_strict_read_only(paths.clone())
+            .unwrap()
+            .project_id()
+            .to_owned();
+        let CacheOpenResult::Ready(cache) =
+            WorktreeCache::open_or_rebuild_quiesced(&paths.cache_db, &project_id, &paths.root_id)
+                .unwrap()
+        else {
+            panic!("expected writable cache ready");
+        };
+        #[cfg(target_os = "linux")]
+        {
+            let mmap: i64 = cache
+                .conn
+                .pragma_query_value(None, "mmap_size", |r| r.get(0))
+                .unwrap();
+            assert_eq!(
+                mmap, 67_108_864,
+                "writable cache must configure 64 MiB mmap"
+            );
+        }
+        seed_1000_cache_rows(&cache, 0);
+        let wal_path = sidecar_path(&paths.cache_db, "-wal");
+        assert!(
+            fs::metadata(&wal_path).unwrap().len() > 0,
+            "expected uncheckpointed WAL frames before writer close"
+        );
+        drop(cache);
+
+        assert!(!has_missing_sidecars(&paths.cache_db));
+        let wal_after = fs::metadata(&wal_path).unwrap().len();
+        assert_eq!(
+            wal_after, 0,
+            "solo writer close must checkpoint WAL cleanly (got {wal_after} bytes)"
+        );
+
+        let status = LedgerStore::open_strict_read_only(paths.clone())
+            .unwrap()
+            .status(1_795_700_000)
+            .expect("strict --read-only status must succeed after clean writer close");
+        assert_eq!(status.cache_wal_bytes, 0, "status={status:?}");
+
+        let CacheOpenResult::Ready(ro_cache) =
+            WorktreeCache::open_strict_read_only(&paths.cache_db, &project_id, &paths.root_id)
+                .unwrap()
+        else {
+            panic!("expected strict read-only cache ready");
+        };
+        #[cfg(target_os = "linux")]
+        {
+            let mmap: i64 = ro_cache
+                .conn
+                .pragma_query_value(None, "mmap_size", |r| r.get(0))
+                .unwrap();
+            assert_eq!(
+                mmap, 67_108_864,
+                "read-only cache must configure 64 MiB mmap"
+            );
+        }
+        let count: i64 = ro_cache
+            .conn
+            .query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1000);
+    }
+
+    #[test]
+    fn concurrent_active_strict_readonly_tx_does_not_block_writer_close_or_fail_reader() {
+        let (_tmp, paths) = make_paths();
+        let project_id = LedgerStore::open_strict_read_only(paths.clone())
+            .unwrap()
+            .project_id()
+            .to_owned();
+        let CacheOpenResult::Ready(init) =
+            WorktreeCache::open_or_rebuild_quiesced(&paths.cache_db, &project_id, &paths.root_id)
+                .unwrap()
+        else {
+            panic!("expected writable cache ready");
+        };
+        seed_1000_cache_rows(&init, 0);
+        drop(init);
+
+        // Long-lived strict read-only reader holds an active read snapshot transaction.
+        let CacheOpenResult::Ready(ro_cache) =
+            WorktreeCache::open_strict_read_only(&paths.cache_db, &project_id, &paths.root_id)
+                .unwrap()
+        else {
+            panic!("expected strict read-only cache");
+        };
+        ro_cache.conn.execute_batch("BEGIN DEFERRED;").unwrap();
+        let before_count: i64 = ro_cache
+            .conn
+            .query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(before_count, 1000);
+
+        // Writer inserts 1,000 more rows and closes while reader's read transaction is active.
+        let CacheOpenResult::Ready(writer) =
+            WorktreeCache::open_existing(&paths.cache_db, &project_id, &paths.root_id, false)
+                .unwrap()
+        else {
+            panic!("expected writable cache");
+        };
+        seed_1000_cache_rows(&writer, 1000);
+        let t0 = Instant::now();
+        drop(writer);
+        let elapsed = t0.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "writer close must finish within bounded deadline while reader holds tx: {elapsed:?}"
+        );
+        assert!(!has_missing_sidecars(&paths.cache_db));
+        // Reader's active snapshot must still succeed cleanly without error.
+        let during_count: i64 = ro_cache
+            .conn
+            .query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(during_count, 1000);
+        ro_cache.conn.execute_batch("COMMIT;").unwrap();
+        // After ending its snapshot transaction, reader observes all 2,000 committed rows.
+        let after_count: i64 = ro_cache
+            .conn
+            .query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(after_count, 2000);
     }
 }

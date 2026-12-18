@@ -11,7 +11,7 @@ mod cli_io;
 mod cli_map;
 pub mod cli_ops;
 mod cli_remember;
-mod cli_sync;
+pub mod cli_sync;
 pub mod mcp;
 mod mcp_protocol;
 #[cfg(target_os = "linux")]
