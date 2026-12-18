@@ -169,12 +169,18 @@ fn rank_memory_search_matches(
     let hybrid = build_hybrid_query_terms(&args.query);
     let matching_ids = match relaxed_terms {
         Some(terms) => query_memory_fts_relaxed_ids(conn, terms)?,
-        None => query_memory_fts_hybrid_ids(conn, &hybrid.literal_tokens, &hybrid.groups)?,
+        None => query_memory_fts_hybrid_ids(
+            conn,
+            &hybrid.literal_tokens,
+            &hybrid.raw_lower_tokens,
+            &hybrid.groups,
+        )?,
     };
     if matching_ids.is_empty() {
         return Ok(Vec::new());
     }
-    let phrase_ids = query_memory_fts_phrase_ids(conn, &hybrid.literal_tokens)?;
+    let phrase_ids =
+        query_memory_fts_phrase_ids(conn, &hybrid.literal_tokens, &hybrid.raw_lower_tokens)?;
     let candidates = load_search_candidates(conn, snap, args.status, now_secs)?;
     let bm25_keys = snapshot_bm25_scores(
         &candidates,

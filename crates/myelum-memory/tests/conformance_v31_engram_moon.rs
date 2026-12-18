@@ -313,6 +313,135 @@ fn sqlite_unicode61_distinct_chars_stay_searchable() {
 }
 
 #[test]
+fn unicode61_multiply_accented_nfc_nfd_and_legacy_fts_rebuild_round_trip() {
+    let (_tmp, paths, mut store, head0) = setup_store(1_800_000_100);
+    let t = 1_800_000_100i64;
+    let nfd_cong = "co\u{0302}\u{0323}ng";
+    let nfd_ro = "s\u{0326}edint\u{0326}a\u{0306} a\u{0302} i\u{0302}";
+    let _c1 = commit_changes(
+        &mut store,
+        &head0,
+        "31000000-0000-4000-8000-000000000007",
+        json!([
+            {
+                "type": "memory.put", "id": "M-MULTI-NFC", "kind": "finding",
+                "text": "cộng đồng Việt Nam"
+            },
+            {
+                "type": "memory.put", "id": "M-MULTI-NFD", "kind": "finding",
+                "text": format!("{nfd_cong} decomposed form")
+            },
+            {
+                "type": "memory.put", "id": "M-RO-NFC", "kind": "finding",
+                "text": "ședință â î ă ș ț"
+            },
+            {
+                "type": "memory.put", "id": "M-RO-NFD", "kind": "finding",
+                "text": nfd_ro
+            },
+            {
+                "type": "memory.put", "id": "M-DISTINCT-T2", "kind": "finding",
+                "text": "Ǡlpha ǡbeta Ⱥgamma"
+            }
+        ]),
+        t,
+    );
+
+    // Exact, decomposed (NFD), and ASCII-folded forms of multiply-accented `ộ` must all match
+    // both NFC and NFD memories with relaxed=false.
+    for q in ["cộng", nfd_cong, "cong"] {
+        let res = search(&mut store, q, 10, None, t + 1);
+        assert!(
+            res.get("relaxed").is_none_or(|v| v == false),
+            "query {q:?} unexpectedly fell back to relaxed: {res}"
+        );
+        let got = ids_of(&res);
+        assert!(
+            got.contains(&"M-MULTI-NFC".to_owned()),
+            "query {q:?} must match M-MULTI-NFC: {got:?}"
+        );
+        assert!(
+            got.contains(&"M-MULTI-NFD".to_owned()),
+            "query {q:?} must match M-MULTI-NFD: {got:?}"
+        );
+    }
+
+    // Romanian diacritics (NFC and NFD) must round-trip across exact, NFD, and ASCII forms.
+    for q in ["ședință", "s\u{0326}edint\u{0326}a\u{0306}", "sedinta"] {
+        let res = search(&mut store, q, 10, None, t + 1);
+        let got = ids_of(&res);
+        assert!(
+            got.contains(&"M-RO-NFC".to_owned()) && got.contains(&"M-RO-NFD".to_owned()),
+            "Romanian query {q:?} must match both NFC and NFD: {got:?}"
+        );
+    }
+    for q in ["ă", "â", "î", "ș", "ț"] {
+        let res = search(&mut store, q, 10, None, t + 1);
+        assert!(
+            ids_of(&res).contains(&"M-RO-NFC".to_owned()),
+            "Romanian char {q:?} must match M-RO-NFC: {res}"
+        );
+    }
+
+    // Characters SQLite `remove_diacritics 2` keeps distinct (`Ǡ`/`ǡ`, `Ⱥ`) must stay searchable.
+    for q in ["Ǡlpha", "ǡbeta", "Ⱥgamma"] {
+        let res = search(&mut store, q, 10, None, t + 1);
+        assert!(
+            ids_of(&res).contains(&"M-DISTINCT-T2".to_owned()),
+            "distinct remove_diacritics=2 term {q:?} must match M-DISTINCT-T2: {res}"
+        );
+    }
+
+    drop(store);
+
+    // Simulate an existing pre-v3.1 v6 ledger whose `memory_fts` still uses default `unicode61`
+    // (remove_diacritics 1).
+    {
+        let raw = rusqlite::Connection::open(&paths.ledger_db).unwrap();
+        raw.execute_batch(
+            "DROP TRIGGER IF EXISTS memory_text_ai;
+             DROP TABLE memory_fts;
+             CREATE VIRTUAL TABLE memory_fts USING fts5(
+                 text,
+                 content='memory_text',
+                 content_rowid='text_id',
+                 tokenize='unicode61'
+             );
+             CREATE TRIGGER memory_text_ai AFTER INSERT ON memory_text BEGIN
+                 INSERT INTO memory_fts(rowid, text) VALUES (new.text_id, new.text);
+             END;
+             INSERT INTO memory_fts(memory_fts) VALUES('rebuild');",
+        )
+        .unwrap();
+    }
+
+    // Read-only open on legacy tokenizer must still find exact `cộng` without writing!
+    {
+        let mut ro = LedgerStore::open_with_mode(paths.clone(), true).unwrap();
+        let res = search(&mut ro, "cộng", 10, None, t + 2);
+        assert!(
+            ids_of(&res).contains(&"M-MULTI-NFC".to_owned()),
+            "read-only legacy tokenizer search for exact cộng must still match: {res}"
+        );
+    }
+
+    // Writable open must transparently rebuild `memory_fts` with `unicode61 remove_diacritics 2`
+    // and pass deep_check!
+    {
+        let mut rw = LedgerStore::open(paths.clone()).unwrap();
+        rw.deep_check().unwrap();
+        for q in ["cộng", nfd_cong, "cong"] {
+            let res = search(&mut rw, q, 10, None, t + 3);
+            let got = ids_of(&res);
+            assert!(
+                got.contains(&"M-MULTI-NFC".to_owned()) && got.contains(&"M-MULTI-NFD".to_owned()),
+                "post-rebuild query {q:?} must match both NFC and NFD: {got:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn hybrid_subword_search_matches_on_page1_and_ranks_title_and_evidence_above_body() {
     let (_tmp, _paths, mut store, head0) = setup_store(1_800_000_100);
     let t = 1_800_000_100i64;

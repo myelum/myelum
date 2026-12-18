@@ -3,9 +3,14 @@
 //! strictly over the requested snapshot's documents.
 
 mod fold;
+mod tokenizer;
 
 pub(crate) use fold::build_hybrid_query_terms;
 use std::collections::{BTreeMap, BTreeSet};
+pub(crate) use tokenizer::{
+    ensure_fts_tokenizer_on_open, memory_fts_uses_remove_diacritics_2,
+    upgrade_memory_fts_tokenizer_in_tx,
+};
 
 use rusqlite::{Connection, params};
 
@@ -303,12 +308,21 @@ fn path_matches_terms(
 pub(crate) fn query_memory_fts_phrase_ids(
     conn: &Connection,
     tokens: &[String],
+    raw_lower_tokens: &[String],
 ) -> Result<BTreeSet<i64>, DomainError> {
     if tokens.is_empty() {
         return Ok(BTreeSet::new());
     }
     let phrase_expr = format!("\"{}\"", tokens.join(" ").replace('"', "\"\""));
-    memory_fts_ids(conn, &phrase_expr)
+    let mut ids = memory_fts_ids(conn, &phrase_expr)?;
+    if !raw_lower_tokens.is_empty()
+        && raw_lower_tokens != tokens
+        && !memory_fts_uses_remove_diacritics_2(conn)?
+    {
+        let raw_expr = format!("\"{}\"", raw_lower_tokens.join(" ").replace('"', "\"\""));
+        ids.extend(memory_fts_ids(conn, &raw_expr)?);
+    }
+    Ok(ids)
 }
 
 /// Matches literal folded query tokens ANDed together, upgrading any compound camelCase/PascalCase
@@ -316,27 +330,38 @@ pub(crate) fn query_memory_fts_phrase_ids(
 pub(crate) fn query_memory_fts_hybrid_ids(
     conn: &Connection,
     tokens: &[String],
+    raw_lower_tokens: &[String],
     groups: &[(String, Vec<String>)],
 ) -> Result<BTreeSet<i64>, DomainError> {
     if tokens.is_empty() {
         return Ok(BTreeSet::new());
     }
+    let legacy_rd1 = !memory_fts_uses_remove_diacritics_2(conn)?;
     let fts_expr: String = tokens
         .iter()
-        .map(|t| {
+        .enumerate()
+        .map(|(idx, t)| {
+            let raw_alt = legacy_rd1
+                .then(|| raw_lower_tokens.get(idx))
+                .flatten()
+                .filter(|r| r.as_str() != t.as_str());
+            let base = match raw_alt {
+                Some(raw) => format!("({} OR {})", fts_quote(t), fts_quote(raw)),
+                None => fts_quote(t),
+            };
             match groups
                 .iter()
                 .find(|(joined, parts)| joined == t && parts.len() > 1)
             {
-                Some((joined, parts)) => {
+                Some((_, parts)) => {
                     let inner = parts
                         .iter()
                         .map(|p| fts_quote(p))
                         .collect::<Vec<_>>()
                         .join(" ");
-                    format!("({} OR ({inner}))", fts_quote(joined))
+                    format!("({base} OR ({inner}))")
                 }
-                None => fts_quote(t),
+                None => base,
             }
         })
         .collect::<Vec<_>>()

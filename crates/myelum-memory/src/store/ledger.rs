@@ -142,6 +142,15 @@ impl LedgerStore {
                 return Err(err);
             }
         };
+        if !read_only
+            && let Err(err) =
+                crate::store::ledger_fts::ensure_fts_tokenizer_on_open(&mut conn, rw_deadline)
+        {
+            if conn.close_now() == WritableCloseOutcome::LeakedConnection {
+                std::mem::forget(lock);
+            }
+            return Err(err);
+        }
 
         Ok(Self {
             conn,

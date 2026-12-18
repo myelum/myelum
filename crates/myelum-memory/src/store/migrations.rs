@@ -543,6 +543,7 @@ pub fn apply_pending_migrations(
         .map_err(|_| DomainError::new(ErrorCode::IoError, "failed recording migration row"))?;
         final_ver = mig.version;
     }
+    crate::store::ledger_fts::upgrade_memory_fts_tokenizer_in_tx(&tx)?;
     let fk_issues: i64 = tx
         .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
             r.get(0)

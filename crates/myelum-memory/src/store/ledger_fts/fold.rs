@@ -8,6 +8,7 @@ use crate::core::ident::split_identifier;
 /// Parsed literal tokens, compound camelCase/PascalCase FTS5 groups, and raw terms for a query.
 pub(crate) struct HybridQueryTerms {
     pub(crate) literal_tokens: Vec<String>,
+    pub(crate) raw_lower_tokens: Vec<String>,
     pub(crate) groups: Vec<(String, Vec<String>)>,
     pub(crate) subwords: Vec<String>,
     pub(crate) raw_terms: Vec<String>,
@@ -18,6 +19,7 @@ pub(crate) struct HybridQueryTerms {
 #[must_use]
 pub(crate) fn build_hybrid_query_terms(query: &str) -> HybridQueryTerms {
     let mut literal_tokens = Vec::new();
+    let mut raw_lower_tokens = Vec::new();
     let mut groups: Vec<(String, Vec<String>)> = Vec::new();
     let mut subwords = Vec::new();
     let mut seen_subwords = BTreeSet::new();
@@ -48,9 +50,11 @@ pub(crate) fn build_hybrid_query_terms(query: &str) -> HybridQueryTerms {
             );
         }
         literal_tokens.push(folded);
+        raw_lower_tokens.push(raw.to_lowercase());
     });
     HybridQueryTerms {
         literal_tokens,
+        raw_lower_tokens,
         groups,
         subwords,
         raw_terms,
@@ -100,10 +104,11 @@ pub(super) fn fold_latin_char(ch: char) -> Option<&'static str> {
     }
     let folded = match ch {
         'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' | 'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'Ā' | 'ā' | 'Ă'
-        | 'ă' | 'Ą' | 'ą' | 'Ǎ' | 'ǎ' | 'Ǟ' | 'ǟ' | 'Ǡ' | 'ǡ' | 'Ǻ' | 'ǻ' | 'Ȁ' | 'ȁ' | 'Ȃ'
-        | 'ȃ' | 'Ȧ' | 'ȧ' | 'Ⱥ' | 'Ạ' | 'ạ' | 'Ả' | 'ả' | 'Ấ' | 'ấ' | 'Ầ' | 'ầ' | 'Ẩ' | 'ẩ'
-        | 'Ẫ' | 'ẫ' | 'Ậ' | 'ậ' | 'Ắ' | 'ắ' | 'Ằ' | 'ằ' | 'Ẳ' | 'ẳ' | 'Ẵ' | 'ẵ' | 'Ặ' | 'ặ'
-        | 'Ḁ' | 'ḁ' => "a",
+        | 'ă' | 'Ą' | 'ą' | 'Ǎ' | 'ǎ' | 'Ǟ' | 'ǟ' | 'Ǻ' | 'ǻ' | 'Ȁ' | 'ȁ' | 'Ȃ' | 'ȃ' | 'Ȧ'
+        | 'ȧ' | 'Ạ' | 'ạ' | 'Ả' | 'ả' | 'Ấ' | 'ấ' | 'Ầ' | 'ầ' | 'Ẩ' | 'ẩ' | 'Ẫ' | 'ẫ' | 'Ậ'
+        | 'ậ' | 'Ắ' | 'ắ' | 'Ằ' | 'ằ' | 'Ẳ' | 'ẳ' | 'Ẵ' | 'ẵ' | 'Ặ' | 'ặ' | 'Ḁ' | 'ḁ' => {
+            "a"
+        }
         'Ḃ' | 'ḃ' | 'Ḅ' | 'ḅ' | 'Ḇ' | 'ḇ' => "b",
         'Ç' | 'ç' | 'Ć' | 'ć' | 'Ĉ' | 'ĉ' | 'Ċ' | 'ċ' | 'Č' | 'č' | 'Ḉ' | 'ḉ' => "c",
         'Ď' | 'ď' | 'Ḋ' | 'ḋ' | 'Ḍ' | 'ḍ' | 'Ḏ' | 'ḏ' | 'Ḑ' | 'ḑ' | 'Ḓ' | 'ḓ' => {
@@ -240,4 +245,49 @@ pub(super) fn fold_fragment(raw: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "unit tests verify 100% parity with bundled SQLite unicode61 remove_diacritics 2"
+)]
+mod tests {
+    use super::*;
+    use rusqlite::{Connection, params};
+
+    #[test]
+    fn fold_latin_matches_bundled_sqlite_unicode61_remove_diacritics_2_exhaustively() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE t USING fts5(x, tokenize='unicode61 remove_diacritics 2');",
+        )
+        .unwrap();
+
+        for cp in (0x00C0u32..=0x024Fu32).chain(0x1E00u32..=0x1EFFu32) {
+            let Some(ch) = char::from_u32(cp) else {
+                continue;
+            };
+            if !ch.is_alphanumeric() {
+                continue;
+            }
+            let doc = format!("z{ch}z");
+            let query = fold_fragment(&doc);
+            conn.execute("DELETE FROM t", []).unwrap();
+            conn.execute("INSERT INTO t(x) VALUES (?1)", params![doc])
+                .unwrap();
+            let hits: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM t WHERE t MATCH ?1",
+                    params![format!("\"{query}\"")],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                hits, 1,
+                "fold_fragment mismatch vs bundled SQLite remove_diacritics 2 for U+{cp:04X} ({ch}): query={query:?}"
+            );
+        }
+    }
 }

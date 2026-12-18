@@ -67,6 +67,7 @@ impl LedgerStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| DomainError::new(ErrorCode::IoError, "failed starting root init tx"))?;
+        crate::store::ledger_fts::upgrade_memory_fts_tokenizer_in_tx(&tx)?;
         tx.execute(
             "INSERT INTO roots (root_id, root_path, fs_identity, registered_at)
              VALUES (?1, ?2, ?3, ?4)

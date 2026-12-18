@@ -6,7 +6,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const MAX_WALK_FILES: usize = 1_024;
+pub(super) const MAX_WALK_FILES: usize = 1_024;
+pub(super) const MAX_WALK_ENTRIES: usize = 2_048;
 const MAX_WALK_DEPTH: usize = 12;
 
 const SKIP_DIRS: &[&str] = &[
@@ -26,25 +27,68 @@ const SKIP_DIRS: &[&str] = &[
     "vendor",
 ];
 
-pub(super) fn collect_files(
+pub(super) struct WalkResult {
+    pub(super) files: Vec<(String, PathBuf)>,
+    #[cfg(test)]
+    pub(super) entries_seen: usize,
+    pub(super) truncated: bool,
+}
+
+struct WalkState {
+    files: Vec<(String, PathBuf)>,
+    entries_seen: usize,
+    max_files: usize,
+    max_entries: usize,
+    truncated: bool,
+}
+
+pub(super) fn collect_files_bounded(
     root: &Path,
-    dir: &Path,
-    depth: usize,
-    out: &mut Vec<(String, PathBuf)>,
-) {
-    if depth > MAX_WALK_DEPTH || out.len() >= MAX_WALK_FILES {
+    max_files: usize,
+    max_entries: usize,
+) -> WalkResult {
+    let mut state = WalkState {
+        files: Vec::new(),
+        entries_seen: 0,
+        max_files,
+        max_entries,
+        truncated: false,
+    };
+    walk_dir_bounded(root, root, 0, &mut state);
+    WalkResult {
+        files: state.files,
+        #[cfg(test)]
+        entries_seen: state.entries_seen,
+        truncated: state.truncated,
+    }
+}
+
+fn walk_dir_bounded(root: &Path, dir: &Path, depth: usize, state: &mut WalkState) {
+    if state.files.len() >= state.max_files || state.entries_seen >= state.max_entries {
+        state.truncated = true;
         return;
     }
     let Ok(rd) = fs::read_dir(dir) else {
+        state.truncated = true;
         return;
     };
-    let mut entries: Vec<_> = rd.filter_map(Result::ok).collect();
-    entries.sort_by_key(fs::DirEntry::file_name);
-    for entry in entries {
-        if out.len() >= MAX_WALK_FILES {
+    let mut entries = Vec::new();
+    for item in rd {
+        let Ok(entry) = item else {
+            state.truncated = true;
+            continue;
+        };
+        if state.entries_seen >= state.max_entries {
+            state.truncated = true;
             break;
         }
+        state.entries_seen += 1;
+        entries.push(entry);
+    }
+    entries.sort_by_key(fs::DirEntry::file_name);
+    for entry in entries {
         let Ok(ft) = entry.file_type() else {
+            state.truncated = true;
             continue;
         };
         if ft.is_symlink() {
@@ -55,14 +99,22 @@ pub(super) fn collect_files(
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if ft.is_dir() {
-            if !SKIP_DIRS.contains(&name_str) {
-                collect_files(root, &path, depth + 1, out);
+        if ft.is_dir() && !SKIP_DIRS.contains(&name_str) {
+            if depth >= MAX_WALK_DEPTH {
+                state.truncated = true;
+            } else {
+                walk_dir_bounded(root, &path, depth + 1, state);
             }
-        } else if ft.is_file()
-            && let Ok(rel) = path.strip_prefix(root)
-        {
-            out.push((rel.to_string_lossy().replace('\\', "/"), path));
+        } else if ft.is_file() {
+            if state.files.len() >= state.max_files {
+                state.truncated = true;
+                break;
+            }
+            if let Ok(rel) = path.strip_prefix(root) {
+                state
+                    .files
+                    .push((rel.to_string_lossy().replace('\\', "/"), path));
+            }
         }
     }
 }
@@ -280,4 +332,39 @@ pub(super) fn iso_date_plus_days(offset_days: i64) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if m <= 2 { y + 1 } else { y };
     format!("{year:04}-{m:02}-{d:02}")
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "unit tests assert bounded directory enumeration"
+)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn collect_files_bounded_caps_enumeration_and_marks_truncated() {
+        let tmp = TempDir::new().expect("tempdir");
+        for i in 0..80 {
+            fs::write(tmp.path().join(format!("file_{i:03}.txt")), "x").expect("write");
+        }
+        let capped = collect_files_bounded(tmp.path(), 16, 32);
+        assert!(capped.truncated, "exceeding entry cap must set truncated");
+        assert!(
+            capped.entries_seen <= 32,
+            "enumeration must stop at max_entries=32, saw {}",
+            capped.entries_seen
+        );
+        assert!(
+            capped.files.len() <= 16,
+            "collected files must stay <= max_files=16, got {}",
+            capped.files.len()
+        );
+
+        let full = collect_files_bounded(tmp.path(), 100, 200);
+        assert!(!full.truncated, "within caps must not report truncated");
+        assert_eq!(full.files.len(), 80);
+    }
 }

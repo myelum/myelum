@@ -3,7 +3,8 @@
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -11,6 +12,8 @@ use engram::contract::{CanonicalValue, parse_strict_json};
 
 const MAX_OUTPUT_BYTES: u64 = 2 * 1024 * 1024;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
+const POST_EXIT_PIPE_GRACE: Duration = Duration::from_millis(500);
+const POST_KILL_PIPE_GRACE: Duration = Duration::from_millis(250);
 
 /// Captured bounded output from an `evalkit` subprocess call.
 pub(crate) struct EvalkitOutput {
@@ -65,12 +68,35 @@ pub(crate) fn run_evalkit(
     offline: bool,
 ) -> Result<EvalkitOutput, String> {
     let bin = locate_evalkit().ok_or_else(|| "evalkit executable not found on PATH".to_owned())?;
-    let mut cmd = Command::new(&bin);
+    run_evalkit_bin(
+        &bin,
+        args,
+        cwd,
+        offline,
+        DEFAULT_TIMEOUT,
+        POST_EXIT_PIPE_GRACE,
+    )
+}
+
+fn run_evalkit_bin(
+    bin: &Path,
+    args: &[String],
+    cwd: &Path,
+    offline: bool,
+    timeout: Duration,
+    post_exit_grace: Duration,
+) -> Result<EvalkitOutput, String> {
+    let mut cmd = Command::new(bin);
     cmd.current_dir(cwd)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     for (k, _) in std::env::vars_os() {
         if k.to_string_lossy().starts_with("GIT_") {
             cmd.env_remove(k);
@@ -86,6 +112,7 @@ pub(crate) fn run_evalkit(
     let mut child = cmd
         .spawn()
         .map_err(|err| format!("failed to spawn evalkit: {err}"))?;
+    let child_pid = child.id();
     let stdout_pipe = child
         .stdout
         .take()
@@ -95,41 +122,137 @@ pub(crate) fn run_evalkit(
         .take()
         .ok_or_else(|| "failed to capture evalkit stderr".to_owned())?;
 
-    let out_h = thread::spawn(move || read_bounded_bytes(stdout_pipe, MAX_OUTPUT_BYTES));
-    let err_h = thread::spawn(move || read_bounded_bytes(stderr_pipe, MAX_OUTPUT_BYTES));
+    let mut out_reader = PipeReader::spawn(stdout_pipe, MAX_OUTPUT_BYTES);
+    let mut err_reader = PipeReader::spawn(stderr_pipe, MAX_OUTPUT_BYTES);
 
-    let deadline = Instant::now() + DEFAULT_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
             Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = out_h.join();
-                let _ = err_h.join();
-                return Err("evalkit timed out after 120s".to_owned());
+                terminate_process_tree(child_pid, Some(&mut child));
+                drain_after_kill(&mut out_reader, &mut err_reader);
+                return Err(format!("evalkit timed out after {}s", timeout.as_secs()));
             }
             Err(err) => {
-                let _ = child.kill();
-                let _ = out_h.join();
-                let _ = err_h.join();
+                terminate_process_tree(child_pid, Some(&mut child));
+                drain_after_kill(&mut out_reader, &mut err_reader);
                 return Err(format!("failed waiting on evalkit: {err}"));
             }
         }
     };
 
-    let stdout = out_h
-        .join()
-        .map_err(|_| "evalkit stdout reader panicked".to_owned())??;
-    let stderr_bytes = err_h
-        .join()
-        .map_err(|_| "evalkit stderr reader panicked".to_owned())??;
+    let (stdout, stderr_bytes) = collect_pipes_bounded(
+        child_pid,
+        &mut out_reader,
+        &mut err_reader,
+        (Instant::now() + post_exit_grace).min(deadline),
+    )?;
     Ok(EvalkitOutput {
         exit_code: status.code(),
         stdout,
         stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
     })
+}
+
+struct PipeReader {
+    rx: mpsc::Receiver<Result<Vec<u8>, String>>,
+    handle: Option<thread::JoinHandle<()>>,
+    done: Option<Result<Vec<u8>, String>>,
+}
+
+impl PipeReader {
+    fn spawn(pipe: impl Read + Send + 'static, limit: u64) -> Self {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let handle = thread::spawn(move || {
+            let _ = tx.send(read_bounded_bytes(pipe, limit));
+        });
+        Self {
+            rx,
+            handle: Some(handle),
+            done: None,
+        }
+    }
+
+    fn poll_until(&mut self, deadline: Instant) -> bool {
+        if self.done.is_some() {
+            return true;
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        match self.rx.recv_timeout(rem) {
+            Ok(res) => {
+                self.done = Some(res);
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+                true
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                self.done = Some(Err("evalkit pipe reader panicked".to_owned()));
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+                true
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => false,
+        }
+    }
+
+    fn take_result(&mut self, label: &str) -> Result<Vec<u8>, String> {
+        self.done.take().unwrap_or_else(|| {
+            Err(format!(
+                "evalkit {label} pipe did not close after child exit"
+            ))
+        })
+    }
+}
+
+fn terminate_process_tree(child_pid: u32, child: Option<&mut Child>) {
+    #[cfg(unix)]
+    {
+        if let Ok(raw) = i32::try_from(child_pid)
+            && let Some(pgid) = rustix::process::Pid::from_raw(raw)
+        {
+            let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = child_pid;
+    if let Some(c) = child {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+}
+
+fn drain_after_kill(out: &mut PipeReader, err: &mut PipeReader) {
+    let grace = Instant::now() + POST_KILL_PIPE_GRACE;
+    let _ = out.poll_until(grace);
+    let _ = err.poll_until(grace);
+}
+
+fn collect_pipes_bounded(
+    child_pid: u32,
+    out: &mut PipeReader,
+    err: &mut PipeReader,
+    drain_deadline: Instant,
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let mut out_ready = out.poll_until(drain_deadline);
+    let mut err_ready = err.poll_until(drain_deadline);
+    if !out_ready || !err_ready {
+        terminate_process_tree(child_pid, None);
+        let post_kill = Instant::now() + POST_KILL_PIPE_GRACE;
+        if !out_ready {
+            out_ready = out.poll_until(post_kill);
+        }
+        if !err_ready {
+            err_ready = err.poll_until(post_kill);
+        }
+        if !out_ready || !err_ready {
+            return Err("evalkit output pipe did not close after child exit".to_owned());
+        }
+    }
+    Ok((out.take_result("stdout")?, err.take_result("stderr")?))
 }
 
 fn read_bounded_bytes(pipe: impl Read, limit: u64) -> Result<Vec<u8>, String> {
@@ -279,4 +402,122 @@ fn write_py_str(s: &str, out: &mut String) {
         }
     }
     out.push('"');
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unwrap_used,
+    reason = "unit tests verify subprocess tree termination and bounded pipe draining"
+)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    #[cfg(unix)]
+    fn write_exec(dir: &Path, name: &str, script: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let p = dir.join(name);
+        fs::write(&p, script).expect("write script");
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).expect("chmod");
+        p
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeout_kills_process_group_and_grandchild_holding_stdout() {
+        let tmp = TempDir::new().expect("tempdir");
+        let pid_file = tmp.path().join("gc.pid");
+        let bin = write_exec(
+            tmp.path(),
+            "slow-tree.sh",
+            &format!(
+                "#!/bin/sh\nsleep 30 &\necho $! > \"{}\"\nsleep 30\n",
+                pid_file.display()
+            ),
+        );
+
+        let start = Instant::now();
+        let err = run_evalkit_bin(
+            &bin,
+            &[],
+            tmp.path(),
+            true,
+            Duration::from_millis(300),
+            Duration::from_millis(200),
+        )
+        .err()
+        .expect("timed-out subprocess must return Err");
+        assert!(err.contains("timed out"), "err={err}");
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "timeout must not hang on grandchild: {:?}",
+            start.elapsed()
+        );
+
+        assert_pid_exited(&pid_file);
+    }
+
+    #[cfg(unix)]
+    fn assert_pid_exited(pid_file: &Path) {
+        let Some(pid) = fs::read_to_string(pid_file)
+            .ok()
+            .and_then(|raw| raw.trim().parse::<i32>().ok())
+            .and_then(rustix::process::Pid::from_raw)
+        else {
+            return;
+        };
+        for _ in 0..20 {
+            if rustix::process::test_kill_process(pid).is_err() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        panic!("grandchild pid {pid:?} survived process-group kill");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detached_grandchild_holding_stdout_still_returns_within_deadline() {
+        let tmp = TempDir::new().expect("tempdir");
+        let pid_file = tmp.path().join("detached.pid");
+        // Spawn a grandchild in a new session (`os.setsid()`) holding stdout open for 3s, while
+        // the direct child exits immediately. Pipe drain must still fail closed within grace.
+        let bin = write_exec(
+            tmp.path(),
+            "detached.sh",
+            &format!(
+                "#!/bin/sh\npython3 -c 'import os, subprocess, sys; p = subprocess.Popen([\"sleep\", \"3\"], start_new_session=True, close_fds=False); open(sys.argv[1], \"w\").write(str(p.pid))' \"{}\"\necho ok\nexit 0\n",
+                pid_file.display()
+            ),
+        );
+
+        let start = Instant::now();
+        let err = run_evalkit_bin(
+            &bin,
+            &[],
+            tmp.path(),
+            true,
+            Duration::from_secs(5),
+            Duration::from_millis(200),
+        )
+        .err()
+        .expect("leaked detached stdout FD must fail closed instead of hanging");
+        assert!(err.contains("pipe did not close"), "err={err}");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "detached grandchild must not hang pipe drain: {:?}",
+            start.elapsed()
+        );
+
+        // Clean up the detached test sleeper so no test background process lingers.
+        if let Ok(raw) = fs::read_to_string(&pid_file)
+            && let Ok(pid_num) = raw.trim().parse::<i32>()
+            && let Some(pid) = rustix::process::Pid::from_raw(pid_num)
+        {
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+        }
+    }
 }

@@ -461,3 +461,199 @@ fn tampered_report_duplicate_key_and_online_mode_fail_closed() {
         String::from_utf8_lossy(&out3.stderr)
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn eval_init_refuses_symlink_eval_toml_even_with_force() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let data = make_data_dir(&tmp);
+    let repo = tmp.path().join("sym-repo");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    let outside = tmp.path().join("outside-secret.txt");
+    fs::write(&outside, "DO_NOT_OVERWRITE").expect("write outside");
+    symlink(&outside, repo.join("eval.toml")).expect("symlink eval.toml");
+
+    let out = run_myelum(
+        &repo,
+        &data,
+        &[
+            "--offline",
+            "verify",
+            "--eval-init",
+            "--force",
+            "--root",
+            repo.to_str().expect("utf8"),
+        ],
+        &[],
+    );
+    assert!(
+        !out.status.success(),
+        "eval-init --force must refuse symlink eval.toml: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&outside).expect("read outside"),
+        "DO_NOT_OVERWRITE",
+        "symlink target outside repo must stay untouched"
+    );
+    assert!(
+        fs::symlink_metadata(repo.join("eval.toml"))
+            .expect("lstat eval.toml")
+            .file_type()
+            .is_symlink(),
+        "eval.toml symlink must not be replaced"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn eval_check_bounds_grandchild_holding_stdout_open() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let data = make_data_dir(&tmp);
+    let repo = tmp.path().join("grandchild-repo");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    let pid_file = tmp.path().join("grandchild.pid");
+
+    let base_body = r#"{"checks":[],"diff_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","git_sha":"0000000000000000000000000000000000000000","mode":"check","offline_mode":true,"offline_policy":{"env_active":true,"no_egress_sentinel":false,"requested":true,"runtime_guard_verified":false},"project":"demo","release_gate":false,"root_hash":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","sabotage_verified":true,"schema_version":"eval_report.v1","summary":{"failed":0,"incomplete":0,"passed":0,"total":0,"unfalsifiable":0,"untested":0},"timestamp_utc":"2026-01-01T00:00:00Z","verdict":"GO"}"#;
+    let good_sha = myelum_core::sha256_hex(base_body.as_bytes());
+    let valid_json = format!(
+        "{},\"report_sha256\":\"{good_sha}\"}}",
+        base_body.trim_end_matches('}')
+    );
+
+    let mock = tmp.path().join("mock-grandchild.sh");
+    let script = format!(
+        "#!/bin/sh\nsleep 6 &\necho $! > \"{}\"\ncat <<'EOF'\n{valid_json}\nEOF\nexit 0\n",
+        pid_file.display()
+    );
+    fs::write(&mock, script).expect("write mock");
+    fs::set_permissions(&mock, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let start = Instant::now();
+    let out = run_myelum(
+        &repo,
+        &data,
+        &["--offline", "verify", "--eval", "--json"],
+        &[("EVALKIT_BIN", mock.to_str().expect("utf8"))],
+    );
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "myelum must not hang waiting on grandchild holding stdout open (took {elapsed:?}): stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.status.success(),
+        "valid output before grandchild cleanup should succeed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn eval_check_and_release_accept_relative_root_without_double_resolution() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let data = make_data_dir(&tmp);
+    let repo = tmp.path().join("project");
+    fs::create_dir_all(&repo).expect("mkdir project");
+
+    let base_body = r#"{"checks":[],"diff_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","git_sha":"0000000000000000000000000000000000000000","mode":"run","offline_mode":true,"offline_policy":{"env_active":true,"no_egress_sentinel":false,"requested":true,"runtime_guard_verified":false},"project":"demo","release_gate":true,"root_hash":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","sabotage_verified":true,"schema_version":"eval_report.v1","summary":{"failed":0,"incomplete":0,"passed":0,"total":0,"unfalsifiable":0,"untested":0},"timestamp_utc":"2026-01-01T00:00:00Z","verdict":"GO"}"#;
+    let good_sha = myelum_core::sha256_hex(base_body.as_bytes());
+    let valid_json = format!(
+        "{},\"report_sha256\":\"{good_sha}\"}}",
+        base_body.trim_end_matches('}')
+    );
+
+    let mock = tmp.path().join("mock-rel-root.sh");
+    let script = format!(
+        "#!/bin/sh\nroot_arg=\"$2\"\nif [ ! -d \"$root_arg\" ]; then\n  echo \"missing root arg: $root_arg from cwd=$(pwd)\" >&2\n  exit 2\nfi\narg_abs=$(cd \"$root_arg\" && pwd)\ncwd_abs=$(pwd)\nif [ \"$arg_abs\" != \"$cwd_abs\" ]; then\n  echo \"root mismatch: arg=$arg_abs cwd=$cwd_abs\" >&2\n  exit 2\nfi\ncat <<'EOF'\n{valid_json}\nEOF\nexit 0\n"
+    );
+    fs::write(&mock, script).expect("write mock");
+    fs::set_permissions(&mock, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    for flag in ["--eval", "--eval-release"] {
+        let out = run_myelum(
+            tmp.path(),
+            &data,
+            &["--offline", "verify", flag, "--root", "project", "--json"],
+            &[("EVALKIT_BIN", mock.to_str().expect("utf8"))],
+        );
+        assert!(
+            out.status.success(),
+            "relative --root project failed for {flag}: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn eval_init_and_cards_report_incomplete_when_directory_exceeds_entry_cap() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data = make_data_dir(&tmp);
+    let repo = tmp.path().join("huge-repo");
+    fs::create_dir_all(&repo).expect("mkdir huge-repo");
+    for i in 0..2_200 {
+        fs::write(repo.join(format!("f_{i:04}.txt")), "x").expect("write file");
+    }
+
+    let root_s = repo.to_str().expect("utf8");
+    let init_out = run_myelum(
+        &repo,
+        &data,
+        &[
+            "--offline",
+            "verify",
+            "--eval-init",
+            "--dry-run",
+            "--root",
+            root_s,
+            "--json",
+        ],
+        &[],
+    );
+    assert!(
+        init_out.status.success(),
+        "eval-init failed: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    let init_json = parse_json(&init_out.stdout);
+    assert_eq!(
+        init_json["detection_incomplete"], true,
+        "expected detection_incomplete=true: {init_json}"
+    );
+
+    let cards_out = run_myelum(
+        &repo,
+        &data,
+        &[
+            "--offline",
+            "brief",
+            "--cards",
+            "--root",
+            root_s,
+            "--budget",
+            "600",
+            "--json",
+        ],
+        &[("EVALKIT_BIN", "/nonexistent/evalkit-missing")],
+    );
+    assert!(
+        cards_out.status.success(),
+        "brief --cards failed: {}",
+        String::from_utf8_lossy(&cards_out.stderr)
+    );
+    let cards_json = parse_json(&cards_out.stdout);
+    assert_eq!(
+        cards_json["detection_incomplete"], true,
+        "expected detection_incomplete=true in brief --cards: {cards_json}"
+    );
+}

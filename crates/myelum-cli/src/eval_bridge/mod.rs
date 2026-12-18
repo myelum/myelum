@@ -1,6 +1,7 @@
 //! Universal project-agnostic bridge between Myelum (`brief`/`verify`) and Evalkit v0.1.0.
 
 mod detect;
+mod fs_safe;
 mod report;
 mod scaffold;
 
@@ -22,6 +23,7 @@ use serde_json::json;
 
 use crate::dispatch::emit_cli_error;
 use detect::detect_repo_profile;
+use fs_safe::{atomic_write_eval_toml, resolve_abs_root};
 use report::{VerifiedReport, run_evalkit, verify_eval_report};
 use scaffold::render_eval_toml;
 
@@ -65,20 +67,20 @@ pub(crate) fn run_eval_init(args: &[OsString], _offline: bool) -> ExitCode {
         Ok(o) => o,
         Err(msg) => return emit_cli_error(&msg),
     };
-    if !opts.root.is_dir() {
-        return emit_cli_error("target --root must be an existing directory");
+    let root_ok = fs::symlink_metadata(&opts.root)
+        .is_ok_and(|m| m.file_type().is_dir() && !m.file_type().is_symlink());
+    if !root_ok {
+        return emit_cli_error("target --root must be an existing non-symlink directory");
     }
     let profile = detect_repo_profile(&opts.root);
     let toml_text = render_eval_toml(&profile);
     let dest = opts.root.join("eval.toml");
 
-    if !opts.dry_run {
-        if fs::symlink_metadata(&dest).is_ok() && !opts.force {
-            return emit_cli_error("eval.toml already exists (pass --force to overwrite)");
-        }
-        if let Err(err) = atomic_write_toml(&dest, toml_text.as_bytes()) {
-            return emit_cli_error(&err);
-        }
+    if !opts.dry_run
+        && let Err(err) =
+            atomic_write_eval_toml(&opts.root, "eval.toml", toml_text.as_bytes(), opts.force)
+    {
+        return emit_cli_error(&err);
     }
 
     if opts.json {
@@ -90,12 +92,25 @@ pub(crate) fn run_eval_init(args: &[OsString], _offline: bool) -> ExitCode {
             "written": !opts.dry_run,
             "loc_exceptions": profile.loc_exceptions.len(),
             "external_pins": profile.external_pins.len(),
+            "detection_incomplete": profile.detection_incomplete,
             "toml": opts.dry_run.then_some(toml_text),
         });
         let _ = writeln!(io::stdout(), "{payload}");
     } else if opts.dry_run {
+        if profile.detection_incomplete {
+            let _ = writeln!(
+                io::stderr(),
+                "warning: repository detection reached walk cap; review generated eval.toml"
+            );
+        }
         let _ = io::stdout().write_all(toml_text.as_bytes());
     } else {
+        if profile.detection_incomplete {
+            let _ = writeln!(
+                io::stderr(),
+                "warning: repository detection reached walk cap; review generated eval.toml"
+            );
+        }
         let _ = writeln!(
             io::stdout(),
             "Initialized {} for project={} packs={:?}",
@@ -113,9 +128,12 @@ pub(crate) fn run_brief_cards(args: &[OsString], tokenizer: Option<Tokenizer>) -
         Ok(o) => o,
         Err(msg) => return emit_cli_error(&msg),
     };
-    let packs = match opts.pack {
-        Some(p) => vec![p],
-        None => detect_repo_profile(&opts.root).packs,
+    let (packs, detection_incomplete) = match opts.pack {
+        Some(p) => (vec![p], false),
+        None => {
+            let profile = detect_repo_profile(&opts.root);
+            (profile.packs, profile.detection_incomplete)
+        }
     };
     let tok = tokenizer.unwrap_or_default();
     let mut rendered = String::new();
@@ -144,10 +162,17 @@ pub(crate) fn run_brief_cards(args: &[OsString], tokenizer: Option<Tokenizer>) -
             "tokens": token_count,
             "budget": opts.budget,
             "fallback": used_fallback,
+            "detection_incomplete": detection_incomplete,
             "cards": bounded,
         });
         let _ = writeln!(io::stdout(), "{payload}");
     } else {
+        if detection_incomplete {
+            let _ = writeln!(
+                io::stderr(),
+                "warning: repository detection reached walk cap; card pack list may be incomplete"
+            );
+        }
         let _ = io::stdout().write_all(bounded.as_bytes());
         if !bounded.ends_with('\n') {
             let _ = io::stdout().write_all(b"\n");
@@ -274,23 +299,6 @@ fn record_release_finding(root: &Path, report: &VerifiedReport) -> Result<(), St
     Ok(())
 }
 
-fn atomic_write_toml(dest: &Path, bytes: &[u8]) -> Result<(), String> {
-    let parent = dest
-        .parent()
-        .ok_or_else(|| "eval.toml has no parent directory".to_owned())?;
-    let tmp = parent.join(format!(".eval.toml.tmp.{}", std::process::id()));
-    let mut f = fs::File::create(&tmp).map_err(|e| format!("create temp eval.toml: {e}"))?;
-    if let Err(err) = f.write_all(bytes).and_then(|()| f.sync_all()) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("write temp eval.toml: {err}"));
-    }
-    drop(f);
-    fs::rename(&tmp, dest).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("publish eval.toml: {e}")
-    })
-}
-
 fn truncate_to_token_budget(text: &str, tok: Tokenizer, budget: usize) -> String {
     if tok.count(text) <= budget {
         return text.to_owned();
@@ -375,10 +383,7 @@ fn parse_eval_opts(args: &[OsString]) -> Result<EvalOpts, String> {
         }
         i += 1;
     }
-    let resolved = match root {
-        Some(p) => p,
-        None => std::env::current_dir().map_err(|e| format!("failed to read cwd: {e}"))?,
-    };
+    let resolved = resolve_abs_root(root)?;
     Ok(EvalOpts {
         root: resolved,
         packs,
@@ -431,10 +436,7 @@ fn parse_card_opts(args: &[OsString]) -> Result<CardOpts, String> {
         }
         i += 1;
     }
-    let resolved = match root {
-        Some(p) => p,
-        None => std::env::current_dir().map_err(|e| format!("failed to read cwd: {e}"))?,
-    };
+    let resolved = resolve_abs_root(root)?;
     Ok(CardOpts {
         root: resolved,
         pack,

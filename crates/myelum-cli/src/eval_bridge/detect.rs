@@ -6,9 +6,9 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use helpers::{
-    classify_bench_json, collect_files, count_rough_nbnc, detect_project_name, is_bench_dir_rel,
-    is_prod_loc_ext, is_python_test_rel, is_scannable_text, is_test_rel, iso_date_plus_days,
-    parse_sha256_manifest, read_bounded,
+    MAX_WALK_ENTRIES, MAX_WALK_FILES, classify_bench_json, collect_files_bounded, count_rough_nbnc,
+    detect_project_name, is_bench_dir_rel, is_prod_loc_ext, is_python_test_rel, is_scannable_text,
+    is_test_rel, iso_date_plus_days, parse_sha256_manifest, read_bounded,
 };
 
 const MAX_READ_BYTES: u64 = 128 * 1024;
@@ -37,14 +37,16 @@ pub(crate) struct RepoProfile {
     pub(crate) bench_reports: Vec<String>,
     pub(crate) bench_pin_manifest: Option<String>,
     pub(crate) bench_base_dir: Option<String>,
+    pub(crate) detection_incomplete: bool,
 }
 
 /// Detect repository packs, runners, legacy LOC exceptions, and SHA-256 pins without network I/O.
 pub(crate) fn detect_repo_profile(root: &Path) -> RepoProfile {
     let canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let mut files = Vec::new();
-    collect_files(&canon, &canon, 0, &mut files);
+    let walk = collect_files_bounded(&canon, MAX_WALK_FILES, MAX_WALK_ENTRIES);
+    let mut files = walk.files;
     files.sort();
+    let detection_incomplete = walk.truncated;
 
     let project = detect_project_name(&canon);
     let mut flags = DetectFlags::default();
@@ -117,6 +119,7 @@ pub(crate) fn detect_repo_profile(root: &Path) -> RepoProfile {
         bench_reports,
         bench_pin_manifest,
         bench_base_dir,
+        detection_incomplete,
     }
 }
 
