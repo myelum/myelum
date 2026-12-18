@@ -34,6 +34,7 @@ mod dispatch_canonical;
 mod doctor;
 mod engine;
 mod engine_memory;
+mod eval_bridge;
 mod focus;
 mod gather;
 mod gather_cache;

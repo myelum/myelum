@@ -10,6 +10,7 @@ struct RustScreenCtx {
     is_reflex: bool,
     is_core_layer: bool,
     is_store_layer: bool,
+    is_bench_or_example: bool,
     is_self_scanner: bool,
 }
 
@@ -24,9 +25,13 @@ pub(crate) fn screen_rust_flagged_lines(
         is_reflex: unit.path.contains("myelum-reflex/"),
         is_core_layer: unit.path.contains("/src/core/") || unit.path.starts_with("src/core/"),
         is_store_layer: unit.path.contains("/src/store/") || unit.path.starts_with("src/store/"),
+        is_bench_or_example: crate::guard_lexer::is_bench_or_example_path(&unit.path),
         is_self_scanner: unit.path.ends_with("guard_rules.rs")
             || unit.path.ends_with("guard_lexer.rs")
-            || unit.path.ends_with("guard_antibodies.rs"),
+            || unit.path.ends_with("guard_antibodies.rs")
+            || ["guard_rules/", "guard_lexer/", "guard_antibodies/"]
+                .iter()
+                .any(|d| unit.path.starts_with(d) || unit.path.contains(&format!("/{d}"))),
     };
 
     for &idx in flagged_indices {
@@ -110,7 +115,9 @@ fn screen_rust_line(
     if ctx.is_self_scanner {
         return;
     }
-    if has_prod_unwrap(code, &unit.lines, idx, ctx.is_store_layer) {
+    if !ctx.is_bench_or_example
+        && has_prod_unwrap(code, &unit.lines, idx, ctx.is_store_layer, unit.is_diff)
+    {
         sink.add(
             "store_unwrap",
             "unchecked .unwrap() or store panic in production Rust code",
@@ -176,7 +183,7 @@ fn screen_rust_extended(
             "src/core/ must stay pure: zero SQL, filesystem, subprocess, or system clock access",
         );
     }
-    if has_sql_format_injection(raw, code) {
+    if has_sql_format_injection(code, &unit.lines, idx) {
         sink.add(
             "sql_format_injection",
             "dynamic string interpolation inside SQL query string",
@@ -202,13 +209,16 @@ fn screen_rust_extended(
     }
 }
 
-fn has_prod_unwrap(code: &str, lines: &[ScanLine<'_>], idx: usize, is_store: bool) -> bool {
+fn has_prod_unwrap(
+    code: &str,
+    lines: &[ScanLine<'_>],
+    idx: usize,
+    is_store: bool,
+    is_diff: bool,
+) -> bool {
     let bad_call = code.contains(".unwrap()")
-        || (is_store
-            && (code.contains(".expect(")
-                || code.contains("panic!(")
-                || code.contains("todo!(")
-                || code.contains("unimplemented!(")));
+        || ((is_store || is_diff) && (code.contains("todo!(") || code.contains("unimplemented!(")))
+        || (is_store && (code.contains(".expect(") || code.contains("panic!(")));
     if !bad_call {
         return false;
     }
@@ -399,15 +409,28 @@ fn has_unsafe_sqlite_pragma(raw: &str, code: &str) -> bool {
         || contains_ascii_ci(raw, "PRAGMA IGNORE_CHECK_CONSTRAINTS = ON")
 }
 
-fn has_sql_format_injection(raw: &str, code: &str) -> bool {
+fn has_sql_format_injection(code: &str, lines: &[ScanLine<'_>], idx: usize) -> bool {
     if !code.contains("format!(") {
         return false;
     }
-    let is_sql = contains_ascii_ci(raw, "SELECT ")
-        || contains_ascii_ci(raw, "INSERT INTO ")
-        || contains_ascii_ci(raw, "UPDATE ")
-        || contains_ascii_ci(raw, "DELETE FROM ");
-    is_sql && (raw.contains("'{}'") || raw.contains("'{") || raw.contains("LIKE '%{"))
+    let end = (idx + 4).min(lines.len());
+    let mut win = String::new();
+    for l in &lines[idx..end] {
+        let trimmed = l.raw.trim();
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        win.push_str(l.raw);
+        win.push(' ');
+        if trimmed.ends_with(';') {
+            break;
+        }
+    }
+    let is_sql = contains_ascii_ci(&win, "SELECT ")
+        || contains_ascii_ci(&win, "INSERT INTO ")
+        || contains_ascii_ci(&win, "UPDATE ")
+        || contains_ascii_ci(&win, "DELETE FROM ");
+    is_sql && (win.contains("'{}'") || win.contains("'{") || win.contains("LIKE '%{"))
 }
 
 fn has_tls_verify_disabled(code: &str) -> bool {
@@ -417,10 +440,23 @@ fn has_tls_verify_disabled(code: &str) -> bool {
 }
 
 fn has_shell_command_injection(raw: &str, lines: &[ScanLine<'_>], idx: usize) -> bool {
-    if !raw.contains("Command::new(\"sh\")") && !raw.contains("Command::new(\"bash\")") {
+    let mut rest = raw;
+    let mut found = false;
+    while let Some(pos) = rest.find("Command::new(\"") {
+        let after = &rest[pos + 14..];
+        let Some(end) = after.find('"') else {
+            break;
+        };
+        let base = after[..end].rsplit('/').next().unwrap_or(&after[..end]);
+        if matches!(base, "sh" | "bash" | "zsh") {
+            found = true;
+            break;
+        }
+        rest = &after[end + 1..];
+    }
+    if !found {
         return false;
     }
-    let end = (idx + 6).min(lines.len());
-    let win = &lines[idx..end];
+    let win = &lines[idx..(idx + 6).min(lines.len())];
     win.iter().any(|l| l.raw.contains("\"-c\"")) && win.iter().any(|l| l.raw.contains("format!("))
 }

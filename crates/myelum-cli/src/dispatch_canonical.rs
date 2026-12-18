@@ -4,6 +4,8 @@
 //! flag values are never misclassified as routing flags. Delegates directly to the
 //! existing handlers with zero code duplication.
 
+mod outline;
+
 use std::ffi::OsString;
 use std::process::ExitCode;
 
@@ -13,7 +15,7 @@ use crate::dispatch::{
     run_reflex_direct,
 };
 use crate::help_text::{MEMORY_HELP_TEXT, write_help};
-use crate::{commands, context, guard, guard_risk, map};
+use crate::{commands, context, eval_bridge, guard, guard_risk, map};
 
 const BRIEF_VAL_FLAGS: &str = "--file --budget --max-tokens --session --policy --cache-window \
  --root --path --skeleton --since --target --targets --caller --callers --symbol --call-site-lines \
@@ -25,15 +27,12 @@ const GATHER_VAL_FLAGS: &str = "--session --context --budget --max-tokens --budg
  --compile-vocab --out";
 
 const VERIFY_VAL_FLAGS: &str = "--file --root --model --warn-threshold --budget --max-tokens \
- --budget-bytes --max-bytes --path --limit --cursor";
-
-const OUTLINE_VAL_FLAGS: &str =
-    "--root --budget --max-tokens --budget-bytes --max-bytes --limit --cursor";
+ --budget-bytes --max-bytes --path --limit --cursor --pack";
 
 const TOKENIZER_ERR: &str = "--tokenizer applies to tokens, focus, gather, brief, resume, pack, \
  lens, context, memory, sync, boot, outline, impact, handoff or mcp";
 
-fn flag_in(table: &str, tok: &str) -> bool {
+pub(super) fn flag_in(table: &str, tok: &str) -> bool {
     table.split_ascii_whitespace().any(|f| f == tok)
 }
 
@@ -44,9 +43,13 @@ pub(crate) enum RouteKind {
     Ensure,
     MemoryHelp,
     Map,
+    BriefCards,
     GuardAntibodies,
     GuardLoopCheck,
     GuardRisk,
+    EvalCheck,
+    EvalInit,
+    EvalRelease,
     Context,
     LensPack,
     LensCiSlice,
@@ -78,20 +81,25 @@ impl CanonicalRoute {
                 | RouteKind::LensCiSlice
                 | RouteKind::Outline
                 | RouteKind::ImpactBlast
+                | RouteKind::BriefCards
         )
     }
 
     pub(crate) fn activity_name(&self) -> Option<&'static str> {
         match self.kind {
             RouteKind::Resume => Some("resume"),
+            RouteKind::BriefCards => Some("brief"),
             RouteKind::Context => Some("context"),
             RouteKind::LensPack => Some("pack"),
             RouteKind::Outline => Some("outline"),
             RouteKind::LensCiSlice => Some("ci-slice"),
             RouteKind::ImpactBlast => Some("impact"),
-            RouteKind::GuardAntibodies | RouteKind::GuardLoopCheck | RouteKind::GuardRisk => {
-                Some("verify")
-            }
+            RouteKind::GuardAntibodies
+            | RouteKind::GuardLoopCheck
+            | RouteKind::GuardRisk
+            | RouteKind::EvalCheck
+            | RouteKind::EvalInit
+            | RouteKind::EvalRelease => Some("verify"),
             RouteKind::Tokens
             | RouteKind::Ensure
             | RouteKind::MemoryHelp
@@ -133,9 +141,15 @@ pub(crate) fn execute(route: CanonicalRoute, flags: TopFlags) -> ExitCode {
         }
         RouteKind::Ensure => commands::ensure::run(&route.args, true),
         RouteKind::Map => map::run(&route.args),
+        RouteKind::BriefCards => {
+            scope.scope(|| eval_bridge::run_brief_cards(&route.args, flags.tokenizer))
+        }
         RouteKind::GuardAntibodies => guard::run(&prepend("antibodies", &route.args)),
         RouteKind::GuardLoopCheck => guard::run(&prepend("loop-check", &route.args)),
         RouteKind::GuardRisk => guard_risk::run_noci(&route.args),
+        RouteKind::EvalCheck => eval_bridge::run_eval_check(&route.args, flags.offline),
+        RouteKind::EvalInit => eval_bridge::run_eval_init(&route.args, flags.offline),
+        RouteKind::EvalRelease => eval_bridge::run_eval_release(&route.args, flags.offline),
         _ => run_configured(route, flags, scope),
     }
 }
@@ -160,7 +174,7 @@ fn dispatch_configured(route: CanonicalRoute, ctx: &RuntimeContext) -> ExitCode 
         RouteKind::LensPack => run_lens_direct("pack", &route.args),
         RouteKind::LensCiSlice => run_lens_direct("ci-slice", &route.args),
         RouteKind::Rerank => run_reflex_direct("rerank-engram", &route.args, ctx),
-        RouteKind::Outline => run_gather_outline(&route.args),
+        RouteKind::Outline => outline::run_gather_outline(&route.args),
         RouteKind::ImpactBlast => run_memory_direct("impact", &route.args),
         _ => emit_cli_error("internal error: unexpected canonical route"),
     }
@@ -174,7 +188,7 @@ fn prepend(head: &str, tail: &[OsString]) -> Vec<OsString> {
 }
 
 fn resolve_brief(subargs: &[OsString]) -> Result<Option<CanonicalRoute>, String> {
-    let modes = ["--resume", "--pack", "--rerank", "--map"];
+    let modes = ["--resume", "--pack", "--rerank", "--map", "--cards"];
     let Some((found, rest)) = extract_mode_flag(subargs, &modes, BRIEF_VAL_FLAGS)? else {
         return Ok(None);
     };
@@ -184,6 +198,7 @@ fn resolve_brief(subargs: &[OsString]) -> Result<Option<CanonicalRoute>, String>
         "--pack" => RouteKind::Context,
         "--rerank" => RouteKind::Rerank,
         "--map" => RouteKind::Map,
+        "--cards" => RouteKind::BriefCards,
         _ => return Ok(None),
     };
     Ok(Some(CanonicalRoute::new(kind, rest)))
@@ -221,6 +236,9 @@ fn resolve_verify(subargs: &[OsString]) -> Result<Option<CanonicalRoute>, String
             "--risk" => Some((RouteKind::GuardRisk, true)),
             "--triage" => Some((RouteKind::GuardRisk, false)),
             "--blast" => Some((RouteKind::ImpactBlast, false)),
+            "--eval" => Some((RouteKind::EvalCheck, true)),
+            "--eval-init" => Some((RouteKind::EvalInit, true)),
+            "--eval-release" => Some((RouteKind::EvalRelease, true)),
             _ => None,
         };
         if let Some((next, remove)) = step {
@@ -358,85 +376,6 @@ fn uses_lens_pack_flags(args: &[OsString]) -> bool {
         };
     }
     has_lens && !has_path
-}
-
-/// Dispatch `myelum gather --outline` to `engram outline` (single-path parity + multi-path NDJSON).
-fn run_gather_outline(args: &[OsString]) -> ExitCode {
-    let (mut shared, mut cleaned, mut targets) = (Vec::new(), Vec::new(), Vec::new());
-    let (mut has_cursor, mut after_dd, mut i) = (false, false, 0usize);
-
-    while i < args.len() {
-        let arg = &args[i];
-        let tok = (!after_dd).then(|| arg.to_str()).flatten();
-        match tok {
-            Some("--") => {
-                after_dd = true;
-                cleaned.push(arg.clone());
-                i += 1;
-            }
-            Some("--json") => {
-                i += 1;
-            }
-            Some("--path" | "--file") => {
-                cleaned.push(arg.clone());
-                if let Some(val) = args.get(i + 1) {
-                    cleaned.push(val.clone());
-                    targets.push(val.clone());
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            Some(t) if t.starts_with("--path=") || t.starts_with("--file=") => {
-                let val = t.split_once('=').map_or("", |(_, v)| v);
-                cleaned.push(arg.clone());
-                targets.push(OsString::from(val));
-                i += 1;
-            }
-            Some(t) if flag_in(OUTLINE_VAL_FLAGS, t) => {
-                has_cursor |= t == "--cursor";
-                cleaned.push(arg.clone());
-                shared.push(arg.clone());
-                if let Some(val) = args.get(i + 1) {
-                    cleaned.push(val.clone());
-                    shared.push(val.clone());
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            Some(t) if t.starts_with('-') => {
-                has_cursor |= t.starts_with("--cursor=");
-                cleaned.push(arg.clone());
-                shared.push(arg.clone());
-                i += 1;
-            }
-            _ => {
-                cleaned.push(arg.clone());
-                targets.push(arg.clone());
-                i += 1;
-            }
-        }
-    }
-
-    if targets.len() <= 1 {
-        return run_memory_direct("outline", &cleaned);
-    }
-    if has_cursor {
-        return emit_cli_error(
-            "--cursor cannot be combined with multiple paths in `myelum gather --outline`",
-        );
-    }
-    for target in targets {
-        let mut per_file = shared.clone();
-        per_file.push(OsString::from("--"));
-        per_file.push(target);
-        let code = run_memory_direct("outline", &per_file);
-        if code != ExitCode::SUCCESS {
-            return code;
-        }
-    }
-    ExitCode::SUCCESS
 }
 
 #[cfg(test)]

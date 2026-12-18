@@ -5,6 +5,12 @@ use std::borrow::Cow;
 use crate::guard_antibodies::{AntibodyHit, ScanLine, ScanUnit};
 use crate::guard_diff_parse::{TRIG_GENERIC, contains_ascii_ci, line_antibody_mask};
 
+pub(crate) fn is_bench_or_example_path(path: &str) -> bool {
+    ["bench/", "benches/", "benchmarks/", "examples/"]
+        .iter()
+        .any(|d| path.starts_with(d) || path.contains(&format!("/{d}")))
+}
+
 pub(crate) fn is_generic_skip_path(path: &str) -> bool {
     is_test_path(path)
         || [
@@ -16,6 +22,9 @@ pub(crate) fn is_generic_skip_path(path: &str) -> bool {
         ]
         .iter()
         .any(|s| path.ends_with(s))
+        || ["guard_rules/", "guard_lexer/", "guard_antibodies/"]
+            .iter()
+            .any(|d| path.starts_with(d) || path.contains(&format!("/{d}")))
 }
 
 pub(crate) fn screen_generic_unit(
@@ -91,27 +100,8 @@ pub(crate) fn screen_generic_line(
 }
 
 fn has_high_confidence_secret(raw: &str) -> bool {
-    let hit = raw.contains(concat!("-----", "BEGIN RSA PRIVATE KEY-----"))
-        || raw.contains(concat!("-----", "BEGIN OPENSSH PRIVATE KEY-----"))
-        || raw.contains(concat!("-----", "BEGIN EC PRIVATE KEY-----"))
-        || has_prefixed_token(raw, "ghp_", 24)
-        || has_prefixed_token(raw, "github_pat_", 24)
-        || has_prefixed_token(raw, "sk-proj-", 24)
-        || has_prefixed_token(raw, "AKIA", 16)
-        || has_prefixed_token(raw, "AIza", 35)
-        || has_prefixed_token(raw, "xoxb-", 20);
-    hit && !(raw.contains("EXAMPLE") || raw.contains("DUMMY") || raw.contains("REDACTED"))
-}
-
-fn has_prefixed_token(raw: &str, prefix: &str, min_tail: usize) -> bool {
-    let Some(pos) = raw.find(prefix) else {
-        return false;
-    };
-    raw[pos + prefix.len()..]
-        .bytes()
-        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
-        .count()
-        >= min_tail
+    myelum_core::detect_secret(raw).is_some()
+        && !(raw.contains("EXAMPLE") || raw.contains("DUMMY") || raw.contains("REDACTED"))
 }
 
 fn has_curl_pipe_shell(raw: &str) -> bool {
@@ -145,6 +135,7 @@ pub(crate) struct RustLexState {
     pub(crate) in_str: bool,
     pub(crate) cfg_pending: bool,
     pub(crate) cfg_depth: usize,
+    pub(crate) cfg_delim_depth: usize,
 }
 
 impl RustLexState {
@@ -165,6 +156,7 @@ impl RustLexState {
             stripped.as_ref(),
             &mut self.cfg_pending,
             &mut self.cfg_depth,
+            &mut self.cfg_delim_depth,
         );
         (test, stripped)
     }
@@ -365,14 +357,21 @@ pub(crate) fn hunk_test_flags_from(
     let mut first_hunk = true;
     for hunk in lines.chunk_by(|a, b| b.line_no == a.line_no.saturating_add(1)) {
         let first = flags.len();
-        let (mut pending, mut depth) = if first_hunk {
+        let (mut pending, mut depth, mut delim_depth) = if first_hunk {
             first_hunk = false;
-            initial.map_or((false, 0), |s| (s.cfg_pending, s.cfg_depth))
+            initial.map_or((false, 0, 0), |s| {
+                (s.cfg_pending, s.cfg_depth, s.cfg_delim_depth)
+            })
         } else {
-            (false, 0)
+            (false, 0, 0)
         };
         for line in &stripped[first..first + hunk.len()] {
-            flags.push(step_cfg_test_line(line.as_ref(), &mut pending, &mut depth));
+            flags.push(step_cfg_test_line(
+                line.as_ref(),
+                &mut pending,
+                &mut depth,
+                &mut delim_depth,
+            ));
         }
     }
     flags
@@ -383,14 +382,25 @@ pub(crate) fn hunk_test_flags_from(
 pub(crate) fn mark_cfg_test_lines(stripped: &[Cow<'_, str>]) -> Vec<bool> {
     let mut pending = false;
     let mut depth = 0usize;
+    let mut delim_depth = 0usize;
     let mut flags = Vec::with_capacity(stripped.len());
     for line in stripped {
-        flags.push(step_cfg_test_line(line.as_ref(), &mut pending, &mut depth));
+        flags.push(step_cfg_test_line(
+            line.as_ref(),
+            &mut pending,
+            &mut depth,
+            &mut delim_depth,
+        ));
     }
     flags
 }
 
-fn step_cfg_test_line(stripped: &str, pending: &mut bool, depth: &mut usize) -> bool {
+fn step_cfg_test_line(
+    stripped: &str,
+    pending: &mut bool,
+    depth: &mut usize,
+    delim_depth: &mut usize,
+) -> bool {
     let mut code = stripped.trim();
     if *depth == 0
         && let Some(rest) = strip_cfg_test_attr(code)
@@ -404,6 +414,14 @@ fn step_cfg_test_line(stripped: &str, pending: &mut bool, depth: &mut usize) -> 
     let mut test_only = true;
     for (i, c) in code.char_indices() {
         match c {
+            '(' | '[' => {
+                *delim_depth += 1;
+                continue;
+            }
+            ')' | ']' => {
+                *delim_depth = delim_depth.saturating_sub(1);
+                continue;
+            }
             '{' => {
                 *depth += 1;
                 *pending = false;
@@ -412,7 +430,7 @@ fn step_cfg_test_line(stripped: &str, pending: &mut bool, depth: &mut usize) -> 
                 *depth = depth.saturating_sub(1);
                 *pending = false;
             }
-            ';' if *pending => *pending = false,
+            ';' if *pending && *delim_depth == 0 => *pending = false,
             _ => continue,
         }
         if *depth == 0 && !*pending {

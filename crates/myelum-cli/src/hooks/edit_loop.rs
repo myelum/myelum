@@ -1,6 +1,8 @@
 //! Private `guard-loop` trajectory persistence, match-queue writer, and in-process
 //! doom-loop evaluation for Antigravity PostToolUse and PreInvocation hooks.
 
+mod parse;
+
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::Read;
@@ -23,7 +25,6 @@ use crate::hooks::shell_runtime::is_check_command;
 
 const MAX_STATE_BYTES: u64 = 512 * 1024;
 const MAX_STEPS: usize = 24;
-const MAX_ERR_SIG: usize = 200;
 const LOCK_TIMEOUT: Duration = Duration::from_millis(800);
 const LOCK_POLL: Duration = Duration::from_millis(5);
 
@@ -51,7 +52,6 @@ struct LoopState {
 fn default_version() -> u32 {
     1
 }
-
 impl Default for LoopState {
     fn default() -> Self {
         Self {
@@ -89,7 +89,7 @@ pub(crate) fn record_ag_post_tool(
     if is_edit_tool(tool_name) && err.is_empty() {
         record_edit_step(tool_name, args, payload, session);
     } else if tool_name == "run_command" && parsed_shell.is_some_and(is_check_command) {
-        record_check_step(session, err);
+        record_check_step(session, payload, err);
     }
 }
 
@@ -146,7 +146,7 @@ fn record_edit_step(tool_name: &str, args: &Value, payload: &Value, session: &st
     let _ = save_loop_state(&gdir, session, &state);
 }
 
-fn record_check_step(session: &str, err: &str) {
+fn record_check_step(session: &str, payload: &Value, err: &str) {
     let Some(gdir) = resolve_guard_dir(false) else {
         return;
     };
@@ -159,13 +159,15 @@ fn record_check_step(session: &str, err: &str) {
     let Some(latest) = state.steps.last_mut() else {
         return;
     };
-    if err.trim().is_empty() {
-        latest.ci_failures = Some(0);
-        latest.error_signature.clear();
-    } else {
-        latest.ci_failures = Some(1);
-        let collapsed: String = err.split_whitespace().collect::<Vec<_>>().join(" ");
-        latest.error_signature = collapsed.chars().take(MAX_ERR_SIG).collect();
+    match parse::extract_check_failure(payload, err) {
+        None => {
+            latest.ci_failures = Some(0);
+            latest.error_signature.clear();
+        }
+        Some((count, sig)) => {
+            latest.ci_failures = Some(count);
+            latest.error_signature = sig;
+        }
     }
     let _ = save_loop_state(&gdir, session, &state);
 }
@@ -229,22 +231,17 @@ pub(crate) fn check_pre_invocation_loop(payload: &Value) -> Option<String> {
 }
 
 fn format_loop_warning(verdict: &crate::guard_loop::LoopVerdict) -> String {
-    let mut sigs = Vec::new();
-    if verdict.signals.exact_repeat {
-        sigs.push("exact_repeat");
-    }
-    if verdict.signals.alpha_repeat {
-        sigs.push("alpha_repeat");
-    }
-    if verdict.signals.flip_flop {
-        sigs.push("flip_flop");
-    }
-    if verdict.signals.cbf_barrier_tripped {
-        sigs.push("cbf_barrier_tripped");
-    }
-    if verdict.signals.error_stuck {
-        sigs.push("error_stuck");
-    }
+    let s = &verdict.signals;
+    let sigs: Vec<&str> = [
+        ("exact_repeat", s.exact_repeat),
+        ("alpha_repeat", s.alpha_repeat),
+        ("flip_flop", s.flip_flop),
+        ("cbf_barrier_tripped", s.cbf_barrier_tripped),
+        ("error_stuck", s.error_stuck),
+    ]
+    .into_iter()
+    .filter_map(|(name, on)| on.then_some(name))
+    .collect();
     let sig_str = if sigs.is_empty() {
         "loop".to_owned()
     } else {
