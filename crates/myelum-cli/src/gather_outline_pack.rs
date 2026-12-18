@@ -1,12 +1,20 @@
 //! Antigravity `run_command` prefix auto-packer for `gather --outline`.
 //!
-//! Keeps stdout `<= AG_RUN_COMMAND_MAX_BYTES` by emitting complete per-file JSON lines in
-//! order, or trimming the first oversized JSON envelope on whole-item boundaries with
-//! `"truncated": true` and a concise continuation footer (or whole lines for non-JSON).
+//! Keeps stdout `<= AG_RUN_COMMAND_MAX_BYTES` by emitting complete per-file blocks
+//! (compact text or JSON lines) in order, or trimming the first oversized envelope on
+//! whole-item / whole-line boundaries with a concise continuation footer.
+//! Reports which chunk indices were emitted completely so callers never record receipts
+//! for trimmed or omitted files.
 
 use std::fmt::Write as _;
 
 use serde_json::Value;
+
+/// Packed outline output paired with indices of chunks emitted completely (untrimmed).
+pub(crate) struct PackedOutline {
+    pub(crate) text: String,
+    pub(crate) complete_indices: Vec<usize>,
+}
 
 fn file_preview(items: &[(&str, &str)], limit: usize) -> String {
     let mut names: Vec<&str> = items.iter().take(limit).map(|(p, _)| *p).collect();
@@ -32,6 +40,64 @@ fn format_outline_items_footer(
             omitted_files.len()
         )
     }
+}
+
+fn parse_compact_line_num(line: &str) -> Option<u64> {
+    let tok = line.split_ascii_whitespace().next()?;
+    let start = tok.split_once('-').map_or(tok, |(a, _)| a);
+    start.parse::<u64>().ok()
+}
+
+fn pack_outline_compact_lines(
+    target: &str,
+    raw: &str,
+    omitted_files: &[(&str, &str)],
+    max_bytes: usize,
+) -> Option<String> {
+    if !raw.starts_with("@ ") {
+        return None;
+    }
+    let lines: Vec<&str> = raw.lines().collect();
+    if lines.len() <= 2 {
+        return None;
+    }
+    let header_bytes = lines[0].len() + 1;
+    let mut acc = header_bytes;
+    let mut best = 0usize;
+    for (idx, line) in lines[1..].iter().enumerate() {
+        acc += line.len() + 1;
+        let rem = lines.len() - 1 - (idx + 1);
+        let next_line = lines.get(idx + 2).and_then(|l| parse_compact_line_num(l));
+        let ft = if rem == 0 && omitted_files.is_empty() {
+            String::new()
+        } else {
+            format_outline_items_footer(rem, target, next_line, omitted_files)
+        };
+        if acc + ft.len() <= max_bytes {
+            best = idx + 1;
+        } else {
+            break;
+        }
+    }
+    if best == 0 {
+        return None;
+    }
+    let rem = lines.len() - 1 - best;
+    let next_line = lines.get(best + 1).and_then(|l| parse_compact_line_num(l));
+    let mut out = String::with_capacity(max_bytes.min(raw.len()));
+    for line in &lines[..=best] {
+        out.push_str(line);
+        out.push('\n');
+    }
+    if rem > 0 || !omitted_files.is_empty() {
+        out.push_str(&format_outline_items_footer(
+            rem,
+            target,
+            next_line,
+            omitted_files,
+        ));
+    }
+    (out.len() <= max_bytes).then_some(out)
 }
 
 fn pack_outline_json_items(
@@ -130,15 +196,21 @@ fn pack_outline_lines(raw: &str, max_bytes: usize) -> Option<String> {
     (out.len() <= max_bytes).then_some(out)
 }
 
-/// Prefix-packs `gather --outline` outputs into `<= max_bytes` with a continuation footer.
-pub(crate) fn pack_ag_outline(chunks: &[(&str, &str)], max_bytes: usize) -> Result<String, String> {
+/// Prefix-packs `gather --outline` outputs into `<= max_bytes` and reports complete chunk indices.
+pub(crate) fn pack_ag_outline_tracked(
+    chunks: &[(&str, &str)],
+    max_bytes: usize,
+) -> Result<PackedOutline, String> {
     let total: usize = chunks.iter().map(|(_, s)| s.len()).sum();
     if total <= max_bytes {
         let mut all = String::with_capacity(total);
         for (_, s) in chunks {
             all.push_str(s);
         }
-        return Ok(all);
+        return Ok(PackedOutline {
+            text: all,
+            complete_indices: (0..chunks.len()).collect(),
+        });
     }
     let mut out = String::with_capacity(max_bytes.min(total));
     let mut taken = 0usize;
@@ -169,19 +241,42 @@ pub(crate) fn pack_ag_outline(chunks: &[(&str, &str)], max_bytes: usize) -> Resu
             "[ag-cap: omitted {} file(s): {prev}; query fewer files or pass --budget-bytes]",
             rem.len()
         );
-        return Ok(out);
+        return Ok(PackedOutline {
+            text: out,
+            complete_indices: (0..taken).collect(),
+        });
     }
     let (first_label, first_chunk) = chunks[0];
     if let Some(packed) = pack_outline_json_items(first_label, first_chunk, &chunks[1..], max_bytes)
     {
-        return Ok(packed);
+        return Ok(PackedOutline {
+            text: packed,
+            complete_indices: Vec::new(),
+        });
+    }
+    if let Some(packed) =
+        pack_outline_compact_lines(first_label, first_chunk, &chunks[1..], max_bytes)
+    {
+        return Ok(PackedOutline {
+            text: packed,
+            complete_indices: Vec::new(),
+        });
     }
     if let Some(packed) = pack_outline_lines(first_chunk, max_bytes) {
-        return Ok(packed);
+        return Ok(PackedOutline {
+            text: packed,
+            complete_indices: Vec::new(),
+        });
     }
     Err(format!(
         "outline output is {total} bytes (> {max_bytes}B run_command limit); query fewer files per call or pass --budget-bytes"
     ))
+}
+
+/// Prefix-packs `gather --outline` outputs into `<= max_bytes` with a continuation footer.
+#[cfg(test)]
+pub(crate) fn pack_ag_outline(chunks: &[(&str, &str)], max_bytes: usize) -> Result<String, String> {
+    pack_ag_outline_tracked(chunks, max_bytes).map(|p| p.text)
 }
 
 #[cfg(test)]
@@ -207,9 +302,11 @@ mod tests {
             "{}\n",
             serde_json::json!({"v":1,"ok":true,"data":{"items":items,"coverage":"verified"},"truncated":false})
         );
-        let packed = pack_ag_outline(&[("many.rs", &raw)], AG_RUN_COMMAND_MAX_BYTES).expect("pack");
-        assert!(packed.len() <= AG_RUN_COMMAND_MAX_BYTES);
-        let (json_line, footer) = packed.split_once('\n').expect("two lines");
+        let packed =
+            pack_ag_outline_tracked(&[("many.rs", &raw)], AG_RUN_COMMAND_MAX_BYTES).expect("pack");
+        assert!(packed.text.len() <= AG_RUN_COMMAND_MAX_BYTES);
+        assert!(packed.complete_indices.is_empty());
+        let (json_line, footer) = packed.text.split_once('\n').expect("two lines");
         let parsed: Value = serde_json::from_str(json_line).expect("valid json");
         assert_eq!(parsed["truncated"], true);
         let kept = parsed["data"]["items"].as_array().expect("items").len();
@@ -225,17 +322,54 @@ mod tests {
         let a = format!("{{\"file\":\"a.rs\",\"pad\":\"{}\"}}\n", "x".repeat(4800));
         let b = format!("{{\"file\":\"b.rs\",\"pad\":\"{}\"}}\n", "y".repeat(4800));
         let c = format!("{{\"file\":\"c.rs\",\"pad\":\"{}\"}}\n", "z".repeat(1200));
-        let packed = pack_ag_outline(
+        let packed = pack_ag_outline_tracked(
             &[("a.rs", &a), ("b.rs", &b), ("c.rs", &c)],
             AG_RUN_COMMAND_MAX_BYTES,
         )
         .expect("pack");
-        assert!(packed.len() <= AG_RUN_COMMAND_MAX_BYTES);
-        assert!(packed.contains("\"file\":\"a.rs\""), "{packed}");
-        assert!(!packed.contains("\"file\":\"b.rs\""), "{packed}");
+        assert!(packed.text.len() <= AG_RUN_COMMAND_MAX_BYTES);
+        assert_eq!(packed.complete_indices, vec![0]);
+        assert!(packed.text.contains("\"file\":\"a.rs\""), "{}", packed.text);
         assert!(
-            packed.contains("[ag-cap: omitted 2 file(s): b.rs, c.rs;"),
-            "{packed}"
+            !packed.text.contains("\"file\":\"b.rs\""),
+            "{}",
+            packed.text
+        );
+        assert!(
+            packed
+                .text
+                .contains("[ag-cap: omitted 2 file(s): b.rs, c.rs;"),
+            "{}",
+            packed.text
+        );
+        let wrapped = pack_ag_outline(
+            &[("a.rs", &a), ("b.rs", &b), ("c.rs", &c)],
+            AG_RUN_COMMAND_MAX_BYTES,
+        )
+        .expect("wrap");
+        assert_eq!(wrapped, packed.text);
+    }
+
+    #[test]
+    fn pack_outline_trims_oversized_compact_block_and_marks_incomplete() {
+        let mut raw = String::from("@ huge.rs (500L)\n");
+        for i in 1..=300 {
+            let _ = writeln!(raw, "{}-{} fn generated_symbol_{i:03}", i * 2, i * 2 + 1);
+        }
+        let packed = pack_ag_outline_tracked(
+            &[("huge.rs", &raw), ("next.rs", "@ next.rs (5L)\n1 fn f\n")],
+            AG_RUN_COMMAND_MAX_BYTES,
+        )
+        .expect("pack");
+        assert!(packed.text.len() <= AG_RUN_COMMAND_MAX_BYTES);
+        assert!(packed.complete_indices.is_empty());
+        assert!(packed.text.starts_with("@ huge.rs (500L)\n"));
+        assert!(
+            packed.text.contains("[ag-cap: omitted ")
+                && packed.text.contains("in huge.rs (next line ")
+                && packed.text.contains("+ 1 file(s): next.rs;"),
+            "{}",
+            packed.text
         );
     }
 }

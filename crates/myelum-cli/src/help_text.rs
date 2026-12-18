@@ -145,6 +145,7 @@ Canonical modes (delegate remaining args):
 pub(crate) const GATHER_CANONICAL_MODES: &str = "\
 Canonical modes (delegate remaining args):
   --outline        Verified symbol outline for one or more files (`myelum outline`)
+                   --compact (AG default), --json (full JSON), --session ID delta cache (`= unchanged`; --fresh to re-emit, --no-cache)
   --log/--ci-slice Slice noisy CI/test logs into failure windows (`myelum ci-slice`)
   --count          Count literal UTF-8 tokens offline (`myelum tokens`)";
 

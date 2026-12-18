@@ -703,17 +703,70 @@ fn ag_run_command_cap_autopacks_gather_outline_and_accepts_session_flag() {
     );
     let packed_out = String::from_utf8(packed.stdout).expect("utf-8");
     assert!(packed_out.len() <= 9_200, "len={}", packed_out.len());
-    let (json_line, footer) = packed_out.trim_end().split_once('\n').expect("two lines");
-    let parsed: serde_json::Value = serde_json::from_str(json_line).expect("valid json");
-    assert_eq!(parsed["truncated"], true);
-    assert!(footer.contains("[ag-cap: omitted "), "{footer}");
-    assert!(footer.contains("next line "), "{footer}");
+    assert!(
+        packed_out.starts_with("@ many.rs (120L)\n"),
+        "expected compact default in AG mode: {packed_out}"
+    );
+    assert!(packed_out.contains("generated_function_with_long_name_001"));
+    assert!(packed_out.contains("generated_function_with_long_name_064"));
+    assert!(packed_out.contains("[next-cursor:"), "{packed_out}");
+    assert!(packed_out.contains("[truncated]"), "{packed_out}");
+    assert!(!packed_out.contains("sha1:"));
 
+    // Truncated response (> DEFAULT_OUTLINE_LIMIT=64) must NEVER record an outline receipt.
     let eq_session = run_outline(&["--session=abc-123", "many.rs"]);
     assert!(
         eq_session.status.success(),
         "{}",
         String::from_utf8_lossy(&eq_session.stderr)
+    );
+    let eq_text = String::from_utf8(eq_session.stdout).expect("utf-8");
+    assert!(
+        eq_text.starts_with("@ many.rs (120L)\n") && !eq_text.contains("= unchanged"),
+        "truncated outline poisoned receipt: {eq_text}"
+    );
+
+    // Complete file in AG mode defaults to compact, hits delta cache, and honors --fresh.
+    let k1 = run_outline(&["--session", "abc-123", "Screen.kt"]);
+    assert!(k1.status.success());
+    let k1_text = String::from_utf8(k1.stdout).expect("utf-8");
+    assert!(k1_text.starts_with("@ Screen.kt (4L)\n"), "{k1_text}");
+    let k2 = run_outline(&["--session=abc-123", "Screen.kt"]);
+    assert_eq!(
+        String::from_utf8(k2.stdout).expect("utf-8"),
+        "@ Screen.kt = unchanged\n"
+    );
+    let fresh_out = run_outline(&["--fresh", "--session", "abc-123", "Screen.kt"]);
+    assert!(fresh_out.status.success());
+    let fresh_text = String::from_utf8(fresh_out.stdout).expect("utf-8");
+    assert!(fresh_text.starts_with("@ Screen.kt (4L)\n"), "{fresh_text}");
+
+    assert_ag_outline_json_and_explicit(&run_outline);
+}
+
+fn assert_ag_outline_json_and_explicit(run_outline: &dyn Fn(&[&str]) -> Output) {
+    // Explicit --json stays packed JSON and is isolated from compact session receipts.
+    let json_packed = run_outline(&["--json", "--session", "abc-123", "many.rs"]);
+    assert!(
+        json_packed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&json_packed.stderr)
+    );
+    let json_out = String::from_utf8(json_packed.stdout).expect("utf-8");
+    assert!(json_out.len() <= 9_200, "len={}", json_out.len());
+    let (json_line, footer) = json_out.trim_end().split_once('\n').expect("two lines");
+    let parsed: serde_json::Value = serde_json::from_str(json_line).expect("valid json");
+    assert_eq!(parsed["truncated"], true);
+    assert!(footer.contains("[ag-cap: omitted "), "{footer}");
+    assert!(footer.contains("next line "), "{footer}");
+
+    // Trimmed JSON output must NEVER record an outline receipt.
+    let json_retry = run_outline(&["--json", "--session", "abc-123", "many.rs"]);
+    assert!(json_retry.status.success());
+    let json_retry_out = String::from_utf8(json_retry.stdout).expect("utf-8");
+    assert!(
+        !json_retry_out.contains("\"status\":\"unchanged\""),
+        "trimmed JSON poisoned receipt: {json_retry_out}"
     );
 
     let explicit = run_outline(&["--budget-bytes", "32768", "many.rs"]);
@@ -731,4 +784,258 @@ fn ag_run_command_cap_autopacks_gather_outline_and_accepts_session_flag() {
         "len={} {out}",
         out.len()
     );
+}
+
+fn init_outline_fixture(root: &Path) {
+    let init = Command::new(env!("CARGO_BIN_EXE_myelum"))
+        .env("HOME", root)
+        .env("ENGRAM_DATA_DIR", root.join("engram-data"))
+        .env("XDG_STATE_HOME", root.join("state"))
+        .args(["--offline", "init", "--root", root.to_str().expect("utf-8")])
+        .output()
+        .expect("init");
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+}
+
+fn run_outline_env(root: &Path, args: &[&str], ag: bool) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_myelum"));
+    cmd.current_dir(root)
+        .env("HOME", root)
+        .env("ENGRAM_DATA_DIR", root.join("engram-data"))
+        .env("XDG_STATE_HOME", root.join("state"))
+        .env_remove("CODEX_THREAD_ID")
+        .env_remove("MYELUM_READ_SESSION");
+    if ag {
+        cmd.env("ANTIGRAVITY_CONVERSATION_ID", "ag-outline-delta");
+    } else {
+        cmd.env_remove("ANTIGRAVITY_CONVERSATION_ID");
+    }
+    cmd.args(["--offline", "gather"])
+        .args(args)
+        .output()
+        .expect("run")
+}
+
+#[test]
+fn gather_outline_compact_session_delta_invalidation_and_help_docs() {
+    let dir = fixture();
+    let root = dir.path();
+    fs::write(
+        root.join("alpha.rs"),
+        "pub struct Alpha;\nimpl Alpha {\n    pub fn one(&self) -> i32 { 1 }\n}\n",
+    )
+    .expect("alpha");
+    init_outline_fixture(root);
+    let run = |args: &[&str], ag: bool| run_outline_env(root, args, ag);
+
+    // Flag conflicts fail closed with zero stdout.
+    for bad in [
+        &["--outline", "--compact", "--json", "alpha.rs"][..],
+        &["--outline", "--session", "s1", "--no-cache", "alpha.rs"],
+    ] {
+        let out = run(bad, false);
+        assert!(!out.status.success(), "expected error for {bad:?}");
+        assert!(out.stdout.is_empty(), "expected empty stdout for {bad:?}");
+    }
+
+    // Help documents compact, json, session delta cache, fresh, and no-cache.
+    let help = run(&["--help"], false);
+    assert!(help.status.success());
+    let help_txt = String::from_utf8(help.stdout).expect("utf-8");
+    for needle in [
+        "--compact",
+        "--json",
+        "--session",
+        "--fresh",
+        "--no-cache",
+        "= unchanged",
+    ] {
+        assert!(
+            help_txt.contains(needle),
+            "missing {needle:?} in:\n{help_txt}"
+        );
+    }
+
+    // Explicit --compact outside AG, plus --no-cache never hits cache.
+    let c1 = run(&["--outline", "--compact", "--no-cache", "alpha.rs"], false);
+    assert!(c1.status.success());
+    let c1_txt = String::from_utf8(c1.stdout).expect("utf-8");
+    assert!(c1_txt.starts_with("@ alpha.rs (4L)\n"), "{c1_txt}");
+    assert!(c1_txt.contains("Alpha::one"), "{c1_txt}");
+    assert!(!c1_txt.contains("sha1:"));
+    let c2 = run(&["--outline", "--compact", "--no-cache", "alpha.rs"], false);
+    assert_eq!(String::from_utf8(c2.stdout).expect("utf-8"), c1_txt);
+
+    // Session delta cache hit -> edit invalidates -> fresh re-emits -> include-calls isolated.
+    let s1 = run(
+        &["--outline", "--compact", "--session", "delta-1", "alpha.rs"],
+        false,
+    );
+    assert_eq!(String::from_utf8(s1.stdout).expect("utf-8"), c1_txt);
+    let s2 = run(
+        &["--outline", "--compact", "--session", "delta-1", "alpha.rs"],
+        false,
+    );
+    assert_eq!(
+        String::from_utf8(s2.stdout).expect("utf-8"),
+        "@ alpha.rs = unchanged\n"
+    );
+    let calls = run(
+        &[
+            "--outline",
+            "--compact",
+            "--include-calls",
+            "--session",
+            "delta-1",
+            "alpha.rs",
+        ],
+        false,
+    );
+    let calls_txt = String::from_utf8(calls.stdout).expect("utf-8");
+    assert!(calls_txt.starts_with("@ alpha.rs (4L)\n"), "{calls_txt}");
+
+    assert_outline_delta_json_and_edit(root, &run);
+}
+
+fn assert_outline_delta_json_and_edit(root: &Path, run: &dyn Fn(&[&str], bool) -> Output) {
+    // Paginated --limit 1 response is never cached.
+    let lim1 = run(
+        &[
+            "--outline",
+            "--compact",
+            "--limit",
+            "1",
+            "--session",
+            "lim-1",
+            "alpha.rs",
+        ],
+        false,
+    );
+    let lim1_txt = String::from_utf8(lim1.stdout).expect("utf-8");
+    assert!(lim1_txt.contains("[next-cursor:"), "{lim1_txt}");
+    let lim2 = run(
+        &[
+            "--outline",
+            "--compact",
+            "--limit",
+            "1",
+            "--session",
+            "lim-1",
+            "alpha.rs",
+        ],
+        false,
+    );
+    assert_eq!(String::from_utf8(lim2.stdout).expect("utf-8"), lim1_txt);
+
+    // JSON mode delta caching emits status=unchanged on repeat.
+    let j1 = run(
+        &["--outline", "--json", "--session", "delta-1", "alpha.rs"],
+        false,
+    );
+    let j1_val: Value = serde_json::from_slice(&j1.stdout).expect("json");
+    assert_eq!(j1_val["ok"], true);
+    assert!(j1_val["data"]["items"].as_array().expect("items").len() >= 2);
+    let j2 = run(
+        &["--outline", "--json", "--session", "delta-1", "alpha.rs"],
+        false,
+    );
+    let j2_val: Value = serde_json::from_slice(&j2.stdout).expect("json");
+    assert_eq!(j2_val["ok"], true);
+    assert_eq!(j2_val["data"]["status"], "unchanged");
+    assert_eq!(j2_val["data"]["items"], serde_json::json!([]));
+
+    // Content edit invalidates the compact outline receipt.
+    fs::write(
+        root.join("alpha.rs"),
+        "pub struct Alpha;\nimpl Alpha {\n    pub fn one(&self) -> i32 { 1 }\n    pub fn two(&self) -> i32 { 2 }\n}\n",
+    )
+    .expect("alpha edit");
+    let s3 = run(
+        &["--outline", "--compact", "--session", "delta-1", "alpha.rs"],
+        false,
+    );
+    let s3_txt = String::from_utf8(s3.stdout).expect("utf-8");
+    assert!(s3_txt.contains("Alpha::two"), "{s3_txt}");
+}
+
+#[test]
+fn gather_outline_omitted_and_trimmed_compact_files_never_poison_receipts() {
+    let dir = fixture();
+    let root = dir.path();
+    let mut names = Vec::new();
+    for fi in 0..8 {
+        let name = format!("big_{fi:02}.rs");
+        let body = (1..=45)
+            .map(|i| format!("pub fn file_{fi:02}_symbol_name_{i:03}() -> i32 {{ {i} }}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(root.join(&name), body).expect("big file");
+        names.push(name);
+    }
+    let huge = (1..=350)
+        .map(|i| format!("pub fn huge_generated_symbol_name_{i:03}() -> i32 {{ {i} }}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(root.join("huge.rs"), huge).expect("huge");
+    init_outline_fixture(root);
+
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_myelum"))
+            .current_dir(root)
+            .env("HOME", root)
+            .env("ENGRAM_DATA_DIR", root.join("engram-data"))
+            .env("XDG_STATE_HOME", root.join("state"))
+            .env("ANTIGRAVITY_CONVERSATION_ID", "ag-outline-nopoison")
+            .args(["--offline", "gather", "--outline"])
+            .args(args)
+            .output()
+            .expect("outline")
+    };
+
+    // Multi-file compact pack keeps prefix and omits tail.
+    let mut multi_args = vec!["--session", "pack-s1"];
+    for n in &names {
+        multi_args.push(n.as_str());
+    }
+    let packed = run(&multi_args);
+    assert!(packed.status.success());
+    let packed_txt = String::from_utf8(packed.stdout).expect("utf-8");
+    assert!(packed_txt.len() <= 9_200, "len={}", packed_txt.len());
+    assert!(packed_txt.contains("[ag-cap: omitted "), "{packed_txt}");
+
+    // First file was completely emitted -> unchanged hit.
+    let first_hit = run(&["--session", "pack-s1", "big_00.rs"]);
+    assert_eq!(
+        String::from_utf8(first_hit.stdout).expect("utf-8"),
+        "@ big_00.rs = unchanged\n"
+    );
+    // Last file was omitted -> must NOT report unchanged.
+    let last_miss = run(&["--session", "pack-s1", "big_07.rs"]);
+    let last_txt = String::from_utf8(last_miss.stdout).expect("utf-8");
+    assert!(last_txt.starts_with("@ big_07.rs (45L)\n"), "{last_txt}");
+    assert!(last_txt.contains("file_07_symbol_name_045"), "{last_txt}");
+
+    // Truncated single compact file (DEFAULT_OUTLINE_LIMIT=64) never poisons receipt.
+    let trim1 = run(&["--session", "trim-s1", "huge.rs"]);
+    assert!(trim1.status.success());
+    let trim1_txt = String::from_utf8(trim1.stdout).expect("utf-8");
+    assert!(trim1_txt.len() <= 9_200, "len={}", trim1_txt.len());
+    assert!(trim1_txt.contains("[next-cursor:"), "{trim1_txt}");
+    assert!(trim1_txt.contains("[truncated]"), "{trim1_txt}");
+    let trim2 = run(&["--session", "trim-s1", "huge.rs"]);
+    let trim2_txt = String::from_utf8(trim2.stdout).expect("utf-8");
+    assert!(trim2_txt.starts_with("@ huge.rs (350L)\n"), "{trim2_txt}");
+    assert!(!trim2_txt.contains("= unchanged"), "{trim2_txt}");
+
+    // Persisted ledger file contains zero plaintext filenames or session ids.
+    for entry in fs::read_dir(root.join("state/myelum/reads-v1")).expect("reads-v1") {
+        let data = fs::read_to_string(entry.expect("entry").path()).expect("read");
+        for forbidden in ["big_00.rs", "big_07.rs", "huge.rs", "pack-s1", "trim-s1"] {
+            assert!(!data.contains(forbidden), "leaked {forbidden} in {data}");
+        }
+    }
 }

@@ -283,7 +283,7 @@ fn format_session_start_packet(ctx: &BootRenderCtx<'_>, boot_stdout: &str) -> St
 
     format!(
         "Engram Autopilot SessionStart boot packet for `{root_str}` ({mode_note}). Verification rule: verify paths/lines/symbols/tests in source before citing; never reuse generic memory test commands.\n\
-         MCP `engram_gather`/`engram_brief` or `myelum --offline`: `gather{reuse} --batch PATH:sym :a-b` (`<=180L/call`; `--outline`/`--log`), `brief --policy auto{session_flag}` (`--resume`), `verify`, `memory` (sync/remember/handoff). `= unchanged`, retry `!` misses, `--fresh` after compaction.\n\
+         MCP `engram_gather`/`engram_brief` or `myelum --offline`: `gather{reuse} --batch PATH:sym :a-b` (`<=180L/call`; `--outline`/`--log`; parallel calls, never `&&`-chain), `brief --policy auto{session_flag}` (`--resume`), `verify`, `memory` (sync/remember/handoff). `= unchanged`, retry `!` misses, `--fresh` after compaction.\n\
          {boot_stdout}{extra}"
     )
 }
@@ -413,6 +413,7 @@ mod tests {
         for req in [
             "Verification rule",
             &format!("gather --session {scope} --batch"),
+            "parallel calls, never `&&`-chain",
             "brief --policy auto",
             "verify",
             "memory",
@@ -421,6 +422,12 @@ mod tests {
         ] {
             assert!(header.contains(req), "missing {req:?} in header: {header}");
         }
+        let prior_header = header.replace("; parallel calls, never `&&`-chain", "");
+        let added_tok = new_tok - Tokenizer::Reference.count(&prior_header);
+        assert!(
+            added_tok <= 15,
+            "anti-&& warning must add <=15 tokens, added={added_tok}"
+        );
     }
 
     #[test]

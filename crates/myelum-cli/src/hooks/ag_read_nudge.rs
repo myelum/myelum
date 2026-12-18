@@ -12,7 +12,7 @@ use crate::hooks::shell_parse::ParsedShell;
 
 const MAX_STATE_BYTES: usize = 256;
 const NUDGE_THRESHOLD: u32 = 3;
-pub(crate) const NUDGE_MESSAGE: &str = "Read tip: use MCP `engram_gather`/`engram_brief` (if no MCP `call_mcp_tool`, e.g. subagents/workers, run `myelum --offline gather --batch PATH:sym :a-b` <=~180 lines/call) instead of repeated `read_file` calls.";
+pub(crate) const NUDGE_MESSAGE: &str = "Read tip: use MCP `engram_gather`/`engram_brief` (if no MCP `call_mcp_tool`, e.g. subagents/workers, run `myelum --offline gather --batch PATH:sym :a-b` <=~180 lines/call; parallel calls, never `&&`-chain gather) instead of repeated `read_file` calls.";
 
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct ReadNudgeState {
@@ -143,7 +143,15 @@ mod tests {
         assert!(first.contains("myelum --offline gather --batch"));
         assert!(first.contains("call_mcp_tool"));
         assert!(first.contains("subagents/workers"));
+        assert!(first.contains("parallel calls, never `&&`-chain gather"));
         assert_eq!(first, NUDGE_MESSAGE);
+        let prior = NUDGE_MESSAGE.replace("; parallel calls, never `&&`-chain gather", "");
+        let added_tok = myelum_core::tokens::Tokenizer::Reference.count(NUDGE_MESSAGE)
+            - myelum_core::tokens::Tokenizer::Reference.count(&prior);
+        assert!(
+            added_tok <= 15,
+            "nudge anti-&& addition must be <=15 tokens, added={added_tok}"
+        );
 
         // 4th raw read and subsequent PreInvocation stay silent.
         record_post_tool_in_dir(dir, id, "read_file", None);
