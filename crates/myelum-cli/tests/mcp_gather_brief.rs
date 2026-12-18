@@ -266,9 +266,12 @@ fn engram_gather_handles_slices_receipts_outline_log_and_security_boundaries() {
     assert_eq!(r1["result"]["isError"], false, "{r1}");
     let t1 = tool_text(&r1);
     assert!(t1.contains("@ src/alpha.rs\n"), "{t1}");
-    assert!(t1.contains("pub fn compute_alpha"), "{t1}");
-    assert!(t1.contains("pub fn helper_alpha"), "{t1}");
-    assert!(t1.contains("@ src/beta.rs\n1:3\n"), "{t1}");
+    assert!(t1.contains("5|pub fn compute_alpha"), "{t1}");
+    assert!(t1.contains("1|pub fn helper_alpha"), "{t1}");
+    assert!(
+        t1.contains("@ src/beta.rs\n1:3\n1|pub fn compute_beta"),
+        "{t1}"
+    );
     assert!(t1.contains("! 4: no declaration in selection 4"), "{t1}");
 
     // 2. Repeat read under same session returns `= 5:7` and writes zero files to reads-v1.
@@ -292,14 +295,17 @@ fn engram_gather_handles_slices_receipts_outline_log_and_security_boundaries() {
         json!({"args": {"targets": ["src/alpha.rs:compute_alpha"], "session": "sess1", "fresh": true}}),
     );
     assert!(
-        tool_text(&r_fresh).contains("helper_alpha(v) * 2"),
+        tool_text(&r_fresh).contains("6|    helper_alpha(v) * 2"),
         "{r_fresh}"
     );
     let r_nc = mcp.call_tool(
         "engram_gather",
         json!({"args": {"targets": ["src/alpha.rs:compute_alpha"], "no_cache": true}}),
     );
-    assert!(tool_text(&r_nc).contains("helper_alpha(v) * 2"), "{r_nc}");
+    assert!(
+        tool_text(&r_nc).contains("6|    helper_alpha(v) * 2"),
+        "{r_nc}"
+    );
 
     // 4. Absolute path strictly inside root resolves cleanly to relative `@ src/alpha.rs`.
     let abs_ok = mcp.call_tool(
@@ -448,4 +454,33 @@ fn engram_brief_supports_auto_always_session_resume_and_root_bounds() {
         json!({"args": {"queries": ["compute_alpha"], "bogus": true}}),
     );
     assert_eq!(bad_field["error"]["code"], -32602, "{bad_field}");
+}
+
+#[test]
+fn engram_gather_default_budget_fits_over_4096_tokens_with_inline_line_numbers() {
+    let td = non_temp_dir();
+    let home = td.path().join("home");
+    let repo = td.path().join("repo");
+    let outside = td.path().join("outside");
+    init_repo(&home, &repo, &outside);
+
+    let big = (1..=450)
+        .map(|i| format!("pub fn item_{i:03}(x: i32) -> i32 {{ x.wrapping_add({i}) }}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(repo.join("src/big.rs"), &big).unwrap();
+    assert!(
+        myelum_core::tokens::Tokenizer::O200kBase.count(&big) > 4_096,
+        "fixture must exceed old 4096-token default"
+    );
+
+    let mut mcp = McpClient::spawn(Path::new(bin()), &home, &repo, true);
+    let resp = mcp.call_tool(
+        "engram_gather",
+        json!({"args": {"targets": ["src/big.rs"]}}),
+    );
+    assert_eq!(resp["result"]["isError"], false, "{resp}");
+    let text = tool_text(&resp);
+    assert!(text.contains("1|pub fn item_001"), "{text}");
+    assert!(text.contains("450|pub fn item_450"), "{text}");
 }

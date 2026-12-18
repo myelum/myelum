@@ -12,7 +12,7 @@ use crate::hooks::shell_parse::ParsedShell;
 
 const MAX_STATE_BYTES: usize = 256;
 const NUDGE_THRESHOLD: u32 = 3;
-pub(crate) const NUDGE_MESSAGE: &str = "Read tip: use MCP `engram_gather`/`engram_brief` (if no MCP `call_mcp_tool`, e.g. subagents/workers, run `myelum --offline gather --batch PATH:sym :a-b`) instead of repeated `read_file` calls.";
+pub(crate) const NUDGE_MESSAGE: &str = "Read tip: use MCP `engram_gather`/`engram_brief` (if no MCP `call_mcp_tool`, e.g. subagents/workers, run `myelum --offline gather --batch PATH:sym :a-b` <=~180 lines/call) instead of repeated `read_file` calls.";
 
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct ReadNudgeState {

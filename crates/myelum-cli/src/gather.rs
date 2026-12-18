@@ -312,8 +312,8 @@ impl Packet {
             self.reused += b - a;
         } else {
             let _ = writeln!(self.text, "{}:{b}", a + 1);
-            for line in &lines[a..b] {
-                let _ = writeln!(self.text, "{line}");
+            for (i, line) in lines[a..b].iter().enumerate() {
+                let _ = writeln!(self.text, "{}|{line}", a + 1 + i);
             }
             self.sent += b - a;
         }
@@ -375,7 +375,7 @@ impl Packet {
     }
 }
 
-fn execute(args: Args, global: Option<Tokenizer>) -> Result<()> {
+fn execute(args: Args, global: Option<Tokenizer>, explicit_budget: bool) -> Result<()> {
     let codec = focus::choose(args.tokenizer, global)?;
     let scope = if args.no_cache {
         None
@@ -405,6 +405,7 @@ fn execute(args: Args, global: Option<Tokenizer>) -> Result<()> {
     if detect_secret(&packet.text).is_some() {
         return Err("selection blocked by secret screening".into());
     }
+    crate::gather_guard::check_ag_slice_cap(&packet.text, explicit_budget)?;
     let measured = crate::compute::check_budget(codec, &packet.text, args.budget, args.stats)?;
     let mut output = io::stdout().lock();
     output
@@ -422,6 +423,11 @@ fn execute(args: Args, global: Option<Tokenizer>) -> Result<()> {
 }
 
 pub(crate) fn run(args: &[OsString], global: Option<Tokenizer>) -> ExitCode {
+    let explicit_budget = crate::gather_guard::has_explicit_budget_flag(
+        args,
+        &["--budget"],
+        &["--session", "--context", "--tokenizer"],
+    );
     let argv = std::iter::once(OsString::from("gather")).chain(args.iter().cloned());
     match Args::try_parse_from(argv) {
         Err(err) if !err.use_stderr() => {
@@ -429,7 +435,7 @@ pub(crate) fn run(args: &[OsString], global: Option<Tokenizer>) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(_) => crate::dispatch::emit_cli_error("invalid options, see myelum gather --help"),
-        Ok(opts) => match execute(opts, global) {
+        Ok(opts) => match execute(opts, global, explicit_budget) {
             Ok(()) => ExitCode::SUCCESS,
             Err(msg) => crate::dispatch::emit_cli_error(&msg),
         },

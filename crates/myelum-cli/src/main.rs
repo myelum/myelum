@@ -38,6 +38,7 @@ mod eval_bridge;
 mod focus;
 mod gather;
 mod gather_cache;
+mod gather_guard;
 mod guard;
 mod guard_antibodies;
 mod guard_diff_header;

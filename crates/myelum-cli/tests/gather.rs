@@ -29,6 +29,7 @@ fn read(root: &Path, args: &[&str]) -> Output {
         .env("XDG_STATE_HOME", root.join("state"))
         .env("HOME", root)
         .env_remove("MYELUM_READ_SESSION")
+        .env_remove("ANTIGRAVITY_CONVERSATION_ID")
         .env("CODEX_THREAD_ID", "fixture")
         .args(["--offline", "gather"])
         .args(args)
@@ -61,11 +62,11 @@ fn batch_merges_non_adjacent_requests_once_and_uses_qualified_symbols() {
     );
     assert_eq!(
         data,
-        "@ words.data\n1:3\nzero\nα β\nline3\n@ Screen.kt\n2:3\n    fun draw() = 3\n    fun show() = 42\n"
+        "@ words.data\n1:3\n1|zero\n2|α β\n3|line3\n@ Screen.kt\n2:3\n2|    fun draw() = 3\n3|    fun show() = 42\n"
     );
     assert_eq!(
         ok(root, &["words.data:2-5"]),
-        "@ words.data\n= 2:3\n4:5\nline4\nline5\n"
+        "@ words.data\n= 2:3\n4:5\n4|line4\n5|line5\n"
     );
     assert_eq!(ok(root, &["words.data:2-5"]), "@ words.data\n= 2:5\n");
     assert!(ok(root, &["words.data:3-3", "--fresh"]).contains("line3"));
@@ -129,7 +130,10 @@ fn lookup_literal_context_and_actual_budget() {
     assert!(output.status.success());
     let stats: Value = serde_json::from_slice(&output.stderr).expect("numeric totals");
     let text = String::from_utf8(output.stdout).expect("text");
-    assert_eq!(text, "@ words.data\n2:6\nα β\nline3\nline4\nline5\nlast\n");
+    assert_eq!(
+        text,
+        "@ words.data\n2:6\n2|α β\n3|line3\n4|line4\n5|line5\n6|last\n"
+    );
     assert_eq!(
         stats["emitted_tokens"],
         myelum_core::tokens::Tokenizer::O200kBase.count(&text)
@@ -165,7 +169,7 @@ fn overshooting_end_keeps_other_files_and_reports_real_bounds() {
     let result = ok(root, &["words.data:5-1000", "Screen.kt:draw"]);
     assert_eq!(
         result,
-        "@ words.data\n5:6\nline5\nlast\n@ Screen.kt\n2:2\n    fun draw() = 3\n"
+        "@ words.data\n5:6\n5|line5\n6|last\n@ Screen.kt\n2:2\n2|    fun draw() = 3\n"
     );
     assert_eq!(ok(root, &["words.data:5-1000"]), "@ words.data\n= 5:6\n");
     assert!(!read(root, &["words.data:9-1000"]).status.success());
@@ -179,10 +183,13 @@ fn short_headers_are_unambiguous_and_never_used_as_cache_keys() {
         fs::create_dir(root.join(folder)).expect("mkdir");
         fs::write(root.join(folder).join("item.data"), "same\n").expect("data");
     }
-    assert_eq!(ok(root, &["one/item.data:1-1"]), "@ item.data\n1:1\nsame\n");
+    assert_eq!(
+        ok(root, &["one/item.data:1-1"]),
+        "@ item.data\n1:1\n1|same\n"
+    );
     assert_eq!(
         ok(root, &["one/item.data:1-1", "two/item.data:1-1"]),
-        "@ one/item.data\n= 1:1\n@ two/item.data\n1:1\nsame\n"
+        "@ one/item.data\n= 1:1\n@ two/item.data\n1:1\n1|same\n"
     );
     assert_eq!(ok(root, &["two/item.data:1-1"]), "@ item.data\n= 1:1\n");
 }
@@ -320,7 +327,7 @@ fn short_selectors_follow_input_order_and_share_receipts() {
     );
     assert_eq!(
         data,
-        "@ words.data\n1:1\nzero\n3:6\nline3\nline4\nline5\nlast\n@ Screen.kt\n2:3\n    fun draw() = 3\n    fun show() = 42\n"
+        "@ words.data\n1:1\n1|zero\n3:6\n3|line3\n4|line4\n5|line5\n6|last\n@ Screen.kt\n2:3\n2|    fun draw() = 3\n3|    fun show() = 42\n"
     );
     assert_eq!(ok(root, &["words.data:5-6"]), "@ words.data\n= 5:6\n");
     let partial = ok(root, &["--batch", "Screen.kt:missing", ":show"]);
@@ -346,7 +353,7 @@ fn suffix_resolves_components_before_merging_and_revalidates_each_time() {
             root,
             &["--suffix", "Screen.kt:draw", ":show", "ui/Screen.kt:draw"]
         ),
-        "@ src/ui/Screen.kt\n2:3\n    fun draw() = 3\n    fun show() = 42\n"
+        "@ src/ui/Screen.kt\n2:3\n2|    fun draw() = 3\n3|    fun show() = 42\n"
     );
     assert_eq!(ok(root, &["src/ui/Screen.kt:draw"]), "@ Screen.kt\n= 2:2\n");
     fs::write(root.join("Screen.kt"), "fun draw() = 7").expect("duplicate");
@@ -406,7 +413,7 @@ fn shifted_blocks_report_both_coordinates_and_keep_edits_visible() {
     let result = read(root, &["source.txt:1-33", "--stats"]);
     let text = String::from_utf8(result.stdout).expect("text");
     let stats: Value = serde_json::from_slice(&result.stderr).expect("stats");
-    assert!(text.contains("1:1\nhead\n= 2:9 <- 1:8\n10:12\n"));
+    assert!(text.contains("1:1\n1|head\n= 2:9 <- 1:8\n10:12\n"));
     assert!(text.contains("= 13:13\n") && text.ends_with("= 18:33 <- 17:32\n"));
     assert_eq!(stats["shifted_lines"], 24);
     assert_eq!(stats["reused_lines"], 25);
@@ -435,9 +442,12 @@ fn duplicate_or_distant_blocks_require_new_source() {
         ),
     ] {
         fs::write(&file, block).expect("base");
-        assert!(ok(root, &["--session", session, "source.txt:1-4"]).contains(block));
+        assert!(
+            ok(root, &["--session", session, "source.txt:1-4"])
+                .contains("1|line aaa\n2|line bbb\n3|line ccc\n4|line ddd\n")
+        );
         fs::write(&file, change).expect("move");
-        assert!(ok(root, &["--session", session, sel]).contains(block));
+        assert!(ok(root, &["--session", session, sel]).contains("line aaa\n"));
     }
 }
 
@@ -517,5 +527,115 @@ impl Other {
     assert!(
         out_colon.contains("77") && !out_colon.contains("99"),
         "{out_colon}"
+    );
+}
+
+#[test]
+fn ag_run_command_cap_fails_closed_without_saving_receipts_and_allows_explicit_budget() {
+    let dir = fixture();
+    let root = dir.path();
+    let big = (1..=260)
+        .map(|i| format!("let value_{i:03} = \"payload_padding_{i:03}_abcdefghij\";"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(root.join("big.rs"), &big).expect("big");
+    let run_ag = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_myelum"))
+            .current_dir(root)
+            .env("XDG_STATE_HOME", root.join("state"))
+            .env("HOME", root)
+            .env_remove("MYELUM_READ_SESSION")
+            .env("ANTIGRAVITY_CONVERSATION_ID", "ag-cap-test")
+            .args(["--offline", "gather"])
+            .args(args)
+            .output()
+            .expect("ag gather")
+    };
+
+    let blocked = run_ag(&["big.rs:1-260"]);
+    let err = String::from_utf8_lossy(&blocked.stderr);
+    assert!(!blocked.status.success(), "{err}");
+    assert!(blocked.stdout.is_empty());
+    assert!(
+        err.contains("run_command limit") && err.contains("<=~180 lines"),
+        "{err}"
+    );
+
+    // Failed capped call must not save a receipt: a smaller follow-up must return source.
+    let small = run_ag(&["big.rs:100-120"]);
+    assert!(
+        small.status.success(),
+        "{}",
+        String::from_utf8_lossy(&small.stderr)
+    );
+    let small_out = String::from_utf8(small.stdout).expect("utf-8");
+    assert!(small_out.contains("100|let value_100"), "{small_out}");
+    assert!(!small_out.contains("= 100:120"), "{small_out}");
+
+    // Explicit --budget bypasses the implicit AG stdout cap.
+    let explicit = run_ag(&["--budget", "4096", "big.rs:1-260"]);
+    assert!(
+        explicit.status.success(),
+        "{}",
+        String::from_utf8_lossy(&explicit.stderr)
+    );
+    let explicit_out = String::from_utf8(explicit.stdout).expect("utf-8");
+    assert!(explicit_out.contains("1|let value_001"), "{explicit_out}");
+    assert!(explicit_out.contains("= 100:120"), "{explicit_out}");
+}
+
+#[test]
+fn ag_run_command_cap_applies_to_gather_outline_and_honors_budget_bytes() {
+    let dir = fixture();
+    let root = dir.path();
+    let funcs = (1..=120)
+        .map(|i| format!("pub fn generated_function_with_long_name_{i:03}(alpha: i32) -> i32 {{ alpha + {i} }}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(root.join("many.rs"), &funcs).expect("many");
+    let init = Command::new(env!("CARGO_BIN_EXE_myelum"))
+        .env("HOME", root)
+        .env("ENGRAM_DATA_DIR", root.join("engram-data"))
+        .env("XDG_STATE_HOME", root.join("state"))
+        .args(["--offline", "init", "--root", root.to_str().expect("utf-8")])
+        .output()
+        .expect("init");
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    let run_outline = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_myelum"))
+            .current_dir(root)
+            .env("HOME", root)
+            .env("ENGRAM_DATA_DIR", root.join("engram-data"))
+            .env("XDG_STATE_HOME", root.join("state"))
+            .env("ANTIGRAVITY_CONVERSATION_ID", "ag-outline-cap")
+            .args(["--offline", "gather", "--outline"])
+            .args(args)
+            .output()
+            .expect("outline")
+    };
+    let blocked = run_outline(&["many.rs"]);
+    let err = String::from_utf8_lossy(&blocked.stderr);
+    assert!(!blocked.status.success(), "{err}");
+    assert!(blocked.stdout.is_empty());
+    assert!(
+        err.contains("outline output is") && err.contains("run_command limit"),
+        "{err}"
+    );
+
+    let explicit = run_outline(&["--budget-bytes", "32768", "many.rs"]);
+    assert!(
+        explicit.status.success(),
+        "{}",
+        String::from_utf8_lossy(&explicit.stderr)
+    );
+    let out = String::from_utf8(explicit.stdout).expect("utf-8");
+    assert!(
+        out.contains("generated_function_with_long_name_001"),
+        "{out}"
     );
 }

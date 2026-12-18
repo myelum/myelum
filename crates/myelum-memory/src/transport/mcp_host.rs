@@ -27,7 +27,7 @@ use crate::transport::mcp_schemas::McpToolSpec;
 use crate::transport::mcp_status::extract_read_tokenizer;
 
 const MIN_BUDGET_TOKENS: usize = 32;
-const MAX_BUDGET_TOKENS: usize = 8_192;
+const MAX_BUDGET_TOKENS: usize = 16_384;
 const MIN_BUDGET_BYTES: usize = 128;
 const DEFAULT_BUDGET_BYTES: usize = 65_536;
 const MAX_BUDGET_BYTES: usize = 1_048_576;
@@ -213,7 +213,7 @@ fn resolve_limits(
 ) -> Result<(usize, usize), &'static str> {
     let tokens = req_tok.unwrap_or(default_tok);
     if !(MIN_BUDGET_TOKENS..=MAX_BUDGET_TOKENS).contains(&tokens) {
-        return Err("budget.tokens must be between 32 and 8192");
+        return Err("budget.tokens must be between 32 and 16384");
     }
     let bytes = req_bytes.unwrap_or(DEFAULT_BUDGET_BYTES);
     if !(MIN_BUDGET_BYTES..=MAX_BUDGET_BYTES).contains(&bytes) {

@@ -283,7 +283,7 @@ fn format_session_start_packet(ctx: &BootRenderCtx<'_>, boot_stdout: &str) -> St
 
     format!(
         "Engram Autopilot SessionStart boot packet for `{root_str}` ({mode_note}). Verification rule: verify paths/lines/symbols/tests in source before citing; never reuse generic memory test commands.\n\
-         MCP `engram_gather`/`engram_brief` or `myelum --offline`: `gather{reuse} --batch PATH:sym :a-b` (`--outline`/`--log`), `brief --policy auto{session_flag}` (`--resume`), `verify`, `memory` (sync/remember/handoff). `= unchanged`, retry `!` misses, `--fresh` after compaction.\n\
+         MCP `engram_gather`/`engram_brief` or `myelum --offline`: `gather{reuse} --batch PATH:sym :a-b` (`<=180L/call`; `--outline`/`--log`), `brief --policy auto{session_flag}` (`--resume`), `verify`, `memory` (sync/remember/handoff). `= unchanged`, retry `!` misses, `--fresh` after compaction.\n\
          {boot_stdout}{extra}"
     )
 }

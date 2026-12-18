@@ -80,6 +80,32 @@ fn report_parse_outcome(err: &clap::Error, argv: &[std::ffi::OsString]) -> ExitC
     )
 }
 
+/// Runs an `engram outline` CLI invocation and captures stdout on success so callers can
+/// enforce an aggregate stdout size limit before emitting output.
+pub fn run_outline_cli_captured<I, T>(args: I) -> (ExitCode, Option<String>)
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString>,
+{
+    let argv: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
+    match Cli::try_parse_from(argv.iter().cloned()) {
+        Ok(cli) if matches!(cli.command, Command::Outline { .. }) => {
+            let mut captured = None;
+            let code = run_v1_request_command(
+                cli.root.as_deref(),
+                cli.budget,
+                cli.budget_bytes,
+                cli.read_only,
+                cli.command,
+                Some(&mut captured),
+            );
+            (code, captured)
+        }
+        Ok(cli) => (run_command(cli, false), None),
+        Err(err) => (report_parse_outcome(&err, &argv), None),
+    }
+}
+
 /// Runs one parsed command; `via_admin` gates the hidden operator commands (AW2b).
 fn run_command(cli: Cli, via_admin: bool) -> ExitCode {
     match cli.command {
@@ -158,6 +184,7 @@ fn run_args_command(ctx: AdminCtx<'_>, command: Command) -> ExitCode {
             ctx.budget.bytes,
             ctx.read_only,
             other,
+            None,
         ),
     }
 }
@@ -183,6 +210,7 @@ fn run_v1_request_command(
     budget_bytes: Option<usize>,
     read_only: bool,
     command: Command,
+    capture_ok: Option<&mut Option<String>>,
 ) -> ExitCode {
     // Hints decorate named CLI verbs only; `request` stays a byte-exact wire passthrough.
     let named = !matches!(command, Command::Request);
@@ -215,6 +243,12 @@ fn run_v1_request_command(
     let mut res = dispatcher.dispatch(req);
     if outline && !res.ok {
         res.json_with_lf = cli_hints::outline_path_hint(res.json_with_lf, budget);
+    }
+    if res.ok
+        && let Some(slot) = capture_ok
+    {
+        *slot = Some(res.json_with_lf);
+        return ExitCode::SUCCESS;
     }
     if write_stdout(&res.json_with_lf).is_err() {
         return ExitCode::from(ErrorCode::IoError.exit_code());

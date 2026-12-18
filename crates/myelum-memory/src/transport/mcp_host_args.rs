@@ -10,7 +10,7 @@ use crate::transport::mcp_schemas::{McpToolSpec, obj_schema, tool_spec};
 
 pub(crate) const MAX_GATHER_TARGETS: usize = 48;
 const MAX_BRIEF_QUERIES: usize = 24;
-const DEFAULT_GATHER_TOKENS: usize = 4_096;
+const DEFAULT_GATHER_TOKENS: usize = 12_000;
 const DEFAULT_BRIEF_TOKENS: usize = 1_800;
 const DEFAULT_RESUME_TOKENS: usize = 1_200;
 
