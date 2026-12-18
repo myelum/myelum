@@ -19,13 +19,18 @@ use serde_json::{Value, json};
 use crate::brief::{BriefRequest, run_boot_supplied_drift_only, run_in_process};
 use crate::commands::ensure::ensure_path;
 use crate::context::{dispatch_on, open_gated_ro_dispatcher};
-use crate::hooks::ag_rerank::{RerankInput, RerankMeta, extract_user_prompt, maybe_local_rerank};
+use crate::hooks::ag_rerank::{
+    RerankInput, RerankMeta, build_boot_focus, extract_user_prompt, git_dirty_context, hot_ids,
+    maybe_local_rerank, pack_boot_json_to_budget, rerank_enabled,
+};
 use crate::hooks::common::{
     atomic_write_private, autopilot_state_dir, emit_ag_messages, emit_empty_obj, env_non_empty,
     home_dir, sanitize_id,
 };
 
 const DEFAULT_BOOT_MAX_TOKENS: usize = 4096;
+const WIDE_POOL_MAX_TOKENS: usize = 16_384;
+const WIDE_POOL_MAX_BYTES: usize = 131_072;
 
 const ENSURE_INELIGIBLE: &[&str] = &[
     "disabled",
@@ -63,38 +68,21 @@ pub(crate) fn build_session_start_message(payload: &Value) -> Option<String> {
         .unwrap_or(DEFAULT_BOOT_MAX_TOKENS);
 
     let codec = Tokenizer::Gemma4.resolve_or_fallback();
+    let (changed_files, changed_lines) = git_dirty_context(&root);
+    let boot_args = BootArgs {
+        focus: build_boot_focus(payload, &changed_files),
+        ..BootArgs::default()
+    };
 
     let mut dispatcher = open_gated_ro_dispatcher(Some(&root)).ok()?;
-    let boot_val = codec.scope(|| {
-        dispatch_on(
-            &mut dispatcher,
-            OperationV1::Boot(BootArgs::default()),
-            RequestBudget {
-                tokens: Some(budget),
-                bytes: None,
-            },
-        )
-    });
-    if boot_val.get("ok").and_then(Value::as_bool) != Some(true) {
-        return None;
-    }
-    let raw_boot_stdout = serde_json::to_string(&boot_val).ok()?;
-    let raw_boot_tokens = codec.count(&raw_boot_stdout);
-
-    let hot_total = boot_val
-        .pointer("/data/hot")
-        .and_then(Value::as_array)
-        .map_or(0, Vec::len);
-
-    let (boot_stdout, boot_tokens, rr_meta) = maybe_local_rerank(&RerankInput {
-        root: &root,
+    let (boot_stdout, boot_tokens, raw_boot_tokens, rr_meta) = fetch_and_rerank_boot(
+        &mut dispatcher,
+        &boot_args,
         payload,
-        boot_val: &boot_val,
-        raw_boot_stdout: &raw_boot_stdout,
-        raw_boot_tokens,
-        hot_total,
+        (&changed_files, changed_lines),
+        budget,
         codec,
-    });
+    )?;
 
     let conv_id = payload
         .get("conversationId")
@@ -120,6 +108,84 @@ struct BootRenderCtx<'a> {
     budget: usize,
     codec: Tokenizer,
     rr_meta: &'a RerankMeta,
+}
+
+fn fetch_and_rerank_boot(
+    dispatcher: &mut engram::app::AppDispatcher,
+    boot_args: &BootArgs,
+    payload: &Value,
+    (changed_files, changed_lines): (&[String], usize),
+    budget: usize,
+    codec: Tokenizer,
+) -> Option<(String, usize, usize, RerankMeta)> {
+    if rerank_enabled() {
+        let pool_val = Tokenizer::Reference.scope(|| {
+            dispatch_on(
+                dispatcher,
+                OperationV1::Boot(boot_args.clone()),
+                RequestBudget {
+                    tokens: Some(WIDE_POOL_MAX_TOKENS.max(budget)),
+                    bytes: Some(WIDE_POOL_MAX_BYTES),
+                },
+            )
+        });
+        if pool_val.get("ok").and_then(Value::as_bool) == Some(true)
+            && let Ok(pool_json) = serde_json::to_string(&pool_val)
+        {
+            let pool_tokens = codec.count(&pool_json);
+            let pool_hot_total = pool_val
+                .pointer("/data/hot")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            if let Some((baseline_stdout, baseline_tokens, baseline_ids)) =
+                pack_boot_json_to_budget(&pool_val, budget, codec)
+            {
+                let (boot_stdout, boot_tokens, rr_meta) = maybe_local_rerank(&RerankInput {
+                    payload,
+                    pool_val: &pool_val,
+                    pool_tokens,
+                    pool_hot_total,
+                    baseline_stdout: &baseline_stdout,
+                    baseline_tokens,
+                    baseline_ids: &baseline_ids,
+                    pool_exceeded_budget: pool_tokens > budget,
+                    changed_files,
+                    changed_lines,
+                    budget,
+                    codec,
+                });
+                return Some((boot_stdout, boot_tokens, baseline_tokens, rr_meta));
+            }
+        }
+    }
+
+    let boot_val = codec.scope(|| {
+        dispatch_on(
+            dispatcher,
+            OperationV1::Boot(boot_args.clone()),
+            RequestBudget {
+                tokens: Some(budget),
+                bytes: None,
+            },
+        )
+    });
+    if boot_val.get("ok").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let raw_stdout = serde_json::to_string(&boot_val).ok()?;
+    let raw_tokens = codec.count(&raw_stdout);
+    let kept = hot_ids(&boot_val).len();
+    Some((
+        raw_stdout,
+        raw_tokens,
+        raw_tokens,
+        RerankMeta {
+            reranked: false,
+            rerank_ms: 0,
+            hot_kept: kept,
+            hot_total: kept,
+        },
+    ))
 }
 
 fn record_boot_state(
@@ -166,12 +232,12 @@ fn format_session_start_packet(ctx: &BootRenderCtx<'_>, boot_stdout: &str) -> St
     let root_str = ctx.root.to_string_lossy();
     let mode_note = if ctx.rr_meta.reranked {
         format!(
-            "reranked via `decide rerank-engram`: {}/{} hot in {}ms",
+            "reranked locally via offline-bm25-struct: {}/{} hot in {}ms",
             ctx.rr_meta.hot_kept, ctx.rr_meta.hot_total, ctx.rr_meta.rerank_ms
         )
     } else {
         format!(
-            "generated via `engram --root {root_str} --read-only boot --max-tokens {}`",
+            "generated via `myelum memory --root {root_str} --read-only boot --max-tokens {}`",
             ctx.budget
         )
     };
@@ -195,11 +261,11 @@ fn format_session_start_packet(ctx: &BootRenderCtx<'_>, boot_stdout: &str) -> St
     format!(
         "Engram Autopilot SessionStart boot packet for `{root_str}` ({mode_note}).\n\
          Verification rule: memories are leads, not live truth - verify exact file paths, line numbers, \
-         symbols, and specific test names in source (`engram outline`/`rg`) before citing; never \
-         substitute a generic test command from a memory when specific tests are needed. \
-         Keep `engram-lens` opt-in for large files, noisy build/test logs, PDFs, or HTTP probes.\n\
-         Group missing reads with myelum --offline gather{reuse} --batch PATH:symbol :10-24 OTHER:name. \
-         For cross-file work with known identifiers and no excerpts, use one myelum --offline brief --policy auto{session_flag} Owner.method Symbol. \
+         symbols, and specific test names in source (`myelum gather --outline`/`rg`) before citing; never \
+         substitute a generic test command from a memory when specific tests are needed.\n\
+         CLI verbs: `myelum --offline gather{reuse} --batch PATH:symbol :10-24 OTHER:name` (--outline, --log for noisy logs), \
+         `myelum --offline brief --policy auto{session_flag} Owner.method Symbol` (--resume, --pack), \
+         `myelum --offline verify` (--run, --antibodies, --risk), `myelum --offline memory` (sync, remember, handoff).\n\
          Retry only ! misses. Pair related edits with their check in one tool call when practical. \
          = means verified unchanged. Use --fresh after compaction. Avoid repeating grep output.\n\
          {boot_stdout}{extra}"

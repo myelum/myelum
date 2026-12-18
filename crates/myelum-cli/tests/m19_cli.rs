@@ -231,9 +231,12 @@ fn m19_help_text_presents_myelum_as_primary_without_symlink_instructions() {
     let help = run_bin(&myelum_bin(), tmp.path(), &data, &["--help"]);
     assert!(help.status.success());
     let text = String::from_utf8_lossy(&help.stdout);
-    assert!(text.contains("init"), "help must list unified init: {text}");
-    assert!(text.contains("MEMORY COMMANDS"), "{text}");
-    assert!(text.contains("LENS COMMANDS"), "{text}");
+    for item in ["brief", "gather", "verify", "memory", "init", "--help-all"] {
+        assert!(
+            text.contains(item),
+            "compact help must mention {item}: {text}"
+        );
+    }
     assert!(
         !text.contains("Symlinking"),
         "help must not instruct users to create legacy symlinks: {text}"
@@ -241,6 +244,20 @@ fn m19_help_text_presents_myelum_as_primary_without_symlink_instructions() {
     assert!(
         !text.contains("MULTI-CALL COMPATIBILITY"),
         "help must not advertise symlink instructions: {text}"
+    );
+
+    let help_all = run_bin(&myelum_bin(), tmp.path(), &data, &["--help-all"]);
+    assert!(help_all.status.success());
+    let all_text = String::from_utf8_lossy(&help_all.stdout);
+    assert!(all_text.contains("MEMORY COMMANDS"), "{all_text}");
+    assert!(all_text.contains("LENS COMMANDS"), "{all_text}");
+    assert!(
+        !all_text.contains("Symlinking"),
+        "help-all must not instruct users to create legacy symlinks: {all_text}"
+    );
+    assert!(
+        !all_text.contains("MULTI-CALL COMPATIBILITY"),
+        "help-all must not advertise symlink instructions: {all_text}"
     );
 
     // `myelum init --help` works even in a directory with an untrusted project myelum.toml.

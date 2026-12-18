@@ -112,15 +112,37 @@ fn v162_pin_budget_telemetry_and_unpin_shorthand() {
     assert_eq!(h0["pinnedTokens"], 0, "{h0}");
     assert_eq!(h0["bootBudgetTokens"], 4096, "{h0}");
 
-    // Seed scoped pinned memories totaling > 2048 reference tokens.
-    let filler = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu ".repeat(14);
+    // A scoped pin must NOT count toward the global boot pin budget.
+    p.ok(&[
+        "remember",
+        "--kind",
+        "finding",
+        "--id",
+        "F-SCOPED-PIN",
+        "--title",
+        "Scoped pin finding",
+        "--text",
+        "Scoped pins are excluded from global boot prefix budget.",
+        "--pin",
+        "--scope",
+        "src/",
+    ]);
+    let st_scoped = p.ok(&["status"]);
+    assert_eq!(st_scoped["data"]["health"]["pinnedCount"], 0, "{st_scoped}");
+    assert_eq!(
+        st_scoped["data"]["health"]["pinnedTokens"], 0,
+        "{st_scoped}"
+    );
+
+    // Seed global pinned memories totaling > 1228 (80% of 1536 pin limit) and <= 1536 reference tokens.
+    let filler = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu ".repeat(12);
     let mut ids = Vec::new();
-    for i in 0..14 {
+    for i in 0..6 {
         let id = format!("F-PIN-{i:02}");
-        let title = format!("Scoped pin finding {i}");
+        let title = format!("Global pin finding {i}");
         p.ok(&[
             "remember", "--kind", "finding", "--id", &id, "--title", &title, "--text", &filler,
-            "--pin", "--scope", "src/",
+            "--pin",
         ]);
         ids.push(id);
     }
@@ -128,10 +150,10 @@ fn v162_pin_budget_telemetry_and_unpin_shorthand() {
     let st_heavy = p.ok(&["status"]);
     let h_heavy = &st_heavy["data"]["health"];
     let pinned_tokens = h_heavy["pinnedTokens"].as_u64().unwrap();
-    assert_eq!(h_heavy["pinnedCount"], 14, "{h_heavy}");
+    assert_eq!(h_heavy["pinnedCount"], 6, "{h_heavy}");
     assert!(
-        pinned_tokens > 2048,
-        "expected >2048 pinned tokens, got {pinned_tokens}: {h_heavy}"
+        pinned_tokens > 1228,
+        "expected >1228 pinned tokens (>80% of 1536 limit), got {pinned_tokens}: {h_heavy}"
     );
     assert_eq!(h_heavy["bootBudgetTokens"], 4096, "{h_heavy}");
     let hints: Vec<&str> = h_heavy["hints"]
@@ -142,7 +164,7 @@ fn v162_pin_budget_telemetry_and_unpin_shorthand() {
         .collect();
     assert!(
         hints.iter().any(|h| h.contains("unpin")),
-        "expected actionable unpin hint when pinnedTokens > 2048: {hints:?}"
+        "expected actionable unpin hint when pinnedTokens > 1228: {hints:?}"
     );
 
     // `--read-only unpin` is denied.

@@ -212,7 +212,7 @@ fn v16_similar_reports_close_puts() {
     let resp = proj.commit_ok(&mut agent, &nine);
     assert_eq!(
         resp["data"]["applied"]["similar"],
-        json!([{"id": "P-1", "similarIds": ["M-1"]}]),
+        json!([{"id": "P-1", "similarIds": ["M-1", "M-2"]}]),
         "the ninth put is not checked: {resp}"
     );
     // The same text as the first put of the next commit does report the match.
@@ -286,4 +286,19 @@ fn v16_similar_matches_identical_identifier_text() {
             "{resp}"
         );
     }
+
+    // Punctuated near-duplicate with one changed token still matches via Jaccard overlap.
+    proj.commit_ok(
+        &mut agent,
+        &[put("DUP-1", "Auth token refresh fails on Linux startup!")],
+    );
+    let near = proj.commit_ok(
+        &mut agent,
+        &[put("DUP-2", "Auth token refresh fails on macOS startup.")],
+    );
+    assert_eq!(
+        near["data"]["applied"]["similar"],
+        json!([{"id": "DUP-2", "similarIds": ["DUP-1"]}]),
+        "punctuated near-duplicate must match: {near}"
+    );
 }

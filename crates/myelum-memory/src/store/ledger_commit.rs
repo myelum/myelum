@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rusqlite::{Connection, ToSql, Transaction};
+use rusqlite::{Connection, Transaction, params_from_iter};
 
 use crate::contract::{ChangeOp, CommitAppliedSummary, DomainError, ErrorCode, SimilarPut};
 use crate::core::ledger::{MAX_ACTIVE_MEMORIES, bucket_index};
@@ -13,7 +13,7 @@ use crate::store::commit_memory::{
     apply_memory_put, validate_pins_on_commit,
 };
 use crate::store::ledger::SnapshotHeader;
-use crate::store::ledger_read::query_memory_fts_text_ids;
+use crate::store::ledger_read::{query_memory_fts_relaxed_ids, unicode61_tokens};
 use crate::store::ledger_sets::{
     BucketHashes, IdSetKind, load_id_set_buckets, load_id_set_map, load_single_id_bucket,
     lookup_id_in_set_bucket, persist_id_set_updates,
@@ -23,6 +23,8 @@ use crate::store::map_sqlite_read_err;
 /// Stored puts of one commit that get an `applied.similar` check, and the ids reported for each.
 const SIMILAR_PUTS: u32 = 8;
 const SIMILAR_IDS: usize = 3;
+/// SQLite `IN (...)` batch size matching `rev_store::MEMORY_REV_BATCH`.
+const REV_TEXT_BATCH: usize = 900;
 
 /// Result of validating and persisting CoW bucket updates for one commit.
 pub struct AppliedCommit {
@@ -180,8 +182,16 @@ fn apply_single_change(
     }
 }
 
+/// Extracts normalized non-stopword alphanumeric tokens from memory text.
+fn normalized_content_tokens(text: &str) -> BTreeSet<String> {
+    unicode61_tokens(text)
+        .into_iter()
+        .filter(|w| !STOP_WORDS.contains(&w.as_str()))
+        .collect()
+}
+
 /// Records `applied.similar` for a just-stored put `(id, text)`: up to three other active
-/// memories whose text holds every word of `text` except stop words, in id order.
+/// memories whose normalized non-stopword token set reaches Jaccard similarity >= 0.5, in id order.
 pub(crate) fn report_similar(
     conn: &Connection,
     active: &BTreeMap<String, [u8; 32]>,
@@ -191,17 +201,45 @@ pub(crate) fn report_similar(
     if applied.memories_put > SIMILAR_PUTS {
         return Ok(());
     }
-    let words = text.split_whitespace().map(str::to_lowercase);
-    let terms: Vec<String> = words
-        .filter(|w| !STOP_WORDS.contains(&w.as_str()))
-        .collect();
-    let sql = "SELECT logical_id, rev FROM memory_rev WHERE text_id = ?1";
-    let mut ids = BTreeSet::new();
-    for text_id in query_memory_fts_text_ids(conn, &terms)? {
-        let holders = active_holders(conn, active, sql, text_id)?;
-        ids.extend(holders.into_iter().map(|(other, _)| other));
+    let query_set = normalized_content_tokens(text);
+    if query_set.is_empty() {
+        return Ok(());
     }
-    ids.remove(id);
+    let active_by_text = load_active_text_holders(conn, active, id)?;
+    if active_by_text.is_empty() {
+        return Ok(());
+    }
+
+    // By pigeonhole, any candidate with Jaccard >= 0.5 shares at least ceil(|Q|/2) tokens with Q,
+    // so probing floor(|Q|/2) + 1 terms guarantees 100% recall while cutting FTS work on long text.
+    let mut query_terms: Vec<String> = query_set.iter().cloned().collect();
+    query_terms.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    query_terms.truncate(query_set.len() / 2 + 1);
+
+    let matched_text_ids = query_memory_fts_relaxed_ids(conn, &query_terms)?;
+    let read_err = |e| map_sqlite_read_err(&e, "failed reading candidate memory text");
+    let mut text_stmt = conn
+        .prepare_cached("SELECT text FROM memory_text WHERE text_id = ?1")
+        .map_err(read_err)?;
+
+    let mut ids = BTreeSet::new();
+    for text_id in matched_text_ids {
+        let Some(holders) = active_by_text.get(&text_id) else {
+            continue;
+        };
+        let cand_text: String = text_stmt
+            .query_row([text_id], |r| r.get(0))
+            .map_err(read_err)?;
+        let cand_set = normalized_content_tokens(&cand_text);
+        if cand_set.is_empty() {
+            continue;
+        }
+        let inter = query_set.intersection(&cand_set).count();
+        let union = query_set.len() + cand_set.len() - inter;
+        if inter.saturating_mul(2) >= union {
+            ids.extend(holders.iter().map(|other| (*other).to_owned()));
+        }
+    }
     applied.similar.retain(|row| row.id != id);
     if !ids.is_empty() {
         applied.similar.push(SimilarPut {
@@ -212,28 +250,49 @@ pub(crate) fn report_similar(
     Ok(())
 }
 
-/// The `(logical_id, rev)` rows `sql` selects for `key` that `active` currently holds.
-fn active_holders(
+/// Maps `text_id` to active logical IDs (excluding `exclude_id`) using bounded `IN (...)` queries.
+fn load_active_text_holders<'a>(
     conn: &Connection,
-    active: &BTreeMap<String, [u8; 32]>,
-    sql: &str,
-    key: impl ToSql,
-) -> Result<Vec<(String, [u8; 32])>, DomainError> {
-    let read_err = |e| map_sqlite_read_err(&e, "failed reading memory text holders");
-    let mut stmt = conn.prepare_cached(sql).map_err(read_err)?;
-    let rows = stmt
-        .query_map([key], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
-        })
-        .map_err(read_err)?;
-    let mut holders = Vec::new();
-    for row in rows {
-        let (id, rev) = row.map_err(read_err)?;
-        if let Some(current) = active.get(&id)
-            && current[..] == rev[..]
-        {
-            holders.push((id, *current));
+    active: &'a BTreeMap<String, [u8; 32]>,
+    exclude_id: &str,
+) -> Result<BTreeMap<i64, Vec<&'a str>>, DomainError> {
+    let mut rev_to_ids: BTreeMap<[u8; 32], Vec<&'a str>> = BTreeMap::new();
+    for (logical_id, rev) in active {
+        if logical_id != exclude_id {
+            rev_to_ids
+                .entry(*rev)
+                .or_default()
+                .push(logical_id.as_str());
         }
     }
-    Ok(holders)
+    if rev_to_ids.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let ordered: Vec<[u8; 32]> = rev_to_ids.keys().copied().collect();
+    let mut by_text: BTreeMap<i64, Vec<&'a str>> = BTreeMap::new();
+    let read_err = |e| map_sqlite_read_err(&e, "failed reading active memory text_ids");
+    for chunk in ordered.chunks(REV_TEXT_BATCH) {
+        let placeholders = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!("SELECT rev, text_id FROM memory_rev WHERE rev IN ({placeholders})");
+        let mut stmt = conn.prepare(&sql).map_err(read_err)?;
+        let rows = stmt
+            .query_map(
+                params_from_iter(chunk.iter().map(|rev| rev.as_slice())),
+                |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .map_err(read_err)?;
+        for row in rows {
+            let (rev_bytes, text_id) = row.map_err(read_err)?;
+            let rev = crate::store::ledger_sets::blob_to_hash(&rev_bytes)?;
+            if let Some(holders) = rev_to_ids.get(&rev) {
+                by_text
+                    .entry(text_id)
+                    .or_default()
+                    .extend(holders.iter().copied());
+            }
+        }
+    }
+    Ok(by_text)
 }

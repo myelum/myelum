@@ -101,11 +101,19 @@ impl Project {
         env["data"]["item"].clone()
     }
 
-    fn search(&self, query: &str) -> Vec<Value> {
-        let req = json!({"v": 1, "op": "memory_search", "args": {"query": query}});
+    fn search_with_status(&self, query: &str, status: Option<&str>) -> Vec<Value> {
+        let mut args = json!({"query": query});
+        if let Some(st) = status {
+            args["status"] = json!(st);
+        }
+        let req = json!({"v": 1, "op": "memory_search", "args": args});
         let (env, rc) = self.request(&req);
         assert_eq!(rc, 0, "search must succeed: {env}");
         env["data"]["items"].as_array().unwrap().clone()
+    }
+
+    fn search(&self, query: &str) -> Vec<Value> {
+        self.search_with_status(query, None)
     }
 }
 
@@ -217,7 +225,17 @@ fn v16_search_shows_title_draft_and_expired() {
         ]),
     );
 
-    let items = proj.search("aw1c");
+    // Default active search excludes draft and expired rows.
+    let active_items = proj.search("aw1c");
+    assert_eq!(active_items.len(), 1, "{active_items:?}");
+    assert_eq!(active_items[0]["id"], "FND-PLAIN");
+    assert_eq!(
+        sorted_keys(&active_items[0]),
+        ["id", "kind", "rev", "text", "verificationStatus"]
+    );
+
+    // Explicit status="all" returns draft and expired rows with their labels.
+    let items = proj.search_with_status("aw1c", Some("all"));
     assert_eq!(items.len(), 3);
     let plain = items.iter().find(|i| i["id"] == "FND-PLAIN").unwrap();
     assert_eq!(
@@ -232,7 +250,7 @@ fn v16_search_shows_title_draft_and_expired() {
     // The near expiry crosses while we poll; expired must flip to true (skipped when false).
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
-        let items = proj.search("aw1c");
+        let items = proj.search_with_status("aw1c", Some("all"));
         let soon_item = items.iter().find(|i| i["id"] == "FND-SOON").unwrap();
         if soon_item["expired"] == true {
             assert_eq!(soon_item["draft"], true);

@@ -1,13 +1,13 @@
 //! `status` inputs: draft/dispute counts, pin-budget token count, health hints, and L2 cache
 //! readiness.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{Connection, params};
 
 use crate::contract::{
-    BootHotItem, DEFAULT_BOOT_TOKENS, DomainError, ErrorCode, MemoryKind, StatusData, StatusHealth,
-    VerificationStatus, count_tokens,
+    BootHotItem, DEFAULT_BOOT_TOKENS, DomainError, ErrorCode, MemoryKind, PIN_ADMISSION_MAX_TOKENS,
+    StatusData, StatusHealth, VerificationStatus, check_pin_admission,
 };
 use crate::core::boot::BootCandidate;
 use crate::core::boot_rank::hot_row;
@@ -16,11 +16,11 @@ use crate::store::cache::WorktreeCache;
 use crate::store::handoff_store::{count_open_handoffs_tx, latest_handoff_at_tx};
 use crate::store::ledger::{LedgerStore, load_current_epoch_tx, load_head_snapshot_tx};
 use crate::store::ledger_init::sidecar_path;
-use crate::store::ledger_sets::{IdSetKind, load_id_set_map, load_memory_rev};
+use crate::store::ledger_sets::{IdSetKind, load_id_set_map, load_memory_revs_by_hash};
 use crate::store::{ProjectPaths, file_size_or_zero, map_sqlite_read_err};
 
-/// Pin-budget warning threshold (`2048` tokens = 50% of default `4096` boot budget).
-const BOOT_PIN_WARNING_THRESHOLD_TOKENS: u64 = (DEFAULT_BOOT_TOKENS / 2) as u64;
+/// Pin-budget warning threshold (`1228` tokens = 80% of `PIN_ADMISSION_MAX_TOKENS` = `1536`).
+pub(crate) const PIN_WARNING_THRESHOLD_TOKENS: u64 = ((PIN_ADMISSION_MAX_TOKENS * 4) / 5) as u64;
 
 /// Draft and dispute counts over HEAD's active memories.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -57,9 +57,10 @@ fn compute_status_health(input: StatusHealthInput) -> StatusHealth {
         );
     }
     let boot_budget_tokens = DEFAULT_BOOT_TOKENS as u64;
-    if input.pinned_tokens > BOOT_PIN_WARNING_THRESHOLD_TOKENS {
+    let pin_limit_tokens = PIN_ADMISSION_MAX_TOKENS as u64;
+    if input.pinned_tokens > PIN_WARNING_THRESHOLD_TOKENS {
         hints.push(format!(
-            "Pinned memories use {}/{boot_budget_tokens} tokens (>50% of default boot budget): unpin stale findings/blockers with 'engram unpin --id <ID>'.",
+            "Pinned memories use {}/{pin_limit_tokens} reference tokens (>80% of pin admission limit; boot budget {boot_budget_tokens}): unpin stale findings/blockers with 'engram unpin --id <ID>'.",
             input.pinned_tokens
         ));
     }
@@ -195,31 +196,43 @@ pub(crate) fn load_v16_status_tx(
     Ok(counts)
 }
 
-/// Counts active pinned memories at HEAD and measures their exact `cl100k_base` reference tokens.
+/// Counts active global (unscoped) pinned memories at HEAD and measures their exact `bytes/4`
+/// reference token footprint including boot envelope prefix/suffix overhead (matching
+/// `check_pin_admission` / `load_global_pins` in v1.6 shape).
 pub(crate) fn measure_pinned_budget_tx(
     conn: &Connection,
     active_map: &BTreeMap<String, [u8; 32]>,
 ) -> Result<(u64, u64), DomainError> {
+    if active_map.is_empty() {
+        return Ok((0, 0));
+    }
+    let unique_revs: BTreeSet<[u8; 32]> = active_map.values().copied().collect();
+    let loaded = load_memory_revs_by_hash(conn, &unique_revs)?;
     let mut pins: Vec<BootHotItem> = Vec::new();
     for rev in active_map.values() {
-        let m = load_memory_rev(conn, rev)?;
-        if !m.pinned {
+        let Some(m) = loaded.get(rev) else {
+            return Err(DomainError::new(
+                ErrorCode::Corrupt,
+                "missing active memory_rev row",
+            ));
+        };
+        if !m.pinned || !m.scope_paths.is_empty() {
             continue;
         }
         let path = (m.kind == MemoryKind::File)
             .then(|| m.evidence.as_ref().map(|e| e.path.clone()))
             .flatten();
         let cand = BootCandidate {
-            id: m.id,
+            id: m.id.clone(),
             kind: m.kind,
-            text: m.text,
+            text: m.text.clone(),
             pinned: true,
             last_touch: m.last_touch,
             evidence_path: path.clone(),
-            title: m.title,
-            origin: m.origin,
+            title: m.title.clone(),
+            origin: m.origin.clone(),
             verification: m.verification_status,
-            scoped: !m.scope_paths.is_empty(),
+            scoped: false,
             draft: m.draft,
             expires_at: m.expires_at,
             outcomes: m.outcomes,
@@ -232,8 +245,10 @@ pub(crate) fn measure_pinned_budget_tx(
         return Ok((0, 0));
     }
     pins.sort_by(|a, b| a.id.as_bytes().cmp(b.id.as_bytes()));
-    let json = serde_json::to_string(&pins).unwrap_or_else(|_| "[]".to_owned());
-    Ok((count, count_tokens(&json) as u64))
+    let meas = match check_pin_admission(&pins) {
+        Ok(m) | Err(m) => m,
+    };
+    Ok((count, meas.tokens as u64))
 }
 
 /// Probes read-only L2 cache readiness (`indexedFiles`, `cacheStale`) for `engram status`.
@@ -272,17 +287,18 @@ mod tests {
         let healthy = compute_status_health(StatusHealthInput {
             active_memories: 5,
             pinned_memories: 2,
-            pinned_tokens: 2048,
+            pinned_tokens: PIN_WARNING_THRESHOLD_TOKENS,
             open_handoffs: 1,
             latest_handoff_at: Some(1_795_800_000),
             queue: ReviewQueueCounts::default(),
         });
+        assert_eq!(PIN_WARNING_THRESHOLD_TOKENS, 1228);
         assert!(healthy.hints.is_empty());
 
         let over_pin = compute_status_health(StatusHealthInput {
             active_memories: 5,
             pinned_memories: 2,
-            pinned_tokens: 2049,
+            pinned_tokens: PIN_WARNING_THRESHOLD_TOKENS + 1,
             open_handoffs: 1,
             latest_handoff_at: Some(1_795_800_000),
             queue: ReviewQueueCounts {
@@ -292,12 +308,91 @@ mod tests {
             },
         });
         assert_eq!(over_pin.pinned_count, 2);
-        assert_eq!(over_pin.pinned_tokens, 2049);
+        assert_eq!(over_pin.pinned_tokens, 1229);
         assert_eq!(over_pin.boot_budget_tokens, 4096);
         assert_eq!(over_pin.drafts, 3);
         assert_eq!(over_pin.expired_drafts, 1);
         assert_eq!(over_pin.disputed_memories, 2);
         assert_eq!(over_pin.hints.len(), 1);
         assert!(over_pin.hints[0].contains("engram unpin --id <ID>"));
+    }
+
+    #[test]
+    fn measure_pinned_budget_excludes_scoped_pins_and_uses_reference_envelope_overhead() {
+        use crate::contract::OutcomeCounts;
+        use crate::core::ledger::MemoryRevPreimage;
+        use crate::store::ledger_sets::{insert_memory_rev, intern_memory_text};
+        use crate::store::migrations::apply_pending_migrations;
+
+        let mut conn = Connection::open_in_memory().expect("in-memory db");
+        apply_pending_migrations(&mut conn, 1_795_800_000).expect("migrate");
+        let tx = conn.transaction().expect("tx");
+        let (t1, h1) = intern_memory_text(&tx, "Global pin body text").expect("t1");
+        let (t2, h2) = intern_memory_text(&tx, "Scoped pin body text").expect("t2");
+        let r1 = insert_memory_rev(
+            &tx,
+            &MemoryRevPreimage {
+                id: "P-GLOB".to_owned(),
+                kind: MemoryKind::Invariant,
+                text_hash: h1,
+                story: None,
+                archived: false,
+                pinned: true,
+                last_touch: 1_795_800_000,
+                origin: "operator".to_owned(),
+                verification_status: VerificationStatus::Verified,
+                evidence: None,
+                supersedes: Vec::new(),
+                contradicts: Vec::new(),
+                scope_paths: Vec::new(),
+                title: Some("Global title".to_owned()),
+                extra_evidence: Vec::new(),
+                draft: false,
+                expires_at: None,
+                session: None,
+                outcomes: OutcomeCounts::default(),
+                predicate: None,
+            },
+            t1,
+        )
+        .expect("r1");
+        let r2 = insert_memory_rev(
+            &tx,
+            &MemoryRevPreimage {
+                id: "P-SCOPED".to_owned(),
+                kind: MemoryKind::Invariant,
+                text_hash: h2,
+                story: None,
+                archived: false,
+                pinned: true,
+                last_touch: 1_795_800_000,
+                origin: "operator".to_owned(),
+                verification_status: VerificationStatus::Verified,
+                evidence: None,
+                supersedes: Vec::new(),
+                contradicts: Vec::new(),
+                scope_paths: vec!["src/".to_owned()],
+                title: Some("Scoped title".to_owned()),
+                extra_evidence: Vec::new(),
+                draft: false,
+                expires_at: None,
+                session: None,
+                outcomes: OutcomeCounts::default(),
+                predicate: None,
+            },
+            t2,
+        )
+        .expect("r2");
+        tx.commit().expect("commit");
+
+        let active = BTreeMap::from([("P-GLOB".to_owned(), r1), ("P-SCOPED".to_owned(), r2)]);
+        let (count_ref, toks_ref) = measure_pinned_budget_tx(&conn, &active).expect("ref");
+        assert_eq!(count_ref, 1, "scoped pin must be excluded");
+        // Must include boot envelope prefix/suffix overhead (> 40 reference tokens alone).
+        assert!(toks_ref > 60, "expected envelope overhead, got {toks_ref}");
+
+        let (count_bpe, toks_bpe) = myelum_core::tokens::Tokenizer::O200kBase
+            .scope(|| measure_pinned_budget_tx(&conn, &active).expect("bpe"));
+        assert_eq!((count_bpe, toks_bpe), (count_ref, toks_ref));
     }
 }

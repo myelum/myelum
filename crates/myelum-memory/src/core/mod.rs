@@ -2,6 +2,7 @@
 
 pub mod boot;
 mod boot_pack;
+mod boot_pack_bpe;
 pub mod boot_rank;
 pub mod boot_scope;
 pub mod freshness;

@@ -30,6 +30,7 @@ mod context_impact;
 mod context_ledger;
 mod context_pack;
 mod dispatch;
+mod dispatch_canonical;
 mod doctor;
 mod engine;
 mod engine_memory;
@@ -50,6 +51,7 @@ mod guard_risk_explain;
 mod guard_risk_facts;
 mod guard_rules;
 mod guard_severity;
+mod help_text;
 mod hook;
 mod hook_match;
 mod hook_preflight;
@@ -83,6 +85,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    engram::transport::mcp::set_host_version(env!("CARGO_PKG_VERSION"));
     let args: Vec<OsString> = std::env::args_os().collect();
     run_multicall(args)
 }

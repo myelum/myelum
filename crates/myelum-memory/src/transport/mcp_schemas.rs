@@ -93,6 +93,7 @@ pub fn resolve_enabled_tool_op(tool_name: &str, caps: Capabilities) -> Option<&'
         "engram_diff" => ("diff", false, false),
         "engram_inspect" => ("inspect", false, false),
         "engram_handoff" => ("handoff", false, false),
+        "engram_status" => ("status", false, false),
         "engram_index" => ("index", true, false),
         "engram_commit" => ("commit", false, true),
         "engram_rollback" => ("rollback", false, true),
@@ -111,7 +112,8 @@ pub fn enabled_tool_specs(caps: Capabilities) -> Vec<McpToolSpec> {
     let mut tools = read_tool_specs();
     for spec in &mut tools {
         spec.input_schema["properties"]["budget"]["properties"]["tokenizer"] = json!({
-            "enum":["o200k_base","cl100k_base","gemma4"]
+            "type": "string",
+            "enum": ["o200k_base", "cl100k_base", "gemma4"]
         });
     }
     if caps.allow_cache_refresh {
@@ -153,8 +155,8 @@ fn ledger_read_tool_specs() -> Vec<McpToolSpec> {
                 json!({
                     "snapshot": {"type": "string"},
                     "asOf": {"type": "string"},
-                    "focus": {"type": "string"},
-                    "tags": {"type": "array", "items": {"type": "string"}}
+                    "focus": {"type": "string", "description": "Active task or topic hint for scope ranking."},
+                    "tags": {"type": "array", "items": {"type": "string"}, "description": "Explicit project or domain tags to prioritize."}
                 }),
                 &[],
             ),
@@ -163,9 +165,23 @@ fn ledger_read_tool_specs() -> Vec<McpToolSpec> {
             "engram_memory_search",
             "Use to find past decisions, findings, and invariants before changing related code.",
             obj(
-                json!({"query":{"type":"string"},"snapshot":{"type":"string"},"kind":{"type":"string"},"story":{"type":"string"},"path":{"type":"string"},"status":{"type":"string"},"limit":{"type":"integer"},"cursor":{"type":"string"}}),
+                json!({
+                    "query": {"type": "string"},
+                    "snapshot": {"type": "string"},
+                    "kind": {"type": "string", "enum": ["invariant", "decision", "blocker", "finding", "file", "dead_end"]},
+                    "story": {"type": "string"},
+                    "path": {"type": "string"},
+                    "status": {"type": "string", "enum": ["active", "archived", "all"]},
+                    "limit": {"type": "integer"},
+                    "cursor": {"type": "string"}
+                }),
                 &["query"],
             ),
+        ),
+        tool(
+            "engram_status",
+            "Use to inspect ledger health, pin budget, cache freshness, and MCP runtime status.",
+            obj(json!({}), &[]),
         ),
         tool(
             "engram_decay",
@@ -377,13 +393,45 @@ mod tests {
     #[test]
     fn enabled_tool_specs_include_optional_root_property() {
         let specs = enabled_tool_specs(Capabilities::full());
-        assert_eq!(specs.len(), 14);
-        for spec in specs {
+        assert_eq!(specs.len(), 15);
+        for spec in &specs {
             assert_eq!(
                 spec.input_schema["properties"]["root"]["type"], "string",
                 "missing root schema property on {}",
                 spec.name
             );
         }
+        let boot = specs.iter().find(|s| s.name == "engram_boot").unwrap();
+        assert_eq!(
+            boot.input_schema["properties"]["budget"]["properties"]["tokenizer"]["type"],
+            "string"
+        );
+        assert!(
+            boot.input_schema["properties"]["args"]["properties"]["focus"]["description"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+        assert!(
+            boot.input_schema["properties"]["args"]["properties"]["tags"]["description"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+        let search = specs
+            .iter()
+            .find(|s| s.name == "engram_memory_search")
+            .unwrap();
+        assert_eq!(
+            search.input_schema["properties"]["args"]["properties"]["kind"]["enum"]
+                .as_array()
+                .map(Vec::len),
+            Some(6)
+        );
+        assert_eq!(
+            search.input_schema["properties"]["args"]["properties"]["status"]["enum"]
+                .as_array()
+                .map(Vec::len),
+            Some(3)
+        );
+        assert!(specs.iter().any(|s| s.name == "engram_status"));
     }
 }

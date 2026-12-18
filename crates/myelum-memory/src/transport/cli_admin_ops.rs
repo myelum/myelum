@@ -14,10 +14,11 @@ use crate::contract::{
     ChangeOp, CommitArgs, DomainError, ErrorCode, OperationV1, RequestBudget, RequestV1,
     WIRE_VERSION, validate_request,
 };
-use crate::store::ProjectPaths;
 use crate::store::ledger::LedgerStore;
+use crate::store::roots::gc_root_registry;
+use crate::store::{ProjectPaths, resolve_data_dir};
 use crate::transport::cli_ops::{
-    emit_domain_error, new_uuid_v4, resolve_bound_paths, write_stdout,
+    emit_domain_error, emit_ok_json, new_uuid_v4, resolve_bound_paths, write_stdout,
 };
 
 /// Hidden operator subcommands flattened into the top-level `Command` (reachable only via
@@ -47,6 +48,13 @@ pub(super) enum AdminCommand {
         #[arg(required = true)]
         ids: Vec<String>,
     },
+    /// Prune nonexistent directory entries from `roots.json` atomically.
+    #[command(name = "gc-roots", hide = true)]
+    GcRoots {
+        /// Report stale entries without modifying `roots.json`.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 /// Launch context shared by all admin operator commands.
@@ -71,6 +79,22 @@ fn run_admin_ops(ctx: &AdminCtx<'_>, cmd: AdminCommand) -> Result<ExitCode, Doma
             ErrorCode::InvalidInput,
             "use engram admin <cmd>",
         ));
+    }
+    if let AdminCommand::GcRoots { dry_run } = cmd {
+        if ctx.read_only && !dry_run {
+            return Err(DomainError::new(
+                ErrorCode::PermissionDenied,
+                "mutating operator command is disabled under --read-only",
+            ));
+        }
+        let data_dir = resolve_data_dir()?;
+        let res = gc_root_registry(&data_dir, dry_run)?;
+        return Ok(emit_ok_json(serde_json::json!({
+            "dryRun": dry_run,
+            "kept": res.kept,
+            "prunedCount": res.pruned.len(),
+            "pruned": res.pruned,
+        })));
     }
     run_confirmed(ctx, classify(cmd))
 }
@@ -103,6 +127,7 @@ fn classify(cmd: AdminCommand) -> ConfirmedCommit {
                 .map(|id| ChangeOp::MemoryArchive { id })
                 .collect(),
         },
+        AdminCommand::GcRoots { .. } => unreachable!("gc-roots handled before classify"),
     }
 }
 

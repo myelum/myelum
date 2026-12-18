@@ -166,11 +166,18 @@ fn v16_drafts_and_expired_leave_boot() {
 }
 
 #[test]
-fn v16_search_keeps_drafts_and_expired_after_boot_drops_them() {
+fn v16_search_excludes_drafts_and_expired_by_default_and_keeps_them_under_all() {
     let mut proj = expiring_fixture();
     proj.clock.0.store(EXPIRY, Ordering::SeqCst);
 
-    let found = proj.run("memory_search", json!({"query": "aw4b"}));
+    // Default active search excludes drafts and expired rows, matching boot.
+    let active = proj.run("memory_search", json!({"query": "aw4b"}));
+    let active_items = active["data"]["items"].as_array().unwrap();
+    assert_eq!(active_items.len(), 1, "{active}");
+    assert_eq!(active_items[0]["id"], "FND-LIVE");
+
+    // Explicit status="all" exposes drafts and expired rows with labels.
+    let found = proj.run("memory_search", json!({"query": "aw4b", "status": "all"}));
     let items = found["data"]["items"].as_array().unwrap();
     assert_eq!(items.len(), 6, "{found}");
     let item = |id: &str| items.iter().find(|i| i["id"] == id).unwrap();

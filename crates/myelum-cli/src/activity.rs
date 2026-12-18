@@ -5,37 +5,62 @@ pub(super) fn operation<'a>(binary: &str, args: &'a [OsString]) -> Option<&'a st
     if args.iter().any(|a| {
         matches!(
             a.to_str(),
-            Some("--read-only" | "--no-cache" | "--help" | "-h" | "--version" | "--dry-run")
+            Some(
+                "--read-only"
+                    | "--no-cache"
+                    | "--help"
+                    | "--help-all"
+                    | "-h"
+                    | "--version"
+                    | "--dry-run"
+            )
         )
     }) {
         return None;
     }
-    let mut words = args.iter().map(|a| a.to_str());
-    let mut word = words.next()??;
-    while word == "--offline" || word == "--tokenizer" {
-        if word == "--tokenizer" {
-            words.next()??;
+    let mut idx = 0usize;
+    while let Some(tok) = args.get(idx).and_then(|a| a.to_str()) {
+        if matches!(tok, "--offline" | "--no-reflex")
+            || tok.starts_with("--config=")
+            || tok.starts_with("--reflex=")
+        {
+            idx += 1;
+        } else if matches!(tok, "--tokenizer" | "--config" | "--reflex") {
+            idx += 2;
+        } else {
+            break;
         }
-        word = words.next()??;
     }
-    if word == "memory" {
-        word = words.next()??;
-    }
-    if word == "admin" {
-        word = words.next()??;
-    }
-    match (binary, word) {
-        ("myelum" | "engram", "handoff") if words.next() == Some(Some("save")) => {
-            Some("handoff-save")
+    let word = args.get(idx)?.to_str()?;
+    let rest = args.get(idx + 1..).unwrap_or_default();
+    if binary == "myelum" && matches!(word, "brief" | "gather" | "verify" | "memory") {
+        match crate::dispatch_canonical::resolve(word, rest) {
+            Ok(Some(route)) => return route.activity_name(),
+            Err(_) => return None,
+            Ok(None) => {}
         }
-        (
-            "myelum" | "engram",
-            "boot" | "handoff" | "remember" | "outline" | "impact" | "memory-search",
-        ) => Some(word),
+    }
+    let mut words = rest.iter().map(|a| a.to_str());
+    let mut sub = word;
+    if sub == "memory" {
+        sub = words.next()??;
+    }
+    if sub == "admin" {
+        sub = words.next()??;
+    }
+    match (binary, sub) {
+        ("myelum" | "engram", "handoff") => match words.next() {
+            Some(Some("save")) => Some("handoff-save"),
+            Some(Some("resolve")) => Some("handoff-resolve"),
+            _ => Some("handoff"),
+        },
+        ("myelum" | "engram", "boot" | "remember" | "outline" | "impact" | "memory-search") => {
+            Some(sub)
+        }
         ("myelum", "resume" | "gather" | "brief" | "focus" | "verify" | "context" | "pack") => {
-            Some(word)
+            Some(sub)
         }
-        ("engram-lens", "pack" | "ci-slice") => Some(word),
+        ("engram-lens", "pack" | "ci-slice") => Some(sub),
         _ => None,
     }
 }

@@ -29,7 +29,8 @@ use std::{
 #[derive(Parser)]
 #[command(
     name = "myelum brief",
-    about = "Pick relevant definitions, local dependencies and examples without a model call."
+    about = "Pick relevant definitions, local dependencies and examples without a model call.",
+    after_help = crate::help_text::BRIEF_CANONICAL_MODES
 )]
 struct Args {
     /// Identifiers, qualified names or file names. Prefer the actual names from the task.

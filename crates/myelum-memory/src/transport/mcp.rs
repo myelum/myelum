@@ -16,6 +16,9 @@ use crate::transport::mcp_protocol::dispatch_mcp_method;
 pub use crate::transport::mcp_roots::{
     AdvertisedRoots, MAX_MCP_CLIENT_ROOTS, McpRouter, parse_file_uri,
 };
+pub use crate::transport::mcp_status::{
+    is_hot_reload_active, is_stale_binary, server_version, set_host_version,
+};
 
 /// MCP protocol version negotiated with clients.
 pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
@@ -65,15 +68,17 @@ pub fn run_stdio_loop<R: BufRead, W: Write>(
     writer: W,
 ) -> Result<(), std::io::Error> {
     let mut session = McpSessionState::default();
-    serve_frames(reader, writer, |line| {
+    serve_frames_multi(reader, writer, |line| {
         handle_mcp_frame_with_state(router, &mut session, line)
+            .into_iter()
+            .collect()
     })
 }
 
-pub(super) fn serve_frames(
+pub(super) fn serve_frames_multi(
     mut reader: impl BufRead,
     mut writer: impl Write,
-    mut handle: impl FnMut(&[u8]) -> Option<Value>,
+    mut handle: impl FnMut(&[u8]) -> Vec<Value>,
 ) -> std::io::Result<()> {
     let mut line_buf: Vec<u8> = Vec::with_capacity(4096);
     loop {
@@ -101,10 +106,9 @@ pub(super) fn serve_frames(
             continue;
         }
 
-        let Some(reply) = handle(&line_buf) else {
-            continue;
-        };
-        write_rpc_frame(&mut writer, &reply)?;
+        for frame in handle(&line_buf) {
+            write_rpc_frame(&mut writer, &frame)?;
+        }
     }
     Ok(())
 }

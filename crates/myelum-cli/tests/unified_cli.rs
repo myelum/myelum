@@ -115,9 +115,19 @@ fn help_version_config_and_doctor_work() {
     let help = run_myelum(tmp.path(), &data_dir, &["--help"]);
     assert!(help.status.success());
     let help_text = String::from_utf8_lossy(&help.stdout);
-    assert!(help_text.contains("preflight"));
-    assert!(help_text.contains("MEMORY COMMANDS"));
-    assert!(help_text.contains("LENS COMMANDS"));
+    for verb in ["brief", "gather", "verify", "memory", "--help-all"] {
+        assert!(
+            help_text.contains(verb),
+            "compact help missing {verb}: {help_text}"
+        );
+    }
+
+    let help_all = run_myelum(tmp.path(), &data_dir, &["--help-all"]);
+    assert!(help_all.status.success());
+    let help_all_text = String::from_utf8_lossy(&help_all.stdout);
+    assert!(help_all_text.contains("preflight"));
+    assert!(help_all_text.contains("MEMORY COMMANDS"));
+    assert!(help_all_text.contains("LENS COMMANDS"));
 
     let ver = run_myelum(tmp.path(), &data_dir, &["--version"]);
     assert!(ver.status.success());

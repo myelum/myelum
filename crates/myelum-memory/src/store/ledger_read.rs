@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, TransactionBehavior};
 
 use crate::contract::{
     CursorPayload, DecayArgs, DecayData, DecayItem, DomainError, EffectiveBudget, ErrorCode,
@@ -10,13 +10,21 @@ use crate::contract::{
     format_utc_timestamp, parse_utc_timestamp, validate_limit,
 };
 use crate::core::heat::{compute_heat_with_outcomes, floor_to_minute_secs};
+use crate::core::matching::scope_matches_story_paths;
 use crate::store::ledger::{
     LedgerStore, SnapshotHeader, decode_hex_hash, load_head_snapshot_tx, load_snapshot_by_hash_tx,
 };
+use crate::store::ledger_boot::load_live_memories;
+use crate::store::ledger_fts::{
+    bm25_sort_key, query_memory_fts_ids, query_memory_fts_phrase_ids, snapshot_bm25_scores,
+};
+pub(crate) use crate::store::ledger_fts::{query_memory_fts_relaxed_ids, unicode61_tokens};
 pub use crate::store::ledger_page::{
     digest_filter, pack_paged_list, pack_paged_list_with_tail, validate_cursor_if_present,
 };
-use crate::store::ledger_sets::{IdSetKind, StoredMemoryRev, load_id_set_map, load_memory_rev};
+use crate::store::ledger_sets::{
+    IdSetKind, StoredMemoryRev, load_id_set_map, load_memory_revs_by_hash,
+};
 
 impl LedgerStore {
     /// Snapshot-pure FTS5 `memory_search` (`ARCHITECTURE.md:88`).
@@ -38,11 +46,7 @@ impl LedgerStore {
             args.kind.map_or("", MemoryKind::as_str),
             args.story.as_deref().unwrap_or(""),
             args.path.as_deref().unwrap_or(""),
-            if args.status == MemorySetStatus::Active {
-                "active"
-            } else {
-                "archived"
-            },
+            args.status.as_str(),
         ]);
 
         let after_key = validate_cursor_if_present(
@@ -148,7 +152,7 @@ impl LedgerStore {
 }
 
 /// Ranks snapshot memories matching the literal query terms (AND), or `relaxed_terms` ORed for
-/// the single FR2b retry; phrase preference and lastTouch/id ordering are shared by both passes.
+/// the single FR2b retry; ranks by phrase match, snapshot-pure BM25 relevance, lastTouch recency, and id.
 fn rank_memory_search_matches(
     conn: &Connection,
     snap: &SnapshotHeader,
@@ -157,28 +161,33 @@ fn rank_memory_search_matches(
     after_key: Option<&str>,
     relaxed_terms: Option<&[String]>,
 ) -> Result<Vec<(String, MemorySearchItem)>, DomainError> {
-    let (set_kind, set_root) = match args.status {
-        MemorySetStatus::Active => (IdSetKind::ActiveMemory, &snap.active_memory_set),
-        MemorySetStatus::Archived => (IdSetKind::ArchivedMemory, &snap.archived_memory_set),
-    };
-    let (mem_map, _) = load_id_set_map(conn, set_kind, set_root)?;
     let query_tokens = unicode61_tokens(&args.query);
-    let matching_text_ids = match relaxed_terms {
+    let matching_ids = match relaxed_terms {
         Some(terms) => query_memory_fts_relaxed_ids(conn, terms)?,
-        None => query_memory_fts_text_ids(conn, &query_tokens)?,
+        None => query_memory_fts_ids(conn, &query_tokens)?,
     };
-    let phrase_text_ids = query_memory_fts_phrase_ids(conn, &query_tokens)?;
+    if matching_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let phrase_ids = query_memory_fts_phrase_ids(conn, &query_tokens)?;
+    let candidates = load_search_candidates(conn, snap, args.status, now_secs)?;
+    let bm25_keys = snapshot_bm25_scores(&candidates, relaxed_terms.unwrap_or(&query_tokens));
+    let zero_key = bm25_sort_key(0.0);
 
-    let mut ranked: Vec<(u8, i64, String, MemorySearchItem)> = Vec::new();
-    for rev in mem_map.values() {
-        let m = load_memory_rev(conn, rev)?;
-        if !matching_text_ids.contains(&m.text_id) || !memory_matches_filters(&m, args) {
+    let mut ranked: Vec<(u8, u64, i64, String, MemorySearchItem)> = Vec::new();
+    for m in candidates {
+        if !matching_ids.contains(&m.text_id) {
             continue;
         }
-        let phrase_flag = u8::from(phrase_text_ids.contains(&m.text_id));
+        if !memory_matches_filters(&m, args) {
+            continue;
+        }
+        let phrase_flag = u8::from(phrase_ids.contains(&m.text_id));
+        let bm25_key = bm25_keys.get(&m.text_id).copied().unwrap_or(zero_key);
         let sort_key = format!(
-            "{}:{:020}:{}",
+            "{}:{:020}:{:020}:{}",
             1 - phrase_flag,
+            bm25_key,
             desc_i64_sort_key(m.last_touch),
             m.id
         );
@@ -187,6 +196,7 @@ fn rank_memory_search_matches(
         }
         ranked.push((
             phrase_flag,
+            bm25_key,
             m.last_touch,
             sort_key,
             MemorySearchItem {
@@ -204,13 +214,58 @@ fn rank_memory_search_matches(
     }
     ranked.sort_by(|a, b| {
         b.0.cmp(&a.0)
-            .then_with(|| b.1.cmp(&a.1))
-            .then_with(|| a.3.id.as_bytes().cmp(b.3.id.as_bytes()))
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.4.id.as_bytes().cmp(b.4.id.as_bytes()))
     });
     Ok(ranked
         .into_iter()
-        .map(|(_, _, key, item)| (key, item))
+        .map(|(_, _, _, key, item)| (key, item))
         .collect())
+}
+
+fn load_search_candidates(
+    conn: &Connection,
+    snap: &SnapshotHeader,
+    status: MemorySetStatus,
+    now_secs: i64,
+) -> Result<Vec<StoredMemoryRev>, DomainError> {
+    if status == MemorySetStatus::Active {
+        let (active_map, _) =
+            load_id_set_map(conn, IdSetKind::ActiveMemory, &snap.active_memory_set)?;
+        return Ok(load_live_memories(conn, &active_map, now_secs)?
+            .into_iter()
+            .map(|live| live.memory)
+            .collect());
+    }
+    let mem_map = match status {
+        MemorySetStatus::All => {
+            let (mut archived_map, _) =
+                load_id_set_map(conn, IdSetKind::ArchivedMemory, &snap.archived_memory_set)?;
+            let (active_map, _) =
+                load_id_set_map(conn, IdSetKind::ActiveMemory, &snap.active_memory_set)?;
+            // Deterministic union rule: prefer active revision if a logical ID exists in both sets.
+            archived_map.extend(active_map);
+            archived_map
+        }
+        MemorySetStatus::Archived => {
+            load_id_set_map(conn, IdSetKind::ArchivedMemory, &snap.archived_memory_set)?.0
+        }
+        MemorySetStatus::Active => unreachable!(),
+    };
+    let unique_revs: BTreeSet<[u8; 32]> = mem_map.values().copied().collect();
+    let loaded = load_memory_revs_by_hash(conn, &unique_revs)?;
+    let mut out = Vec::with_capacity(mem_map.len());
+    for rev in mem_map.values() {
+        let Some(m) = loaded.get(rev) else {
+            return Err(DomainError::new(
+                ErrorCode::Corrupt,
+                "missing memory_rev row",
+            ));
+        };
+        out.push(m.clone());
+    }
+    Ok(out)
 }
 
 fn desc_i64_sort_key(ts: i64) -> u64 {
@@ -225,9 +280,16 @@ fn rank_decay_rows(
     after_key: Option<&str>,
 ) -> Result<Vec<(String, DecayItem)>, DomainError> {
     let (active_map, _) = load_id_set_map(conn, IdSetKind::ActiveMemory, &snap.active_memory_set)?;
+    let unique_revs: BTreeSet<[u8; 32]> = active_map.values().copied().collect();
+    let loaded = load_memory_revs_by_hash(conn, &unique_revs)?;
     let mut rows: Vec<(bool, u16, i64, String, DecayItem)> = Vec::new();
     for rev in active_map.values() {
-        let m = load_memory_rev(conn, rev)?;
+        let Some(m) = loaded.get(rev) else {
+            return Err(DomainError::new(
+                ErrorCode::Corrupt,
+                "missing memory_rev row",
+            ));
+        };
         if kind_filter.is_some_and(|k| m.kind != k) {
             continue;
         }
@@ -249,7 +311,7 @@ fn rank_decay_rows(
             m.last_touch,
             sort_key,
             DecayItem {
-                id: m.id,
+                id: m.id.clone(),
                 kind: m.kind,
                 last_touch: format_utc_timestamp(m.last_touch),
                 heat,
@@ -295,90 +357,14 @@ fn memory_matches_filters(m: &StoredMemoryRev, args: &MemorySearchArgs) -> bool 
     {
         return false;
     }
-    if args
-        .path
-        .as_deref()
-        .is_some_and(|p| m.evidence.as_ref().map(|e| e.path.as_str()) != Some(p))
-    {
-        return false;
-    }
-    true
-}
-
-fn unicode61_tokens(input: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut cur = String::new();
-    for ch in input.chars() {
-        if ch.is_alphanumeric() {
-            for lc in ch.to_lowercase() {
-                cur.push(lc);
-            }
-        } else if !cur.is_empty() {
-            tokens.push(std::mem::take(&mut cur));
+    if let Some(p) = args.path.as_deref() {
+        let ev_match = m.evidence.as_ref().map(|e| e.path.as_str()) == Some(p);
+        let extra_match = m.extra_evidence.iter().any(|e| e.path == p);
+        let scope_match = !m.scope_paths.is_empty()
+            && scope_matches_story_paths(&m.scope_paths, &BTreeSet::from([p.to_owned()]));
+        if !(ev_match || extra_match || scope_match) {
+            return false;
         }
     }
-    if !cur.is_empty() {
-        tokens.push(cur);
-    }
-    tokens
-}
-
-fn query_memory_fts_phrase_ids(
-    conn: &Connection,
-    tokens: &[String],
-) -> Result<BTreeSet<i64>, DomainError> {
-    if tokens.is_empty() {
-        return Ok(BTreeSet::new());
-    }
-    let phrase_expr = format!("\"{}\"", tokens.join(" ").replace('"', "\"\""));
-    memory_fts_ids(conn, &phrase_expr)
-}
-
-pub(crate) fn query_memory_fts_text_ids(
-    conn: &Connection,
-    tokens: &[String],
-) -> Result<BTreeSet<i64>, DomainError> {
-    if tokens.is_empty() {
-        return Ok(BTreeSet::new());
-    }
-    let fts_expr: String = tokens
-        .iter()
-        .map(|t| fts_quote(t))
-        .collect::<Vec<_>>()
-        .join(" ");
-    memory_fts_ids(conn, &fts_expr)
-}
-
-/// ORs quoted relaxed terms into one `memory_fts` match (FR2b retry). Terms arrive non-empty,
-/// lower-cased and deduped from `relaxed_terms`.
-fn query_memory_fts_relaxed_ids(
-    conn: &Connection,
-    terms: &[String],
-) -> Result<BTreeSet<i64>, DomainError> {
-    let fts_expr: String = terms
-        .iter()
-        .map(|t| fts_quote(t))
-        .collect::<Vec<_>>()
-        .join(" OR ");
-    memory_fts_ids(conn, &fts_expr)
-}
-
-/// Quotes one term as an FTS5 string literal, doubling embedded quotes.
-fn fts_quote(term: &str) -> String {
-    format!("\"{}\"", term.replace('"', "\"\""))
-}
-
-/// Runs one FTS5 MATCH expression over `memory_fts` and collects matching text rowids.
-fn memory_fts_ids(conn: &Connection, fts_expr: &str) -> Result<BTreeSet<i64>, DomainError> {
-    let mut stmt = conn
-        .prepare("SELECT rowid FROM memory_fts WHERE memory_fts MATCH ?1")
-        .map_err(|e| crate::store::map_sqlite_read_err(&e, "memory_fts prepare failed"))?;
-    let rows = stmt
-        .query_map(params![fts_expr], |r| r.get::<_, i64>(0))
-        .map_err(|e| crate::store::map_sqlite_read_err(&e, "memory_fts query failed"))?;
-    let mut ids = BTreeSet::new();
-    for row in rows {
-        ids.insert(row.map_err(|e| crate::store::map_sqlite_read_err(&e, "fts rowid decode"))?);
-    }
-    Ok(ids)
+    true
 }

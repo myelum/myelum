@@ -24,4 +24,5 @@ mod mcp_reload_guard;
 mod mcp_reload_proto;
 pub mod mcp_roots;
 pub mod mcp_schemas;
+mod mcp_status;
 mod mcp_uri;

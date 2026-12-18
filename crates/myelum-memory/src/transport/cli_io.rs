@@ -235,6 +235,7 @@ impl From<CliMemoryKind> for MemoryKind {
 pub(super) enum CliMemStatus {
     Active,
     Archived,
+    All,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]

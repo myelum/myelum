@@ -16,7 +16,8 @@ use std::process::{Command, ExitCode, Stdio};
 #[derive(Parser)]
 #[command(
     name = "myelum verify",
-    about = "Offline NOCI assessment and impacted test shortlist. Run from a local Git root."
+    about = "Offline NOCI assessment and impacted test shortlist. Run from a local Git root.",
+    after_help = crate::help_text::VERIFY_CANONICAL_MODES
 )]
 struct Args {
     /// Narrow test discovery to this changed path (repeatable). NOCI still covers the tracked diff.

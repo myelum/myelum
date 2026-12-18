@@ -326,6 +326,12 @@ pub fn cmd_mcp(root_arg: Option<&Path>, allow_cache_refresh: bool, allow_write: 
             stdout.lock(),
         )
     } else {
+        if crate::transport::mcp::is_stale_binary() {
+            write_stderr_code(
+                "stale_binary",
+                "running binary was replaced on disk (/proc/self/exe deleted) while MYELUM_MCP_HOT_RELOAD is disabled; restart MCP server to load updated binary",
+            );
+        }
         run_stdio_loop(&mut router, stdin.lock(), stdout.lock())
     };
     #[cfg(not(target_os = "linux"))]

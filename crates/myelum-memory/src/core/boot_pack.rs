@@ -16,12 +16,12 @@ use crate::core::boot::PackState;
 const HOT_EMPTY_MARKER: &str = ",\"hot\":[],\"ready\":[";
 const HOT_OPEN_PREFIX: &str = ",\"hot\":[";
 /// Shortest possible serialized `BootHotItem`: `{"id":"","kind":"file","text":"","heat":0}` (42 B).
-const MIN_HOT_ITEM_BYTES: usize = 42;
+pub(crate) const MIN_HOT_ITEM_BYTES: usize = 42;
 
 /// Exact effective byte ceiling enforcing both `bytes <= budget.bytes` and
 /// `bytes.div_ceil(4) <= budget.tokens` simultaneously.
 #[inline]
-fn effective_byte_cap(budget: EffectiveBudget) -> usize {
+pub(crate) fn effective_byte_cap(budget: EffectiveBudget) -> usize {
     if myelum_core::tokens::Tokenizer::current() != myelum_core::tokens::Tokenizer::Reference {
         return budget.bytes;
     }
@@ -37,6 +37,7 @@ fn effective_byte_cap(budget: EffectiveBudget) -> usize {
 /// deltas reused across Pass 1 (`truncated: false`) and Pass 2 (`truncated: true`).
 pub(crate) struct PreparedHotCache {
     entries: Vec<Option<String>>,
+    item_metrics: Vec<Option<(usize, usize)>>,
     prefix_added: Vec<usize>,
     prefix_has_pins: Option<bool>,
 }
@@ -47,8 +48,19 @@ impl PreparedHotCache {
         entries.resize_with(len, || None);
         Self {
             entries,
+            item_metrics: vec![None; len],
             prefix_added: Vec::new(),
             prefix_has_pins: None,
+        }
+    }
+
+    pub(crate) fn metrics_at(&self, idx: usize) -> Option<(usize, usize)> {
+        self.item_metrics.get(idx).copied().flatten()
+    }
+
+    pub(crate) fn store_metrics(&mut self, idx: usize, bytes: usize, tokens: usize) {
+        if let Some(slot) = self.item_metrics.get_mut(idx) {
+            *slot = Some((bytes, tokens));
         }
     }
 
@@ -214,12 +226,21 @@ pub(crate) fn pack_ordinary_hot(
     if ordinary.is_empty() {
         return Ok(());
     }
-    // A BPE token can cross a JSON item boundary. Measure complete envelopes.
+    // A BPE token can cross a JSON item boundary; pack with cached item deltas + exact verification.
     if myelum_core::tokens::Tokenizer::current() != myelum_core::tokens::Tokenizer::Reference {
-        return pack_ordinary_fallback(st, ordinary, early_exit_on_truncate);
+        return crate::core::boot_pack_bpe::pack_ordinary_bpe(
+            st,
+            ordinary,
+            cache,
+            early_exit_on_truncate,
+        );
     }
     let Some(shell) = prepare_shell(&mut st.data, st.truncated)? else {
-        return pack_ordinary_fallback(st, ordinary, early_exit_on_truncate);
+        return crate::core::boot_pack_bpe::pack_ordinary_fallback(
+            st,
+            ordinary,
+            early_exit_on_truncate,
+        );
     };
     let mut inc = IncrementalHot::from_shell_and_pins(&shell, &st.data.hot)?;
     let cap = effective_byte_cap(st.budget);
@@ -379,63 +400,6 @@ pub(crate) fn try_fit_boot(
         .map_err(|_| DomainError::new(ErrorCode::InternalError, "boot serialization failed"))
 }
 
-/// `O(log N)` binary-search prefix fallback used if envelope layout ever deviates from
-/// `HOT_EMPTY_MARKER`, preserving exact greedy parity without `O(N^2)` re-encoding.
-fn pack_ordinary_fallback(
-    st: &mut PackState,
-    ordinary: &[BootHotItem],
-    early_exit_on_truncate: bool,
-) -> Result<(), DomainError> {
-    let base_hot_len = st.data.hot.len();
-    let n = ordinary.len();
-    st.data.hot.extend_from_slice(ordinary);
-    if let Some(enc) = try_fit_boot(&st.data, st.truncated, st.budget)? {
-        st.best_encoded = enc;
-        return Ok(());
-    }
-    st.data.hot.truncate(base_hot_len);
-    st.truncated = true;
-    if early_exit_on_truncate {
-        return Ok(());
-    }
-
-    let (mut lo, mut hi) = (0usize, n.saturating_sub(1));
-    while lo < hi {
-        let mid = lo + (hi - lo).div_ceil(2);
-        st.data.hot.truncate(base_hot_len);
-        st.data.hot.extend_from_slice(&ordinary[..mid]);
-        if let Some(enc) = try_fit_boot(&st.data, st.truncated, st.budget)? {
-            lo = mid;
-            st.best_encoded = enc;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    st.data.hot.truncate(base_hot_len);
-    st.data.hot.extend_from_slice(&ordinary[..lo]);
-
-    let cap = effective_byte_cap(st.budget);
-    for item in ordinary.iter().skip(lo + 1) {
-        if !st.best_encoded.is_empty() {
-            let sep = usize::from(!st.data.hot.is_empty());
-            let min_add = MIN_HOT_ITEM_BYTES
-                .saturating_add(item.id.len())
-                .saturating_add(item.text.len())
-                .saturating_add(sep);
-            if st.best_encoded.len().saturating_add(min_add) > cap {
-                continue;
-            }
-        }
-        st.data.hot.push(item.clone());
-        if let Some(enc) = try_fit_boot(&st.data, st.truncated, st.budget)? {
-            st.best_encoded = enc;
-        } else {
-            st.data.hot.pop();
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 #[allow(
     clippy::expect_used,
@@ -444,6 +408,7 @@ fn pack_ordinary_fallback(
 mod tests {
     use super::*;
     use crate::contract::MemoryKind;
+    use crate::core::boot_pack_bpe::pack_ordinary_fallback;
 
     fn make_item(id: &str, text: String) -> BootHotItem {
         BootHotItem {

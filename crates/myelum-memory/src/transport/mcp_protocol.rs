@@ -23,6 +23,10 @@ use crate::transport::mcp_schemas::{
     bound_instructions, enabled_tool_specs, parse_tools_cursor, pinned_unbound_instructions,
     resolve_enabled_tool_op, unbound_instructions,
 };
+use crate::transport::mcp_status::{
+    extract_read_tokenizer, handle_status_tool_call, is_hot_reload_active, is_stale_binary,
+    server_version,
+};
 
 /// Optional request metadata key clients may attach to any params object.
 const META_KEY: &str = "_meta";
@@ -120,10 +124,12 @@ fn handle_initialize(
         "id": id,
         "result": {
             "protocolVersion": MCP_PROTOCOL_VERSION,
-            "capabilities": { "tools": {} },
+            "capabilities": { "tools": { "listChanged": true } },
             "serverInfo": {
                 "name": "engram",
-                "version": env!("CARGO_PKG_VERSION")
+                "version": server_version(),
+                "hotReload": is_hot_reload_active(),
+                "staleBinary": is_stale_binary()
             },
             "instructions": instructions
         }
@@ -350,6 +356,9 @@ fn handle_tools_call(
         Ok(pair) => pair,
         Err(msg) => return rpc_error(id, -32602, msg),
     };
+    if op_name == "status" {
+        return handle_status_tool_call(router, id, explicit_root.as_deref(), arguments);
+    }
 
     let resolved_paths = if abs_path_hint.is_some() {
         match router.resolve_project_paths(explicit_root.as_deref(), abs_path_hint.as_deref()) {
@@ -370,29 +379,10 @@ fn handle_tools_call(
     };
 
     // A read-only MCP option, stripped before decoding the persisted v1 contract.
-    use myelum_core::tokens::Tokenizer;
-    let read = !matches!(op_name, "commit" | "rollback" | "handoff_save" | "index");
-    let mut tokenizer = if read {
-        Tokenizer::current()
-    } else {
-        Tokenizer::Reference
+    let tokenizer = match extract_read_tokenizer(op_name, &mut arguments) {
+        Ok(t) => t,
+        Err(msg) => return rpc_error(id, -32602, &msg),
     };
-    if read
-        && let CanonicalValue::Object(map) = &mut arguments
-        && let Some(CanonicalValue::Object(budget)) = map.get_mut("budget")
-        && let Some(value) = budget.remove("tokenizer")
-    {
-        let CanonicalValue::String(name) = value else {
-            return rpc_error(id, -32602, "expected a tokenizer name");
-        };
-        tokenizer = match name.parse::<Tokenizer>() {
-            Ok(choice) => match choice.ensure_available() {
-                Ok(()) => choice,
-                Err(err) => return rpc_error(id, -32602, &err.to_string()),
-            },
-            Err(msg) => return rpc_error(id, -32602, msg),
-        };
-    }
     let req = match decode_mcp_tool_call(op_name, arguments) {
         Ok(r) => r,
         Err(err) => {
@@ -430,7 +420,7 @@ fn handle_tools_call(
     tool_result(id, text_no_lf, !dispatched.ok)
 }
 
-fn tool_result(id: Value, text_no_lf: &str, is_error: bool) -> Value {
+pub(crate) fn tool_result(id: Value, text_no_lf: &str, is_error: bool) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id,

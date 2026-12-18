@@ -321,7 +321,7 @@ fn build_unknown_message(threshold: i64, engram_root: Option<&str>) -> String {
              (threshold {thr} tokens). At the next safe break (once no edits or background \
              tasks are running), verify context usage or roll over cleanly:\n\
              1. Record any new root causes/decisions via `engram --root {root} remember ...`.\n\
-             2. Save a checkpoint via `engram --root {root} handoff-save \
+             2. Save a checkpoint via `engram --root {root} handoff-save --supersede-latest \
              --session \"$ANTIGRAVITY_CONVERSATION_ID\" --summary \"...\" --next-step \"...\" --notes \"...\"`.\n\
              3. Launch a fresh continuation session via:\n\
                 `python3 {rollover} --root {root} --handoff-id <id> --title \"<short title>\"`\n\
@@ -351,12 +351,25 @@ fn build_rollover_message(
              (>= {thr} threshold; model={model_label}). \
              At the next safe break (once no edits or background tasks are running):\n\
              1. Record any new root causes/decisions via `engram --root {root} remember ...`.\n\
-             2. Save a rich checkpoint via `engram --root {root} handoff-save \
+             2. Save a rich checkpoint via `engram --root {root} handoff-save --supersede-latest \
              --session \"$ANTIGRAVITY_CONVERSATION_ID\" --token-count {tokens} \
              --summary \"...\" --next-step \"...\" --notes \"...\"`.\n\
              3. Launch a fresh continuation session via:\n\
                 `python3 {rollover} --root {root} --handoff-id <id> --title \"<short title>\"`\n\
              4. Give the user the returned `[<title>](conversation://<new-id>)` link and end the turn cleanly."
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rollover_and_unknown_messages_include_supersede_latest_flag() {
+        let msg = build_rollover_message(260_000, 250_000, "gemini-3", Some("/tmp/repo"));
+        assert!(msg.contains("handoff-save --supersede-latest"), "{msg}");
+        let unk = build_unknown_message(250_000, Some("/tmp/repo"));
+        assert!(unk.contains("handoff-save --supersede-latest"), "{unk}");
     }
 }

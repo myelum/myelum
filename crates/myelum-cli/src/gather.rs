@@ -17,7 +17,8 @@ type Result<T> = std::result::Result<T, String>;
 #[derive(Parser)]
 #[command(
     name = "myelum gather",
-    about = "Read related source intervals. Merge overlaps, verify repeat reads, and keep source local."
+    about = "Read related source intervals. Merge overlaps, verify repeat reads, and keep source local.",
+    after_help = crate::help_text::GATHER_CANONICAL_MODES
 )]
 struct Args {
     /// Relative PATH:SYMBOL, PATH:Parent::symbol@LINE, PATH:10-30 or PATH:?literal. Use :QUERY to repeat the last path.

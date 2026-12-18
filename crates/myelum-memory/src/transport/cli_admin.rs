@@ -27,6 +27,7 @@ pub(super) const ADMIN_COMMANDS: &[(&str, &str)] = &[
     ("backup", "Create a verified ledger-only backup"),
     ("restore", "Restore a backup into a new private directory"),
     ("migrate", "Back up and migrate the ledger schema"),
+    ("gc-roots", "Prune nonexistent entries from roots.json"),
     ("request", "Run one JSON RequestV1 read from stdin"),
     ("mcp", "Run the stdio MCP server"),
 ];

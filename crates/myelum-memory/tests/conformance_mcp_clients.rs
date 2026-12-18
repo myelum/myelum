@@ -173,8 +173,9 @@ fn mcp_replays_claude_code_transcript() {
         "all tools fit one page"
     );
     let tools = tools_list_names(first_page);
-    assert_eq!(tools.len(), 10);
+    assert_eq!(tools.len(), 11);
     assert!(tools.contains(&"engram_boot"));
+    assert!(tools.contains(&"engram_status"));
     assert!(tools.contains(&"engram_sync"));
     assert!(tools.contains(&"engram_impact"));
     let boot = &pairs.iter().find(|(r, _)| r["id"] == 3).unwrap().1;
@@ -224,7 +225,7 @@ fn mcp_meta_is_ignored_but_other_params_stay_strict() {
     let ping = mcp.request(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":{\"_meta\":{\"progressToken\":1}}}\n");
     assert_eq!(ping["result"], json!({}));
     let old_cursor = mcp.request(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{\"cursor\":\"8\",\"_meta\":{}}}\n");
-    assert_eq!(tools_list_names(&old_cursor).len(), 2, "{old_cursor}");
+    assert_eq!(tools_list_names(&old_cursor).len(), 3, "{old_cursor}");
 
     let rejected: [&[u8]; 4] = [
         b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\",\"params\":{\"extra\":1}}\n",
@@ -262,7 +263,7 @@ fn assert_unbound(mut mcp: Mcp, unbound_dir: &Path) {
     let tools = list["result"]["tools"].as_array().expect("tools array");
     assert_eq!(
         tools.len(),
-        10,
+        11,
         "unbound tools/list must expose enabled specs: {list}"
     );
     assert!(
@@ -378,7 +379,7 @@ fn mcp_dynamic_multi_root_routes_by_arg_and_roots_list_and_pins_explicit_root() 
     let roots_id = roots_req["id"].as_str().unwrap().to_owned();
     let list = mcp.request(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n");
     let tool_count = list["result"]["tools"].as_array().map(Vec::len);
-    assert_eq!(tool_count, Some(14), "{list}");
+    assert_eq!(tool_count, Some(15), "{list}");
 
     assert_unregistered_root_error(&tools_call_boot(&mut mcp));
     assert_unregistered_root_error(&call_boot_with_root(
@@ -653,7 +654,7 @@ fn mcp_tools_carry_read_only_hints() {
     let list = mcp.request(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n");
     mcp.close();
     let tools = list["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 14, "{list}");
+    assert_eq!(tools.len(), 15, "{list}");
     let mutating = [
         "engram_index",
         "engram_commit",

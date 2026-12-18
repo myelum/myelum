@@ -64,6 +64,7 @@ fn map_ledger_read_cmd(command: Command) -> Result<OperationV1, DomainError> {
             status: match a.status {
                 CliMemStatus::Active => MemorySetStatus::Active,
                 CliMemStatus::Archived => MemorySetStatus::Archived,
+                CliMemStatus::All => MemorySetStatus::All,
             },
             limit: a.limit,
             cursor: a.cursor,

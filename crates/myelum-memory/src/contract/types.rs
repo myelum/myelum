@@ -336,6 +336,19 @@ pub enum MemorySetStatus {
     #[default]
     Active,
     Archived,
+    All,
+}
+
+impl MemorySetStatus {
+    /// Canonical lowercase wire string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Archived => "archived",
+            Self::All => "all",
+        }
+    }
 }
 
 /// Inspect target category.

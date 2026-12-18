@@ -79,6 +79,53 @@ where
     save_root_registry(data_dir, &reg)
 }
 
+/// Result of pruning nonexistent root directory entries from `<data_dir>/roots.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GcRootsResult {
+    pub kept: usize,
+    pub pruned: Vec<String>,
+}
+
+/// Prunes entries in `<data_dir>/roots.json` whose directory no longer exists on disk
+/// (including leaked temporary directories such as `/tmp/myelum*`).
+/// When `dry_run` is false, updates `roots.json` atomically under `roots.lock`.
+pub fn gc_root_registry(data_dir: &Path, dry_run: bool) -> Result<GcRootsResult, DomainError> {
+    if dry_run {
+        let reg = load_root_registry(data_dir)?;
+        let mut pruned = Vec::new();
+        let mut kept = 0usize;
+        for root_str in reg.roots.keys() {
+            if Path::new(root_str).is_dir() {
+                kept += 1;
+            } else {
+                pruned.push(root_str.clone());
+            }
+        }
+        return Ok(GcRootsResult { kept, pruned });
+    }
+    ensure_private_dir(data_dir)?;
+    let lock_path = data_dir.join("roots.lock");
+    let lock_file = open_lock_file(&lock_path, false)?;
+    lock_file
+        .lock()
+        .map_err(|_| DomainError::new(ErrorCode::Busy, "failed acquiring root registry lock"))?;
+    let mut reg = load_root_registry(data_dir)?;
+    let mut pruned = Vec::new();
+    reg.roots.retain(|root_str, _| {
+        if Path::new(root_str).is_dir() {
+            true
+        } else {
+            pruned.push(root_str.clone());
+            false
+        }
+    });
+    let kept = reg.roots.len();
+    if !pruned.is_empty() {
+        save_root_registry(data_dir, &reg)?;
+    }
+    Ok(GcRootsResult { kept, pruned })
+}
+
 /// Entry name (directory, `gitdir:` file or symlink) marking a Git repository or worktree root.
 pub const GIT_ENTRY: &str = ".git";
 

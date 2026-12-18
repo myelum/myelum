@@ -12,11 +12,13 @@ use myelum_core::{
 use serde_json::json;
 
 use crate::cli_args::{
-    HELP_TEXT, extract_anchor_root, is_help_or_version_only, parse_top_flags,
-    resolve_lens_subcommand,
+    TopFlags, extract_anchor_root, is_help_or_version_only, parse_top_flags,
+    resolve_lens_subcommand, supports_top_tokenizer,
 };
 #[cfg(feature = "reflex")]
 use crate::cli_args::{has_offline_flag, has_require_stored_consent_flag};
+use crate::dispatch_canonical;
+use crate::help_text::{HELP_ALL_TEXT, HELP_TEXT, run_help_subcommand, write_help};
 use crate::{commands, consent, context, doctor, guard, guard_risk, hook, map, preflight, trust};
 
 /// Effective runtime options after merging `myelum.toml`, environment, sentinel, and CLI flags.
@@ -112,22 +114,6 @@ fn read_command(
     }
 }
 
-fn supports_top_tokenizer(subcmd: &str) -> bool {
-    matches!(
-        subcmd,
-        "pack"
-            | "lens"
-            | "context"
-            | "memory"
-            | "sync"
-            | "boot"
-            | "outline"
-            | "impact"
-            | "handoff"
-            | "mcp"
-    )
-}
-
 /// Entrypoint for unified `myelum` invocation (after `argv[0]` multi-call check).
 pub fn run(args: Vec<OsString>) -> ExitCode {
     let (flags, rest) = match parse_top_flags(args.get(1..).unwrap_or(&[])) {
@@ -139,19 +125,29 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
         let _ = writeln!(io::stdout(), "myelum {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
+    if flags.help_all {
+        return write_help(HELP_ALL_TEXT);
+    }
     if flags.help || rest.is_empty() {
-        let _ = io::stdout().write_all(HELP_TEXT.as_bytes());
-        return ExitCode::SUCCESS;
+        return write_help(HELP_TEXT);
     }
 
     let Some(subcmd) = rest[0].to_str() else {
         return emit_cli_error("subcommand must be valid UTF-8");
     };
     let subargs = &rest[1..];
+    if subcmd == "help" {
+        return run_help_subcommand(subargs);
+    }
     if let Some(tok) = flags.tokenizer
         && let Err(err) = tok.ensure_available()
     {
         return emit_cli_error(&err.to_string());
+    }
+    match dispatch_canonical::resolve(subcmd, subargs) {
+        Ok(Some(route)) => return dispatch_canonical::execute(route, flags),
+        Ok(None) => {}
+        Err(msg) => return emit_cli_error(&msg),
     }
     if let Some(code) = fast_path_command(subcmd, subargs, flags.tokenizer, flags.offline) {
         return code;
@@ -178,40 +174,39 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
         return consent::run(subargs, None);
     }
 
-    let cwd = match std::env::current_dir() {
-        Ok(dir) => dir,
-        Err(err) => {
-            return emit_cli_error(&format!("failed to read current working directory: {err}"));
-        }
-    };
     let allow_repo = matches!(
         subcmd,
         "decide" | "reflex" | "rerank" | "rerank-engram" | "review-risk"
     );
     let anchor_root = extract_anchor_root(subargs, allow_repo);
-
-    let loaded = if matches!(subcmd, "doctor" | "consent") {
-        MyelumConfig::load_diagnostic_for_root(
-            flags.config.as_deref(),
-            &cwd,
-            anchor_root.as_deref(),
-        )
-    } else {
-        MyelumConfig::load_for_root(flags.config.as_deref(), &cwd, anchor_root.as_deref())
-    };
-    let loaded = match loaded {
-        Ok(cfg) => cfg,
+    let diagnostic = matches!(subcmd, "doctor" | "consent");
+    let ctx = match load_runtime_context(flags, anchor_root.as_deref(), diagnostic) {
+        Ok(c) => c,
         Err(err) => return emit_cli_error(&err),
     };
-    let ctx = RuntimeContext {
+
+    tokenizer.scope(|| dispatch_subcommand(subcmd, subargs, &ctx))
+}
+
+pub(crate) fn load_runtime_context(
+    flags: TopFlags,
+    anchor_root: Option<&Path>,
+    diagnostic: bool,
+) -> Result<RuntimeContext, String> {
+    let cwd = std::env::current_dir()
+        .map_err(|err| format!("failed to read current working directory: {err}"))?;
+    let loaded = if diagnostic {
+        MyelumConfig::load_diagnostic_for_root(flags.config.as_deref(), &cwd, anchor_root)?
+    } else {
+        MyelumConfig::load_for_root(flags.config.as_deref(), &cwd, anchor_root)?
+    };
+    Ok(RuntimeContext {
         loaded,
         explicit_config: flags.config,
         cli_offline: flags.offline,
         cli_no_reflex: flags.no_reflex,
         cli_reflex_mode: flags.reflex_mode,
-    };
-
-    tokenizer.scope(|| dispatch_subcommand(subcmd, subargs, &ctx))
+    })
 }
 
 fn fast_path_command(
@@ -339,7 +334,7 @@ fn run_memory_subcommand(subargs: &[OsString]) -> ExitCode {
     engram::transport::cli::run_cli_from_args(argv)
 }
 
-fn run_memory_direct(subcmd: &str, subargs: &[OsString]) -> ExitCode {
+pub(crate) fn run_memory_direct(subcmd: &str, subargs: &[OsString]) -> ExitCode {
     let mut argv = Vec::with_capacity(subargs.len() + 2);
     argv.push(OsString::from("engram"));
     argv.push(OsString::from(subcmd));
@@ -365,7 +360,7 @@ fn run_lens_subcommand(subargs: &[OsString]) -> ExitCode {
     engram_lens::run_cli_from_args(argv)
 }
 
-fn run_lens_direct(subcmd: &str, subargs: &[OsString]) -> ExitCode {
+pub(crate) fn run_lens_direct(subcmd: &str, subargs: &[OsString]) -> ExitCode {
     let mut argv = Vec::with_capacity(subargs.len() + 2);
     argv.push(OsString::from("engram-lens"));
     argv.push(OsString::from(subcmd));
@@ -373,7 +368,11 @@ fn run_lens_direct(subcmd: &str, subargs: &[OsString]) -> ExitCode {
     engram_lens::run_cli_from_args(argv)
 }
 
-fn run_reflex_direct(subcmd: &str, subargs: &[OsString], ctx: &RuntimeContext) -> ExitCode {
+pub(crate) fn run_reflex_direct(
+    subcmd: &str,
+    subargs: &[OsString],
+    ctx: &RuntimeContext,
+) -> ExitCode {
     let mapped = if subcmd == "rerank" {
         "rerank-engram"
     } else {

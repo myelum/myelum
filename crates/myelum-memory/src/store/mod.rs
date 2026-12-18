@@ -19,6 +19,7 @@ pub mod ledger;
 pub mod ledger_boot;
 pub mod ledger_check;
 pub mod ledger_commit;
+mod ledger_fts;
 mod ledger_init;
 pub mod ledger_inspect;
 mod ledger_page;

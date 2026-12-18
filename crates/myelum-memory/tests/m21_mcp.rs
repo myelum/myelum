@@ -507,26 +507,27 @@ fn m21_impact_tool_parity_strict_readonly_schema_and_yagni_lean_tools_list() {
     let _ = mcp.init(json!({}));
     mcp.write_raw(INITIALIZED);
 
-    // 1) tools/list exposes 10 read-only tools, stays lean (< 8 KiB)
+    // 1) tools/list exposes 11 read-only tools (including engram_status), stays lean (< 8 KiB)
     let list = mcp.send(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}));
     let serialized_bytes = serde_json::to_vec(&list)
         .expect("serialize tools/list")
         .len();
     assert!(
-        serialized_bytes < 8_000,
-        "tools/list must stay lean (<8000B), got {serialized_bytes}B"
+        serialized_bytes < 9_000,
+        "tools/list must stay lean (<9000B for 11 read-only tools), got {serialized_bytes}B"
     );
     let tools = list["result"]["tools"].as_array().expect("tools array");
     assert_eq!(
         tools.len(),
-        10,
-        "expected exactly 10 read-only MCP tools: {list}"
+        11,
+        "expected exactly 11 read-only MCP tools: {list}"
     );
     let names: Vec<&str> = tools
         .iter()
         .map(|t| t["name"].as_str().expect("tool name"))
         .collect();
     assert!(names.contains(&"engram_impact"), "{names:?}");
+    assert!(names.contains(&"engram_status"), "{names:?}");
     for forbidden in [
         "myelum_diagnose",
         "myelum_context",

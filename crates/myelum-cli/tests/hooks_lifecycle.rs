@@ -1543,3 +1543,198 @@ fn codex_non_git_standalone_optional_event_name_and_exec_aliases() {
         String::from_utf8_lossy(&js_res.stdout)
     );
 }
+
+#[cfg(feature = "reflex")]
+#[test]
+fn ag_session_start_wide_pool_rerank_promotes_beyond_budget_cutoff_and_reports_cli_mcp_version() {
+    use std::io::{BufRead, BufReader};
+
+    let td = non_temp_dir();
+    let home = td.path().join("home");
+    let repo = td.path().join("wide-pool-repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    git_init_with_files(
+        &repo,
+        &[("src/jwt.rs", "pub fn verify_jwt_wide_pool_sentinel() {}\n")],
+    );
+    assert!(
+        run_cli(&home, &repo, &["ensure", "--wait", repo.to_str().unwrap()])
+            .status
+            .success()
+    );
+
+    // Seed 1 relevant memory FIRST, followed by 10 large unrelated memories so raw boot at 900
+    // tokens truncates before reaching the relevant memory (or crowds it out).
+    register_and_remember(
+        &home,
+        &repo,
+        "JWT wide pool sentinel invariant",
+        "Critical verify_jwt_wide_pool_sentinel check in src/jwt.rs must validate issuer and expiry.",
+    );
+    for i in 0..10 {
+        register_and_remember(
+            &home,
+            &repo,
+            &format!("Unrelated CSS theme note {i}"),
+            &format!(
+                "Long unrelated frontend styling note {i}: {}",
+                "gradient shadow margin padding typography border ".repeat(14)
+            ),
+        );
+    }
+
+    let payload = json!({
+        "conversationId": "conv-wide-pool-1",
+        "cwd": repo.to_str().unwrap(),
+        "workspacePaths": [repo.to_str().unwrap()],
+        "lastUserInput": "Fix verify_jwt_wide_pool_sentinel issuer check in src/jwt.rs"
+    });
+    let out = run_hook(
+        &home,
+        &repo,
+        &["antigravity", "session-start"],
+        &payload,
+        &[
+            ("ENGRAM_BOOT_MAX_TOKENS", "900"),
+            ("ENGRAM_RERANK_TOP_K", "4"),
+        ],
+    );
+    assert!(out.status.success());
+    let val: Value = serde_json::from_slice(&out.stdout).expect("wide pool json");
+    let msg = val["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap();
+    assert!(
+        msg.contains("verify_jwt_wide_pool_sentinel"),
+        "wide-pool rerank must promote relevant memory into final packet: {msg}"
+    );
+    assert!(
+        msg.contains("offline-bm25-struct"),
+        "mode note must cite local offline-bm25-struct, not stale decide rerank-engram: {msg}"
+    );
+    assert!(
+        !msg.contains("decide rerank-engram"),
+        "stale decide rerank-engram wording must be gone: {msg}"
+    );
+
+    let meta: Value = serde_json::from_str(
+        &fs::read_to_string(home.join("plugin-data/state/conv-wide-pool-1.boot.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(meta["reranked"], true, "{meta}");
+    assert!(
+        meta["boot_tokens"].as_u64().unwrap() <= 900,
+        "final boot packet must strictly respect budget: {meta}"
+    );
+    assert_eq!(
+        meta["hot_total"], 11,
+        "wide pool must include all 11 hot items: {meta}"
+    );
+
+    // Also verify `myelum mcp` advertises host CLI version (3.0.0) in serverInfo and engram_status!
+    let mut child = Command::new(bin())
+        .env("HOME", &home)
+        .env("ENGRAM_DATA_DIR", home.join("engram-data"))
+        .env("MYELUM_MCP_HOT_RELOAD", "0")
+        .args(["--offline", "mcp", "--root", repo.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let send = |stdin: &mut std::process::ChildStdin,
+                stdout: &mut BufReader<std::process::ChildStdout>,
+                req: Value|
+     -> Value {
+        let mut line = serde_json::to_vec(&req).unwrap();
+        line.push(b'\n');
+        stdin.write_all(&line).unwrap();
+        stdin.flush().unwrap();
+        let mut resp = String::new();
+        stdout.read_line(&mut resp).unwrap();
+        serde_json::from_str(&resp).unwrap()
+    };
+    let init_r = send(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "cli-mcp-test", "version": "1"}}
+        }),
+    );
+    assert_eq!(
+        init_r["result"]["serverInfo"]["version"],
+        env!("CARGO_PKG_VERSION"),
+        "{init_r}"
+    );
+    assert_eq!(
+        init_r["result"]["capabilities"]["tools"]["listChanged"], true,
+        "{init_r}"
+    );
+    stdin
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+        .unwrap();
+    stdin.flush().unwrap();
+    let st_r = send(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "engram_status", "arguments": {}}
+        }),
+    );
+    assert_eq!(st_r["result"]["isError"], false, "{st_r}");
+    let env: Value =
+        serde_json::from_str(st_r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        env["data"]["myelumVersion"],
+        env!("CARGO_PKG_VERSION"),
+        "{env}"
+    );
+    assert_eq!(env["data"]["hotReloadActive"], false, "{env}");
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn ag_session_start_emits_packet_for_multiline_and_long_multibyte_prompt() {
+    let td = non_temp_dir();
+    let home = td.path().join("home");
+    let repo = td.path().join("utf8-focus-repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    git_init_with_files(&repo, &[("src/lib.rs", "pub fn focus_ok() {}\n")]);
+    assert!(
+        run_cli(&home, &repo, &["ensure", "--wait", repo.to_str().unwrap()])
+            .status
+            .success()
+    );
+    register_and_remember(&home, &repo, "Focus invariant", "focus_ok stays valid");
+
+    let long_utf8 = format!("Line one\nLine two\r\n{}", "țară ☕ 🚀 ".repeat(80));
+    let payload = json!({
+        "conversationId": "conv-utf8-focus-1",
+        "cwd": repo.to_str().unwrap(),
+        "workspacePaths": [repo.to_str().unwrap()],
+        "lastUserInput": long_utf8
+    });
+    let out = run_hook(
+        &home,
+        &repo,
+        &["antigravity", "session-start"],
+        &payload,
+        &[],
+    );
+    assert!(out.status.success());
+    let val: Value = serde_json::from_slice(&out.stdout).expect("valid hook json");
+    let msg = val["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .expect("SessionStart must emit a boot packet for multiline non-ASCII prompts");
+    assert!(
+        msg.contains("focus_ok"),
+        "expected boot memory in packet: {msg}"
+    );
+}

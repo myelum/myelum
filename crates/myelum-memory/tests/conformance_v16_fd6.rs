@@ -226,7 +226,7 @@ fn v16_admin_lists_operator_commands_and_does_not_nest() {
         .filter_map(|line| line.split_whitespace().next())
         .collect();
     let expected = "boot outline memory-search decay index commit rollback history diff \
-        inspect init status check backup restore migrate request mcp";
+        inspect init status check backup restore migrate gc-roots request mcp";
     assert_eq!(listed, expected.split_whitespace().collect::<Vec<_>>());
     for args in [
         &["admin", "--help"][..],

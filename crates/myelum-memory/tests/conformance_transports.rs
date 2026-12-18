@@ -208,9 +208,10 @@ fn golden_cli_and_mcp_yield_byte_identical_envelopes_and_enforce_capabilities() 
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names.len(), 10);
+    assert_eq!(names.len(), 11);
     assert!(names.contains(&"engram_boot"));
     assert!(names.contains(&"engram_impact"));
+    assert!(names.contains(&"engram_status"));
     assert!(!names.contains(&"engram_recall"));
     assert!(!names.contains(&"engram_resume"));
     assert!(!names.contains(&"engram_brief"));
@@ -253,7 +254,7 @@ fn golden_cli_and_mcp_yield_byte_identical_envelopes_and_enforce_capabilities() 
     assert!(dup_v["error"].is_object());
     assert!(mcp.close().success());
 
-    // Launch MCP with --allow-cache-refresh ONLY: exposes engram_index (11 tools in one page), still blocks commit!
+    // Launch MCP with --allow-cache-refresh ONLY: exposes engram_index (12 tools in one page), still blocks commit!
     let mut mcp_cache = McpSession::spawn(&root, &data, &["--allow-cache-refresh"]);
     let _ = mcp_cache.send(json!({
         "jsonrpc":"2.0","id":0,"method":"initialize",
@@ -269,13 +270,13 @@ fn golden_cli_and_mcp_yield_byte_identical_envelopes_and_enforce_capabilities() 
         .iter()
         .map(|t| t["name"].as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(names_c.len(), 11);
+    assert_eq!(names_c.len(), 12);
     assert!(names_c.contains(&"engram_index".to_owned()));
     assert!(!names_c.contains(&"engram_commit".to_owned()));
     assert!(!names_c.contains(&"engram_handoff_save".to_owned()));
     assert!(mcp_cache.close().success());
 
-    // Launch MCP with --allow-write ONLY: exposes 13 tools in one page, blocks index!
+    // Launch MCP with --allow-write ONLY: exposes 14 tools in one page, blocks index!
     let mut mcp_write = McpSession::spawn(&root, &data, &["--allow-write"]);
     let _ = mcp_write.send(json!({
         "jsonrpc":"2.0","id":0,"method":"initialize",
@@ -292,7 +293,7 @@ fn golden_cli_and_mcp_yield_byte_identical_envelopes_and_enforce_capabilities() 
         .map(|t| t["name"].as_str().unwrap().to_owned())
         .collect();
     all_w.sort();
-    assert_eq!(all_w.len(), 13);
+    assert_eq!(all_w.len(), 14);
     assert!(all_w.contains(&"engram_commit".to_owned()));
     assert!(all_w.contains(&"engram_handoff_save".to_owned()));
     assert!(!all_w.contains(&"engram_index".to_owned()));

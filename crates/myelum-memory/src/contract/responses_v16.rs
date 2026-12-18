@@ -368,7 +368,7 @@ pub struct StatusHealth {
     pub pinned_memories: u64,
     /// Number of active pinned memories at HEAD (v1.6.2 pin-budget telemetry).
     pub pinned_count: u64,
-    /// Reference `cl100k_base` tokens consumed by active pinned memories (v1.6.2).
+    /// Reference `bytes/4` tokens consumed by active global pinned memories including boot envelope overhead.
     pub pinned_tokens: u64,
     /// Default `boot` token budget ceiling (`4096`) for pin-budget comparison (v1.6.2).
     pub boot_budget_tokens: u64,

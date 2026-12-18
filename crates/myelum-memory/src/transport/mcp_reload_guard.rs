@@ -10,7 +10,8 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
-/// Opt-in environment variable enabling transparent MCP hot reload on Linux.
+/// Environment variable controlling transparent MCP hot reload on Linux (default-on;
+/// set to `0`, `false`, or `off` to opt out).
 pub(crate) const ENV_HOT_RELOAD: &str = "MYELUM_MCP_HOT_RELOAD";
 
 /// Private environment marker instructing a spawned child to run as an internal MCP worker.
@@ -22,10 +23,25 @@ pub(crate) fn is_worker_mode() -> bool {
     std::env::var_os(ENV_HOT_RELOAD_WORKER).as_deref() == Some(OsStr::new("1"))
 }
 
-/// Returns true when hot-reload supervision is explicitly enabled and not in worker mode.
+/// Returns true when hot-reload supervision is enabled (default-on on Linux unless opted out via
+/// `MYELUM_MCP_HOT_RELOAD=0|false|off`) and this process is not an internal worker.
 #[must_use]
 pub(crate) fn is_hot_reload_enabled() -> bool {
-    !is_worker_mode() && std::env::var_os(ENV_HOT_RELOAD).as_deref() == Some(OsStr::new("1"))
+    if is_worker_mode() {
+        return false;
+    }
+    parse_hot_reload_env(std::env::var(ENV_HOT_RELOAD))
+}
+
+fn parse_hot_reload_env(var: Result<String, std::env::VarError>) -> bool {
+    match var {
+        Ok(val) => {
+            let norm = val.trim();
+            !(norm == "0" || norm.eq_ignore_ascii_case("false") || norm.eq_ignore_ascii_case("off"))
+        }
+        Err(std::env::VarError::NotPresent) => true,
+        Err(std::env::VarError::NotUnicode(_)) => false,
+    }
 }
 
 /// Returns the process effective UID via `rustix` (safe, zero `unsafe`).
@@ -39,6 +55,16 @@ pub(crate) fn current_euid() -> u32 {
 pub(crate) struct FileId {
     pub dev: u64,
     pub ino: u64,
+}
+
+/// Content-sensitive executable identity catching both atomic renames (`dev`, `ino`) and
+/// in-place overwrites (`size`, `mtime`, `mtime_nsec`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileIdentity {
+    pub id: FileId,
+    pub size: u64,
+    pub mtime: i64,
+    pub mtime_nsec: i64,
 }
 
 /// Full stat fingerprint of a candidate binary so failed candidates are not retried until changed.
@@ -66,6 +92,16 @@ impl CandidateStamp {
             mtime_nsec: meta.mtime_nsec(),
         }
     }
+
+    #[must_use]
+    pub(crate) const fn file_identity(&self) -> FileIdentity {
+        FileIdentity {
+            id: self.id,
+            size: self.size,
+            mtime: self.mtime,
+            mtime_nsec: self.mtime_nsec,
+        }
+    }
 }
 
 /// Outcome of checking the original canonical executable path between complete MCP requests.
@@ -79,12 +115,13 @@ pub(crate) enum CheckOutcome {
     },
 }
 
-/// Tracks the canonical executable path captured once at startup and detects atomic replacements.
+/// Tracks the canonical executable path captured once at startup and detects both atomic
+/// replacements and in-place overwrites.
 #[derive(Debug, Clone)]
 pub(crate) struct ExeWatch {
     exe_path: PathBuf,
-    supervisor_id: FileId,
-    active_id: FileId,
+    supervisor_identity: FileIdentity,
+    active_identity: FileIdentity,
     rejected: Option<CandidateStamp>,
 }
 
@@ -96,21 +133,23 @@ impl ExeWatch {
         let canon = fs::canonicalize(&raw)
             .map_err(|err| format!("failed to canonicalize current_exe: {err}"))?;
         let stamp = validate_executable_path(&canon, current_euid())?;
+        let identity = stamp.file_identity();
         Ok(Self {
             exe_path: canon,
-            supervisor_id: stamp.id,
-            active_id: stamp.id,
+            supervisor_identity: identity,
+            active_identity: identity,
             rejected: None,
         })
     }
 
-    /// Constructs a watcher for an explicit path and active `FileId` (used by tests).
+    /// Constructs a watcher for an explicit path and active `CandidateStamp` (used by tests).
     #[cfg(test)]
-    pub(crate) fn from_parts(exe_path: PathBuf, active_id: FileId) -> Self {
+    pub(crate) fn from_parts(exe_path: PathBuf, active: CandidateStamp) -> Self {
+        let identity = active.file_identity();
         Self {
             exe_path,
-            supervisor_id: active_id,
-            active_id,
+            supervisor_identity: identity,
+            active_identity: identity,
             rejected: None,
         }
     }
@@ -120,7 +159,8 @@ impl ExeWatch {
         &self.exe_path
     }
 
-    /// Cheap single `lstat` check between requests; full validation only runs when `(dev, ino)` changes.
+    /// Cheap single `lstat` check between requests; full validation runs when `(dev, ino, size,
+    /// mtime, mtime_nsec)` changes.
     #[must_use]
     pub(crate) fn check_replacement(&self) -> CheckOutcome {
         self.check_replacement_as(current_euid())
@@ -138,7 +178,7 @@ impl ExeWatch {
             }
         };
         let stamp = CandidateStamp::from_meta(&meta);
-        if !meta.file_type().is_symlink() && stamp.id == self.active_id {
+        if !meta.file_type().is_symlink() && stamp.file_identity() == self.active_identity {
             return CheckOutcome::Unchanged;
         }
         if self.rejected == Some(stamp) {
@@ -155,13 +195,13 @@ impl ExeWatch {
 
     /// Records a newly adopted candidate as the active executable identity.
     pub(crate) fn mark_adopted(&mut self, stamp: CandidateStamp) {
-        self.active_id = stamp.id;
+        self.active_identity = stamp.file_identity();
         self.rejected = None;
     }
 
-    /// The supervisor serves requests again. A dead worker no longer pins its inode.
+    /// The supervisor serves requests again. A dead worker no longer pins its identity.
     pub(crate) fn worker_exited(&mut self, failed: CandidateStamp) {
-        self.active_id = self.supervisor_id;
+        self.active_identity = self.supervisor_identity;
         self.mark_rejected(failed);
     }
 
@@ -304,7 +344,7 @@ mod tests {
 
         let euid = current_euid();
         let initial = validate_executable_path(&exe, euid).unwrap();
-        let mut watch = ExeWatch::from_parts(exe.clone(), initial.id);
+        let mut watch = ExeWatch::from_parts(exe.clone(), initial);
         assert_eq!(watch.check_replacement_as(euid), CheckOutcome::Unchanged);
 
         // Atomic rename onto the same canonical path changes inode and triggers Ready.
@@ -319,6 +359,27 @@ mod tests {
 
         watch.mark_adopted(next);
         assert_eq!(watch.check_replacement_as(euid), CheckOutcome::Unchanged);
+
+        // In-place overwrite preserves (dev, ino) while changing size/mtime and triggers Ready.
+        fs::write(&exe, b"#!/bin/sh\nexit 0\n# v3 in-place overwrite\n").unwrap();
+        let CheckOutcome::Ready(in_place) = watch.check_replacement_as(euid) else {
+            unreachable!("expected Ready after in-place overwrite");
+        };
+        assert_eq!(in_place.id, next.id);
+        assert_ne!(in_place.size, next.size);
+        watch.mark_adopted(in_place);
+        assert_eq!(watch.check_replacement_as(euid), CheckOutcome::Unchanged);
+    }
+
+    #[test]
+    fn hot_reload_env_defaults_on_and_honors_opt_out() {
+        assert!(parse_hot_reload_env(Err(std::env::VarError::NotPresent)));
+        assert!(parse_hot_reload_env(Ok("1".to_owned())));
+        assert!(parse_hot_reload_env(Ok("true".to_owned())));
+        assert!(!parse_hot_reload_env(Ok("0".to_owned())));
+        assert!(!parse_hot_reload_env(Ok("false".to_owned())));
+        assert!(!parse_hot_reload_env(Ok("FALSE".to_owned())));
+        assert!(!parse_hot_reload_env(Ok("off".to_owned())));
     }
 
     #[test]
@@ -394,7 +455,7 @@ mod tests {
         make_exec(&exe, b"supervisor", 0o700);
         let _running = fs::File::open(&exe).unwrap();
         let original = validate_executable_path(&exe, current_euid()).unwrap();
-        let mut watch = ExeWatch::from_parts(exe.clone(), original.id);
+        let mut watch = ExeWatch::from_parts(exe.clone(), original);
 
         let next = exe.with_extension("new");
         make_exec(&next, b"replacement", 0o700);
@@ -407,7 +468,7 @@ mod tests {
         };
         watch.mark_adopted(dead);
         watch.worker_exited(dead);
-        assert_eq!(watch.active_id, original.id);
+        assert_eq!(watch.active_identity, original.file_identity());
         assert_eq!(watch.check_replacement(), CheckOutcome::Ready(good));
     }
 
@@ -425,7 +486,7 @@ mod tests {
         // open too, so the allocator cannot recycle v1's inode when creating v3.
         let _running = fs::File::open(&exe).unwrap();
         let v1 = validate_executable_path(&exe, euid).unwrap();
-        let mut watch = ExeWatch::from_parts(exe.clone(), v1.id);
+        let mut watch = ExeWatch::from_parts(exe.clone(), v1);
 
         let v2_stage = dir.join("v2");
         make_exec(&v2_stage, b"v2-bad", 0o700);

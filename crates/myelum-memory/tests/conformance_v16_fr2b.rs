@@ -102,8 +102,8 @@ fn v16_memory_search_relaxed_retry() {
     assert_eq!(data["relaxedQuery"], json!("alpha checksum"));
     assert_eq!(
         ids(&data),
-        ["D1", "D2"],
-        "lastTouch tie breaks by id: {data}"
+        ["D2", "D1"],
+        "shorter higher-BM25 match ranks first: {data}"
     );
     assert!(
         data["nextCursor"].is_null(),
@@ -121,7 +121,7 @@ fn v16_memory_search_relaxed_retry_ors_plain_words() {
     let data = search(&mut app, json!({"query": "alpha checksum"}));
     assert_eq!(data["relaxed"], json!(true), "{data}");
     assert_eq!(data["relaxedQuery"], json!("alpha checksum"));
-    assert_eq!(ids(&data), ["D1", "D2"], "{data}");
+    assert_eq!(ids(&data), ["D2", "D1"], "{data}");
 }
 
 #[test]
