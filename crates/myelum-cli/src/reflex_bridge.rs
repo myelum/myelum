@@ -20,6 +20,60 @@ use crate::dispatch::RuntimeContext;
 pub const PROXY_POLICY_SUMMARY: &str =
     "disabled (env HTTP_PROXY/HTTPS_PROXY/ALL_PROXY ignored; ureq proxy=None, curl --noproxy *)";
 
+/// Load a strict read-only `engram boot` packet in-process for `myelum-reflex` (zero self-fork).
+#[cfg(feature = "reflex")]
+pub fn load_memory_boot_in_process(
+    root: &std::path::Path,
+    max_tokens: usize,
+) -> Result<String, String> {
+    use engram::contract::{BootArgs, OperationV1, RequestBudget, RequestV1, WIRE_VERSION};
+    use engram::transport::cli_ops::{open_dispatcher, resolve_bound_paths};
+
+    const MAX_ERR_CHARS: usize = 300;
+    let req = engram::contract::validate_request(RequestV1 {
+        v: WIRE_VERSION,
+        op: OperationV1::Boot(BootArgs::default()),
+        budget: RequestBudget {
+            tokens: Some(max_tokens),
+            bytes: None,
+        },
+    })
+    .map_err(|err| {
+        format!(
+            "myelum memory boot failed (invalid request): {}",
+            err.message
+        )
+    })?;
+    let paths = resolve_bound_paths(Some(root)).map_err(|err| {
+        format!(
+            "myelum memory boot failed (exit {}): {}",
+            err.code.exit_code(),
+            err.message
+        )
+    })?;
+    let mut dispatcher = open_dispatcher(paths, true, &req.op).map_err(|err| {
+        format!(
+            "myelum memory boot failed (exit {}): {}",
+            err.code.exit_code(),
+            err.message
+        )
+    })?;
+    let res = dispatcher.dispatch(req);
+    if !res.ok {
+        let snippet: String = res
+            .json_with_lf
+            .trim()
+            .chars()
+            .take(MAX_ERR_CHARS)
+            .collect();
+        return Err(format!(
+            "myelum memory boot failed (exit {}): {snippet}",
+            res.exit_code
+        ));
+    }
+    Ok(res.json_with_lf)
+}
+
 #[cfg(feature = "reflex")]
 pub fn build_reflex_client(
     reflex: &myelum_core::ReflexConfig,

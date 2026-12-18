@@ -17,11 +17,16 @@ const SUBPROCESS_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const MAX_SUBPROCESS_ERR_CHARS: usize = 300;
 const MAX_BOOT_JSON_BYTES: usize = 4 * 1024 * 1024;
 
-/// Load an Engram boot packet from `--boot-json` (path or `-`) or `engram --read-only boot`.
-pub fn load_boot_packet(
+/// Callback allowing host binaries (like `myelum`) to load a memory boot packet in-process
+/// instead of spawning a subprocess.
+pub type BootLoader<'a> = dyn Fn(&Path, usize) -> Result<String, String> + 'a;
+
+/// Load an Engram boot packet, preferring `boot_loader` for in-process `--root` reads.
+pub fn load_boot_packet_with_loader(
     root: Option<&str>,
     boot_json: Option<&str>,
     max_tokens: usize,
+    boot_loader: Option<&BootLoader<'_>>,
 ) -> Result<Value, String> {
     let raw = if let Some(boot_spec) = boot_json {
         if boot_spec == "-" {
@@ -32,9 +37,19 @@ pub fn load_boot_packet(
         }
     } else if let Some(root_spec) = root {
         let root_path = expand_tilde(root_spec);
-        let root_str = root_path.to_string_lossy().into_owned();
-        let max_tok_str = max_tokens.to_string();
-        run_memory_boot(&root_str, &max_tok_str)?
+        if let Some(loader) = boot_loader {
+            let loaded = loader(&root_path, max_tokens)?;
+            if loaded.len() > MAX_BOOT_JSON_BYTES {
+                return Err(format!(
+                    "boot JSON exceeds maximum input limit of {MAX_BOOT_JSON_BYTES} bytes"
+                ));
+            }
+            loaded
+        } else {
+            let root_str = root_path.to_string_lossy().into_owned();
+            let max_tok_str = max_tokens.to_string();
+            run_memory_boot(&root_str, &max_tok_str)?
+        }
     } else {
         return Err("rerank-engram requires --root or --boot-json".to_owned());
     };
@@ -126,8 +141,10 @@ fn run_memory_boot(root_str: &str, max_tok_str: &str) -> Result<String, String> 
     if let Ok(exe) = std::env::current_exe()
         && is_unified_myelum_exe(&exe)
     {
-        return run_subprocess(exe.as_os_str(), &mem_args, "myelum memory boot")
-            .map_err(|err| err.into_message());
+        return Err(
+            "refusing to self-fork myelum for memory boot; host must supply an in-process BootLoader"
+                .to_owned(),
+        );
     }
 
     match run_subprocess(OsStr::new("myelum"), &mem_args, "myelum memory boot") {
@@ -213,6 +230,22 @@ fn run_subprocess(program: &OsStr, args: &[&str], label: &str) -> Result<String,
     Ok(stdout)
 }
 
+pub(crate) fn collect_rerank_paths(
+    root: Option<&str>,
+    boot_json: Option<&str>,
+) -> Vec<std::path::PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(r) = root {
+        paths.push(expand_tilde(r));
+    }
+    if let Some(b) = boot_json
+        && b != "-"
+    {
+        paths.push(expand_tilde(b));
+    }
+    paths
+}
+
 fn read_pipe<R: io::Read>(pipe: Option<R>) -> String {
     let Some(mut reader) = pipe else {
         return String::new();
@@ -220,4 +253,42 @@ fn read_pipe<R: io::Read>(pipe: Option<R>) -> String {
     let mut buf = Vec::new();
     let _ = reader.read_to_end(&mut buf);
     String::from_utf8_lossy(&buf).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    #[test]
+    fn load_boot_packet_uses_in_process_loader_and_enforces_cap() {
+        let called = Cell::new(false);
+        let expected_json = r#"{"v":1,"ok":true,"data":{"hot":[]},"truncated":false}"#;
+        let loader = |root: &Path, max_tokens: usize| -> Result<String, String> {
+            called.set(true);
+            assert!(root.is_absolute() || root == Path::new("repo"));
+            assert_eq!(max_tokens, 2048);
+            Ok(expected_json.to_owned())
+        };
+        let parsed = load_boot_packet_with_loader(Some("repo"), None, 2048, Some(&loader))
+            .expect("in-process boot packet");
+        assert!(called.get(), "BootLoader must be called in-process");
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["data"]["hot"], serde_json::json!([]));
+
+        let huge_loader = |_root: &Path, _max: usize| -> Result<String, String> {
+            Ok(" ".repeat(MAX_BOOT_JSON_BYTES + 1))
+        };
+        let err = load_boot_packet_with_loader(Some("repo"), None, 2048, Some(&huge_loader))
+            .expect_err("oversized boot JSON must fail closed");
+        assert!(err.contains("maximum input limit"), "err={err}");
+
+        let fail_loader = |_root: &Path, _max: usize| -> Result<String, String> {
+            Err("myelum memory boot failed (exit 3): boom".to_owned())
+        };
+        let err2 = load_boot_packet_with_loader(Some("repo"), None, 2048, Some(&fail_loader))
+            .expect_err("loader error must propagate");
+        assert!(err2.contains("boom"), "err={err2}");
+    }
 }

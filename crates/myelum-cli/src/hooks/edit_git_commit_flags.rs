@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
-use crate::hooks::edit_git::SCRUB_GIT_ENV;
+use crate::hooks::edit_git::scrub_all_git_env;
 
 pub(crate) const ERR_UNSUPPORTED_DYNAMIC_ARG: &str =
     "dynamic shell expansion in git commit arguments cannot be screened safely";
@@ -368,16 +368,7 @@ fn matches_live_git_exe(git_argv0: &str, live_exe: Option<&Path>, path_override:
 
 fn run_git_list_cmds(kind: &str) -> Option<HashSet<String>> {
     let mut cmd = Command::new("git");
-    cmd.env_remove("GIT_DIR").env_remove("GIT_WORK_TREE");
-    for key in SCRUB_GIT_ENV.iter().copied().chain([
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_CONFIG",
-        "GIT_CONFIG_PARAMETERS",
-        "GIT_CONFIG_COUNT",
-        "GIT_EXEC_PATH",
-    ]) {
-        cmd.env_remove(key);
-    }
+    scrub_all_git_env(&mut cmd);
     let out = cmd
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")

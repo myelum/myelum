@@ -25,6 +25,7 @@ pub mod secret;
 pub mod types;
 mod wire;
 
+pub use cli_io::BootLoader;
 pub use client::{Client, FailoverDecision, GEMINI_URL, OPENROUTER_URL};
 pub use client_http::DecisionTransport;
 pub use config::{
@@ -100,6 +101,21 @@ where
     I: IntoIterator<Item = T>,
     T: Into<std::ffi::OsString> + Clone,
 {
+    run_cli_from_args_with_policy_and_loader(args, reflex_overrides, parent_permit, None)
+}
+
+/// Run the `decide` CLI in-process with optional `[reflex]` overrides, parent `EgressPermit`,
+/// and an in-process `BootLoader` (eliminating `Command::new(current_exe)` self-forks).
+pub fn run_cli_from_args_with_policy_and_loader<I, T>(
+    args: I,
+    reflex_overrides: Option<&myelum_core::ReflexConfig>,
+    parent_permit: Option<EgressPermit>,
+    boot_loader: Option<&BootLoader<'_>>,
+) -> std::process::ExitCode
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
     use clap::Parser as _;
     use serde_json::json;
     use std::process::ExitCode;
@@ -111,7 +127,13 @@ where
             return ExitCode::from(u8::try_from(err.exit_code()).unwrap_or(2));
         }
     };
-    match cli::execute_cli_with_policy(&parsed, None, reflex_overrides, parent_permit) {
+    match cli::execute_cli_with_policy_and_loader(
+        &parsed,
+        None,
+        reflex_overrides,
+        parent_permit,
+        boot_loader,
+    ) {
         Ok((payload, code)) => {
             println!("{}", cli_io::format_json(&payload, parsed.compact));
             if code == 0 {

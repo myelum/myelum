@@ -6,6 +6,7 @@ mod cursors;
 pub mod dirty;
 pub mod discovery;
 pub mod git;
+pub mod git_fingerprint;
 pub mod impact;
 pub mod impact_blast;
 mod impact_callers;

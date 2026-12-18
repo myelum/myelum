@@ -249,6 +249,18 @@ impl AppDispatcher {
         }
     }
 
+    /// Returns `true` if any active unpinned live memory carries project tags sensitive to focus.
+    pub fn has_focus_sensitive_memories(&mut self) -> Result<bool, DomainError> {
+        let now = self.clock.now_utc_secs();
+        let ledger = self.ledger.as_mut().ok_or_else(|| {
+            DomainError::new(
+                ErrorCode::Corrupt,
+                "ledger closed after integrity failure; restore from verified backup",
+            )
+        })?;
+        ledger.has_focus_sensitive_memories(now)
+    }
+
     fn execute_op(
         &mut self,
         op: OperationV1,

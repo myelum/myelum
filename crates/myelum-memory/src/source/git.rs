@@ -45,7 +45,7 @@ fn root_bound_open_options() -> gix::open::Options {
     gix::open::Options::default().permissions(perms)
 }
 
-fn discover_root_bound(path: &Path) -> Option<gix::Repository> {
+pub(super) fn discover_root_bound(path: &Path) -> Option<gix::Repository> {
     gix::discover_opts(path, Default::default(), root_bound_open_options()).ok()
 }
 

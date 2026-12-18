@@ -3,7 +3,6 @@
 //! Gated cleanly under `#[cfg(feature = "reflex")]` with zero-cost fallback under `--no-default-features`.
 
 use std::path::Path;
-use std::process::{Command, Stdio};
 
 use myelum_core::tokens::Tokenizer;
 use serde_json::Value;
@@ -174,9 +173,13 @@ pub(crate) fn maybe_local_rerank(input: &RerankInput<'_>) -> (String, usize, Rer
 }
 
 #[cfg(feature = "reflex")]
-fn resolve_rerank_params(input: &RerankInput<'_>) -> Option<(String, usize)> {
+pub(crate) fn needs_rerank_dirty_context(
+    pool_exceeded_budget: bool,
+    pool_hot_total: usize,
+    pool_tokens: usize,
+) -> bool {
     if !rerank_enabled() {
-        return None;
+        return false;
     }
     let min_hot = env::var("ENGRAM_RERANK_MIN_HOT")
         .ok()
@@ -186,10 +189,16 @@ fn resolve_rerank_params(input: &RerankInput<'_>) -> Option<(String, usize)> {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(DEFAULT_RERANK_MIN_TOKENS);
-    if !input.pool_exceeded_budget
-        && input.pool_hot_total < min_hot
-        && input.pool_tokens <= min_tokens
-    {
+    pool_exceeded_budget || pool_hot_total >= min_hot || pool_tokens > min_tokens
+}
+
+#[cfg(feature = "reflex")]
+fn resolve_rerank_params(input: &RerankInput<'_>) -> Option<(String, usize)> {
+    if !needs_rerank_dirty_context(
+        input.pool_exceeded_budget,
+        input.pool_hot_total,
+        input.pool_tokens,
+    ) {
         return None;
     }
     let tiny_diff = (1..=TINY_DIFF_MAX_LINES).contains(&input.changed_lines)
@@ -290,49 +299,17 @@ pub(crate) fn maybe_local_rerank(input: &RerankInput<'_>) -> (String, usize, Rer
     )
 }
 
+#[cfg(not(feature = "reflex"))]
+pub(crate) fn needs_rerank_dirty_context(
+    _pool_exceeded_budget: bool,
+    _pool_hot_total: usize,
+    _pool_tokens: usize,
+) -> bool {
+    false
+}
+
 pub(crate) fn git_dirty_context(root: &Path) -> (Vec<String>, usize) {
-    let mut cmd = Command::new("git");
-    for k in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_COMMON_DIR",
-    ] {
-        cmd.env_remove(k);
-    }
-    let Ok(out) = cmd
-        .arg("-C")
-        .arg(root)
-        .args(["diff", "--numstat", "HEAD"])
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-    else {
-        return (Vec::new(), 0);
-    };
-    if !out.status.success() {
-        return (Vec::new(), 0);
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut files = Vec::new();
-    let mut total_lines = 0usize;
-    for line in text.lines() {
-        let mut parts = line.split('\t');
-        let (Some(added), Some(removed), Some(path)) = (parts.next(), parts.next(), parts.next())
-        else {
-            continue;
-        };
-        if let Ok(n) = added.parse::<usize>() {
-            total_lines += n;
-        }
-        if let Ok(n) = removed.parse::<usize>() {
-            total_lines += n;
-        }
-        files.push(path.to_owned());
-    }
-    (files, total_lines)
+    crate::hooks::ag_git_cache::git_dirty_context(root)
 }
 
 #[cfg(feature = "reflex")]

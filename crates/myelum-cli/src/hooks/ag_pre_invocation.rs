@@ -13,6 +13,7 @@ use serde_json::Value;
 
 use crate::hook_match::match_file_for_root;
 use crate::hooks::ag_context_guard;
+use crate::hooks::ag_read_nudge;
 use crate::hooks::common::{
     emit_ag_messages, engram_plugin_data, env_is_off, is_valid_session_id, plain_str,
 };
@@ -32,6 +33,9 @@ pub(crate) fn run(payload: &Value) {
     }
     if let Some(loop_msg) = edit_loop::check_pre_invocation_loop(payload) {
         messages.push(loop_msg);
+    }
+    if let Some(nudge_msg) = ag_read_nudge::take_nudge_message(payload) {
+        messages.push(nudge_msg);
     }
     if let Some(match_msg) = drain_queue_and_match(payload) {
         messages.push(match_msg);

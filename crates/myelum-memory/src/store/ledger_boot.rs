@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rusqlite::{Connection, TransactionBehavior};
 
 use crate::contract::{BootArgs, DomainError, EffectiveBudget, ErrorCode, parse_utc_timestamp};
+use crate::core::boot_scope::{extract_memory_tags, project_tags};
 use crate::core::heat::{
     BootCandidate, BootPackInput, floor_to_minute_secs, pack_boot_envelope_with_focus,
 };
@@ -62,6 +63,29 @@ impl LedgerStore {
             args.focus.as_deref(),
             &args.tags,
         )
+    }
+
+    /// Returns `true` if any active, unpinned, non-draft, non-expired memory carries project tags
+    /// that could react to `BootArgs.focus`. Used by `SessionStart` for zero-error early-exit.
+    pub fn has_focus_sensitive_memories(&mut self, now_secs: i64) -> Result<bool, DomainError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(|_| DomainError::new(ErrorCode::IoError, "failed starting focus read tx"))?;
+        let snap = resolve_snapshot_tx(&tx, None)?;
+        let as_of_secs = floor_to_minute_secs(now_secs);
+        let (active_map, _) =
+            load_id_set_map(&tx, IdSetKind::ActiveMemory, &snap.active_memory_set)?;
+        let unique_revs: BTreeSet<[u8; 32]> = active_map.values().copied().collect();
+        let loaded = load_memory_revs_by_hash(&tx, &unique_revs)?;
+        Ok(active_map.values().any(|rev| {
+            loaded.get(rev).is_some_and(|m| {
+                !m.pinned
+                    && !m.draft
+                    && !m.expires_at.is_some_and(|exp| exp <= as_of_secs)
+                    && !project_tags(&extract_memory_tags(&m.text)).is_empty()
+            })
+        }))
     }
 }
 

@@ -406,10 +406,11 @@ fn run_reflex_subcommand(subargs: &[OsString], ctx: &RuntimeContext) -> ExitCode
             argv.push(OsString::from("--offline"));
         }
         argv.extend(subargs.iter().cloned());
-        engram_reflex::run_cli_from_args_with_policy(
+        engram_reflex::run_cli_from_args_with_policy_and_loader(
             argv,
             Some(&ctx.loaded.config.reflex),
             Some(resolved.permit),
+            Some(&crate::reflex_bridge::load_memory_boot_in_process),
         )
     }
 

@@ -3,11 +3,14 @@
 //! - `myelum --offline hook codex <user-prompt-submit|pre-tool-use|post-tool-use>`
 
 pub(crate) mod ag_context_guard;
+pub(crate) mod ag_git_cache;
 pub(crate) mod ag_lineage;
 pub(crate) mod ag_pre_invocation;
+pub(crate) mod ag_read_nudge;
 pub(crate) mod ag_reads;
 pub(crate) mod ag_rerank;
 pub(crate) mod ag_session_start;
+mod ag_session_start_brief;
 pub(crate) mod ag_stop;
 pub(crate) mod ag_tail_scan;
 pub(crate) mod ag_telemetry;
@@ -427,6 +430,7 @@ fn run_ag_post_tool(payload: &Value) {
             None
         };
         record_ag_post_tool(tool_name, payload, parsed.as_ref());
+        ag_read_nudge::record_ag_post_tool(tool_name, payload, parsed.as_ref());
     }
     // Antigravity PostToolUse schema only accepts `{}` or `{overwriteResult}`.
     emit_empty_obj();

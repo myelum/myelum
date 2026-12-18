@@ -346,12 +346,20 @@ pub(crate) fn git_diff_cmd(target_dir: &Path, mode_arg: &str, pathspecs: &[Strin
     cmd
 }
 
-pub(crate) fn git_clean_cmd(target_dir: &Path) -> Command {
-    let mut cmd = Command::new("git");
-    cmd.env_remove("GIT_DIR").env_remove("GIT_WORK_TREE");
+pub(crate) fn scrub_all_git_env(cmd: &mut Command) {
     for key in SCRUB_GIT_ENV {
         cmd.env_remove(key);
     }
+    for (key, _) in std::env::vars_os() {
+        if key.as_encoded_bytes().starts_with(b"GIT_") {
+            cmd.env_remove(key);
+        }
+    }
+}
+
+pub(crate) fn git_clean_cmd(target_dir: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    scrub_all_git_env(&mut cmd);
     cmd.arg("-C")
         .arg(target_dir)
         .env("GIT_OPTIONAL_LOCKS", "0")

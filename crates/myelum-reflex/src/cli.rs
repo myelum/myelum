@@ -5,9 +5,8 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::Value;
 
-use crate::cli_io::load_boot_packet;
+use crate::cli_io::{BootLoader, collect_rerank_paths, load_boot_packet_with_loader};
 use crate::egress::check_cwd_and_pwd_sentinel;
-use crate::secret::expand_tilde;
 use crate::{
     Client, Config, DECIDE_ALLOW_CUSTOM_BASE_URL_ENV, EgressPermit, Provider, SentinelCheck,
     WorkflowOptions, check_no_egress_sentinel, is_truthy_flag, rerank_engram,
@@ -175,34 +174,36 @@ pub enum Commands {
 }
 
 /// Run the parsed CLI against an optional pre-constructed `Client`.
-///
-/// Returns `Ok((payload, exit_code))` when a command produces a structured stdout payload, or
-/// `Err(message)` when execution fails closed (callers must emit zero stdout and write the error
-/// diagnostic to stderr).
 pub fn execute_cli(cli: &Cli, injected_client: Option<&Client>) -> Result<(Value, i32), String> {
-    execute_cli_with_overrides(cli, injected_client, None)
+    execute_cli_with_policy_and_loader(cli, injected_client, None, None, None)
 }
 
-/// Run the parsed CLI with optional `myelum.toml` `[reflex]` overrides (no env mutation).
+/// Run the parsed CLI with optional `myelum.toml` `[reflex]` overrides.
 pub fn execute_cli_with_overrides(
     cli: &Cli,
     injected_client: Option<&Client>,
     reflex_overrides: Option<&myelum_core::ReflexConfig>,
 ) -> Result<(Value, i32), String> {
-    execute_cli_with_policy(cli, injected_client, reflex_overrides, None)
+    execute_cli_with_policy_and_loader(cli, injected_client, reflex_overrides, None, None)
 }
 
-/// Run the parsed CLI with optional `myelum.toml` `[reflex]` overrides and parent `EgressPermit`.
-///
-/// Explicit `decide` invocation counts as per-invocation consent (`EgressPermit::Remote`) for
-/// that call only unless narrowed by `--reflex=local|off` or `parent_permit`, while all hard
-/// blocks (`--offline`, `--no-reflex`, `MYELUM_OFFLINE`, `DECIDE_OFFLINE`, `MYELUM_NO_REFLEX`,
-/// `.engram/no-egress`, `.myelum/no-egress`, and `offline = true`) unconditionally win.
+/// Run the parsed CLI with optional `[reflex]` overrides and parent `EgressPermit`.
 pub fn execute_cli_with_policy(
     cli: &Cli,
     injected_client: Option<&Client>,
     reflex_overrides: Option<&myelum_core::ReflexConfig>,
     parent_permit: Option<EgressPermit>,
+) -> Result<(Value, i32), String> {
+    execute_cli_with_policy_and_loader(cli, injected_client, reflex_overrides, parent_permit, None)
+}
+
+/// Run the parsed CLI with optional overrides, parent `EgressPermit`, and in-process boot loader.
+pub fn execute_cli_with_policy_and_loader(
+    cli: &Cli,
+    injected_client: Option<&Client>,
+    reflex_overrides: Option<&myelum_core::ReflexConfig>,
+    parent_permit: Option<EgressPermit>,
+    boot_loader: Option<&BootLoader<'_>>,
 ) -> Result<(Value, i32), String> {
     if let Some(reason) = no_reflex_reason(cli) {
         return Err(reason);
@@ -230,7 +231,7 @@ pub fn execute_cli_with_policy(
         }
     };
 
-    let value = dispatch(&cli.command, client)?;
+    let value = dispatch(&cli.command, client, boot_loader)?;
     let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(true);
     Ok((value, if ok { 0 } else { 1 }))
 }
@@ -399,20 +400,11 @@ fn check_command_no_egress(command: &Commands) -> SentinelCheck {
     }
 }
 
-fn collect_rerank_paths(root: Option<&str>, boot_json: Option<&str>) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    if let Some(r) = root {
-        paths.push(expand_tilde(r));
-    }
-    if let Some(b) = boot_json
-        && b != "-"
-    {
-        paths.push(expand_tilde(b));
-    }
-    paths
-}
-
-fn dispatch(command: &Commands, client: &Client) -> Result<Value, String> {
+fn dispatch(
+    command: &Commands,
+    client: &Client,
+    boot_loader: Option<&BootLoader<'_>>,
+) -> Result<Value, String> {
     let Commands::RerankEngram {
         root,
         boot_json,
@@ -427,7 +419,12 @@ fn dispatch(command: &Commands, client: &Client) -> Result<Value, String> {
         min_candidates,
         route,
     } = command;
-    let packet = load_boot_packet(root.as_deref(), boot_json.as_deref(), *max_tokens)?;
+    let packet = load_boot_packet_with_loader(
+        root.as_deref(),
+        boot_json.as_deref(),
+        *max_tokens,
+        boot_loader,
+    )?;
     let opts = WorkflowOptions {
         provider: route.provider.map(Provider::from),
         model: route.model.clone(),
