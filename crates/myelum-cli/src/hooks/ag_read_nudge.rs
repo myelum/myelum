@@ -12,7 +12,7 @@ use crate::hooks::shell_parse::ParsedShell;
 
 const MAX_STATE_BYTES: usize = 256;
 const NUDGE_THRESHOLD: u32 = 3;
-pub(crate) const NUDGE_MESSAGE: &str = "Read tip: use `myelum --offline gather --batch PATH:sym :a-b` (or `--outline`) for multi-file/symbol reads instead of sequential `read_file` calls.";
+pub(crate) const NUDGE_MESSAGE: &str = "Read tip: use MCP `engram_gather`/`engram_brief` (or `myelum --offline gather --batch PATH:sym :a-b`) instead of sequential `read_file` calls.";
 
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct ReadNudgeState {
@@ -47,8 +47,7 @@ fn record_post_tool_in_dir(
     parsed: Option<&ParsedShell>,
 ) {
     let is_raw = matches!(tool_name, "read_file" | "view_file");
-    let is_reset = tool_name == "engram_outline"
-        || tool_name.ends_with("__engram_outline")
+    let is_reset = is_engram_read_mcp_tool(tool_name)
         || (is_shell_tool(tool_name) && parsed.is_some_and(is_myelum_read_cmd));
     if !is_raw && !is_reset {
         return;
@@ -75,6 +74,17 @@ fn take_nudge_in_dir(dir: &Path, safe_id: &str, disabled: bool) -> Option<String
     state.nudged = true;
     save_state(dir, &fname, &state);
     Some(NUDGE_MESSAGE.to_owned())
+}
+
+fn is_engram_read_mcp_tool(tool_name: &str) -> bool {
+    ["engram_gather", "engram_brief", "engram_outline"]
+        .into_iter()
+        .any(|name| {
+            tool_name == name
+                || tool_name
+                    .strip_suffix(name)
+                    .is_some_and(|pfx| pfx.ends_with("__") || pfx.ends_with(':'))
+        })
 }
 
 fn is_myelum_read_cmd(parsed: &ParsedShell) -> bool {
@@ -150,6 +160,11 @@ mod tests {
             ("run_command", Some("myelum --tokenizer gemma4 brief task")),
             ("run_command", Some("myelum outline src/a.rs")),
             ("engram_outline", None),
+            ("engram_gather", None),
+            ("engram_brief", None),
+            ("mcp_myelum__engram_gather", None),
+            ("myelum:engram_brief", None),
+            ("mcp_srv__engram_outline", None),
         ]
         .into_iter()
         .enumerate()

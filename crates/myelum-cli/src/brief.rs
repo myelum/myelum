@@ -113,6 +113,12 @@ fn print_windows(sources: &[Source], lines: &[Vec<&str>], windows: &Windows) -> 
     out
 }
 
+struct SelectOpts<'a> {
+    auto: bool,
+    engine: Option<&'a mut Engine>,
+    mem_ledger: Option<&'a mut Ledger>,
+}
+
 fn select(
     sources: &[Source],
     q: &Query,
@@ -121,6 +127,31 @@ fn select(
     auto: bool,
     engine: Option<&mut Engine>,
 ) -> (String, Windows, &'static str) {
+    select_with(
+        sources,
+        q,
+        codec,
+        args,
+        SelectOpts {
+            auto,
+            engine,
+            mem_ledger: None,
+        },
+    )
+}
+
+fn select_with(
+    sources: &[Source],
+    q: &Query,
+    codec: Tokenizer,
+    args: &Args,
+    opts: SelectOpts<'_>,
+) -> (String, Windows, &'static str) {
+    let SelectOpts {
+        auto,
+        engine,
+        mem_ledger,
+    } = opts;
     let mut predictions = crate::predict::Signals::new(auto && (args.predict || args.bundle));
     let mut related = Vec::new();
     let mut known = Windows::new();
@@ -139,33 +170,20 @@ fn select(
     }
     let mut required = 2;
     if auto {
-        if evidence.len() >= 4096 {
-            return (String::new(), Windows::new(), "too_many_matches");
-        }
-        let mut anchors = brief_policy::unique(evidence);
-        if brief_policy::distinct(&anchors) < 2 {
-            return (String::new(), Windows::new(), "insufficient_definitions");
-        }
-        if let Some(engine) = engine {
-            for h in &anchors {
-                engine.target(&sources[h.file].path);
+        let ctx = in_process::AutoFilter {
+            sources,
+            lines: &lines,
+            args,
+            engine,
+            mem_ledger,
+        };
+        match in_process::prepare_auto_hits(ctx, evidence, &mut known) {
+            Ok((next_hits, req)) => {
+                hits = next_hits;
+                required = req;
             }
-            // The two-file confidence check above includes previously verified definitions.
-            required = 1;
+            Err(reason) => return (String::new(), Windows::new(), reason),
         }
-        if args.session.is_some() && !args.bundle {
-            let mut ledger = Ledger::open(args.session.as_deref());
-            anchors.retain(|h| {
-                let ranges = known
-                    .entry(h.file)
-                    .or_insert_with(|| ledger.known(&sources[h.file].path, &lines[h.file]));
-                !ranges.iter().any(|&(a, b)| a <= h.start && b >= h.end)
-            });
-            if brief_policy::distinct(&anchors) < required {
-                return (String::new(), Windows::new(), "already_covered");
-            }
-        }
-        hits = gaps(anchors, &known);
     }
     let (mut text, mut chosen) = pack(sources, &lines, hits, args.budget, codec, Windows::new());
     if auto && chosen.len() < required {

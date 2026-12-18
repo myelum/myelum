@@ -13,6 +13,7 @@ use super::{Args, Scan, Windows, discover, remember, select};
 use crate::brief_policy::{self, Policy};
 use crate::brief_rank::Query;
 use crate::engine::Engine;
+use crate::gather_cache::Ledger;
 
 thread_local! {
     static SCOPED_ROOT: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
@@ -158,6 +159,189 @@ fn run_brief_body(task: &str, args: &mut Args, codec: Tokenizer) -> Result<Brief
         reason: reason.to_owned(),
         guidance,
     })
+}
+
+/// Parameters for an in-process MCP `engram_brief` call (zero disk writes).
+pub(crate) struct McpBriefRequest<'a> {
+    pub root: &'a Path,
+    pub task: &'a str,
+    pub always: bool,
+    pub has_session: bool,
+    pub budget: usize,
+    pub max_bytes: usize,
+    pub codec: Tokenizer,
+}
+
+/// Run `myelum brief` for MCP strictly in-memory with zero disk/stdio side effects.
+pub(crate) fn run_mcp_brief(
+    req: McpBriefRequest<'_>,
+    seen: Vec<crate::gather_cache::Seen>,
+) -> Result<(String, Option<Vec<crate::gather_cache::Seen>>), String> {
+    if req.task.len() > 16_384 || req.task.contains('\0') || !brief_policy::eligible(req.task) {
+        return Err("task input not eligible".into());
+    }
+    if !(32..=8192).contains(&req.budget) {
+        return Err("budget must be 32..8192".into());
+    }
+    req.codec.ensure_available().map_err(|e| e.to_string())?;
+    let policy = if req.always {
+        Policy::Always
+    } else {
+        Policy::Auto
+    };
+    let args = Args {
+        terms: Vec::new(),
+        task_stdin: false,
+        files: Vec::new(),
+        budget: req.budget,
+        session: None,
+        session_env: false,
+        policy: Some(policy),
+        follow_up: false,
+        predict: false,
+        bundle: false,
+        cache_window: None,
+        engine: false,
+        boot_supplied: false,
+        stats: false,
+    };
+    scope_root(req.root, || {
+        req.codec.scope(|| {
+            crate::compute::enable(false);
+            run_mcp_brief_body(&req, &args, policy, seen)
+        })
+    })
+}
+
+fn run_mcp_brief_body(
+    req: &McpBriefRequest<'_>,
+    args: &Args,
+    policy: Policy,
+    seen: Vec<crate::gather_cache::Seen>,
+) -> Result<(String, Option<Vec<crate::gather_cache::Seen>>), String> {
+    let q = Query::parse(req.task, false);
+    let skipped = policy.preflight(&q, req.task, &args.files);
+    let scan = if skipped.is_some() {
+        Scan::default()
+    } else {
+        discover(&q, &args.files, None)?
+    };
+    let mut ledger = req.has_session.then(|| Ledger::open_memory(seen));
+    let (text, windows, reason) = if let Some(reason) = skipped {
+        (String::new(), Windows::new(), reason)
+    } else {
+        super::select_with(
+            &scan.sources,
+            &q,
+            req.codec,
+            args,
+            super::SelectOpts {
+                auto: policy == Policy::Auto,
+                engine: None,
+                mem_ledger: ledger.as_mut(),
+            },
+        )
+    };
+    if detect_secret(&text).is_some() {
+        return Err("selection blocked by secret screening".into());
+    }
+    if text.len() > req.max_bytes {
+        return Err("selection exceeds budget.bytes".into());
+    }
+    if text.is_empty() {
+        if policy == Policy::Auto {
+            return Ok((
+                format!(
+                    "no confident matches (reason: {reason}); retry with policy=\"always\" or engram_gather"
+                ),
+                None,
+            ));
+        }
+        return Err("no match fits the requested scope and budget".into());
+    }
+    let updated_seen = ledger.map(|mut l| {
+        record_windows(&mut l, &scan.sources, &windows);
+        l.into_seen()
+    });
+    Ok((text, updated_seen))
+}
+
+fn record_windows(ledger: &mut Ledger, sources: &[super::Source], windows: &Windows) {
+    for (&index, spans) in windows {
+        let source = &sources[index];
+        let lines = source.text.lines().collect::<Vec<_>>();
+        for &(from, to) in spans {
+            ledger.remember(&source.path, &lines, from, to);
+        }
+    }
+}
+
+fn filter_covered_anchors(
+    sources: &[super::Source],
+    lines: &[Vec<&str>],
+    anchors: &mut Vec<super::Hit>,
+    known: &mut Windows,
+    session: Option<&str>,
+    mem_ledger: Option<&mut Ledger>,
+) {
+    let mut disk_ledger;
+    let ledger = match mem_ledger {
+        Some(l) => l,
+        None => {
+            disk_ledger = Ledger::open(session);
+            &mut disk_ledger
+        }
+    };
+    anchors.retain(|h| {
+        let ranges = known
+            .entry(h.file)
+            .or_insert_with(|| ledger.known(&sources[h.file].path, &lines[h.file]));
+        !ranges.iter().any(|&(a, b)| a <= h.start && b >= h.end)
+    });
+}
+
+pub(super) struct AutoFilter<'a> {
+    pub(super) sources: &'a [super::Source],
+    pub(super) lines: &'a [Vec<&'a str>],
+    pub(super) args: &'a Args,
+    pub(super) engine: Option<&'a mut Engine>,
+    pub(super) mem_ledger: Option<&'a mut Ledger>,
+}
+
+pub(super) fn prepare_auto_hits(
+    ctx: AutoFilter<'_>,
+    evidence: Vec<(String, super::Hit)>,
+    known: &mut Windows,
+) -> Result<(Vec<super::Hit>, usize), &'static str> {
+    if evidence.len() >= 4096 {
+        return Err("too_many_matches");
+    }
+    let mut anchors = brief_policy::unique(evidence);
+    if brief_policy::distinct(&anchors) < 2 {
+        return Err("insufficient_definitions");
+    }
+    let mut required = 2;
+    if let Some(engine) = ctx.engine {
+        for h in &anchors {
+            engine.target(&ctx.sources[h.file].path);
+        }
+        // The two-file confidence check above includes previously verified definitions.
+        required = 1;
+    }
+    if (ctx.args.session.is_some() || ctx.mem_ledger.is_some()) && !ctx.args.bundle {
+        filter_covered_anchors(
+            ctx.sources,
+            ctx.lines,
+            &mut anchors,
+            known,
+            ctx.args.session.as_deref(),
+            ctx.mem_ledger,
+        );
+        if brief_policy::distinct(&anchors) < required {
+            return Err("already_covered");
+        }
+    }
+    Ok((super::gaps(anchors, known), required))
 }
 
 /// Boot-supplied no-prompt drift check: returns `Some(packet)` ONLY when typed `ResumeState`

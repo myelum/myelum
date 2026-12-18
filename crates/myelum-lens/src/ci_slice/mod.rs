@@ -306,6 +306,33 @@ fn no_failure(
     )
 }
 
+/// Slice in-memory log bytes deterministically into compact `ir.v1` JSON without touching disk.
+pub(crate) fn run_bytes_ir(
+    input: &[u8],
+    max_lines: usize,
+    max_bytes: usize,
+    deadline: Instant,
+) -> io::Result<String> {
+    let max_lines = max_lines.clamp(1, HARD_MAX_SLICE_LINES);
+    let max_bytes = max_bytes.max(1);
+    let mut scanner = Scanner::new(MAX_STREAM_BYTES);
+    let mut cursor = io::Cursor::new(input);
+    scan_file(&mut cursor, &mut scanner, deadline)?;
+    check_deadline(deadline)?;
+    let (mut result, window_lines) = assemble_result(scanner.into_output(), max_lines, max_bytes);
+    check_deadline(deadline)?;
+    let rendered = render_bounded_json(
+        &mut result,
+        &window_lines,
+        max_lines,
+        max_bytes,
+        false,
+        deadline,
+    )?;
+    check_deadline(deadline)?;
+    Ok(rendered)
+}
+
 pub(crate) fn check_deadline(deadline: Instant) -> io::Result<()> {
     if Instant::now() >= deadline {
         return Err(io::Error::new(

@@ -68,6 +68,7 @@ mod map_scan;
 mod map_scan_git;
 mod map_topo;
 mod map_webgl_js;
+mod mcp_tools;
 mod meter;
 mod predict;
 mod preflight;
@@ -86,8 +87,17 @@ use std::path::Path;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    engram::transport::mcp::set_host_version(env!("CARGO_PKG_VERSION"));
     let args: Vec<OsString> = std::env::args_os().collect();
+    engram::transport::mcp::set_host_version(env!("CARGO_PKG_VERSION"));
+    let invoked_as = args
+        .first()
+        .and_then(|raw| Path::new(raw).file_name())
+        .and_then(|name| name.to_str())
+        .map(strip_exe_suffix)
+        .unwrap_or("myelum");
+    if invoked_as != "engram" {
+        mcp_tools::register_cli_mcp_tools();
+    }
     run_multicall(args)
 }
 

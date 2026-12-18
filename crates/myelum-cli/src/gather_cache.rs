@@ -14,8 +14,8 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
-#[derive(Serialize, Deserialize)]
-struct Seen {
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Seen {
     path: String,
     from: usize,
     to: usize,
@@ -96,8 +96,16 @@ impl Seen {
 }
 
 #[derive(Default)]
+enum Backing {
+    #[default]
+    Disabled,
+    File(PathBuf),
+    Memory,
+}
+
+#[derive(Default)]
 pub(super) struct Ledger {
-    path: Option<PathBuf>,
+    backing: Backing,
     seen: Vec<Seen>,
     now: u64,
 }
@@ -168,20 +176,38 @@ impl Ledger {
         let path = session.and_then(path_for);
         let mut seen = path.as_deref().and_then(restore).unwrap_or_default();
         seen.retain(|e| e.at <= now && now - e.at < e.ttl());
-        Self { path, seen, now }
+        let backing = path.map_or(Backing::Disabled, Backing::File);
+        Self { backing, seen, now }
+    }
+
+    pub(super) fn open_memory(mut seen: Vec<Seen>) -> Self {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        seen.retain(|e| e.at <= now && now - e.at < e.ttl());
+        Self {
+            backing: Backing::Memory,
+            seen,
+            now,
+        }
+    }
+
+    pub(super) fn into_seen(self) -> Vec<Seen> {
+        self.seen
     }
 
     #[cfg(test)]
     pub(super) fn new_in_memory(now: u64) -> Self {
         Self {
-            path: Some(PathBuf::from("/dev/null")),
+            backing: Backing::Memory,
             seen: Vec::new(),
             now,
         }
     }
 
     pub(super) fn enabled(&self) -> bool {
-        self.path.is_some()
+        !matches!(self.backing, Backing::Disabled)
     }
 
     pub(super) fn has_metadata_key(&self, key: &str) -> bool {
@@ -207,7 +233,7 @@ impl Ledger {
     }
 
     pub(super) fn remember_metadata(&mut self, key: &str, value: &str) {
-        if self.path.is_none() {
+        if !self.enabled() {
             return;
         }
         let id = sha256_hex(key.as_bytes());
@@ -227,14 +253,14 @@ impl Ledger {
     }
 
     pub(super) fn forget_metadata_ids(&mut self, ids: &[String]) {
-        if self.path.is_none() || ids.is_empty() {
+        if !self.enabled() || ids.is_empty() {
             return;
         }
         self.seen.retain(|e| !ids.iter().any(|id| id == &e.path));
     }
 
     pub(super) fn remember_roster(&mut self, key: &str, tags: Vec<String>) {
-        if self.path.is_none() {
+        if !self.enabled() {
             return;
         }
         let id = sha256_hex(key.as_bytes());
@@ -327,7 +353,7 @@ impl Ledger {
     }
 
     pub(super) fn remember(&mut self, file: &str, lines: &[&str], from: usize, to: usize) {
-        if self.path.is_none() {
+        if !self.enabled() {
             return;
         }
         let path = sha256_hex(file.as_bytes());
@@ -360,7 +386,9 @@ impl Ledger {
     // Commit only after the actual response was written. Concurrent writers can
     // at worst forget receipts, which yields an extra read on the next request.
     pub(super) fn save(&self) -> Option<()> {
-        let path = self.path.as_ref()?;
+        let Backing::File(path) = &self.backing else {
+            return None;
+        };
         let dir = path.parent();
         let temp = path.with_extension(format!("{}.tmp", std::process::id()));
         let mut file = open_private_file_create(&temp, true).ok()?;

@@ -359,6 +359,15 @@ fn handle_tools_call(
     if op_name == "status" {
         return handle_status_tool_call(router, id, explicit_root.as_deref(), arguments);
     }
+    if matches!(op_name, "gather" | "brief") {
+        return crate::transport::mcp_host::handle_host_tool_call(
+            router,
+            id,
+            op_name,
+            explicit_root.as_deref(),
+            arguments,
+        );
+    }
 
     let resolved_paths = if abs_path_hint.is_some() {
         match router.resolve_project_paths(explicit_root.as_deref(), abs_path_hint.as_deref()) {

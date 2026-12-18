@@ -13,6 +13,8 @@ pub mod cli_ops;
 mod cli_remember;
 pub mod cli_sync;
 pub mod mcp;
+mod mcp_host;
+mod mcp_host_args;
 mod mcp_protocol;
 #[cfg(target_os = "linux")]
 mod mcp_reload;

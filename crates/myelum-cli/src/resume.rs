@@ -385,6 +385,37 @@ fn execute(args: Args, global: Option<Tokenizer>) -> Result<()> {
     Ok(())
 }
 
+/// Run read-only `myelum resume` strictly in-process for MCP, scoped to `root`.
+pub(crate) fn run_mcp_resume(
+    root: &Path,
+    focus: Option<String>,
+    budget: usize,
+    max_bytes: usize,
+    codec: Tokenizer,
+) -> Result<String> {
+    if !(32..=8192).contains(&budget) {
+        return Err("budget must be 32..8192".into());
+    }
+    codec.ensure_available().map_err(|e| e.to_string())?;
+    crate::brief::in_process::scope_root(root, || {
+        codec.scope(|| {
+            crate::compute::enable(false);
+            let (checkout, boot, h, _) = recall(focus, true)?;
+            let files = Evidence::read(&checkout, &h);
+            let base = base_packet(&boot, &h, &files, false);
+            let optional = details(&boot, &h, &files);
+            let packet = fit(&base, &optional, budget, codec, false)?;
+            if detect_secret(&packet.text).is_some() {
+                return Err("memory blocked by secret screening".into());
+            }
+            if packet.text.len() > max_bytes {
+                return Err("memory exceeds budget.bytes".into());
+            }
+            Ok(packet.text)
+        })
+    })
+}
+
 pub(crate) fn run(args: &[OsString], global: Option<Tokenizer>) -> ExitCode {
     let argv = std::iter::once(OsString::from("resume")).chain(args.iter().cloned());
     match Args::try_parse_from(argv) {

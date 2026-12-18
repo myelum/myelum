@@ -34,6 +34,16 @@ pub fn pack_in_process_detailed(args: &PackArgs, deadline: Instant) -> io::Resul
     pack::run_report(args, deadline)
 }
 
+/// Run `engram-lens ci-slice --format ir` directly on in-memory bytes without spawning a child.
+pub fn ci_slice_bytes_in_process(
+    input: &[u8],
+    max_lines: usize,
+    max_bytes: usize,
+    deadline: Instant,
+) -> io::Result<String> {
+    ci_slice::run_bytes_ir(input, max_lines, max_bytes, deadline)
+}
+
 /// Run the `engram-lens` CLI from an explicit argument iterator (including `argv[0]`).
 pub fn run_cli_from_args<I, T>(args: I) -> ExitCode
 where

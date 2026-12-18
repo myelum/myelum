@@ -12,6 +12,9 @@ use serde_json::{Value, json};
 
 use crate::contract::json::{MAX_SAFE_INT, MIN_SAFE_INT};
 use crate::contract::{CanonicalValue, MAX_INPUT_BYTES, parse_strict_json};
+pub use crate::transport::mcp_host::{
+    HostToolCall, HostToolOutcome, HostTools, register_host_tools,
+};
 use crate::transport::mcp_protocol::dispatch_mcp_method;
 pub use crate::transport::mcp_roots::{
     AdvertisedRoots, MAX_MCP_CLIENT_ROOTS, McpRouter, parse_file_uri,

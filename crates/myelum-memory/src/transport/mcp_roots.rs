@@ -398,10 +398,7 @@ fn abs_path_within_pinned(pinned: &Path, candidate: &Path) -> bool {
 }
 
 /// Converts an absolute file path inside `root` into a clean forward-slash root-relative path.
-pub(crate) fn relativize_confined_abs_path(
-    root: &Path,
-    abs_path: &str,
-) -> Result<String, &'static str> {
+pub fn relativize_confined_abs_path(root: &Path, abs_path: &str) -> Result<String, &'static str> {
     let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let canon = resolve_abs_candidate(Path::new(abs_path))
         .ok_or("Invalid params: absolute path cannot be resolved within workspace root")?;

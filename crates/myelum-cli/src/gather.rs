@@ -20,49 +20,49 @@ type Result<T> = std::result::Result<T, String>;
     about = "Read related source intervals. Merge overlaps, verify repeat reads, and keep source local.",
     after_help = crate::help_text::GATHER_CANONICAL_MODES
 )]
-struct Args {
+pub(crate) struct Args {
     /// Relative PATH:SYMBOL, PATH:Parent::symbol@LINE, PATH:10-30 or PATH:?literal. Use :QUERY to repeat the last path.
     #[arg(required=true, num_args=1..=48)]
-    selectors: Vec<String>,
+    pub(crate) selectors: Vec<String>,
     /// Resolve each path as a unique source path suffix and show its full relative path.
     #[arg(long)]
-    suffix: bool,
+    pub(crate) suffix: bool,
     /// Session-local reuse. Defaults to MYELUM_READ_SESSION or the harness conversation id, if set.
     #[arg(long)]
-    session: Option<String>,
+    pub(crate) session: Option<String>,
     /// Return all requested source even when it has been seen.
     #[arg(long)]
-    fresh: bool,
+    pub(crate) fresh: bool,
     /// Neither consult nor change saved receipts.
     #[arg(long, conflicts_with = "session")]
-    no_cache: bool,
+    pub(crate) no_cache: bool,
     /// Keep resolvable queries on lookup misses. Strict errors still apply to files and budgets.
     #[arg(long)]
-    batch: bool,
+    pub(crate) batch: bool,
     /// Include N lines on each side.
     #[arg(long, default_value_t = 0)]
-    context: usize,
+    pub(crate) context: usize,
     /// Exact maximum stdout tokens. Failure never acknowledges hidden source.
     #[arg(long, default_value_t = 4096)]
-    budget: usize,
+    pub(crate) budget: usize,
     #[arg(long)]
-    tokenizer: Option<Tokenizer>,
+    pub(crate) tokenizer: Option<Tokenizer>,
     /// Print aggregate counts on stderr, excluding the stats themselves.
     #[arg(long)]
-    stats: bool,
+    pub(crate) stats: bool,
 }
 
-struct Group<'a> {
-    path: &'a str,
-    queries: Vec<(usize, &'a str)>,
+pub(crate) struct Group<'a> {
+    pub(crate) path: &'a str,
+    pub(crate) queries: Vec<(usize, &'a str)>,
 }
 
-fn source_paths() -> Result<Vec<String>> {
+pub(crate) fn source_paths() -> Result<Vec<String>> {
     use engram::source::{
         discovery::enumerate_eligible_files_with_cache, git::inspect_git_worktree,
         paths::RootHandle, policy::RepoIgnoreCache,
     };
-    let cwd = std::env::current_dir().map_err(|_| "working directory unavailable")?;
+    let cwd = crate::brief::active_cwd().map_err(|_| "working directory unavailable")?;
     let identity =
         engram::store::path_fs_identity(&cwd).map_err(|_| "cannot verify working directory")?;
     let root = RootHandle::open(cwd, &identity).map_err(|_| "cannot open working directory")?;
@@ -102,7 +102,10 @@ fn unique_suffix<'a>(paths: &'a [String], suffix: &str, id: usize) -> Result<&'a
     Ok(path)
 }
 
-fn groups<'a>(selectors: &'a [String], paths: Option<&'a [String]>) -> Result<Vec<Group<'a>>> {
+pub(crate) fn groups<'a>(
+    selectors: &'a [String],
+    paths: Option<&'a [String]>,
+) -> Result<Vec<Group<'a>>> {
     let mut groups: Vec<Group<'_>> = Vec::new();
     let mut previous = None;
     for (i, s) in selectors.iter().enumerate() {
@@ -183,6 +186,9 @@ fn resolve_one(
         Ok(())
     };
     if let Some((a, b)) = parse_range(spec) {
+        if spec == "1-1048576" && lines.is_empty() {
+            return Err(format!("empty file in selection {id}"));
+        }
         // If a window extends past EOF, return its valid part and the actual bounds.
         add(a, b.min(lines.len()))?;
     } else if let Some(needle) = spec.strip_prefix('?') {
@@ -276,12 +282,12 @@ fn resolve(
 }
 
 #[derive(Default)]
-struct Packet {
-    text: String,
-    sent: usize,
-    reused: usize,
-    shifted: usize,
-    misses: Vec<String>,
+pub(crate) struct Packet {
+    pub(crate) text: String,
+    pub(crate) sent: usize,
+    pub(crate) reused: usize,
+    pub(crate) shifted: usize,
+    pub(crate) misses: Vec<String>,
     bytes: usize,
 }
 
@@ -338,7 +344,7 @@ impl Packet {
         self.emit(lines, at, end, None);
     }
 
-    fn append(
+    pub(crate) fn append(
         &mut self,
         group: &Group<'_>,
         label: &str,
