@@ -287,7 +287,7 @@ fn guard_risk_cli_schema_flags_and_shadow_exit_codes() {
         parsed["schema"],
         Value::String("myelum.guard.risk.v1".into())
     );
-    assert_eq!(parsed["model"], Value::String("small_52kb".into()));
+    assert_eq!(parsed["model"], Value::String("v11_small_52kb".into()));
     assert_eq!(parsed["band"], Value::String("high".into()));
     assert_eq!(parsed["effective_band"], Value::String("high".into()));
     assert_eq!(parsed["recommend_escalate"], Value::Bool(false));
@@ -335,7 +335,38 @@ fn guard_risk_cli_schema_flags_and_shadow_exit_codes() {
     let (code_txt, stdout_txt, _) = run_myelum_risk(&["--stdin"], sample);
     assert_eq!(code_txt, 0);
     assert!(stdout_txt.starts_with("risk band="));
-    assert!(stdout_txt.contains("model=small_52kb"));
+    assert!(stdout_txt.contains("model=v11_small_52kb"));
+}
+
+#[test]
+fn auto_model_routing_selects_v11_for_rust_and_v10_for_java() {
+    let sample = &fixture_diffs()[2].1;
+    let (code_s, out_s, _) = run_myelum_risk(&["--stdin", "--json", "--model", "small"], sample);
+    assert_eq!(code_s, 0);
+    let ps: Value = serde_json::from_str(&out_s).expect("small json");
+    assert_eq!(ps["model"], Value::String("small_52kb".into()));
+
+    let rust_test = STATIC_DIFFS
+        .iter()
+        .find(|(n, _)| *n == "rust_test_only")
+        .expect("rust_test_only")
+        .1;
+    let (code_rt, out_rt, _) = run_myelum_risk(&["--stdin", "--json"], rust_test);
+    assert_eq!(code_rt, 0);
+    let prt: Value = serde_json::from_str(&out_rt).expect("rust_test json");
+    assert_eq!(prt["model"], Value::String("v11_small_52kb".into()));
+    assert_eq!(prt["prob_q16"], Value::from(361));
+
+    let java_diff = STATIC_DIFFS
+        .iter()
+        .find(|(n, _)| *n == "java_null_guard_removed")
+        .expect("java_null_guard_removed")
+        .1;
+    let (code_jv, out_jv, _) =
+        run_myelum_risk(&["--stdin", "--json", "--model", "auto"], java_diff);
+    assert_eq!(code_jv, 0);
+    let pjv: Value = serde_json::from_str(&out_jv).expect("java json");
+    assert_eq!(pjv["model"], Value::String("small_52kb".into()));
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

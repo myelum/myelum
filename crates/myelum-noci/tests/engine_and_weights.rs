@@ -644,3 +644,94 @@ fn batch_scoring_and_triage_use_deterministic_default_threads_and_match_single_t
         }
     }
 }
+
+#[test]
+fn select_auto_profile_routes_java_to_v10_and_polyglot_or_mixed_to_v11() {
+    let java_only = b"diff --git a/src/Main.java b/src/Main.java\n--- a/src/Main.java\n+++ b/src/Main.java\n@@ -1,1 +1,2 @@\n+class Main {}\n";
+    let java_fake_hunk = b"diff --git a/src/Main.java b/src/Main.java\n--- a/src/Main.java\n+++ b/src/Main.java\n@@ -1,1 +1,2 @@\n class Main {}\n+++ b/fake.rs\n";
+    let java_mnemonic = b"diff --git i/src/Main.java w/src/Main.java\n--- i/src/Main.java\n+++ w/src/Main.java\n@@ -1,1 +1,2 @@\n+class Main {}\n";
+    let java_quoted = b"diff --git \"a/src/My File.java\" \"b/src/My File.java\"\n--- \"a/src/My File.java\"\n+++ \"b/src/My File.java\"\n@@ -1,1 +1,2 @@\n+class A {}\n";
+    let java_deleted = b"diff --git a/src/Old.java b/dev/null\n--- a/src/Old.java\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-class Old {}\n";
+    for diff in [
+        java_only.as_slice(),
+        java_fake_hunk.as_slice(),
+        java_mnemonic.as_slice(),
+        java_quoted.as_slice(),
+        java_deleted.as_slice(),
+    ] {
+        assert_eq!(select_auto_profile(diff), NociProfile::Small);
+    }
+
+    let mixed = b"diff --git a/src/Main.java b/src/Main.java\n+++ b/src/Main.java\n@@ -1 +1 @@\n+class M {}\ndiff --git a/src/lib.rs b/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n+fn f() {}\n";
+    for diff in [
+        b"".as_slice(),
+        b"diff --git a/README.md b/README.md\n+++ b/README.md\n@@ -1 +1 @@\n+hi\n".as_slice(),
+        b"diff --git a/tests/smoke.rs b/tests/smoke.rs\n+++ b/tests/smoke.rs\n@@ -1 +1 @@\n+#[test] fn ok() {}\n".as_slice(),
+        b"diff --git a/app/run.py b/app/run.py\n+++ b/app/run.py\n@@ -1 +1 @@\n+def f(): pass\n".as_slice(),
+        b"diff --git a/pkg/a.go b/pkg/a.go\n+++ b/pkg/a.go\n@@ -1 +1 @@\n+func F() {}\n".as_slice(),
+        b"diff --git a/web/a.tsx b/web/a.tsx\n+++ b/web/a.tsx\n@@ -1 +1 @@\n+export const x = 1;\n".as_slice(),
+        b"diff --git a/native/a.cpp b/native/a.cpp\n+++ b/native/a.cpp\n@@ -1 +1 @@\n+int f() { return 0; }\n".as_slice(),
+        mixed.as_slice(),
+    ] {
+        assert_eq!(select_auto_profile(diff), NociProfile::V11Small);
+    }
+}
+
+#[test]
+fn custom_vocab_model_with_model_apis_enclose_score_and_match_raw() {
+    let mut weights = vec![0i8; 256];
+    for (idx, w) in weights.iter_mut().enumerate() {
+        *w = if idx % 2 == 0 { 40 } else { -28 };
+    }
+    let odt = OdtForestI8::try_new(
+        2,
+        0,
+        32,
+        0,
+        vec![OdtTreeI8::try_new(vec![0, 1], vec![0, 0], vec![-12, 8, 16, 32]).expect("tree")],
+    )
+    .expect("odt");
+    let model = NociModel::try_new(
+        VALENCE_FULL_DIM as u16,
+        FusionQ16 {
+            bias_q16: 0,
+            mlp_mu_q16: 0,
+            mlp_w_q16: 0,
+            odt_mu_q16: 0,
+            odt_w_q16: 32_768,
+            voc_mu_q16: 0,
+            voc_w_q16: 65_536,
+        },
+        None,
+        Some(odt),
+        Some(VocabI8::try_new(65_536, weights).expect("vocab")),
+        CalibLut256::linear_default(),
+    )
+    .expect("model");
+    let diff = b"diff --git a/src/crypto.rs b/src/crypto.rs\n+++ b/src/crypto.rs\n@@ -1 +1,2 @@\n+pub fn verify_digest_signature(buf: &[u8]) -> bool { !buf.is_empty() }\n";
+    let mut ws = Workspace::new();
+    let rep = score_with_model(
+        &mut ws,
+        diff,
+        &model,
+        NociProfile::V11Small,
+        DEFAULT_WARN_THRESHOLD_BPS,
+        CalibMode::Step,
+    )
+    .expect("score");
+    let raw = score_raw_with_model(&mut ws, diff, &model, CalibMode::Step).expect("raw");
+    let tri = triage_with_model(
+        &mut ws,
+        diff,
+        &model,
+        NociProfile::V11Small,
+        CalibMode::Step,
+        TriageMode::Band(DEFAULT_WARN_THRESHOLD_BPS),
+    )
+    .expect("triage");
+    assert_eq!(rep.logit_q16, raw.total_q16);
+    assert_eq!(rep.prob_q16, raw.prob_u16);
+    assert_ne!(raw.vocab_q16, 0);
+    assert!(tri.score.prob_lo_u16 <= rep.prob_q16 && rep.prob_q16 <= tri.score.prob_hi_u16);
+    assert_eq!(tri.score.band.as_str(), rep.band.as_str());
+}

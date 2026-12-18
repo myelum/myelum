@@ -1,7 +1,14 @@
 //! Bounded, deterministic suggestions. No repository shell snippets.
-use crate::guard_risk_facts::is_risk_test_path;
+mod runners;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+
+use self::runners::{
+    collect_graph_test_hits, command, gradle_project_cmd, has_in_crate_unit_test_module,
+};
+pub(super) use self::runners::{is_gradlew, is_vitest};
+use crate::guard_risk_facts::is_risk_test_path;
 
 const MAX_READ: usize = 8 * 1024 * 1024;
 type Names = BTreeSet<String>;
@@ -23,29 +30,29 @@ pub(super) fn safe(path: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"._-/".contains(&c))
         && myelum_core::detect_secret(path).is_none()
 }
-fn ext(p: &str) -> &str {
+pub(super) fn ext(p: &str) -> &str {
     Path::new(p)
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or_default()
 }
-fn stem(p: &str) -> &str {
+pub(super) fn stem(p: &str) -> &str {
     Path::new(p)
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or_default()
 }
-fn parent(p: &str) -> &str {
+pub(super) fn parent(p: &str) -> &str {
     p.rsplit_once('/').map_or(".", |a| a.0)
 }
-fn join(root: &str, name: &str) -> String {
+pub(super) fn join(root: &str, name: &str) -> String {
     if root == "." {
         name.into()
     } else {
         format!("{root}/{name}")
     }
 }
-fn manifest(path: &str, files: &Names, marker: &str) -> Option<String> {
+pub(super) fn manifest(path: &str, files: &Names, marker: &str) -> Option<String> {
     Path::new(path)
         .ancestors()
         .skip(1)
@@ -56,15 +63,47 @@ fn manifest(path: &str, files: &Names, marker: &str) -> Option<String> {
         })
         .find(|name| safe(name) && files.contains(name))
 }
-fn is_test_target(path: &str) -> bool {
+pub(super) fn is_test_target(path: &str) -> bool {
     is_risk_test_path(path) && !(ext(path) == "py" && matches!(stem(path), "conftest" | "__init__"))
 }
-fn family(p: &str) -> &str {
+pub(super) fn family(p: &str) -> &str {
     match ext(p) {
         "kt" | "java" => "jvm",
         "js" | "cjs" | "mjs" | "ts" | "tsx" | "jsx" => "js",
         other => other,
     }
+}
+
+/// Returns `true` for high-collision bare identifiers excluded from lexical/blast fallbacks.
+#[must_use]
+pub(crate) fn is_generic_symbol_name(name: &str) -> bool {
+    matches!(
+        name,
+        "Result"
+            | "Error"
+            | "Option"
+            | "Args"
+            | "Plan"
+            | "Config"
+            | "State"
+            | "Value"
+            | "Context"
+            | "Output"
+            | "Input"
+            | "Default"
+            | "read"
+            | "write"
+            | "open"
+            | "load"
+            | "save"
+            | "init"
+            | "test"
+            | "main"
+            | "from"
+            | "into"
+            | "next"
+            | "iter"
+    )
 }
 
 // Bound the declaration stream before deduplication. Repeated names still
@@ -76,6 +115,9 @@ pub(crate) fn declaration_keys(path: &str, index: &[crate::compute::Decl]) -> Na
         .filter(|s| {
             !s.is_call
                 && s.name.len() >= 4
+                && (!is_generic_symbol_name(&s.name)
+                    || s.name.contains("::")
+                    || s.name.contains('.'))
                 && (!jvm || s.enclosing_symbol.is_none())
                 && !matches!(s.kind.as_str(), "local" | "variable" | "parameter")
         })
@@ -122,126 +164,6 @@ fn affinity(test: &str, text: &str, src: &str, keys: &Names) -> bool {
         .any(|w| keys.contains(w))
 }
 
-fn gradle(path: &str, text: &str, files: &Names, wrapper: &str) -> Option<Vec<String>> {
-    if !safe(wrapper) {
-        return None;
-    }
-    let project_dir = parent(wrapper);
-    let rel_path = if project_dir == "." {
-        path
-    } else {
-        path.strip_prefix(&format!("{project_dir}/"))?
-    };
-    let (module, _) = rel_path.split_once("src/test/")?;
-    if !text.contains("@Test")
-        && !text.contains("@org.junit.")
-        && !text.contains("@ParameterizedTest")
-        && !text.contains("@kotlin.test.Test")
-    {
-        return None;
-    }
-    let package = text
-        .lines()
-        .map(str::trim)
-        .find_map(|s| s.strip_prefix("package "))?
-        .trim_end_matches(';');
-    if !package
-        .bytes()
-        .all(|c| c.is_ascii_alphanumeric() || b"._".contains(&c))
-    {
-        return None;
-    }
-    if package.is_empty() || package.len() > 180 || myelum_core::detect_secret(package).is_some() {
-        return None;
-    }
-    let android = files.contains(&join(project_dir, "AndroidManifest.xml"))
-        || files.contains(&join(
-            project_dir,
-            &format!("{module}src/main/AndroidManifest.xml"),
-        ));
-    let task = if android { "testDebugUnitTest" } else { "test" };
-    let mut argv = gradle_prefix(wrapper);
-    argv.extend([
-        "--offline".into(),
-        format!(":{}{task}", module.replace('/', ":")),
-        "--rerun".into(),
-        "--no-daemon".into(),
-        "--console=plain".into(),
-        "--tests".into(),
-        format!("{package}.{}", stem(path)),
-    ]);
-    Some(argv)
-}
-
-// Cargo discovers tests/name.rs and tests/name/main.rs. A
-// tests/helper/mod.rs alone is not a runnable test target.
-fn cargo_target<'a>(tests: &str, path: &'a str, files: &Names) -> Option<&'a str> {
-    let target = if let Some((dir, _)) = path.split_once('/') {
-        if !files.contains(&format!("{tests}{dir}/main.rs"))
-            && !files.contains(&format!("{tests}{dir}.rs"))
-        {
-            return None;
-        }
-        dir
-    } else {
-        path.strip_suffix(".rs")?
-    };
-    (!matches!(target, "common" | "mod" | "")).then_some(target)
-}
-
-fn command(path: &str, text: &str, files: &Names) -> Option<Vec<String>> {
-    let argv = match ext(path) {
-        "py" if matches!(stem(path), "conftest" | "__init__") => return None,
-        "py" if text.contains("import pytest") || text.contains("from pytest") => {
-            vec!["python3", "-B", "-m", "pytest", "-q", path]
-        }
-        "py" if text.contains("unittest") => vec![
-            "python3",
-            "-B",
-            "-m",
-            "unittest",
-            "discover",
-            "-s",
-            parent(path),
-            "-p",
-            path.rsplit('/').next()?,
-        ],
-        "rs" => {
-            let cargo = manifest(path, files, "Cargo.toml")?;
-            let dir = parent(&cargo);
-            let tests = join(dir, "tests/");
-            let mut args = vec!["cargo", "test", "--offline", "--manifest-path", &cargo];
-            if let Some(t) = path.strip_prefix(&tests) {
-                let target = cargo_target(&tests, t, files)?;
-                args.extend(["--test", target]);
-            } else if path == join(dir, "src/main.rs") {
-                args.push("--bins");
-            } else if files.contains(&join(dir, "src/lib.rs")) {
-                args.push("--lib");
-            } else if files.contains(&join(dir, "src/main.rs")) {
-                args.push("--bins");
-            } else {
-                return None;
-            }
-            return Some(args.into_iter().map(str::to_owned).collect());
-        }
-        "go" => {
-            return Some(vec![
-                "go".into(),
-                "test".into(),
-                format!("./{}", parent(path)),
-            ]);
-        }
-        "js" | "mjs" | "cjs" if text.contains("node:test") => vec!["node", "--test", path],
-        "kt" | "java" => {
-            let wrapper = manifest(path, files, "gradlew")?;
-            return gradle(path, text, files, &wrapper);
-        }
-        _ => return None,
-    };
-    Some(argv.into_iter().map(str::to_owned).collect())
-}
-
 #[derive(Default, serde::Serialize)]
 pub(crate) struct Plan {
     pub commands: Vec<Vec<String>>,
@@ -265,19 +187,103 @@ pub(super) fn plan(changes: &Names, files: &Names) -> Plan {
     plan_with(changes, files, |_, _| {})
 }
 
+struct PlanCtx<'a> {
+    files: &'a Names,
+    out: Plan,
+    commands: BTreeSet<Vec<String>>,
+    covered: Names,
+    bytes: usize,
+}
+
+impl<'a> PlanCtx<'a> {
+    fn new(files: &'a Names) -> Self {
+        Self {
+            files,
+            out: Plan::default(),
+            commands: BTreeSet::new(),
+            covered: Names::new(),
+            bytes: 0,
+        }
+    }
+
+    fn apply_graph_hits(
+        &mut self,
+        anchors: &BTreeMap<&String, Names>,
+        on_match: &mut impl FnMut(&str, &str),
+    ) -> (Names, Names) {
+        let mut graph_covered = Names::new();
+        let mut visited_tests = Names::new();
+        for (test, srcs) in collect_graph_test_hits(anchors, self.files) {
+            if self.bytes > MAX_READ {
+                break;
+            }
+            visited_tests.insert(test.clone());
+            let Some(body) = read(&test, &mut self.bytes) else {
+                self.out.skipped += 1;
+                continue;
+            };
+            let Some(args) = command(&test, &body, self.files) else {
+                continue;
+            };
+            for src in srcs {
+                self.covered.insert(src.clone());
+                graph_covered.insert(src.clone());
+            }
+            for (src, _) in anchors.iter().filter(|(src, keys)| {
+                !graph_covered.contains(**src) && affinity(&test, &body, src, keys)
+            }) {
+                self.covered.insert((*src).clone());
+            }
+            on_match(&test, &body);
+            self.out.matches += 1;
+            self.commands.insert(args);
+        }
+        (graph_covered, visited_tests)
+    }
+
+    fn scan_src(
+        &mut self,
+        src: &'a String,
+        body: &str,
+        test_families: &BTreeSet<&str>,
+        anchors: &mut BTreeMap<&'a String, Names>,
+        on_match: &mut impl FnMut(&str, &str),
+    ) {
+        if is_test_target(src) {
+            if let Some(cmd) = command(src, body, self.files) {
+                on_match(src, body);
+                self.commands.insert(cmd);
+                self.covered.insert(src.clone());
+            }
+            return;
+        }
+        let in_crate_lib = ext(src) == "rs"
+            && manifest(src, self.files, "Cargo.toml")
+                .is_some_and(|c| has_in_crate_unit_test_module(&c, self.files));
+        if ((ext(src) == "rs" && (body.contains("#[test]") || in_crate_lib)) || ext(src) == "go")
+            && let Some(cmd) = command(src, body, self.files)
+            && (ext(src) != "rs"
+                || body.contains("#[test]")
+                || cmd.last().is_some_and(|a| a == "--lib"))
+        {
+            on_match(src, body);
+            self.commands.insert(cmd);
+            self.covered.insert(src.clone());
+        }
+        if test_families.contains(family(src)) {
+            anchors.insert(src, names(src, body));
+        }
+    }
+}
+
 // Hand Lens the exact test bytes that matched. Never reopen paths for hints.
 pub(super) fn plan_with(
     changes: &Names,
     files: &Names,
     mut on_match: impl FnMut(&str, &str),
 ) -> Plan {
-    let mut out = Plan::default();
+    let mut ctx = PlanCtx::new(files);
     let mut anchors = BTreeMap::new();
-    let mut commands = BTreeSet::new();
-    let mut covered = Names::new();
-    let mut bytes = 0;
-    // Only same-family tests consume names. Keep the source reads and byte
-    // accounting even when there is no consumer for a declaration index.
     let families: BTreeSet<_> = changes.iter().take(64).map(|p| family(p)).collect();
     let tests: Vec<_> = files
         .iter()
@@ -288,64 +294,54 @@ pub(super) fn plan_with(
         if !files.contains(src) || !safe(src) {
             continue;
         }
-        let Some(body) = read(src, &mut bytes) else {
-            out.skipped += 1;
+        let Some(body) = read(src, &mut ctx.bytes) else {
+            ctx.out.skipped += 1;
             continue;
         };
-        if is_test_target(src) {
-            if let Some(cmd) = command(src, &body, files) {
-                on_match(src, &body);
-                commands.insert(cmd);
-                covered.insert(src.clone());
-            }
-        } else {
-            if ((ext(src) == "rs" && body.contains("#[test]")) || ext(src) == "go")
-                && let Some(cmd) = command(src, &body, files)
-            {
-                on_match(src, &body);
-                commands.insert(cmd);
-                covered.insert(src.clone());
-            }
-            if test_families.contains(family(src)) {
-                anchors.insert(src, names(src, &body));
-            }
-        }
+        ctx.scan_src(src, &body, &test_families, &mut anchors, &mut on_match);
     }
-    let mut candidates = tests
-        .into_iter()
-        .filter(|f| anchors.keys().any(|k| family(k) == family(f)));
+    let (graph_covered, visited_tests) = ctx.apply_graph_hits(&anchors, &mut on_match);
+    let fallback_anchors: BTreeMap<_, _> = anchors
+        .iter()
+        .filter(|(src, _)| !graph_covered.contains(**src))
+        .map(|(k, v)| (*k, v))
+        .collect();
+    let mut candidates = tests.into_iter().filter(|f| {
+        !visited_tests.contains(*f) && fallback_anchors.keys().any(|k| family(k) == family(f))
+    });
     for test in candidates.by_ref().take(512) {
-        if bytes > MAX_READ {
+        if ctx.bytes > MAX_READ {
             break;
         }
-        let Some(body) = read(test, &mut bytes) else {
-            out.skipped += 1;
+        let Some(body) = read(test, &mut ctx.bytes) else {
+            ctx.out.skipped += 1;
             continue;
         };
         let Some(args) = command(test, &body, files) else {
             continue;
         };
         let mut matched = false;
-        for (src, keys) in &anchors {
+        for (src, keys) in &fallback_anchors {
             if affinity(test, &body, src, keys) {
-                covered.insert((*src).clone());
+                ctx.covered.insert((*src).clone());
                 matched = true;
             }
         }
         if matched {
             on_match(test, &body);
-            out.matches += 1;
-            commands.insert(args);
+            ctx.out.matches += 1;
+            ctx.commands.insert(args);
         }
     }
-    add_project_checks(changes, files, &covered, &mut commands);
-    out.uncovered = changes.len().saturating_sub(covered.len());
-    out.limited = changes.len() > 64
+    add_project_checks(changes, files, &ctx.covered, &mut ctx.commands);
+    ctx.out.uncovered = changes.len().saturating_sub(ctx.covered.len());
+    ctx.out.limited = changes.len() > 64
         || candidates.next().is_some()
-        || bytes > MAX_READ
-        || commands.len() > 24;
-    add_commands(&mut out, commands);
-    out
+        || ctx.bytes > MAX_READ
+        || ctx.commands.len() > 24;
+    let commands = std::mem::take(&mut ctx.commands);
+    add_commands(&mut ctx.out, commands);
+    ctx.out
 }
 
 // A broad suggestion must never earn coverage for a file with no matching test.
@@ -367,31 +363,11 @@ fn add_project_checks(
                 let Some(wrapper) = manifest(src, files, "gradlew") else {
                     continue;
                 };
-                let mut cmd = gradle_prefix(&wrapper);
-                cmd.extend([
-                    "--offline".into(),
-                    "test".into(),
-                    "--rerun".into(),
-                    "--no-daemon".into(),
-                    "--console=plain".into(),
-                ]);
-                commands.insert(cmd);
+                commands.insert(gradle_project_cmd(&wrapper));
             }
             _ => {}
         }
     }
-}
-
-fn gradle_prefix(wrapper: &str) -> Vec<String> {
-    let mut argv = vec![format!("./{wrapper}")];
-    if parent(wrapper) != "." {
-        argv.extend(["-p".into(), parent(wrapper).into()]);
-    }
-    argv
-}
-
-pub(super) fn is_gradlew(runner: &str) -> bool {
-    runner == "./gradlew" || (runner.starts_with("./") && runner.ends_with("/gradlew"))
 }
 
 fn add_commands(out: &mut Plan, commands: BTreeSet<Vec<String>>) {
@@ -451,10 +427,10 @@ mod tests {
         assert!(!is_test_target("tests/conftest.py"));
         assert!(!is_test_target("tests/__init__.py"));
         assert!(is_test_target("tests/test_sample.py"));
-        assert_eq!(command("tests/conftest.py", body, &files), None);
-        assert_eq!(command("tests/__init__.py", body, &files), None);
+        assert_eq!(runners::command("tests/conftest.py", body, &files), None);
+        assert_eq!(runners::command("tests/__init__.py", body, &files), None);
         assert_eq!(
-            command("tests/test_sample.py", body, &files),
+            runners::command("tests/test_sample.py", body, &files),
             Some(vec![
                 "python3".into(),
                 "-B".into(),
@@ -480,7 +456,7 @@ mod tests {
             "mobile/app/src/test/java/BetaTest.java".into(),
         ]);
         assert_eq!(
-            command("services/core/src/worker.rs", "", &files),
+            runners::command("services/core/src/worker.rs", "", &files),
             Some(vec![
                 "cargo".into(),
                 "test".into(),
@@ -491,7 +467,7 @@ mod tests {
             ])
         );
         assert_eq!(
-            command("services/cli/src/main.rs", "", &files),
+            runners::command("services/cli/src/main.rs", "", &files),
             Some(vec![
                 "cargo".into(),
                 "test".into(),
@@ -501,12 +477,12 @@ mod tests {
                 "--bins".into(),
             ])
         );
-        let alpha = command(
+        let alpha = runners::command(
             "mobile/app/src/test/java/AlphaTest.java",
             "package demo;\nclass AlphaTest { @Test void a() {} }\n",
             &files,
         );
-        let beta = command(
+        let beta = runners::command(
             "mobile/app/src/test/java/BetaTest.java",
             "package demo;\nclass BetaTest { @Test void b() {} }\n",
             &files,

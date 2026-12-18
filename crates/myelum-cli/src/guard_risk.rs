@@ -11,9 +11,9 @@ use std::time::Instant;
 
 use myelum_core::HostTarget;
 use myelum_noci::{
-    DEFAULT_WARN_THRESHOLD_BPS, MAX_GUARD_STDIN_BYTES, NociProfile, RiskBand, RiskReport,
+    DEFAULT_WARN_THRESHOLD_BPS, MAX_GUARD_STDIN_BYTES, NociProfile, RiskReport,
     SCHEMA_NOCI_TRIAGE_V1, TriageMode, TriageReport, parse_threshold_bps, prob_q16_to_bps,
-    score_and_explain_diff, triage_unified_diff,
+    score_and_explain_diff, select_auto_profile, triage_unified_diff,
 };
 use serde_json::json;
 
@@ -24,15 +24,15 @@ const RISK_HELP: &str = "\
 myelum guard risk - Score unified diff defect risk offline with pure-integer Noci (Valence v2)
 
 USAGE:
-  myelum guard risk --stdin [--root <PATH>] [--json] [--model small|nano|v11-small|v11-nano] [--warn-threshold 0.65] [--fail-on-high] [--triage]
+  myelum guard risk --stdin [--root <PATH>] [--json] [--model auto|small|nano|v11-small|v11-nano] [--warn-threshold 0.65] [--fail-on-high] [--triage]
 
 FLAGS:
   --stdin                     Read unified git diff bytes from stdin (bounded to 2 MiB)
   --root <PATH>               Optional confined workspace root for cfg/crate/verifyCmd grounding
   --json                      Emit stable JSON (`schema: \"myelum.guard.risk.v1\"`, or `myelum.noci.triage.v1` with `--triage`)
-  --model <PROFILE>           Embedded weights: `small` (default), `nano`, `v11-small`, `v11-nano`
+  --model <PROFILE>           Embedded weights: `auto` (default; V11 polyglot, V10 Java-only), `small`, `nano`, `v11-small`, `v11-nano`
   --warn-threshold <0..1>     High-risk probability cutoff (default 0.65; pure integer parsing)
-  --fail-on-high              Exit with code 1 when band == \"high\" (default: shadow exit 0)
+  --fail-on-high              Exit with code 1 when effective_band == \"high\" (default: shadow exit 0)
   --triage                    Fast exact BnB ODT triage without explanation or ablation overhead
   -h, --help                  Print this help message
 ";
@@ -41,15 +41,15 @@ const NOCI_HELP: &str = "\
 myelum noci - Pure-integer sub-millisecond diff defect risk and exact BnB triage (zero-egress)
 
 USAGE:
-  myelum noci --stdin [--root <PATH>] [--json] [--model small|nano|v11-small|v11-nano] [--warn-threshold 0.65] [--fail-on-high] [--triage]
+  myelum noci --stdin [--root <PATH>] [--json] [--model auto|small|nano|v11-small|v11-nano] [--warn-threshold 0.65] [--fail-on-high] [--triage]
 
 FLAGS:
   --stdin                     Read unified git diff bytes from stdin (bounded to 2 MiB)
   --root <PATH>               Optional confined workspace root for cfg/crate/verifyCmd grounding
   --json                      Emit stable JSON (`myelum.guard.risk.v1` or `myelum.noci.triage.v1`)
-  --model <PROFILE>           Embedded weights: `small` (default), `nano`, `v11-small`, `v11-nano`
+  --model <PROFILE>           Embedded weights: `auto` (default; V11 polyglot, V10 Java-only), `small`, `nano`, `v11-small`, `v11-nano`
   --warn-threshold <0..1>     High-risk probability cutoff (default 0.65; pure integer parsing)
-  --fail-on-high              Exit with code 1 when band == \"high\" (default: shadow exit 0)
+  --fail-on-high              Exit with code 1 when effective_band == \"high\" (default: shadow exit 0)
   --triage                    Fast exact spread-sorted ODT Branch-and-Bound triage (skips explanation)
   -h, --help                  Print this help message
 ";
@@ -75,7 +75,7 @@ struct RiskOptions {
     use_stdin: bool,
     root: Option<PathBuf>,
     json: bool,
-    profile: NociProfile,
+    profile: Option<NociProfile>,
     warn_threshold_bps: u16,
     fail_on_high: bool,
     triage: bool,
@@ -88,7 +88,7 @@ impl Default for RiskOptions {
             use_stdin: false,
             root: None,
             json: false,
-            profile: NociProfile::Small,
+            profile: None,
             warn_threshold_bps: DEFAULT_WARN_THRESHOLD_BPS,
             fail_on_high: false,
             triage: false,
@@ -97,9 +97,14 @@ impl Default for RiskOptions {
     }
 }
 
-fn parse_model(raw: &str) -> Result<NociProfile, String> {
-    NociProfile::parse_cli(raw).ok_or_else(|| {
-        format!("unknown --model '{raw}'; expected 'small', 'nano', 'v11-small', or 'v11-nano'")
+fn parse_model(raw: &str) -> Result<Option<NociProfile>, String> {
+    if raw == "auto" {
+        return Ok(None);
+    }
+    NociProfile::parse_cli(raw).map(Some).ok_or_else(|| {
+        format!(
+            "unknown --model '{raw}'; expected 'auto', 'small', 'nano', 'v11-small', or 'v11-nano'"
+        )
     })
 }
 
@@ -145,7 +150,8 @@ fn parse_args(args: &[OsString], label: &str) -> Result<RiskOptions, String> {
                 i += 1;
                 let Some(val) = args.get(i).and_then(|s| s.to_str()) else {
                     return Err(
-                        "--model requires 'small', 'nano', 'v11-small', or 'v11-nano'".to_owned(),
+                        "--model requires 'auto', 'small', 'nano', 'v11-small', or 'v11-nano'"
+                            .to_owned(),
                     );
                 };
                 opts.profile = parse_model(val)?;
@@ -292,6 +298,7 @@ fn run_with_spec(args: &[OsString], spec: CommandSpec) -> ExitCode {
         Ok(bytes) => bytes,
         Err(msg) => return emit_error(&msg),
     };
+    let profile = opts.profile.unwrap_or_else(|| select_auto_profile(&raw));
     let t0 = Instant::now();
     if opts.triage {
         let mode = if opts.fail_on_high {
@@ -299,7 +306,7 @@ fn run_with_spec(args: &[OsString], spec: CommandSpec) -> ExitCode {
         } else {
             TriageMode::Band(opts.warn_threshold_bps)
         };
-        let report = match triage_unified_diff(&raw, opts.profile, mode) {
+        let report = match triage_unified_diff(&raw, profile, mode) {
             Ok(rep) => rep,
             Err(err) => return emit_error(&format!("noci triage failed: {err}")),
         };
@@ -312,11 +319,11 @@ fn run_with_spec(args: &[OsString], spec: CommandSpec) -> ExitCode {
         };
     }
 
-    let (report, attribution) =
-        match score_and_explain_diff(&raw, opts.profile, opts.warn_threshold_bps) {
-            Ok(pair) => pair,
-            Err(err) => return emit_error(&format!("noci scoring failed: {err}")),
-        };
+    let (report, attribution) = match score_and_explain_diff(&raw, profile, opts.warn_threshold_bps)
+    {
+        Ok(pair) => pair,
+        Err(err) => return emit_error(&format!("noci scoring failed: {err}")),
+    };
     let root = opts.root.or_else(crate::guard::default_git_cwd);
     let exp = explain_risk(
         &raw,
@@ -327,7 +334,7 @@ fn run_with_spec(args: &[OsString], spec: CommandSpec) -> ExitCode {
     );
     let elapsed_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
     emit_report(&report, &exp, elapsed_us, opts.json);
-    if opts.fail_on_high && report.band == RiskBand::High {
+    if opts.fail_on_high && exp.effective_band == "high" {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS

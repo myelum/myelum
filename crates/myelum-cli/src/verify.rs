@@ -5,7 +5,8 @@ pub(super) use crate::verify_git::{Changes, changes, tracked_risk_for};
 use crate::verify_plan::{self, Plan};
 use clap::Parser;
 use myelum_noci::{
-    DEFAULT_WARN_THRESHOLD_BPS, NociProfile, RiskBand, TriageBand, TriageMode, triage_unified_diff,
+    DEFAULT_WARN_THRESHOLD_BPS, RiskBand, TriageBand, TriageMode, select_auto_profile,
+    triage_unified_diff,
 };
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -35,12 +36,9 @@ pub(crate) fn compute_risk_band(diff: &[u8]) -> Result<&'static str> {
     if diff.is_empty() {
         return Ok("no_tracked_diff");
     }
-    let report = triage_unified_diff(
-        diff,
-        NociProfile::Small,
-        TriageMode::Band(DEFAULT_WARN_THRESHOLD_BPS),
-    )
-    .map_err(|_| "NOCI unavailable")?;
+    let profile = select_auto_profile(diff);
+    let report = triage_unified_diff(diff, profile, TriageMode::Band(DEFAULT_WARN_THRESHOLD_BPS))
+        .map_err(|_| "NOCI unavailable")?;
     let band = match report.score.band {
         TriageBand::Low => RiskBand::Low,
         TriageBand::Uncertain => RiskBand::Uncertain,
@@ -66,6 +64,10 @@ fn positive(line: &str, runner: &str) -> bool {
             parts.next().is_some_and(count) && parts.next() == Some("passed;")
         }
         ("node", Some("#" | "ℹ"), Some("pass"), Some(n)) => count(n),
+        ("bun", Some(n), Some("pass"), _) => count(n),
+        ("bun", Some("Ran"), Some(n), Some("test" | "tests")) => count(n),
+        (name, Some("Tests"), Some(n), Some("passed")) if verify_plan::is_vitest(name) => count(n),
+        (name, Some(n), Some("passed"), _) if verify_plan::is_vitest(name) => count(n),
         ("go", Some("ok"), Some(_), _) => !line.contains("[no tests to run]"),
         (name, Some(">"), Some("Task"), Some(task)) if verify_plan::is_gradlew(name) => {
             (task.ends_with(":test") || task.ends_with(":testDebugUnitTest"))
@@ -305,16 +307,19 @@ mod tests {
         use crate::guard_risk_explain::{advisory_band, explain_risk};
         use myelum_core::HostTarget;
         use myelum_noci::{
-            DEFAULT_WARN_THRESHOLD_BPS, NociProfile, RiskBand, score_and_explain_diff,
+            DEFAULT_WARN_THRESHOLD_BPS, RiskBand, score_and_explain_diff, select_auto_profile,
         };
 
         let diff = format!(
             "diff --git a/lib.rs b/lib.rs\n--- a/lib.rs\n+++ b/lib.rs\n@@ -0,0 +1,2 @@\n+{gate}\n+{body}\n"
         );
         let bytes = diff.as_bytes();
-        let (mut full, attr) =
-            score_and_explain_diff(bytes, NociProfile::Small, DEFAULT_WARN_THRESHOLD_BPS)
-                .expect("full report");
+        let (mut full, attr) = score_and_explain_diff(
+            bytes,
+            select_auto_profile(bytes),
+            DEFAULT_WARN_THRESHOLD_BPS,
+        )
+        .expect("full report");
         let expected = explain_risk(bytes, &full, &attr, None, HostTarget::current());
         assert_eq!(risk(bytes), Ok(expected.effective_band));
         for host in [HostTarget::linux(), HostTarget::windows()] {
@@ -337,6 +342,17 @@ mod tests {
                 "test result: ok. 0 passed; 0 failed",
             ),
             ("node", "# pass 1", "# pass 0"),
+            ("bun", " 2 pass", " 0 pass"),
+            (
+                "bun",
+                "Ran 3 tests across 1 file.",
+                "Ran 0 tests across 1 file.",
+            ),
+            (
+                "./node_modules/.bin/vitest",
+                "Tests  2 passed (2)",
+                "Tests  0 passed (2)",
+            ),
             ("go", "ok  pkg (cached)", "ok pkg [no tests to run]"),
             (
                 "./gradlew",

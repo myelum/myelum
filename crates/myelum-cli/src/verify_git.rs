@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 
 use engram::source::git::{WorktreeRootInspect, inspect_worktree_root_and_tracked};
 use myelum_noci::{
-    DEFAULT_WARN_THRESHOLD_BPS, MAX_GUARD_STDIN_BYTES, NociProfile, expected_weight_sha256,
+    DEFAULT_WARN_THRESHOLD_BPS, MAX_GUARD_STDIN_BYTES, expected_weight_sha256, select_auto_profile,
     sha256_hex,
 };
 
@@ -17,7 +17,7 @@ pub(crate) type Result<T> = std::result::Result<T, &'static str>;
 const MAX_VERIFY_FILES: usize = 50_000;
 const MAX_STATUS_BYTES: usize = 4 * 1024 * 1024;
 const RISK_CACHE_MAX_ENTRIES: usize = 64;
-const RISK_CACHE_ANALYZER_VER: &str = concat!(env!("CARGO_PKG_VERSION"), "/noci-risk-v1");
+const RISK_CACHE_ANALYZER_VER: &str = concat!(env!("CARGO_PKG_VERSION"), "/noci-risk-v2");
 
 const GIT_ENV_KEYS: &[&str] = &[
     "GIT_DIR",
@@ -258,7 +258,7 @@ pub(crate) fn risk_from_diff_cached(diff: &[u8]) -> Result<&'static str> {
 }
 
 pub(crate) fn risk_cache_key(diff: &[u8]) -> String {
-    let profile = NociProfile::Small;
+    let profile = select_auto_profile(diff);
     let host = myelum_core::HostTarget::current();
     let parts = [
         "myelum.noci.risk.v1",

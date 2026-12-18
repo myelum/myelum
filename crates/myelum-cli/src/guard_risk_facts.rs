@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use engram::source::SourceEngine;
+use engram::store::cache::{CacheOpenResult, WorktreeCache};
 use engram::store::{resolve_data_dir, resolve_registered_root};
 use myelum_core::detect_secret;
 use myelum_noci::{FeatureSet, classify_file};
@@ -14,7 +14,7 @@ pub(crate) use crate::guard_diff_parse::parse_and_collect_facts;
 use crate::guard_lexer::is_test_path;
 use crate::guard_platform::discover_crate_name;
 
-const BLAST_MICRO_DEADLINE: Duration = Duration::from_micros(400);
+const BLAST_MICRO_DEADLINE: Duration = Duration::from_micros(3_000);
 const MAX_SYMBOLS: usize = 4;
 
 /// Per-file diff telemetry entry.
@@ -381,7 +381,8 @@ pub(crate) fn collect_crates(canon_root: Option<&Path>, facts: &DiffFacts) -> Ve
     out
 }
 
-/// Opportunistic strict-read-only caller count under a hard `400 us` micro-deadline.
+/// Opportunistic strict-read-only caller count under a hard `3 ms` micro-deadline.
+/// Queries `cache.db` graph tables directly without re-reading target source bytes.
 #[must_use]
 pub(crate) fn fast_caller_count(canon_root: &Path, top_rel: &str) -> Option<usize> {
     let deadline = Instant::now() + BLAST_MICRO_DEADLINE;
@@ -390,22 +391,45 @@ pub(crate) fn fast_caller_count(canon_root: &Path, top_rel: &str) -> Option<usiz
     if Instant::now() >= deadline {
         return None;
     }
-    let mut engine = SourceEngine::new(
-        paths.root_path,
-        paths.cache_db,
-        paths.project_key,
-        paths.root_id,
-        String::new(),
-    )
-    .ok()?;
-    engine.set_strict_zero_write(true);
-    let live = engine.read_live_blast_file(top_rel)?;
+    let cache = match WorktreeCache::open_strict_read_only_until(
+        &paths.cache_db,
+        &paths.project_key,
+        &paths.root_id,
+        Some(deadline),
+    ) {
+        Ok(CacheOpenResult::Ready(c)) => c,
+        _ => return None,
+    };
     if Instant::now() >= deadline {
         return None;
     }
-    let targets = vec![(top_rel.to_owned(), Some(&live))];
-    let (res, _) = engine.collect_cache_blast(&targets, deadline);
-    res.first().map(|r| r.callers.len())
+    let file_row = cache.get_file(top_rel).ok()??;
+    let symbols = cache
+        .list_file_symbols(top_rel, &file_row.blob_id, file_row.parser_version, 32)
+        .ok()??;
+    let mut callers = BTreeSet::new();
+    for sym in symbols {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        if sym.is_call
+            || sym.name.len() < 3
+            || crate::verify_plan::is_generic_symbol_name(&sym.name)
+            || matches!(
+                sym.kind.as_str(),
+                "local" | "variable" | "parameter" | "field" | "import"
+            )
+        {
+            continue;
+        }
+        let Ok(rows) = cache.graph_call_sites_excluding(&sym.name, top_rel, 32) else {
+            continue;
+        };
+        for row in rows {
+            callers.insert(row.path_key);
+        }
+    }
+    Some(callers.len())
 }
 
 #[cfg(test)]

@@ -5,6 +5,7 @@
 //! Strictly `#![forbid(unsafe_code)]`, zero external dependencies, zero floating-point math,
 //! zero process-environment reads, and bounded `2 MiB` UTF-8-safe diff truncation.
 
+mod auto_route;
 pub mod batch;
 pub mod codec;
 pub mod compat;
@@ -24,6 +25,7 @@ pub mod triage;
 pub mod v05;
 pub mod weights;
 
+pub use auto_route::select_auto_profile;
 pub use batch::{
     DEFAULT_BATCH_THREADS, default_thread_count, score_batch, score_batch_raw, triage_batch,
 };
@@ -325,6 +327,23 @@ pub fn triage_unified_diff_with_calib(
     compat::with_tls_workspace(|ws| triage_with(ws, diff, profile, calib, mode))
 }
 
+fn extract_for_model(
+    ws: &mut Workspace,
+    diff: &[u8],
+    model: &ValenceModel,
+) -> ([i16; VALENCE_FULL_DIM], Vec<(u64, u16)>, u8, u32, u32) {
+    let (text, in_t) = diff::bounded_diff_text(diff);
+    let need_vocab = model.vocab().is_some();
+    let (feats, ext_t, files_seen, hunks_seen) =
+        compat::extract_full184_into(ws, text.as_ref(), model.feature_set(), need_vocab);
+    let voc = if need_vocab {
+        ws.novel.code_subwords_sorted()
+    } else {
+        Vec::new()
+    };
+    (feats, voc, ext_t | in_t, files_seen, hunks_seen)
+}
+
 /// Scores a raw unified diff reusing caller-owned [`Workspace`] buffers (zero steady-state allocs).
 pub fn score_with(
     ws: &mut Workspace,
@@ -333,11 +352,20 @@ pub fn score_with(
     high_bps: u16,
     calib: CalibMode,
 ) -> Result<RiskReport, NociError> {
-    let model = embedded_model(profile)?;
-    let (text, in_t) = diff::bounded_diff_text(diff);
-    let (feats, ext_t, files_seen, hunks_seen) =
-        compat::extract_full184_into(ws, text.as_ref(), model.feature_set(), false);
-    let sc = score_features_q10_with_calib(model, &feats, &[], calib)?;
+    score_with_model(ws, diff, embedded_model(profile)?, profile, high_bps, calib)
+}
+
+/// Scores a raw unified diff against an explicit [`ValenceModel`] with vocab-exact parity.
+pub fn score_with_model(
+    ws: &mut Workspace,
+    diff: &[u8],
+    model: &ValenceModel,
+    profile: NociProfile,
+    high_bps: u16,
+    calib: CalibMode,
+) -> Result<RiskReport, NociError> {
+    let (feats, voc, trunc, files_seen, hunks_seen) = extract_for_model(ws, diff, model);
+    let sc = score_features_q10_with_calib(model, &feats, &voc, calib)?;
     let prob_bps = prob_q16_to_bps(sc.prob_u16);
     let band = classify_band(prob_bps, high_bps);
     Ok(RiskReport {
@@ -351,7 +379,7 @@ pub fn score_with(
         band,
         recommend_escalate: band == RiskBand::Uncertain,
         tail_saturated: sc.tail_saturated,
-        truncation_flags: u32::from(ext_t | in_t),
+        truncation_flags: u32::from(trunc),
         files_seen,
         hunks_seen,
     })
@@ -364,11 +392,18 @@ pub fn score_raw_with(
     profile: NociProfile,
     calib: CalibMode,
 ) -> Result<NociScore, NociError> {
-    let model = embedded_model(profile)?;
-    let (text, _) = diff::bounded_diff_text(diff);
-    let (feats, _, _, _) =
-        compat::extract_full184_into(ws, text.as_ref(), model.feature_set(), false);
-    score_features_q10_with_calib(model, &feats, &[], calib)
+    score_raw_with_model(ws, diff, embedded_model(profile)?, calib)
+}
+
+/// Scores a raw unified diff into raw [`NociScore`] against an explicit [`ValenceModel`].
+pub fn score_raw_with_model(
+    ws: &mut Workspace,
+    diff: &[u8],
+    model: &ValenceModel,
+    calib: CalibMode,
+) -> Result<NociScore, NociError> {
+    let (feats, voc, _, _, _) = extract_for_model(ws, diff, model);
+    score_features_q10_with_calib(model, &feats, &voc, calib)
 }
 
 /// Performs exact BnB triage reusing caller-owned [`Workspace`] buffers.
@@ -379,18 +414,135 @@ pub fn triage_with(
     calib: CalibMode,
     mode: TriageMode,
 ) -> Result<TriageReport, NociError> {
-    let model = embedded_model(profile)?;
-    let (text, in_t) = diff::bounded_diff_text(diff);
-    let (feats, ext_t, files_seen, hunks_seen) =
-        compat::extract_full184_into(ws, text.as_ref(), model.feature_set(), false);
-    let score = triage_features_q10(model, &feats, &[], calib, mode)?;
+    triage_with_model(ws, diff, embedded_model(profile)?, profile, calib, mode)
+}
+
+/// Performs exact BnB triage against an explicit [`ValenceModel`] with vocab-exact parity.
+pub fn triage_with_model(
+    ws: &mut Workspace,
+    diff: &[u8],
+    model: &ValenceModel,
+    profile: NociProfile,
+    calib: CalibMode,
+    mode: TriageMode,
+) -> Result<TriageReport, NociError> {
+    let (feats, voc, trunc, files_seen, hunks_seen) = extract_for_model(ws, diff, model);
+    let score = triage_features_q10(model, &feats, &voc, calib, mode)?;
     Ok(TriageReport {
         profile,
         calib_mode: calib,
         mode,
         score,
-        truncation_flags: u32::from(ext_t | in_t),
+        truncation_flags: u32::from(trunc),
         files_seen,
         hunks_seen,
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn vocab_model() -> ValenceModel {
+        let mut weights = vec![0i8; 256];
+        for (idx, w) in weights.iter_mut().enumerate() {
+            *w = if idx % 2 == 0 { 42 } else { -36 };
+        }
+        let odt = OdtForestI8::try_new(
+            2,
+            -8_192,
+            32,
+            0,
+            vec![
+                OdtTreeI8::try_new(vec![0, 1], vec![0, 0], vec![-10, 12, 20, 40]).expect("t0"),
+                OdtTreeI8::try_new(vec![2, 3], vec![0, 0], vec![5, -15, 25, -35]).expect("t1"),
+            ],
+        )
+        .expect("odt");
+        let vocab = VocabI8::try_new(65_536, weights).expect("vocab");
+        ValenceModel::try_new(
+            VALENCE_FULL_DIM as u16,
+            FusionQ16 {
+                bias_q16: 0,
+                mlp_mu_q16: 0,
+                mlp_w_q16: 0,
+                odt_mu_q16: 0,
+                odt_w_q16: 32_768,
+                voc_mu_q16: 0,
+                voc_w_q16: 65_536,
+            },
+            None,
+            Some(odt),
+            Some(vocab),
+            CalibLut256::linear_default(),
+        )
+        .expect("model")
+    }
+
+    #[test]
+    fn vocab_enabled_score_raw_and_triage_match_explain_extraction_path() {
+        let diff = b"diff --git a/src/auth.rs b/src/auth.rs\n--- a/src/auth.rs\n+++ b/src/auth.rs\n@@ -1,2 +1,4 @@\n+pub fn validate_session_token(tok: &str) -> bool {\n+    !tok.is_empty() && verify_hmac_signature(tok)\n+}\n";
+        let model = vocab_model();
+        let no_vocab = ValenceModel::try_new(
+            model.n_features(),
+            model.fusion(),
+            None,
+            model.odt().cloned(),
+            None,
+            model.calib().clone(),
+        )
+        .expect("no_vocab");
+        let mut ws = Workspace::new();
+        let report = score_with_model(
+            &mut ws,
+            diff,
+            &model,
+            NociProfile::V11Small,
+            DEFAULT_WARN_THRESHOLD_BPS,
+            CalibMode::Step,
+        )
+        .expect("score_with_model");
+        let raw = score_raw_with_model(&mut ws, diff, &model, CalibMode::Step)
+            .expect("score_raw_with_model");
+        let without_voc = score_with_model(
+            &mut ws,
+            diff,
+            &no_vocab,
+            NociProfile::V11Small,
+            DEFAULT_WARN_THRESHOLD_BPS,
+            CalibMode::Step,
+        )
+        .expect("without_voc");
+        let (text, _) = diff::bounded_diff_text(diff);
+        let (feats, _, _, _) =
+            compat::extract_full184_into(&mut ws, text.as_ref(), model.feature_set(), true);
+        let voc = ws.novel.code_subwords_sorted();
+        assert!(!voc.is_empty(), "expected non-empty code subwords");
+        let x_std = [0i16; VALENCE_FULL_DIM];
+        let exp = infer::score_prestd_with_calib(&model, &feats, &x_std, &voc, CalibMode::Step)
+            .expect("explain path");
+        assert_eq!(report.logit_q16, exp.total_q16);
+        assert_eq!(report.prob_q16, exp.prob_u16);
+        assert_eq!(raw.total_q16, exp.total_q16);
+        assert_eq!(raw.vocab_q16, exp.vocab_q16);
+        assert_ne!(exp.vocab_q16, 0, "expected non-zero vocab contribution");
+        assert_ne!(
+            report.logit_q16, without_voc.logit_q16,
+            "vocab model must diverge from vocab-less model"
+        );
+        let tri = triage_with_model(
+            &mut ws,
+            diff,
+            &model,
+            NociProfile::V11Small,
+            CalibMode::Step,
+            TriageMode::Band(DEFAULT_WARN_THRESHOLD_BPS),
+        )
+        .expect("triage_with_model");
+        assert!(
+            tri.score.prob_lo_u16 <= report.prob_q16 && report.prob_q16 <= tri.score.prob_hi_u16
+        );
+        assert_eq!(tri.score.band.as_str(), report.band.as_str());
+    }
 }

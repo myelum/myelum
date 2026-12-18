@@ -4,22 +4,23 @@
 //! cross-platform `UNTESTED_PLATFORM` advisories, safety antibody hits, optional
 //! micro-deadline blast caller counts, and 1 concrete `verify_cmd`.
 
+mod factors;
+
 use std::path::Path;
 
-use myelum_core::{HostTarget, REDACTED_SECRET_LABEL, sanitize_urls_in_text, scrub_home_paths};
-use myelum_noci::{FeatureGroup, NociAttribution, RiskBand, RiskReport};
+use myelum_core::{FindingSeverity, HostTarget};
+use myelum_noci::{NociAttribution, RiskBand, RiskReport};
 use serde::Serialize;
 
+use self::factors::{build_factors, is_high_blast_untested, synthesize_verify_cmd};
 use crate::guard_antibodies::{AntibodyHit, scan_units};
 use crate::guard_platform::{
-    PlatformAdvisory, confined_file_exists, diff_may_have_platform_advisory,
-    scan_diff_platform_advisories,
+    PlatformAdvisory, diff_may_have_platform_advisory, scan_diff_platform_advisories,
 };
 use crate::guard_risk_facts::{
-    DiffFacts, collect_crates, fast_caller_count, has_any_secret, parse_and_collect_facts,
+    DiffFacts, collect_crates, fast_caller_count, parse_and_collect_facts,
 };
-
-const MAX_FACTORS: usize = 3;
+use crate::guard_severity::{ScanMode, classify_rule_severity};
 
 /// One concrete, secret-scrubbed risk driver surfaced in `myelum.guard.risk.v1`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -63,7 +64,7 @@ pub(crate) fn explain_risk(
         .as_deref()
         .and_then(|r| facts.top_prod_file().and_then(|f| fast_caller_count(r, f)));
 
-    let effective_band = compute_effective_band(report.band, &untested, &facts);
+    let effective_band = compute_effective_band(report.band, &untested, &facts, &ab_hits, callers);
     let crates = collect_crates(canon_root.as_deref(), &facts);
     let verify_cmd = synthesize_verify_cmd(canon_root.as_deref(), &untested, &facts, &crates);
     let factors = build_factors(&facts, attribution, &untested, &ab_hits, &crates, callers);
@@ -78,362 +79,67 @@ pub(crate) fn explain_risk(
 }
 
 /// Same projection as explain_risk with no explicit root. Platform advisories
-/// can only raise a band. Facts only affect a nonempty advisory list.
+/// and blocking diff antibody hits can only raise a band.
 pub(crate) fn advisory_band(diff: &[u8], raw: RiskBand, host: HostTarget) -> &'static str {
     if raw == RiskBand::High {
         return raw.as_str();
     }
     let text = String::from_utf8_lossy(diff);
     let text = crate::guard::normalize_mnemonic_diff_headers(&text);
-    if !diff_may_have_platform_advisory(&text, host) {
-        return raw.as_str();
-    }
+    let may_platform = diff_may_have_platform_advisory(&text, host);
     let (facts, units) = parse_and_collect_facts(&text);
-    let untested = scan_diff_platform_advisories(&units, None, host);
-    if untested.is_empty() {
+    let ab_hits = scan_units(&units, None);
+    let untested = if may_platform {
+        scan_diff_platform_advisories(&units, None, host)
+    } else {
+        Vec::new()
+    };
+    if untested.is_empty() && !has_blocking_antibody(&ab_hits) {
         return raw.as_str();
     }
-    compute_effective_band(raw, &untested, &facts)
+    compute_effective_band(raw, &untested, &facts, &ab_hits, None)
+}
+
+fn has_blocking_antibody(ab_hits: &[AntibodyHit]) -> bool {
+    ab_hits.iter().any(|h| {
+        matches!(
+            classify_rule_severity(h.rule, ScanMode::Diff, false),
+            FindingSeverity::Blocker | FindingSeverity::Error
+        )
+    })
 }
 
 fn compute_effective_band(
     raw: RiskBand,
     untested: &[PlatformAdvisory],
     facts: &DiffFacts,
+    ab_hits: &[AntibodyHit],
+    callers: Option<usize>,
 ) -> &'static str {
-    if untested.is_empty() {
-        return raw.as_str();
+    if has_blocking_antibody(ab_hits) {
+        return "high";
     }
     let has_unsafe = untested
         .iter()
         .any(|a| facts.unsafe_files.contains(&a.path));
     if has_unsafe || raw == RiskBand::High {
-        "high"
-    } else {
-        "uncertain"
+        return "high";
     }
-}
-
-fn build_factors(
-    facts: &DiffFacts,
-    attr: &NociAttribution,
-    untested: &[PlatformAdvisory],
-    ab_hits: &[AntibodyHit],
-    crates: &[String],
-    callers: Option<usize>,
-) -> Vec<RiskFactor> {
-    let mut out = Vec::new();
-    if let Some(a) = untested.first() {
-        out.push(mk_factor(
-            "untested_platform",
-            None,
-            &format!(
-                "{}:{} inside {} edited on {} (0 lines compiled by host tests)",
-                safe_path(&a.path),
-                a.line,
-                a.gate,
-                a.host_os
-            ),
-        ));
+    if !untested.is_empty() || is_high_blast_untested(facts, callers) {
+        return "uncertain";
     }
-    if let Some(h) = ab_hits.first()
-        && out.len() < MAX_FACTORS
-    {
-        out.push(mk_factor(
-            "antibody_hit",
-            None,
-            &format!(
-                "{} safety antibody hit(s): {} at {}:{}",
-                ab_hits.len(),
-                h.rule,
-                safe_path(&h.path),
-                h.line
-            ),
-        ));
-    }
-    if facts.unsafe_or_ffi > 0 && out.len() < MAX_FACTORS {
-        out.push(mk_factor(
-            "unsafe_or_ffi",
-            None,
-            &format!(
-                "+{} unsafe/FFI/pointer construct(s){}",
-                facts.unsafe_or_ffi,
-                format_locus(facts)
-            ),
-        ));
-    }
-    for c in attr.top_positive(6) {
-        if out.len() >= MAX_FACTORS {
-            break;
-        }
-        let f = ground_group(c.group, c.delta_logit_q16, facts, crates, callers);
-        if !out.iter().any(|x| x.id == f.id) {
-            out.push(f);
-        }
-    }
-    if out.is_empty() {
-        out.push(fallback_factor(facts));
-    }
-    out
-}
-
-fn mk_factor(id: &str, delta: Option<i32>, raw: &str) -> RiskFactor {
-    RiskFactor {
-        id: id.to_owned(),
-        delta_logit_q16: delta,
-        summary: sanitize_summary(raw),
-    }
-}
-
-fn ground_group(
-    group: FeatureGroup,
-    delta: i32,
-    facts: &DiffFacts,
-    crates: &[String],
-    callers: Option<usize>,
-) -> RiskFactor {
-    let locus = format_locus(facts);
-    let cr = if crates.is_empty() {
-        String::new()
-    } else {
-        format!(" in {}", crates.join(", "))
-    };
-    let (id, raw) = match group {
-        FeatureGroup::ChurnSpread => (
-            if facts.test_lines == 0 && facts.prod_files > 0 {
-                "churn_no_tests"
-            } else {
-                "churn_spread"
-            },
-            format!(
-                "+{}/-{} lines across {} prod file(s){cr} ({} test lines updated)",
-                facts.total_add, facts.total_del, facts.prod_files, facts.test_lines
-            ),
-        ),
-        FeatureGroup::ControlFlowGuards => (
-            "control_flow_guards",
-            format!(
-                "+{}/-{} branch/guard ops{}{locus}",
-                facts.branch_ops.0,
-                facts.branch_ops.1,
-                hazard_suffix(facts)
-            ),
-        ),
-        FeatureGroup::TestCoherenceGap => (
-            "test_coherence_gap",
-            format!(
-                "prod edits (+{}/-{}) with {} test line(s) updated{locus}",
-                facts.total_add, facts.total_del, facts.test_lines
-            ),
-        ),
-        FeatureGroup::StructuralNovelty => {
-            let cn = callers
-                .filter(|&c| c > 0)
-                .map_or_else(String::new, |c| format!(", {c} callers"));
-            (
-                "structural_novelty",
-                format!(
-                    "structural novelty across {} hunk(s){locus}{cn}",
-                    facts.hunks.max(1)
-                ),
-            )
-        }
-        FeatureGroup::CrossFileArity => (
-            "cross_file_arity",
-            format!(
-                "cross-file/signature changes across {} file(s){locus}",
-                facts.files.len().max(1)
-            ),
-        ),
-        FeatureGroup::RiskySubwords => (
-            "risky_subwords",
-            format!("high-risk code token pattern{locus}"),
-        ),
-    };
-    mk_factor(id, Some(delta), &raw)
-}
-
-fn hazard_suffix(facts: &DiffFacts) -> String {
-    match (facts.unwrap_or_panic, facts.concurrency_ops) {
-        (0, 0) => String::new(),
-        (u, 0) => format!(" & +{u} unwrap/panic"),
-        (0, c) => format!(" & +{c} lock/atomic"),
-        (u, c) => format!(" & +{u} unwrap/panic, +{c} lock/atomic"),
-    }
-}
-
-fn format_locus(facts: &DiffFacts) -> String {
-    let top = facts.top_prod_file().map(safe_path);
-    match (facts.symbols.is_empty(), top) {
-        (false, Some(file)) => format!(" in {} ({file})", facts.symbols.join(", ")),
-        (false, None) => format!(" in {}", facts.symbols.join(", ")),
-        (true, Some(file)) => format!(" ({file})"),
-        (true, None) => String::new(),
-    }
-}
-
-fn fallback_factor(facts: &DiffFacts) -> RiskFactor {
-    if facts.files.is_empty() {
-        return mk_factor("empty_diff", None, "empty diff (0 files changed)");
-    }
-    let (id, label) = if facts.docs_only {
-        ("docs_or_trivial", "docs-only change")
-    } else {
-        ("low_churn", "localized change")
-    };
-    mk_factor(
-        id,
-        None,
-        &format!(
-            "{label} ({} file(s), +{}/-{} lines)",
-            facts.files.len(),
-            facts.total_add,
-            facts.total_del
-        ),
-    )
-}
-
-// Only emit bounded, safe relative paths for projects below the checkout root.
-fn nested_checks(root: &Path, facts: &DiffFacts) -> Option<String> {
-    // A root Cargo project already has package selection, workspace-wide
-    // escalation and nextest detection. Never replace those with a subset.
-    if facts.langs[0] > 0 && confined_file_exists(root, "Cargo.toml") {
-        return None;
-    }
-    let mut commands = std::collections::BTreeSet::new();
-    let mut seen = std::collections::BTreeSet::new();
-    for file in facts.files.iter().take(128) {
-        let path = Path::new(&file.path);
-        let marker = match path
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or_default()
-        {
-            "rs" => "Cargo.toml",
-            "kt" | "java" | "kts" => "gradlew",
-            _ => continue,
-        };
-        if !crate::verify_plan::safe(&file.path) {
-            continue;
-        }
-        for dir in path.ancestors().skip(1).take(16) {
-            let Some(name) = dir.join(marker).to_str().map(|s| s.replace('\\', "/")) else {
-                continue;
-            };
-            if !seen.insert(name.clone()) {
-                break;
-            }
-            if !confined_file_exists(root, &name) {
-                continue;
-            }
-            if name == marker || !crate::verify_plan::safe(&name) {
-                break;
-            }
-            commands.insert(if marker == "Cargo.toml" {
-                format!("cargo clippy --manifest-path {name} --all-targets -- -D warnings && cargo test --manifest-path {name}")
-            } else {
-                format!("./{name} --offline -p {} test",name.trim_end_matches("/gradlew"))
-            });
-            break;
-        }
-        if commands.len() > 4 {
-            return Some("myelum --offline verify --json".into());
-        }
-    }
-    (!commands.is_empty()).then(|| commands.into_iter().collect::<Vec<_>>().join(" && "))
-}
-
-fn synthesize_verify_cmd(
-    canon_root: Option<&Path>,
-    untested: &[PlatformAdvisory],
-    facts: &DiffFacts,
-    crates: &[String],
-) -> String {
-    let nextest = canon_root.is_some_and(|r| confined_file_exists(r, ".config/nextest.toml"));
-    let runner = if nextest {
-        "cargo nextest run"
-    } else {
-        "cargo test"
-    };
-    if let Some(adv) = untested.first() {
-        let pkg = adv
-            .crate_name
-            .as_deref()
-            .or_else(|| crates.first().map(String::as_str))
-            .map_or_else(String::new, |p| format!(" -p {p}"));
-        return format!("{} && {runner}{pkg}", adv.verify_cmd);
-    }
-    if let Some(root) = canon_root
-        && let Some(commands) = nested_checks(root, facts)
-    {
-        return commands;
-    }
-    if facts.langs[0] > 0 {
-        let scope = if (1..=2).contains(&crates.len()) {
-            crates
-                .iter()
-                .map(|c| format!("-p {c}"))
-                .collect::<Vec<_>>()
-                .join(" ")
-        } else {
-            "--workspace".to_owned()
-        };
-        return format!("cargo clippy {scope} --all-targets -- -D warnings && {runner} {scope}");
-    }
-    if facts.langs[1] > 0 {
-        return if canon_root.is_some_and(|r| confined_file_exists(r, "bun.lock")) {
-            "bun test".to_owned()
-        } else {
-            "npm test".to_owned()
-        };
-    }
-    if facts.langs[2] > 0 {
-        return if canon_root.is_some_and(|r| confined_file_exists(r, "uv.lock")) {
-            "uv run pytest".to_owned()
-        } else {
-            "python3 -m pytest".to_owned()
-        };
-    }
-    "myelum guard antibodies --stdin".to_owned()
-}
-
-fn safe_path(raw: &str) -> String {
-    if has_any_secret(raw) {
-        REDACTED_SECRET_LABEL.to_owned()
-    } else {
-        scrub_home_paths(raw)
-    }
-}
-
-fn sanitize_summary(raw: &str) -> String {
-    let clean = scrub_home_paths(&sanitize_urls_in_text(raw));
-    if !has_any_secret(raw) && !has_any_secret(&clean) {
-        return clean;
-    }
-    let joined = clean
-        .split_whitespace()
-        .map(|t| {
-            if has_any_secret(t) {
-                REDACTED_SECRET_LABEL
-            } else {
-                t
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
-    if has_any_secret(&joined) {
-        REDACTED_SECRET_LABEL.to_owned()
-    } else {
-        joined
-    }
+    raw.as_str()
 }
 
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
+    use super::factors::{build_factors, ground_group, synthesize_verify_cmd};
     use super::*;
     use crate::guard_risk_facts::scan_diff_facts;
-    use myelum_noci::{DEFAULT_WARN_THRESHOLD_BPS, NociProfile, score_and_explain_diff};
+    use myelum_noci::{
+        DEFAULT_WARN_THRESHOLD_BPS, FeatureGroup, NociProfile, score_and_explain_diff,
+    };
 
     #[test]
     fn guard_risk_explain_surfaces_factors_verify_cmd_and_scrubs_secrets() {
@@ -572,7 +278,8 @@ diff --git a/tests/README.md b/tests/README.md
         let callers = canon_root
             .as_deref()
             .and_then(|r| facts.top_prod_file().and_then(|f| fast_caller_count(r, f)));
-        let effective_band = compute_effective_band(report.band, &untested, &facts);
+        let effective_band =
+            compute_effective_band(report.band, &untested, &facts, &ab_hits, callers);
         let crates = collect_crates(canon_root.as_deref(), &facts);
         let verify_cmd = synthesize_verify_cmd(canon_root.as_deref(), &untested, &facts, &crates);
         let factors = build_factors(&facts, attribution, &untested, &ab_hits, &crates, callers);
@@ -789,5 +496,48 @@ diff --git a/tests/README.md b/tests/README.md
         for (name, diff, explicit_root) in &cases {
             assert_case_parity(name, diff, *explicit_root);
         }
+    }
+
+    #[test]
+    fn effective_band_escalates_on_blocking_antibody_and_high_blast_untested() {
+        let diff = "diff --git a/src/hot.rs b/src/hot.rs\n--- a/src/hot.rs\n+++ b/src/hot.rs\n@@ -1,1 +1,2 @@\n+pub fn hot() {}\n";
+        let (facts, _units) = parse_and_collect_facts(diff);
+        assert_eq!(
+            compute_effective_band(RiskBand::Low, &[], &facts, &[], Some(7)),
+            "low"
+        );
+        assert_eq!(
+            compute_effective_band(RiskBand::Low, &[], &facts, &[], Some(8)),
+            "uncertain"
+        );
+        let blocker = vec![AntibodyHit {
+            rule: "curl_pipe_shell",
+            path: "scripts/install.sh".to_owned(),
+            line: 1,
+            detail: "pipe",
+        }];
+        assert_eq!(
+            compute_effective_band(RiskBand::Low, &[], &facts, &blocker, None),
+            "high"
+        );
+        let warning = vec![AntibodyHit {
+            rule: "store_unwrap",
+            path: "src/hot.rs".to_owned(),
+            line: 1,
+            detail: "unwrap",
+        }];
+        assert_eq!(
+            compute_effective_band(RiskBand::Low, &[], &facts, &warning, None),
+            "low"
+        );
+        let attr = NociAttribution {
+            groups: [myelum_noci::GroupContribution {
+                group: FeatureGroup::ChurnSpread,
+                delta_logit_q16: 0,
+            }; 6],
+        };
+        let built = build_factors(&facts, &attr, &[], &[], &[], Some(10));
+        assert_eq!(built[0].id, "high_blast_untested");
+        assert!(built[0].summary.contains("10 caller(s)"));
     }
 }
